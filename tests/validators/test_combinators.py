@@ -144,9 +144,15 @@ def test_any_judges_a_mapping_branch_by_its_first_error() -> None:
 
 def test_any_keeps_the_earlier_branch_on_a_tie() -> None:
     """Two list branches that reach equally deep report the first of them."""
-    paths = _any_error_paths(Any([{"a": int}], [{"b": int}]), [1, {"a": "x"}])
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Any([{"a": int}], [{"b": int}]))([1, {"a": "x"}])
 
-    assert paths == [[0], [1, "a"]]
+    # Both branches fail at these paths. Only the first one knows the key "a",
+    # so its error there is about the value, where the second calls it an extra key.
+    deep_error = caught.value.errors[1]
+
+    assert [error.path for error in caught.value.errors] == [[0], [1, "a"]]
+    assert deep_error.msg == "expected int"
 
 
 def test_union_judges_a_list_branch_by_its_deep_item_error() -> None:
