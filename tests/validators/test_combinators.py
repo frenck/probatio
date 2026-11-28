@@ -112,6 +112,20 @@ def test_any_judges_a_list_branch_by_its_deep_item_error() -> None:
     assert paths == [[0], [1, "a"]]
 
 
+def test_any_judges_a_list_item_by_its_first_error() -> None:
+    """An item that fails at its own level first does not count as reaching deeper."""
+
+    def shallow_then_deep(_value: object) -> object:
+        raise MultipleInvalid([Invalid("shallow"), Invalid("deep", path=["x"])])
+
+    # Both branches fail the item at depth 1, so the tie goes to the first one.
+    assert _any_error_paths(Any([int], [shallow_then_deep]), ["bad"]) == [[0]]
+    assert _any_error_paths(Any([int], [shallow_then_deep]), ["bad", "worse"]) == [
+        [0],
+        [1],
+    ]
+
+
 def test_any_judges_a_mapping_branch_by_its_first_error() -> None:
     """A mapping branch counts by its first error, so a deeper later one does not win."""
     data = {"a": {"x": "s"}, "b": {"y": "s"}}

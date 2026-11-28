@@ -694,19 +694,24 @@ def _outrank_shallow_item_errors(errors: list[Invalid]) -> None:
     """Mark the item errors that voluptuous would not report for this sequence.
 
     voluptuous stops at the first item whose error reaches below the item and
-    reports only that one. Probatio keeps every item's error, but a failing ``Any``
-    must still judge this sequence by the error voluptuous reports, so an item that
-    failed at its own level is marked when another item's error reaches deeper.
-    """
-    for error in errors:
-        if len(error.path) > 1:
-            break
-    else:
-        return
+    reports only that one, judging an item by its first error. Probatio keeps every
+    item's error, but a failing ``Any`` must still judge this sequence by the error
+    voluptuous reports, so everything ahead of that item is marked.
 
-    for error in errors:
-        if len(error.path) == 1:
-            error._outranked = True  # noqa: SLF001
+    An item's errors sit together and each starts with the item's index, so the
+    first error of an item is the one whose index differs from the error before.
+    """
+    previous_index = None
+    for position, error in enumerate(errors):
+        index = error.path[0]
+        opens_an_item = index != previous_index
+        previous_index = index
+
+        if opens_an_item and len(error.path) > 1:
+            for outranked in errors[:position]:
+                outranked._outranked = True  # noqa: SLF001
+
+            return
 
 
 class _ObjectValidator:

@@ -375,6 +375,17 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
         assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
 
 
+def _shallow_then_deep(lib: Any) -> Any:
+    """Build a validator that fails at the value first, then below it."""
+
+    def fail(_value: Any) -> Any:
+        raise lib.MultipleInvalid(
+            [lib.Invalid("shallow"), lib.Invalid("deep", path=["x"])]
+        )
+
+    return fail
+
+
 _BRANCH_CHOICES = {
     "list beats list": (
         lambda lib: lib.Any([int], [{"a": int}]),
@@ -399,6 +410,14 @@ _BRANCH_CHOICES = {
     "list in a mapping": (
         lambda lib: lib.Any({"k": [int]}, {"k": [{"a": int}]}),
         {"k": [1, {"a": "x"}]},
+    ),
+    "an item judged by its first error": (
+        lambda lib: lib.Any([int], [_shallow_then_deep(lib)]),
+        ["bad"],
+    ),
+    "two items judged by their first error": (
+        lambda lib: lib.Any([int], [_shallow_then_deep(lib)]),
+        ["bad", "worse"],
     ),
 }
 
