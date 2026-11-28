@@ -700,9 +700,14 @@ def _outrank_shallow_item_errors(errors: list[Invalid]) -> None:
 
     An item's errors sit together and each starts with the item's index, so the
     first error of an item is the one whose index differs from the error before.
+    A validator can raise a collection that holds an empty one, which carries no
+    path at all and belongs to no item here.
     """
     previous_index = None
     for position, error in enumerate(errors):
+        if not error.path:
+            continue
+
         index = error.path[0]
         opens_an_item = index != previous_index
         previous_index = index
@@ -812,7 +817,14 @@ class _SequenceValidator:
             if errors:
                 # An inlined type check only ever fails an item at its own level,
                 # so there is nothing deeper for its errors to be outranked by.
-                if item_type is None and len(errors) > 1:
+                # With several element schemas an item reports its last candidate's
+                # error, where voluptuous stops at the first candidate that fails
+                # below the item, so there the errors say nothing about its choice.
+                if (
+                    item_type is None
+                    and len(errors) > 1
+                    and len(self._element_checks) == 1
+                ):
                     _outrank_shallow_item_errors(errors)
                 # A copy, so emptying the list below leaves ``args`` intact.
                 raise MultipleInvalid(list(errors))

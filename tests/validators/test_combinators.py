@@ -126,6 +126,26 @@ def test_any_judges_a_list_item_by_its_first_error() -> None:
     ]
 
 
+def test_any_leaves_a_list_of_alternatives_to_its_reported_error() -> None:
+    """A list with several element schemas is not re-ranked: the first branch wins the tie."""
+    schema = Any([{"b": int}], [{"a": int}, {"a": {"x": int}}])
+    paths = _any_error_paths(schema, [1, {"a": {"x": "bad"}}])
+
+    assert paths == [[0], [1, "a"]]
+
+
+def test_a_list_survives_an_empty_error_collection_among_its_errors() -> None:
+    """An empty nested collection has no path, and the list still reports the rest."""
+
+    def empty_then_bad(_value: object) -> object:
+        raise MultipleInvalid([MultipleInvalid(), Invalid("bad")])
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema([empty_then_bad])(["bad", "worse"])
+
+    assert [error.path for error in caught.value.errors] == [[], [0], [], [1]]
+
+
 def test_any_judges_a_mapping_branch_by_its_first_error() -> None:
     """A mapping branch counts by its first error, so a deeper later one does not win."""
     data = {"a": {"x": "s"}, "b": {"y": "s"}}
