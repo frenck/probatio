@@ -96,6 +96,59 @@ def test_any_picks_the_deepest_path_error() -> None:
     assert error.error_message == "expected int"
 
 
+def _any_error_paths(validator: object, data: object) -> list[list[object]]:
+    """Validate ``data``, which must fail, and return every reported error path."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(data)
+
+    return [error.path for error in caught.value.errors]
+
+
+def test_any_judges_a_list_branch_by_its_deep_item_error() -> None:
+    """A list branch with a shallow item error before a deep one still reaches deep."""
+    paths = _any_error_paths(Any([int], [{"a": int}]), [1, {"a": "x"}])
+
+    # The mapping branch wins and is raised whole, its shallow item error included.
+    assert paths == [[0], [1, "a"]]
+
+
+def test_any_judges_a_mapping_branch_by_its_first_error() -> None:
+    """A mapping branch counts by its first error, so a deeper later one does not win."""
+    data = {"a": {"x": "s"}, "b": {"y": "s"}}
+
+    # The first branch opens with the shallow extra key "a", the second with the
+    # deep ["a", "x"], so the second wins in either order.
+    assert _any_error_paths(Any({"b": {"y": int}}, {"a": {"x": int}}), data) == [
+        ["a", "x"],
+        ["b"],
+    ]
+    assert _any_error_paths(Any({"a": {"x": int}}, {"b": {"y": int}}), data) == [
+        ["a", "x"],
+        ["b"],
+    ]
+
+
+def test_any_keeps_the_earlier_branch_on_a_tie() -> None:
+    """Two list branches that reach equally deep report the first of them."""
+    paths = _any_error_paths(Any([{"a": int}], [{"b": int}]), [1, {"a": "x"}])
+
+    assert paths == [[0], [1, "a"]]
+
+
+def test_union_judges_a_list_branch_by_its_deep_item_error() -> None:
+    """Union picks its reported branch the same way Any does."""
+    paths = _any_error_paths(Union([int], [{"a": int}]), [1, {"a": "x"}])
+
+    assert paths == [[0], [1, "a"]]
+
+
+def test_nested_any_reports_the_deep_list_branch() -> None:
+    """An Any inside an Any carries the deep list branch out through both."""
+    paths = _any_error_paths(Any([str], Any([int], [{"a": int}])), [1, {"a": "x"}])
+
+    assert paths == [[0], [1, "a"]]
+
+
 def test_any_with_no_validators_reports_no_valid_value() -> None:
     """An Any with no branches falls back to the generic AnyInvalid message."""
     with pytest.raises(MultipleInvalid) as caught:

@@ -167,6 +167,25 @@ def _expected_label(validators: list[typing.Any]) -> str | None:
     return " or ".join(labels) if labels else None
 
 
+def _branch_depth(errors: list[Invalid]) -> int:
+    """Return how deep a branch that failed with several errors reached.
+
+    That is the path length of its first error voluptuous would report too. A list
+    reports every failing item, where voluptuous stops at the first item whose error
+    goes deeper than the item and reports only that one, so a shallow item error
+    ahead of it is skipped (the list marks those as outranked). Taking the deepest
+    error instead would be wrong for a mapping: there voluptuous does report every
+    error, and its first one decides.
+    """
+    for error in errors:
+        if not error._outranked:  # noqa: SLF001
+            return len(error.path)
+
+    # Unreachable from the engine (a list never outranks its deepest error); a
+    # hand-built collection still gets a defined answer.
+    return len(errors[0].path)  # pragma: no cover
+
+
 def _run_any(
     candidates: list[typing.Any],
     value: typing.Any,
@@ -179,8 +198,9 @@ def _run_any(
     a single descriptive ``AnyInvalid("expected a or b")`` is raised (issue #412),
     which deliberately diverges from voluptuous's terser message. Failing that
     (a validator branch with no label), the error from the branch that reached the
-    deepest path is surfaced, the way voluptuous does. The best error is tracked
-    bare and wrapped once, so a failing ``Any`` allocates no per-branch wrapper.
+    deepest path is surfaced whole, the way voluptuous does; the earlier branch wins
+    a tie. The best error is tracked bare and wrapped once, so a failing ``Any``
+    allocates no per-branch wrapper.
     """
     best: Invalid | None = None
     best_depth = -1
@@ -189,7 +209,12 @@ def _run_any(
             try:
                 return compiled(value)
             except Invalid as exc:
-                depth = len(exc.path)
+                # A branch often fails on the way to a later one accepting, so only
+                # an error that holds several pays for the walk over them.
+                if isinstance(exc, MultipleInvalid) and len(exc.errors) > 1:
+                    depth = _branch_depth(exc.errors)
+                else:
+                    depth = len(exc.path)
                 if depth > best_depth:
                     best, best_depth = exc, depth
 

@@ -164,6 +164,12 @@ class Invalid(Error):
     _translation_key: str | None = None
     _placeholders: dict[str, Any] | None = None
 
+    # Set by a sequence on a shallow item error when another item's error reaches
+    # deeper: voluptuous stops at that deeper item and never reports this one. The
+    # error is still reported; ``Any`` only skips it when it measures how deep a
+    # failed branch reached, so it picks the branch voluptuous picks.
+    _outranked = False
+
     def __init__(
         self,
         message: str | None = None,

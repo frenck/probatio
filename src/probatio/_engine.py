@@ -690,6 +690,25 @@ def _iterate_object(obj: Any) -> Any:
             yield (key, getattr(obj, key))
 
 
+def _outrank_shallow_item_errors(errors: list[Invalid]) -> None:
+    """Mark the item errors that voluptuous would not report for this sequence.
+
+    voluptuous stops at the first item whose error reaches below the item and
+    reports only that one. Probatio keeps every item's error, but a failing ``Any``
+    must still judge this sequence by the error voluptuous reports, so an item that
+    failed at its own level is marked when another item's error reaches deeper.
+    """
+    for error in errors:
+        if len(error.path) > 1:
+            break
+    else:
+        return
+
+    for error in errors:
+        if len(error.path) == 1:
+            error._outranked = True  # noqa: SLF001
+
+
 class _ObjectValidator:
     """Validate an object's attributes like a mapping, then rebuild the object."""
 
@@ -786,6 +805,10 @@ class _SequenceValidator:
                     self._validate_item(index, item, result, errors)
 
             if errors:
+                # An inlined type check only ever fails an item at its own level,
+                # so there is nothing deeper for its errors to be outranked by.
+                if item_type is None and len(errors) > 1:
+                    _outrank_shallow_item_errors(errors)
                 # A copy, so emptying the list below leaves ``args`` intact.
                 raise MultipleInvalid(list(errors))
 

@@ -427,7 +427,8 @@ Probatio does.
 - **A list with several failing items (`[{"name": str}]` against two bad items).**
   voluptuous stops at the first failing nested item, reporting one error (open
   request, [issue #171](https://github.com/alecthomas/voluptuous/issues/171)). Probatio reports every failing item, each with its index in
-  the path. Existing error-iterating code is unaffected.
+  the path. Existing error-iterating code is unaffected, and a failing `Any`
+  with a list branch still reports the branch voluptuous reports.
 - **A set schema with a transforming element (`{Coerce(int)}`).** voluptuous
   returns the set with its elements untransformed (bug, [issue #400](https://github.com/alecthomas/voluptuous/issues/400)). Probatio
   applies the element schema to set items like it does to a list, so a `Coerce`

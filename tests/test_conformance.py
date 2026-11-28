@@ -373,3 +373,49 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
     builder = _through(wrapper, policy)
     for data in ({"k": {"x": 1, "y": 2}}, {"k": {"x": 1}}, {"k": None}):
         assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
+
+
+_BRANCH_CHOICES = {
+    "list beats list": (
+        lambda lib: lib.Any([int], [{"a": int}]),
+        [1, {"a": "x"}],
+    ),
+    "tie keeps the first": (
+        lambda lib: lib.Any([{"a": int}], [{"b": int}]),
+        [1, {"a": "x"}],
+    ),
+    "mapping by its first error": (
+        lambda lib: lib.Any({"b": {"y": int}}, {"a": {"x": int}}),
+        {"a": {"x": "s"}, "b": {"y": "s"}},
+    ),
+    "Union": (
+        lambda lib: lib.Union([int], [{"a": int}]),
+        [1, {"a": "x"}],
+    ),
+    "Any in Any": (
+        lambda lib: lib.Any([str], lib.Any([int], [{"a": int}])),
+        [1, {"a": "x"}],
+    ),
+    "list in a mapping": (
+        lambda lib: lib.Any({"k": [int]}, {"k": [{"a": int}]}),
+        {"k": [1, {"a": "x"}]},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("build", "data"), _BRANCH_CHOICES.values(), ids=_BRANCH_CHOICES
+)
+def test_a_failing_any_reports_the_branch_voluptuous_reports(
+    build: Any, data: Any
+) -> None:
+    """Every error path voluptuous reports for a failing ``Any`` is reported too.
+
+    Probatio may report more, since a list keeps every failing item, but it must
+    have picked the same branch for that to hold.
+    """
+    expected = _run(lambda lib: lib.Schema(build(lib)), data, voluptuous)
+    actual = _run(lambda lib: lib.Schema(build(lib)), data, probatio)
+
+    assert expected[0] == actual[0] == "error"
+    assert set(expected[1]) <= set(actual[1])
