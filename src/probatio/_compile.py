@@ -339,7 +339,7 @@ class CompileCtx:
         self.uses_self = False
 
 
-def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911
+def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911, PLR0912
     """Dispatch a schema node to the right compiler for its kind."""
     if schema is Self:
         ctx.uses_self = True
@@ -348,10 +348,18 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         return _compile_type(schema)
     # Object subclasses dict, so it has to be matched before the dict branch.
     if isinstance(schema, Object):
+        if type(schema) is not Object:
+            _warn_voluptuous_hook(type(schema))
         return _compile_object(schema, ctx)
     if isinstance(schema, dict):
+        # A plain dict, list, tuple or set carries no hook, so only a subclass
+        # of one is asked: the common node pays nothing for the check.
+        if type(schema) is not dict:
+            _warn_voluptuous_hook(type(schema))
         return _compile_dict(schema, ctx)
     if isinstance(schema, list | tuple | set | frozenset):
+        if type(schema) not in _PLAIN_SEQUENCES:
+            _warn_voluptuous_hook(type(schema))
         return _compile_sequence(schema, ctx)
     if (
         _SCHEMA_CLS is not None
@@ -524,6 +532,9 @@ VOLUPTUOUS_HOOK_WARNING = "Probatio never calls the voluptuous compile hook"
 # about does not keep a class alive.
 _WARNED_VOLUPTUOUS_HOOK: weakref.WeakSet[type] = weakref.WeakSet()
 
+# The sequence types a schema is usually written with, which carry no hook.
+_PLAIN_SEQUENCES = frozenset({list, tuple, set, frozenset})
+
 
 def _warn_voluptuous_hook(cls: type) -> None:
     """Warn, once per class, when ``cls`` has voluptuous's ``__voluptuous_compile__``.
@@ -540,10 +551,16 @@ def _warn_voluptuous_hook(cls: type) -> None:
     """
     if not hasattr(cls, "__voluptuous_compile__"):
         return
-    if cls in _WARNED_VOLUPTUOUS_HOOK:
-        return
 
-    _WARNED_VOLUPTUOUS_HOOK.add(cls)
+    # A class with a custom metaclass may be unhashable, or equal to another
+    # class, so it stays out of the set. It then warns per build, which the
+    # warnings module itself narrows to once per place.
+    if type(cls) is type:
+        if cls in _WARNED_VOLUPTUOUS_HOOK:
+            return
+
+        _WARNED_VOLUPTUOUS_HOOK.add(cls)
+
     name = QUALNAME_OF.__get__(cls)
     message = (
         f"{VOLUPTUOUS_HOOK_WARNING} {name}.__voluptuous_compile__, so a schema "

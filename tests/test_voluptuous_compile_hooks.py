@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from probatio import Any as AnyOf
-from probatio import MultipleInvalid, Range, Schema
+from probatio import MultipleInvalid, Object, Range, Schema
 
 HOOK_WARNING = "Probatio never calls the voluptuous compile hook"
 
@@ -305,3 +305,87 @@ def test_plain_nodes_do_not_warn() -> None:
         warnings.simplefilter("error")
         schema = Schema({"a": int, "b": "on", "c": len, "d": Range(min=0), "e": None})
         assert schema({"a": 1, "b": "on", "c": "x", "d": 2, "e": None})
+
+
+def _hook(_self: object, _schema: object) -> object:
+    """Stand in for a voluptuous compile hook; Probatio never calls it."""
+    return None
+
+
+class _HookedDict(dict[str, object]):
+    """A mapping schema that carries the hook."""
+
+    __voluptuous_compile__ = _hook
+
+
+class _HookedList(list[object]):
+    """A list schema that carries the hook."""
+
+    __voluptuous_compile__ = _hook
+
+
+class _HookedTuple(tuple[object, ...]):
+    """A tuple schema that carries the hook."""
+
+    __slots__ = ()
+    __voluptuous_compile__ = _hook
+
+
+class _HookedSet(set[object]):
+    """A set schema that carries the hook."""
+
+    __voluptuous_compile__ = _hook
+
+
+class _HookedObject(Object):
+    """An object schema that carries the hook."""
+
+    __voluptuous_compile__ = _hook
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        _HookedDict(a=int),
+        _HookedList([int]),
+        _HookedTuple((int,)),
+        _HookedSet({int}),
+        _HookedObject({"a": int}),
+    ],
+    ids=["dict", "list", "tuple", "set", "Object"],
+)
+def test_a_container_subclass_with_voluptuous_compile_warns(node: object) -> None:
+    """A mapping or sequence schema of a class with the hook is not passed over."""
+    with pytest.warns(UserWarning, match="__voluptuous_compile__"):
+        Schema(node, compile=False)
+
+
+def test_plain_containers_do_not_warn() -> None:
+    """A plain dict, list, tuple and set carry no hook and are not asked."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        Schema({"a": [int], "b": (int,), "c": {int}}, compile=False)
+
+
+def test_a_hooked_class_that_cannot_be_hashed_still_builds() -> None:
+    """A class whose metaclass forbids hashing is warned about, not put in a set."""
+
+    class Unhashable(type):
+        """A metaclass whose classes cannot be hashed."""
+
+        __hash__ = None  # type: ignore[assignment]
+
+    class Hooked(metaclass=Unhashable):
+        """A callable validator of such a class, with the hook."""
+
+        __voluptuous_compile__ = _hook
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    with pytest.warns(UserWarning, match="__voluptuous_compile__"):
+        schema = Schema(Hooked(), compile=False)
+
+    assert schema(5) == 5
