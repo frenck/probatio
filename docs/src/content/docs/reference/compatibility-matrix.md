@@ -278,8 +278,9 @@ carries forward an upstream request.
 
 ## Intentional deviations
 
-Compatibility is the target, and everything not listed here behaves the same. Most
-entries are deliberate improvements over a sharp edge. A few are voluptuous
+Compatibility is the target, and what is not listed here is meant to behave the
+same: a difference you find that is not on this list is a bug, so please report it.
+Most entries are deliberate improvements over a sharp edge. A few are voluptuous
 internals Probatio does not reproduce, or corners where neither behavior is
 useful; those say so. voluptuous's own 0.16.0 test suite runs against Probatio in
 CI: 115 tests pass, and the other 52 are known divergences, marked as strict
@@ -353,6 +354,9 @@ Probatio does.
   value:N != target:M", and "Element #N (...) is not valid against any
   validator". The filesystem predicates lose their stray capitals ("not a
   directory", not "Not a directory"). `Boolean` reads "expected a boolean".
+  `FqdnUrl` reads "expected a URL" for a value that is no URL at all and "expected
+  a URL with a fully-qualified domain name" for one whose host is not fully
+  qualified, instead of "expected a fully qualified domain name URL" for both.
   Classes, paths, and translation keys are unaffected; only the sentence
   changed.
 - **Recursive `Self` on cyclic or very deep data.** voluptuous crashes with
