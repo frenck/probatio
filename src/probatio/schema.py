@@ -13,6 +13,7 @@ value and returns the validated (and possibly normalized) result, or raises
 from __future__ import annotations
 
 import threading
+import warnings
 from contextvars import ContextVar
 from typing import Any
 
@@ -23,6 +24,10 @@ from probatio._compile import (
     _ACTIVE_ROOT,
     _COMPILING_FOR_COMBINATOR,
     _COMPILING_ROOT,
+    NAMESPACE_OF,
+    PACKAGE_DIR,
+    QUALNAME_OF,
+    VOLUPTUOUS_HOOK_WARNING,
     CompileCtx,
     compile_node,
 )
@@ -168,6 +173,26 @@ def _not_built(data: Any) -> Any:  # noqa: ARG001  # pragma: no cover
     raise SchemaError(message)
 
 
+# The methods voluptuous calls on a ``Schema`` while building one, so a subclass
+# that overrides them changes how it validates there. Probatio's compiler calls
+# none of them, which ``Schema.__init_subclass__`` warns about. The list is what
+# voluptuous 0.16.0 was observed to call across scalar, mapping, sequence, set,
+# ``Object``, and nested schemas; ``__voluptuous_compile__`` it calls on a nested
+# schema node.
+_VOLUPTUOUS_COMPILE_HOOKS = frozenset(
+    {
+        "_compile",
+        "_compile_dict",
+        "_compile_list",
+        "_compile_mapping",
+        "_compile_object",
+        "_compile_sequence",
+        "_compile_set",
+        "_compile_tuple",
+        "__voluptuous_compile__",
+    }
+)
+
 # "no key in the base schema matched", for the merge in ``extend``. A private
 # object rather than ``UNDEFINED``, which is public and can itself be a mapping key:
 # a base schema keyed on it would read as unmatched and keep the key the extension
@@ -222,6 +247,29 @@ class Schema:
     # the LAZY policy before first use, the ``_lazy_build`` stub (all callables of a
     # value). Declared so every assignment site checks against the one type.
     _compiled: CompiledSchema
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Warn when the subclass overrides a voluptuous compile hook Probatio never calls.
+
+        Code written for voluptuous sometimes customizes a schema by overriding
+        one of its private compile methods. Probatio has its own compiler and
+        cannot honor the override, so such a subclass validates as a plain
+        ``Schema``; this says so where the class is defined instead of staying
+        silent. Only the class's own dictionary is read (through ``type``'s
+        descriptor, so a metaclass runs nothing), so a subclass of a warned class
+        does not warn again.
+        """
+        super().__init_subclass__(**kwargs)
+
+        overridden = _VOLUPTUOUS_COMPILE_HOOKS.intersection(NAMESPACE_OF.__get__(cls))
+        for hook in sorted(overridden):
+            name = QUALNAME_OF.__get__(cls)
+            message = (
+                f"{VOLUPTUOUS_HOOK_WARNING} {name}.{hook}, so {name} validates as "
+                "a plain Schema; write a callable validator, or define "
+                "__probatio_validate__ on a type, instead"
+            )
+            warnings.warn(message, UserWarning, skip_file_prefixes=(PACKAGE_DIR,))
 
     def __init__(
         self,

@@ -15,9 +15,13 @@ an import cycle.
 
 from __future__ import annotations
 
+import os
 import sys
+import warnings
+import weakref
 from contextvars import ContextVar
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from probatio._engine import (
@@ -335,7 +339,7 @@ class CompileCtx:
         self.uses_self = False
 
 
-def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911
+def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911, PLR0912
     """Dispatch a schema node to the right compiler for its kind."""
     if schema is Self:
         ctx.uses_self = True
@@ -344,10 +348,18 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         return _compile_type(schema)
     # Object subclasses dict, so it has to be matched before the dict branch.
     if isinstance(schema, Object):
+        if type(schema) is not Object:
+            _warn_voluptuous_hook(type(schema))
         return _compile_object(schema, ctx)
     if isinstance(schema, dict):
+        # A plain dict, list, tuple or set carries no hook, so only a subclass
+        # of one is asked: the common node pays nothing for the check.
+        if type(schema) is not dict:
+            _warn_voluptuous_hook(type(schema))
         return _compile_dict(schema, ctx)
     if isinstance(schema, list | tuple | set | frozenset):
+        if _is_sequence_subclass(type(schema)):
+            _warn_voluptuous_hook(type(schema))
         return _compile_sequence(schema, ctx)
     if (
         _SCHEMA_CLS is not None
@@ -379,6 +391,8 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         ):
             ctx.uses_self = _schema_uses_self(schema)
 
+        _warn_voluptuous_hook(type(schema))
+
         # probatio's own validators always raise Invalid (never leak a
         # ValueError), so they can be called directly. Arbitrary callables go
         # through the guard that turns a ValueError into an Invalid.
@@ -387,6 +401,8 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
             if getattr(schema, "__probatio_safe__", False)
             else _compile_callable(schema)
         )
+
+    _warn_voluptuous_hook(type(schema))
     return _compile_literal(schema)
 
 
@@ -490,14 +506,86 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     return _SequenceValidator(base_type, element_checks, remove_flags)
 
 
-# A class's MRO and namespace, read through ``type``'s own descriptors.
+# A class's MRO, namespace, and name, read through ``type``'s own descriptors.
 # ``cls.__mro__`` and ``vars(cls)`` go through the metaclass, which may be a
 # caller's code; these read the same slots without asking it.
 MRO_OF = type.__dict__["__mro__"]
 NAMESPACE_OF = type.__dict__["__dict__"]
+QUALNAME_OF = type.__dict__["__qualname__"]
 
 # Not found on any class in the MRO (``None`` is a value a class may hold).
 _ABSENT = object()
+
+# The package's own directory, for ``warnings.warn(skip_file_prefixes=...)``. A
+# warning about the caller's code is raised from deep inside a build (a nested
+# schema, a combinator branch), at a depth no fixed ``stacklevel`` matches, so it
+# skips every Probatio frame instead and lands on the caller's line. The trailing
+# separator keeps a sibling like ``probatio_extras`` from matching.
+PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
+
+# The start of every warning about a voluptuous compile hook Probatio never calls,
+# so a ``filterwarnings`` message pattern can match them all.
+VOLUPTUOUS_HOOK_WARNING = "Probatio never calls the voluptuous compile hook"
+
+# Classes already warned about for ``__voluptuous_compile__``, so the warning fires
+# once per class, not once per schema that uses it. Weak, so having been warned
+# about does not keep a class alive.
+_WARNED_VOLUPTUOUS_HOOK: weakref.WeakSet[type] = weakref.WeakSet()
+
+
+def _is_sequence_subclass(cls: type) -> bool:
+    """Whether a sequence schema's class is a subclass, not a built-in one.
+
+    Compared by identity: a subclass may have a metaclass that forbids hashing,
+    so its class cannot be looked up in a set.
+    """
+    return (
+        cls is not list and cls is not tuple and cls is not set and cls is not frozenset
+    )
+
+
+def _warn_voluptuous_hook(cls: type) -> None:
+    """Warn, once per class, when ``cls`` has voluptuous's ``__voluptuous_compile__``.
+
+    voluptuous calls the hook on a schema node while compiling, so the node decides
+    how it validates. Probatio's compiler does not, and the node validates as if
+    the hook were not there; the warning says so instead of staying silent.
+
+    It runs for every node of every build, so the common case (no hook) has to be
+    cheap: ``hasattr`` on the class is one cached type lookup, where walking the
+    class dictionaries costs ten times as much. Like the ``__probatio_validate__``
+    and ``__probatio_safe__`` reads in the same walk, it can run the class's own
+    code: a metaclass ``__getattr__``, or a descriptor named after the hook. This
+    is a diagnostic, so whatever that code raises must not fail a build that
+    would have worked without it: such a class is taken to have no hook.
+    """
+    try:
+        hooked = hasattr(cls, "__voluptuous_compile__")
+    except Exception:  # noqa: BLE001 - the class's own code, see above
+        return
+
+    if not hooked:
+        return
+
+    # A class with a custom metaclass may be unhashable, or equal to another
+    # class, so it stays out of the set. It then warns per build, which the
+    # warnings module itself narrows to once per place.
+    remember = type(cls) is type
+    if remember and cls in _WARNED_VOLUPTUOUS_HOOK:
+        return
+
+    name = QUALNAME_OF.__get__(cls)
+    message = (
+        f"{VOLUPTUOUS_HOOK_WARNING} {name}.__voluptuous_compile__, so a schema "
+        f"that uses {name} validates as if the hook were not there; write a "
+        "callable validator, or define __probatio_validate__ on a type, instead"
+    )
+    warnings.warn(message, UserWarning, skip_file_prefixes=(PACKAGE_DIR,))
+
+    # Remembered only once the warning went out: with warnings turned into
+    # errors the line above raises, and a second build has to raise again.
+    if remember:
+        _WARNED_VOLUPTUOUS_HOOK.add(cls)
 
 
 def _class_attribute(cls: type, name: str) -> Any:
@@ -761,6 +849,8 @@ def _compile_type(schema: type) -> CompiledSchema:
         and (cached := _BUILTIN_TYPE_CHECKS.get(schema)) is not None
     ):
         return cached
+
+    _warn_voluptuous_hook(schema)
     protocol = getattr(schema, "__probatio_validate__", None)
     if callable(protocol):
         return _compile_callable(protocol)

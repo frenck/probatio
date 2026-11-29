@@ -574,15 +574,24 @@ Probatio does.
   schema hits something its generated code leaves to the regular engine (any
   failure, for one), validation starts over there, and a default that was already
   read is read again. Keep a `default` property free of side effects.
-- **Overriding voluptuous's compile internals (`_compile`, `_compile_mapping`, or
-  `_compile_dict` on a `Schema` subclass, `__voluptuous_compile__` on a
-  validator).** voluptuous calls them while building the schema, so an override
-  changes how it validates. Probatio has its own compiler and calls none of the
-  four: the subclass validates as a plain `Schema`, and a validator with
-  `__voluptuous_compile__` is used as a plain callable (its `__call__` runs). An
-  object that has the hook and no `__call__` is not a validator to Probatio at all:
-  it is a literal, matched by equality. A class that has the hook is a type check
-  like any other class (`isinstance`). These are private hooks, not public API.
+- **Overriding voluptuous's compile internals (`_compile` and the
+  `_compile_*` family, such as `_compile_mapping` or `_compile_dict`, on a
+  `Schema` subclass, `__voluptuous_compile__` on a validator).** voluptuous calls
+  them while building the schema, so an override changes how it validates.
+  Probatio has its own compiler and calls none of them: the subclass validates as
+  a plain `Schema`, and a validator with `__voluptuous_compile__` is used as a
+  plain callable (its `__call__` runs). An object that has the hook and no
+  `__call__` is not a validator to Probatio at all: it is a literal, matched by
+  equality. A class that has the hook is a type check like any other class
+  (`isinstance`). Probatio does not stay silent about it: defining such a
+  subclass, or building a schema that uses a class with `__voluptuous_compile__`,
+  emits a `UserWarning`, once per class, that names the class and the method.
+  Every such message starts with "Probatio never calls the voluptuous compile
+  hook", for a `filterwarnings` pattern. The warning covers a schema node: a
+  validator, a class, a literal, or a mapping or sequence. A marker subclass with
+  the hook (a `Required` or `Remove` of your own) is not checked, and neither is
+  a hook attached to a class after it was defined. These are private hooks, not
+  public API.
   For custom validation write a callable validator, or define
   `__probatio_validate__` on a type.
 

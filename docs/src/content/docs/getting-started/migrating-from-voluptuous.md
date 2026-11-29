@@ -91,6 +91,11 @@ owns the complete list. The ones that bite in practice:
 - **Set schemas transform their elements.** A set schema like `{Coerce(int)}`
   runs the element schema on each item, so a `Coerce` actually coerces, where
   voluptuous returns the set untransformed.
+- **voluptuous's compile internals are not called.** A `Schema` subclass that
+  overrides `_compile` or one of the `_compile_*` methods, or a validator with
+  `__voluptuous_compile__`, validates as if the override were not there. Probatio
+  warns with a `UserWarning` that names the class and the method; move that
+  logic into a callable validator, or into `__probatio_validate__` on a type.
 
 Anything else that differs and is not on the
 [deviations list](/getting-started/compatibility/#intentional-deviations) is a
