@@ -191,7 +191,8 @@ def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
 
     Whether an earlier key really matches a name is a question for the key, which
     may be any callable, so it is not asked: every key tried earlier counts,
-    except another ``Any`` of names, which takes exactly the names it lists.
+    except another ``Any`` of names, which takes exactly the names it lists. An
+    ``Any`` subclass is not one: its override decides what it matches.
     Literal keys are not in this order at all. They are found by lookup, and the
     codecs already let a literal key keep its own property.
     """
@@ -203,7 +204,7 @@ def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
             continue
 
         rank = matching_rank(key, catches_all=catches_all)
-        tried.append((rank, position, literal_any_names(name)))
+        tried.append((rank, position, _listed_names(name)))
 
     tried.sort(key=lambda entry: entry[:2])
 

@@ -3556,3 +3556,26 @@ def test_a_forbidden_key_leaves_a_literal_name_to_its_owner(
 
     for value in _LITERAL_OWNER_VALUES:
         assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_an_any_subclass_tried_first_keeps_a_removed_property_open(
+    version: str,
+) -> None:
+    """An ``Any`` subclass may take a name it does not list, so the name is contested."""
+    schema = Schema(
+        {
+            probatio.Remove("a"): int,
+            probatio.Optional(_EveryName("b")): str,
+            probatio.Forbidden(probatio.Any("a")): object,
+        },
+        extra=probatio.ALLOW_EXTRA,
+    )
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in ({"a": "x"}, {"a": 1}, {"b": "x"}, {}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)
+
+    with pytest.raises(probatio.SchemaError):
+        to_openapi(schema, openapi_version=version, strict=True)

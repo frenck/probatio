@@ -4333,3 +4333,23 @@ def test_a_forbidden_key_leaves_a_literal_name_to_its_owner(
 
     for value in _LITERAL_OWNER_VALUES:
         assert _document_validates(document, value) is _accepts(schema, value), value
+
+
+def test_an_any_subclass_tried_first_keeps_a_removed_property_open() -> None:
+    """An ``Any`` subclass may take a name it does not list, so the name is contested."""
+    schema = Schema(
+        {
+            Remove("a"): int,
+            Optional(_EveryName("b")): str,
+            Forbidden(Any("a")): object,
+        },
+        extra=ALLOW_EXTRA,
+    )
+    document = to_json_schema(schema)
+
+    for value in ({"a": "x"}, {"a": 1}, {"b": "x"}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
+
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
