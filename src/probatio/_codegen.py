@@ -38,10 +38,10 @@ from typing import TYPE_CHECKING, Any
 
 from probatio._engine import (
     ALLOW_EXTRA,
-    OWN_DEFAULT_MARKERS,
     PREVENT_EXTRA,
     REMOVE_EXTRA,
     _MappingValidator,
+    stores_its_default,
 )
 from probatio.error import Invalid
 from probatio.markers import Undefined
@@ -612,7 +612,7 @@ def _emit_field(
         # the interpreted engine, which reads it. That keeps the default block
         # out of the generated code for every plain required key.
         candidate.required
-        and type(marker) in OWN_DEFAULT_MARKERS
+        and stores_its_default(marker)
         and isinstance(marker.default, Undefined)
     ):
         absent = [f"        {unfilled}"]

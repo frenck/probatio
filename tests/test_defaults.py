@@ -521,3 +521,22 @@ def test_a_class_attribute_default_follows_attribute_lookup() -> None:
 
     assert _validate(shadowed, {}) == {}
     assert _validate(visible, {}) == {"b": 3}
+
+
+@pytest.mark.parametrize("base", [Optional, Required], ids=["Optional", "Required"])
+def test_a_marker_class_that_cannot_be_hashed_still_builds(base: type) -> None:
+    """A marker subclass whose metaclass forbids hashing is inspected, not hashed."""
+
+    class Unhashable(type):
+        """A metaclass whose classes cannot be put in a set."""
+
+        __hash__ = None  # type: ignore[assignment]
+
+    class Odd(base, metaclass=Unhashable):  # type: ignore[misc, valid-type]
+        """An ordinary marker of such a class."""
+
+    schema = Schema({Odd("a", default=1): int})
+
+    # Several calls, so the lane that compiles a hot schema generates code too.
+    for _ in range(3):
+        assert schema({}) == {"a": 1}

@@ -21,7 +21,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from probatio._engine import (
-    OWN_DEFAULT_MARKERS,
     PREVENT_EXTRA,
     CompiledSchema,
     DefaultMarker,
@@ -29,6 +28,7 @@ from probatio._engine import (
     _MappingValidator,
     _ObjectValidator,
     _SequenceValidator,
+    stores_its_default,
 )
 from probatio.error import (
     EnumInvalid,
@@ -538,7 +538,7 @@ def reads_default_live(marker: DefaultMarker, *, required: bool) -> bool:
         return True
 
     marker_type = type(marker)
-    if marker_type in OWN_DEFAULT_MARKERS:
+    if stores_its_default(marker):
         # Probatio's own markers keep ``default`` on the instance only, so the
         # class walk below would find nothing; skipping it keeps the build cheap.
         # A plain read, not ``marker.__dict__``: asking an instance for its

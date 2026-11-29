@@ -51,7 +51,19 @@ type DefaultMarker = Required | Optional | Alias
 # The marker classes Probatio defines. None of them puts ``default`` on the
 # class, so an instance of exactly one of these holds a stored default that is
 # safe to read whenever, where a subclass may compute it in a property.
-OWN_DEFAULT_MARKERS = frozenset({Required, Optional, Inclusive, Exclusive, Alias})
+_OWN_DEFAULT_MARKERS = frozenset({Required, Optional, Inclusive, Exclusive, Alias})
+
+
+def stores_its_default(marker: DefaultMarker) -> bool:
+    """Whether ``marker`` is exactly one of Probatio's own marker classes.
+
+    A class with a custom metaclass is never one of them, and the metaclass may
+    make it unhashable or equal to another class, so it is turned away before the
+    set is asked.
+    """
+    marker_type = type(marker)
+    return type(marker_type) is type and marker_type in _OWN_DEFAULT_MARKERS
+
 
 # Shared empty set for the common mapping that has no secret keys, so building one
 # does not allocate a fresh frozenset per compiled mapping.
