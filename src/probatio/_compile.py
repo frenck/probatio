@@ -358,7 +358,7 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
             _warn_voluptuous_hook(type(schema))
         return _compile_dict(schema, ctx)
     if isinstance(schema, list | tuple | set | frozenset):
-        if type(schema) not in _PLAIN_SEQUENCES:
+        if _is_sequence_subclass(type(schema)):
             _warn_voluptuous_hook(type(schema))
         return _compile_sequence(schema, ctx)
     if (
@@ -532,8 +532,16 @@ VOLUPTUOUS_HOOK_WARNING = "Probatio never calls the voluptuous compile hook"
 # about does not keep a class alive.
 _WARNED_VOLUPTUOUS_HOOK: weakref.WeakSet[type] = weakref.WeakSet()
 
-# The sequence types a schema is usually written with, which carry no hook.
-_PLAIN_SEQUENCES = frozenset({list, tuple, set, frozenset})
+
+def _is_sequence_subclass(cls: type) -> bool:
+    """Whether a sequence schema's class is a subclass, not a built-in one.
+
+    Compared by identity: a subclass may have a metaclass that forbids hashing,
+    so its class cannot be looked up in a set.
+    """
+    return (
+        cls is not list and cls is not tuple and cls is not set and cls is not frozenset
+    )
 
 
 def _warn_voluptuous_hook(cls: type) -> None:
@@ -555,11 +563,9 @@ def _warn_voluptuous_hook(cls: type) -> None:
     # A class with a custom metaclass may be unhashable, or equal to another
     # class, so it stays out of the set. It then warns per build, which the
     # warnings module itself narrows to once per place.
-    if type(cls) is type:
-        if cls in _WARNED_VOLUPTUOUS_HOOK:
-            return
-
-        _WARNED_VOLUPTUOUS_HOOK.add(cls)
+    remember = type(cls) is type
+    if remember and cls in _WARNED_VOLUPTUOUS_HOOK:
+        return
 
     name = QUALNAME_OF.__get__(cls)
     message = (
@@ -568,6 +574,11 @@ def _warn_voluptuous_hook(cls: type) -> None:
         "callable validator, or define __probatio_validate__ on a type, instead"
     )
     warnings.warn(message, UserWarning, skip_file_prefixes=(PACKAGE_DIR,))
+
+    # Remembered only once the warning went out: with warnings turned into
+    # errors the line above raises, and a second build has to raise again.
+    if remember:
+        _WARNED_VOLUPTUOUS_HOOK.add(cls)
 
 
 def _class_attribute(cls: type, name: str) -> Any:

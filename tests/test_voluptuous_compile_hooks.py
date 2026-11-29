@@ -389,3 +389,37 @@ def test_a_hooked_class_that_cannot_be_hashed_still_builds() -> None:
         schema = Schema(Hooked(), compile=False)
 
     assert schema(5) == 5
+
+
+def test_an_unhashable_list_subclass_still_builds() -> None:
+    """A list schema whose metaclass forbids hashing is compared by identity."""
+
+    class Unhashable(type):
+        """A metaclass whose classes cannot be hashed."""
+
+        __hash__ = None  # type: ignore[assignment]
+
+    class Odd(list[object], metaclass=Unhashable):
+        """A list schema of such a class, without the hook."""
+
+    assert Schema(Odd([int]), compile=False)([1]) == [1]
+
+
+def test_a_warning_turned_into_an_error_raises_on_every_build() -> None:
+    """A build that raised the warning as an error does not pass silently next time."""
+
+    class Hooked:
+        """A callable validator with the hook."""
+
+        __voluptuous_compile__ = _hook
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for _ in range(2):
+            with pytest.raises(UserWarning, match="__voluptuous_compile__"):
+                Schema(Hooked(), compile=False)
