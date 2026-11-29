@@ -839,7 +839,8 @@ def _forbidden_shape_keys(node: dict[Any, Any], *, closed: bool) -> _Forbids:
     rejects whatever reaches it, and so does a closed mapping whose only keys
     after the ``Remove`` keys are ``Forbidden``: what they do not match, the
     extra-key policy rejects. A key that keeps every name it matches ends the
-    walk, since nothing after it is reached.
+    walk, since nothing after it is reached, and keeps whatever the ``Forbidden``
+    keys before it did not match.
 
     A ``Remove`` that does not match every name accepts its value schema under a
     name it never sees, so beside a rejecting key it is reported as a widening.
@@ -847,6 +848,7 @@ def _forbidden_shape_keys(node: dict[Any, Any], *, closed: bool) -> _Forbids:
     forbids = False
     partial_keeper = False
     partial_remove = False
+    kept_by_a_later_key = False
     for key in _variable_keys_in_order(node):
         facets = resolve_key(key)
         marker = facets.marker
@@ -860,12 +862,14 @@ def _forbidden_shape_keys(node: dict[Any, Any], *, closed: bool) -> _Forbids:
             forbids = True
             continue
         if every_name:
+            # What the keys before it did not match, this one keeps.
+            kept_by_a_later_key = True
             break
         partial_keeper = True
 
     if not forbids:
         return _Forbids.NOTHING
-    if closed and not partial_keeper:
+    if closed and not partial_keeper and not kept_by_a_later_key:
         return _rejects_the_rest(partial_remove=partial_remove)
     return _Forbids.SOME_NAMES
 
@@ -1564,9 +1568,19 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
-    for part in ([claimed] if claimed is not None else []) + [
-        _oa_all_part(validator, custom, version, extra=extra) for validator in rest
-    ]:
+    # A part checks the input only while every part before it handed the value on
+    # as it found it; after a converter it checks the converter's output.
+    sees_the_input = head is None
+    parts = [claimed] if claimed is not None else []
+    for validator in rest:
+        parts.append(
+            _oa_all_part(
+                validator, custom, version, extra=extra, sees_the_input=sees_the_input
+            )
+        )
+        sees_the_input = sees_the_input and _checks_for_an_object(validator)
+
+    for part in parts:
         if not part or _listed(part, all_of):
             continue
         if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
@@ -1721,7 +1735,7 @@ def _oa_bound(
 
 
 def _oa_all_part(
-    validator: Any, custom: Any, version: str, *, extra: int
+    validator: Any, custom: Any, version: str, *, extra: int, sees_the_input: bool
 ) -> dict[str, Any]:
     """Render one part of an All for the merge.
 
@@ -1740,7 +1754,7 @@ def _oa_all_part(
     if part != _OPEN_OBJECT:
         return part
 
-    if _checks_for_an_object(validator):
+    if _checks_for_an_object(validator) and sees_the_input:
         # "Any object" contributes only its type. Its open ``additionalProperties``
         # is the default anyway, and keeping it would clash with a mapping part's
         # closed one and push the merge into ``allOf``. Dropping the whole part
@@ -1754,10 +1768,11 @@ def _oa_all_part(
     if isinstance(validator, Coerce) or get_origin(validator) is dict:
         return _open("an All part whose object rendering is its output, not its input")
 
-    # Anything else is left out without a report. Its rendering came from a
-    # return hint or a custom serializer, which says what it hands back. The
-    # constructor a ``DataclassSchema`` ends on is one, and it runs on what the
-    # mapping before it accepted.
+    # Anything else is left out without a report. A check that follows a converter
+    # is about the converter's output. Any other rendering came from a return hint
+    # or a custom serializer, which says what the part hands back. The constructor
+    # a ``DataclassSchema`` ends on is one, and it runs on what the mapping before
+    # it accepted.
     return {}
 
 

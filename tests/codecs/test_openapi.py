@@ -3581,3 +3581,44 @@ def test_a_dataclass_constructor_part_is_left_out_quietly(version: str) -> None:
 
     for value in ({"x": 1}, {"x": 1, "y": 2}, {"x": "s"}, {"y": 1}, {"z": 1}, [], 1):
         assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        probatio.All(probatio.Coerce(dict), dict),
+        probatio.All(probatio.Coerce(dict), Schema(dict)),
+        probatio.All(list, probatio.Coerce(dict), dict),
+    ],
+    ids=["Coerce then dict", "Coerce then Schema(dict)", "list, Coerce, dict"],
+)
+def test_an_object_check_after_a_converter_does_not_type_the_input(
+    pipeline: object, version: str
+) -> None:
+    """A ``dict`` after ``Coerce(dict)`` checks the converted value, not the input."""
+    schema = Schema(pipeline)
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in ([["a", 1]], [], {"a": 1}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "catch_all", [str, object, probatio.Extra], ids=["str", "object", "Extra"]
+)
+def test_a_partial_forbidden_key_leaves_the_rest_to_a_catch_all_key(
+    catch_all: object, version: str
+) -> None:
+    """A name a partial ``Forbidden`` key does not match still reaches the key after it."""
+    schema = Schema({probatio.Forbidden(probatio.Coerce(int)): object, catch_all: int})
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in ({"a": 1}, {"a": "s"}, {"7": 1}, {}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)
+
+    with pytest.raises(probatio.SchemaError, match="Forbidden key"):
+        to_openapi(schema, openapi_version=version, strict=True)
