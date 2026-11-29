@@ -555,9 +555,16 @@ def _warn_voluptuous_hook(cls: type) -> None:
     cheap: ``hasattr`` on the class is one cached type lookup, where walking the
     class dictionaries costs ten times as much. Like the ``__probatio_validate__``
     and ``__probatio_safe__`` reads in the same walk, it can run the class's own
-    code: a metaclass ``__getattr__``, or a descriptor named after the hook.
+    code: a metaclass ``__getattr__``, or a descriptor named after the hook. This
+    is a diagnostic, so whatever that code raises must not fail a build that
+    would have worked without it: such a class is taken to have no hook.
     """
-    if not hasattr(cls, "__voluptuous_compile__"):
+    try:
+        hooked = hasattr(cls, "__voluptuous_compile__")
+    except Exception:  # noqa: BLE001 - the class's own code, see above
+        return
+
+    if not hooked:
         return
 
     # A class with a custom metaclass may be unhashable, or equal to another

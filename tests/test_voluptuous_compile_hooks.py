@@ -423,3 +423,23 @@ def test_a_warning_turned_into_an_error_raises_on_every_build() -> None:
         for _ in range(2):
             with pytest.raises(UserWarning, match="__voluptuous_compile__"):
                 Schema(Hooked(), compile=False)
+
+
+def test_a_class_that_fails_on_attribute_lookup_still_builds() -> None:
+    """A class whose own code raises when asked for the hook is taken to have none."""
+
+    class Fragile(type):
+        """A metaclass that refuses every unknown attribute loudly."""
+
+        def __getattr__(cls, name: str) -> object:
+            """Raise something other than ``AttributeError``."""
+            message = f"no {name} here"
+            raise RuntimeError(message)
+
+    class Odd(list[object], metaclass=Fragile):
+        """A list schema of such a class."""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        assert Schema(Odd([int]), compile=False)([1]) == [1]
