@@ -165,9 +165,12 @@ def build(lib: Any) -> dict[str, Any]:
 # rest passes. An ``All`` whose ``Length`` has no sized sibling keeps the
 # length's typed branches and intersects the rest with them
 # (``All(Range(min=1), Length(min=2))`` satisfies nothing, and the document says
-# so); the oracle merges the bounds raw, which constrains strings only. They are
-# asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
-# covers them property-based.
+# so); the oracle merges the bounds raw, which constrains strings only. An ``All``
+# with a bare ``dict`` part keeps that part's object type (``All(dict, int)``
+# satisfies nothing either); the oracle drops the part and renders an integer,
+# which takes every integer the validator rejects. They are asserted directly
+# below, and the behavioral oracle in ``test_openapi_oracle.py`` covers them
+# property-based.
 _DIVERGING = frozenset(
     {
         "any_three",
@@ -179,6 +182,7 @@ _DIVERGING = frozenset(
         "bare_list",
         "match",
         "all_conflict",
+        "all_open",
     },
 )
 _CASES = [case for case in build(voluptuous) if case not in _DIVERGING]
@@ -3171,3 +3175,184 @@ def test_a_mapping_that_catches_every_key_drops_none(
 
     for value in ({"x": 1}, {"x": 1, "y": 2}, {"x": "s"}, {}, 1):
         assert _validates(document, version, value) is _accepts(schema, value)
+
+
+def _unhinted(value: object) -> object:
+    """Pass the value through; with no type hint it has no OpenAPI form."""
+    return value
+
+
+_FORBIDDEN_MAPPINGS = {
+    "literal": (
+        {probatio.Forbidden("a"): object, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "literal under ALLOW_EXTRA": (
+        {probatio.Forbidden("a"): object, "b": int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "literal with a value schema": (
+        {probatio.Forbidden("a"): int, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "literal with a message": (
+        {probatio.Forbidden("a", msg="not here"): object, "b": int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "literal with an unrenderable value": (
+        {probatio.Forbidden("a"): _unhinted, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "type key": (
+        {probatio.Forbidden(str): object, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "type key under ALLOW_EXTRA": (
+        {probatio.Forbidden(str): object, "b": int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "type key under REMOVE_EXTRA": (
+        {probatio.Forbidden(str): object, "b": int},
+        probatio.REMOVE_EXTRA,
+    ),
+    "key matching no JSON name": (
+        {probatio.Forbidden(int): object, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "Any of names": (
+        {probatio.Forbidden(probatio.Any("a", "c")): object, "b": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "Any of names under ALLOW_EXTRA": (
+        {probatio.Forbidden(probatio.Any("a", "c")): object, "b": int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "Any of names beside a literal": (
+        {probatio.Forbidden(probatio.Any("a", "c")): object, "a": int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "Any of names after a literal": (
+        {"a": int, probatio.Forbidden(probatio.Any("a", "c")): object},
+        probatio.PREVENT_EXTRA,
+    ),
+    "beside a removed key": (
+        {probatio.Forbidden(str): object, probatio.Remove("b"): int},
+        probatio.ALLOW_EXTRA,
+    ),
+}
+_FORBIDDEN_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"a": None},
+    {"b": 1},
+    {"b": "x"},
+    {"a": 1, "b": 1},
+    {"c": 1},
+    {"c": "x"},
+    {"b": 1, "c": 1},
+    1,
+]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+@pytest.mark.parametrize(
+    ("mapping", "extra"), _FORBIDDEN_MAPPINGS.values(), ids=list(_FORBIDDEN_MAPPINGS)
+)
+def test_a_forbidden_key_is_rejected_by_the_document(
+    mapping: dict[Any, Any], extra: int, version: str, *, required: bool
+) -> None:
+    """The document rejects an input carrying a forbidden key, and only that."""
+    schema = Schema(mapping, extra=extra, required=required)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in _FORBIDDEN_VALUES:
+        assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+@pytest.mark.parametrize(
+    ("version", "nothing"), [("3.0", {"not": {}}), ("3.1.0", False)]
+)
+def test_a_forbidden_key_renders_the_schema_nothing_satisfies(
+    version: str, nothing: object
+) -> None:
+    """A forbidden name takes ``false`` on 3.1 and its 3.0 spelling, ``not: {}``."""
+    schema = Schema({probatio.Forbidden("a"): object, "b": int})
+
+    assert to_openapi(schema, openapi_version=version) == {
+        "type": "object",
+        "properties": {"a": nothing, "b": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+
+
+_CONTAINER_PIPELINES = {
+    "dict alone": probatio.All(dict),
+    "dict with a length": probatio.All(dict, probatio.Length(min=1)),
+    "dict before a mapping": probatio.All(dict, {"a": int}),
+    "dict after a mapping": probatio.All({"a": int}, dict),
+    "dict twice": probatio.All(dict, dict),
+    "dict and int": probatio.All(dict, int),
+    "list with a length": probatio.All(list, probatio.Length(max=2)),
+    "str with a length": probatio.All(str, probatio.Length(min=1)),
+}
+_CONTAINER_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"b": 1},
+    "",
+    "x",
+    [],
+    [1],
+    [1, 2, 3],
+    1,
+    None,
+]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "pipeline", _CONTAINER_PIPELINES.values(), ids=list(_CONTAINER_PIPELINES)
+)
+def test_an_all_keeps_the_type_of_a_bare_container(
+    pipeline: object, version: str
+) -> None:
+    """A bare ``dict`` or ``list`` part keeps its type, alone or beside other parts."""
+    schema = Schema(pipeline)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in _CONTAINER_VALUES:
+        assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+def test_an_all_with_a_bare_dict_renders_the_object_type() -> None:
+    """The dict part contributes ``type: object`` and still merges with a mapping."""
+    assert to_openapi(Schema(probatio.All(dict))) == {"type": "object"}
+    assert to_openapi(Schema(probatio.All(dict, probatio.Length(min=1)))) == {
+        "type": "object",
+        "minProperties": 1,
+    }
+    assert to_openapi(Schema(probatio.All(dict, {"a": int}))) == {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    assert to_openapi(Schema(probatio.All(dict, int))) == {
+        "allOf": [{"type": "object"}, {"type": "integer"}],
+    }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_forbidden_name_another_key_takes_first_stays_open(version: str) -> None:
+    """A ``Remove`` is tried before a forbidden ``Any``, so its names stay open."""
+    schema = Schema(
+        {probatio.Forbidden(probatio.Any("a", "b")): object, probatio.Remove(str): str}
+    )
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, {"a": "x"})
+    assert _validates(document, version, {"a": "x"})
+    with pytest.raises(probatio.SchemaError, match="tried for first"):
+        to_openapi(schema, openapi_version=version, strict=True)

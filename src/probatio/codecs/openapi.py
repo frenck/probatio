@@ -154,6 +154,8 @@ _OPENAPI_FORMATS: dict[Any, str] = {
     FqdnUrl: "fqdnurl",
 }
 _OPEN_OBJECT: dict[str, Any] = {"type": "object", "additionalProperties": True}
+# The schema no value satisfies, spelled with the keywords OpenAPI 3.0 has.
+_NOTHING: dict[str, Any] = {"not": {}}
 _OA_PORT_MIN = 1
 _OA_PORT_MAX = 65535
 _OA_PERCENT_MIN = 0
@@ -618,6 +620,18 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         facets = resolve_key(key)
         marker = facets.marker
         pkey = facets.key
+        if isinstance(marker, Forbidden):
+            # Checked before the value is rendered: the engine never validates it,
+            # so it says nothing about what the object accepts, and a value with
+            # no OpenAPI form must not make strict mode refuse.
+            if not _forbid_names(
+                pkey, version, properties, handed_elsewhere, claimed_names
+            ):
+                variable_keys.append(pkey)
+                variable_values.append(dict(_NOTHING))
+                keeping_keys.append(pkey)
+            continue
+
         pval = _oa(
             value, custom, version, required_default=required_default, extra=extra
         )
@@ -756,6 +770,53 @@ def _declare_alias(
 
     if marker.required and isinstance(marker.default, Undefined):
         constraint_groups.append(names)
+
+
+def _forbid_names(
+    name: Any,
+    version: str,
+    properties: dict[str, Any],
+    handed_elsewhere: frozenset[str],
+    claimed_names: frozenset[str],
+) -> bool:
+    """Declare the properties a ``Forbidden`` key rejects whatever they hold.
+
+    Returns ``False`` for a key that matches by shape, which names no property:
+    the caller records it as a variable key that takes nothing.
+
+    A literal key is looked up before anything else is tried, so it always owns
+    its name. An ``Any`` of names is tried in rank order like any shape key, so it
+    gets the same treatment as one that keeps its value: a name another key owns
+    is left to that key, and a name another key may take first stays open.
+    """
+    if isinstance(name, str):
+        properties[name] = _oa_nothing(version)
+        return True
+
+    names = literal_any_names(name)
+    if names is None:
+        return False
+
+    for listed in names:
+        if listed in claimed_names or listed in properties:
+            continue
+        properties[listed] = (
+            _open("a property for a name another key is tried for first")
+            if listed in handed_elsewhere
+            else _oa_nothing(version)
+        )
+    return True
+
+
+def _oa_nothing(version: str) -> Any:
+    """Render the schema no value satisfies, in the version's own spelling.
+
+    OpenAPI 3.1 is JSON Schema, where ``false`` says it. OpenAPI 3.0 has no
+    boolean schemas, so there it is the negation of the empty schema.
+    """
+    if version == _V3_1:
+        return False
+    return dict(_NOTHING)
 
 
 @dataclass
@@ -1004,6 +1065,12 @@ def _assemble_object(
     variable-key schema, stays the bare open-object shape.
     """
     result: dict[str, Any] = {"type": "object"}
+
+    if additional == _NOTHING:
+        # Every undeclared name meets a ``Forbidden`` key, so the object takes no
+        # name it does not declare, whatever the extra-key policy says. Both
+        # versions spell that ``false``.
+        additional, closed = False, True
 
     if properties or not additional:
         result["properties"] = properties
@@ -1386,7 +1453,7 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
     for part in ([claimed] if claimed is not None else []) + [
         _oa_all_part(validator, custom, version, extra=extra) for validator in rest
     ]:
-        if not part or _listed(part, all_of) or part == _OPEN_OBJECT:
+        if not part or _listed(part, all_of):
             continue
         if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
             fallback = True
@@ -1554,7 +1621,15 @@ def _oa_all_part(
         if override is UNSUPPORTED:
             return _RawLength(_oa_length(validator))
         return cast("dict[str, Any]", override)
-    return _oa(validator, custom, version, extra=extra)
+
+    part = _oa(validator, custom, version, extra=extra)
+    if part == _OPEN_OBJECT:
+        # "Any object" contributes only its type. Its open ``additionalProperties``
+        # is the default anyway, and keeping it would clash with a mapping part's
+        # closed one and push the merge into ``allOf``. Dropping the whole part
+        # loses the type: ``All(dict)`` would take a string.
+        return {"type": "object"}
+    return part
 
 
 def _oa_length(node: Length) -> dict[str, Any]:
