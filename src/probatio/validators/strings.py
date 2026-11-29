@@ -22,7 +22,7 @@ from probatio.error import (
     UrlInvalid,
     ValueInvalid,
 )
-from probatio.validators._base import _error_class, _SafeValidator
+from probatio.validators._base import _error_factory, _ErrorFactory, _SafeValidator
 
 # The characters allowed in a slug: lowercase ASCII letters, digits, and the two
 # word separators. A frozenset test is linear, so no input can make it backtrack.
@@ -373,12 +373,12 @@ def Email(
     never used in configuration. ``clsoverride`` replaces the ``EmailInvalid`` it
     raises with another ``Invalid`` subclass.
     """
-    error_class = _error_class(clsoverride, EmailInvalid)
+    make_error = _error_factory(clsoverride, EmailInvalid)
 
     def validate(value: typing.Any) -> str:
         """Validate a basic email address with simple string checks."""
         if not isinstance(value, str) or value.count("@") != 1:
-            raise error_class(msg, translation_key="expected_email_address")
+            raise make_error(msg, translation_key="expected_email_address")
 
         local, _, domain = value.partition("@")
         if (
@@ -386,7 +386,7 @@ def Email(
             or not _valid_email_local(local)
             or not _valid_email_domain(domain)
         ):
-            raise error_class(msg, translation_key="expected_email_address")
+            raise make_error(msg, translation_key="expected_email_address")
 
         return value
 
@@ -397,21 +397,21 @@ def Email(
 
 
 def _validate_url(
-    value: typing.Any, msg: str | None, error_class: type[Invalid]
+    value: typing.Any, msg: str | None, make_error: _ErrorFactory
 ) -> typing.Any:
     """Validate that a value is a URL with a scheme and a host."""
     # Only a string or bytes can be a URL; anything else makes ``urlparse`` leak
     # an AttributeError (it reaches for ``.decode``), so reject it up front.
     if not isinstance(value, str | bytes):
-        raise error_class(msg, translation_key="expected_url")
+        raise make_error(msg, translation_key="expected_url")
 
     try:
         parsed = urlparse(value)
     except (ValueError, TypeError) as exc:
-        raise error_class(msg, translation_key="expected_url") from exc
+        raise make_error(msg, translation_key="expected_url") from exc
 
     if not parsed.scheme or not parsed.netloc:
-        raise error_class(msg, translation_key="expected_url")
+        raise make_error(msg, translation_key="expected_url")
 
     return value
 
@@ -426,11 +426,11 @@ def Url(
     ``clsoverride`` replaces the ``UrlInvalid`` it raises with another ``Invalid``
     subclass.
     """
-    error_class = _error_class(clsoverride, UrlInvalid)
+    make_error = _error_factory(clsoverride, UrlInvalid)
 
     def validate(value: typing.Any) -> str | bytes:
         """Validate a URL, parsing with the standard library."""
-        return typing.cast("str | bytes", _validate_url(value, msg, error_class))
+        return typing.cast("str | bytes", _validate_url(value, msg, make_error))
 
     setattr(validate, "__probatio_json_format__", "uri")  # noqa: B010
     return validate
@@ -444,11 +444,11 @@ def FqdnUrl(
     ``clsoverride`` replaces the ``UrlInvalid`` it raises with another ``Invalid``
     subclass.
     """
-    error_class = _error_class(clsoverride, UrlInvalid)
+    make_error = _error_factory(clsoverride, UrlInvalid)
 
     def validate(value: typing.Any) -> str | bytes:
         """Validate a URL and require its host to contain a dot."""
-        _validate_url(value, msg, error_class)
+        _validate_url(value, msg, make_error)
 
         # Check the dot in the host, not the whole netloc: the netloc also holds the
         # userinfo and port, so ``http://user.name@localhost`` would otherwise pass
@@ -458,7 +458,7 @@ def FqdnUrl(
         host = urlparse(value).hostname
         dot = b"." if isinstance(value, bytes) else "."
         if host is None or dot not in host:
-            raise error_class(msg, translation_key="expected_url_with_fqdn")
+            raise make_error(msg, translation_key="expected_url_with_fqdn")
 
         return typing.cast("str | bytes", value)
 

@@ -10,7 +10,7 @@ from functools import wraps
 
 from probatio.error import Invalid, SchemaError, ValueInvalid
 from probatio.schema import ALLOW_EXTRA, Schema
-from probatio.validators._base import _error_class
+from probatio.validators._base import _error_factory
 
 _RETURNS_KEY = "__return__"
 
@@ -79,7 +79,7 @@ def message(
             clsoverride: type[Invalid] | None = None,
         ) -> typing.Callable[_P, _R]:
             """Return a validator that runs ``func`` with a fixed failure message."""
-            error_class = _error_class(clsoverride, cls or ValueInvalid)
+            make_error = _error_factory(clsoverride, cls or ValueInvalid)
 
             @wraps(func)
             def wrapper(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
@@ -87,7 +87,7 @@ def message(
                 try:
                     return func(*args, **kwargs)
                 except ValueError:
-                    raise error_class(msg or fallback, translation_key=key) from None
+                    raise make_error(msg or fallback, translation_key=key) from None
 
             # The wrapper forwards ``*args, **kwargs`` to ``func``, so it carries the
             # same signature; it is typed ``Any`` internally and cast back to

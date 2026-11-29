@@ -19,7 +19,7 @@ from probatio.error import (
     SymlinkInvalid,
     TrueInvalid,
 )
-from probatio.validators._base import _error_class, _SafeValidator
+from probatio.validators._base import _error_factory, _SafeValidator
 
 
 def _mode_check(flag: typing.Callable[[int], bool]) -> typing.Callable[[str], bool]:
@@ -48,19 +48,19 @@ class IsTrue(_SafeValidator):
     ) -> None:
         """Store an optional custom message and error class."""
         self.msg = msg
-        self.error_class = _error_class(clsoverride, TrueInvalid)
+        self.make_error = _error_factory(clsoverride, TrueInvalid)
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is truthy, else raise its error."""
         try:
             truthy = bool(value)
         except Exception as exc:
-            raise self.error_class(
+            raise self.make_error(
                 self.msg, translation_key="value_was_not_true"
             ) from exc
 
         if not truthy:
-            raise self.error_class(self.msg, translation_key="value_was_not_true")
+            raise self.make_error(self.msg, translation_key="value_was_not_true")
         return value
 
 
@@ -72,19 +72,19 @@ class IsFalse(_SafeValidator):
     ) -> None:
         """Store an optional custom message and error class."""
         self.msg = msg
-        self.error_class = _error_class(clsoverride, FalseInvalid)
+        self.make_error = _error_factory(clsoverride, FalseInvalid)
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is falsy, else raise its error."""
         try:
             truthy = bool(value)
         except Exception as exc:
-            raise self.error_class(
+            raise self.make_error(
                 self.msg, translation_key="value_was_not_false"
             ) from exc
 
         if truthy:
-            raise self.error_class(self.msg, translation_key="value_was_not_false")
+            raise self.make_error(self.msg, translation_key="value_was_not_false")
         return value
 
 
@@ -112,7 +112,7 @@ class _FilesystemCheck(_SafeValidator):
         falsy or un-stringable value still raises ``error``, matching voluptuous.
         """
         self.msg = msg
-        self.error_class = _error_class(clsoverride, self.error)
+        self.make_error = _error_factory(clsoverride, self.error)
 
     def __call__[T](self, value: T) -> T:
         """Return the value if the path test passes, else raise its error."""
@@ -130,7 +130,7 @@ class _FilesystemCheck(_SafeValidator):
             # the value's ``__bool__``/``__str__`` are user code and may raise anything.
             raise self.error(translation_key=self.empty_key) from exc
 
-        raise self.error_class(self.msg, translation_key=self.default_key)
+        raise self.make_error(self.msg, translation_key=self.default_key)
 
 
 class IsDir(_FilesystemCheck):

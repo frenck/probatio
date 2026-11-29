@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
+from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio._messages import render
 from probatio.error import Invalid, SchemaError
 
 
@@ -61,16 +63,30 @@ class _SafeValidator:
             cls.__probatio_safe__ = False
 
 
-def _error_class(
+class _ErrorFactory(Protocol):
+    """Builds the error a validator raises, from its message and translation key."""
+
+    def __call__(self, message: str | None, *, translation_key: str | None) -> Invalid:
+        """Return the error for ``message``, or for the keyed default without one."""
+        ...
+
+
+def _error_factory(
     clsoverride: type[Invalid] | None, default: type[Invalid]
-) -> type[Invalid]:
-    """Return the error class a validator raises: the override, else its default.
+) -> _ErrorFactory:
+    """Return what a validator calls to build its error: the override, else its default.
 
     voluptuous raises whatever class it is handed, so a plain ``Exception``
     subclass escapes the schema untouched and a ``ValueError`` turns into a
     generic "not a valid value". Neither is what the caller meant, and the
     second would break the safe-validator contract here, so anything that is
     not an ``Invalid`` subclass is rejected when the schema is built.
+
+    An override that leaves construction to Probatio's error classes is called
+    like them, so its message still renders from the catalog. One that brings
+    its own ``__init__`` or ``__new__`` is called the way voluptuous calls it,
+    with the message text as its only argument. Whatever that constructor
+    raises is the caller's to see, so nothing here catches it.
     """
     if clsoverride is None:
         return default
@@ -79,4 +95,43 @@ def _error_class(
         problem = "clsoverride must be a subclass of Invalid"
         raise SchemaError(problem)
 
-    return clsoverride
+    if _constructed_by_probatio(clsoverride):
+        return clsoverride
+
+    def build(message: str | None, *, translation_key: str | None) -> Invalid:
+        """Build the override from the message text alone, like voluptuous."""
+        if message is None and translation_key is not None:
+            message = render(translation_key, None)
+
+        return clsoverride(message)
+
+    return build
+
+
+def _constructed_by_probatio(cls: type) -> bool:
+    """Whether ``cls`` leaves ``__init__`` and ``__new__`` to Probatio or to Python.
+
+    Each is looked up the way Python finds it, by reading the class
+    dictionaries along the MRO through ``type``'s own descriptors, so no hook
+    of the class or of its metaclass runs. The first class that defines the
+    method decides: one of Probatio's takes the keywords Probatio passes, and
+    so does a built-in such as ``BaseException``, which has no ``__module__``
+    entry of its own. Any other class is the caller's.
+    """
+    for name in ("__init__", "__new__"):
+        # ``object`` defines both, so some class along the MRO always does.
+        module = next(
+            NAMESPACE_OF.__get__(klass).get("__module__")
+            for klass in MRO_OF.__get__(cls)
+            if name in NAMESPACE_OF.__get__(klass)
+        )
+
+        # An exact ``str``: a subclass could answer the comparison itself.
+        ours = module is None or (
+            type(module) is str
+            and (module == "probatio" or module.startswith("probatio."))
+        )
+        if not ours:
+            return False
+
+    return True
