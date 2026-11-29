@@ -73,8 +73,8 @@ byte identical".
 ## What the document describes
 
 The document describes the values to send. For most schemas that is exactly what
-the schema accepts. A validator that converts is the exception, and there are two
-kinds:
+the schema accepts. A validator that converts, or that takes a second spelling
+of the same value, is the exception. There are three kinds:
 
 - One that converts to a JSON type renders that type. `Coerce(int)` is an
   `integer` and `Boolean()` is a `boolean`. The schema also takes `"8080"` or
@@ -82,6 +82,9 @@ kinds:
 - One that parses into a Python object renders the form it reads. `FromEpoch()`
   returns a `datetime` and renders as a `number`, and `AsDatetime()` renders as a
   `date-time` string.
+- One that takes a spelled-out form next to the plain one renders the plain one.
+  `Percentage()` takes `75` and the string `"75%"`, returns either as it came, and
+  renders as a `number` from 0 to 100.
 
 ```python
 from probatio import All, Coerce, Range, Schema, to_json_schema
@@ -109,7 +112,7 @@ those later parts out and reports that as a widening.
 
 ## Widening the encoder, and overriding it
 
-Converting aside, `to_json_schema` is built not to reject what the schema
+Those three kinds aside, `to_json_schema` is built not to reject what the schema
 accepts. Where it cannot express a construct exactly it widens (an open `{}`, or
 a looser keyword), so the emitted schema stays a superset of what Probatio
 validates. One more place where the two part ways is equality: Python counts
