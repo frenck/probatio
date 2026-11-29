@@ -276,7 +276,9 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
     Another ``Any`` key that lists the name is one of the keys it is passed on to
     as well, and its value schema is not in ``additional`` at all. There the
     property is opened, which is a widening, unless that key is a ``Remove`` too
-    and everything it passes on in turn is taken anyway.
+    and everything it passes on in turn is taken anyway. A ``Forbidden`` key of
+    names that no other matching key is tried before rejects what it is passed,
+    so there the property takes what the ``Remove`` takes and nothing more.
 
     ``removed`` maps each name to the schema the ``Remove`` wrote for it, a dict
     of its own. A property that is no longer that dict was replaced by a key
@@ -296,6 +298,8 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
         else:
             kept_by_any.update(literal_any_names(facets.key) or ())
 
+    rejected_when_passed_on = _forbidden_before_any_other_key(node)
+
     takes_anything = exact and (additional is True or additional == {})
 
     for name, written in removed.items():
@@ -313,7 +317,7 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
             if keyword not in _PROPERTY_ANNOTATIONS
         }
         # An open property already takes everything it could be passed on for.
-        if not constraint:
+        if not constraint or name in rejected_when_passed_on:
             continue
 
         # A literal ``Remove`` wins the property from an ``Any`` key, so every
@@ -334,6 +338,22 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
             properties[name] = described
         else:
             properties[name] = {**described, "anyOf": [constraint, additional]}
+
+
+def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
+    """Names a forbidden ``Any`` gets before any other key that matches by shape.
+
+    Whatever is passed on under such a name is rejected, so a ``Remove`` property
+    for it takes only what the ``Remove`` takes. Only the built-in ``Any`` counts;
+    a subclass may match names it does not list.
+    """
+    forbidden: set[str] = set()
+    for key in node:
+        facets = resolve_key(key)
+        if isinstance(facets.marker, Forbidden):
+            forbidden.update(_listed_names(facets.key) or ())
+
+    return frozenset(forbidden) - names_handed_elsewhere_first(node)
 
 
 def claimed_canonical_name(marker: Alias, name: Any) -> str | None:
@@ -924,6 +944,7 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
     properties: dict[Any, Any],
     handed_elsewhere: frozenset[str],
     claimed_names: frozenset[str],
+    literal_names: frozenset[str],
     *,
     nothing: Callable[[], Any],
     widen: Callable[[str], dict[str, Any]],
@@ -939,6 +960,15 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
     is left to that key, and a name another key may take first stays open, which
     is reported through ``widen``, the encoder's own report of a widening.
 
+    ``claimed_names`` are the canonical names an ``Alias`` claims, and
+    ``literal_names`` the names of the literal keys (``literal_key_names``),
+    wherever they are declared. Both own their name before this key is tried, so
+    it is never reported as handed elsewhere. A literal's name still gets the
+    rejecting schema here, a placeholder that keeps the property where it was
+    declared; the literal key writes its own over it. A ``Remove`` literal is
+    among them, and what it passes on is the business of
+    ``let_removed_properties_pass_on``.
+
     ``nothing`` renders the schema no value satisfies, in the encoder's spelling.
     """
     if isinstance(name, str):
@@ -950,9 +980,21 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
             continue
         properties[listed] = (
             widen("a property for a name another key is tried for first")
-            if listed in handed_elsewhere
+            if listed in handed_elsewhere and listed not in literal_names
             else nothing()
         )
+
+
+def literal_key_names(node: dict[Any, Any]) -> frozenset[str]:
+    """Return the names the mapping's literal keys own, whatever their marker.
+
+    The engine finds a literal key by lookup before it tries any other key, so
+    the name is that key's: ``Optional("a")``, ``Required("a")``, ``Remove("a")``
+    and ``Forbidden("a")`` alike.
+    """
+    return frozenset(
+        name for key in node if isinstance(name := resolve_key(key).key, str)
+    )
 
 
 def forbids_every_other_name(

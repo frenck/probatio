@@ -51,6 +51,7 @@ from probatio.codecs._shared import (
     key_presence_constraint,
     let_removed_properties_pass_on,
     literal_any_names,
+    literal_key_names,
     may_match_a_name,
     member_present,
     members_a_json_value_can_equal,
@@ -601,8 +602,10 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
     keeping_keys: list[Any] = []
-    # The value schemas of the variable ``Remove`` keys, which are what a name
-    # can still hold when a ``Forbidden`` key rejects everything after them.
+    # The variable ``Remove`` keys that may match a name, and their value
+    # schemas: what a name can still hold when a ``Forbidden`` key rejects
+    # everything after them.
+    removing_keys: list[Any] = []
     removing_values: list[dict[str, Any]] = []
     # The properties a ``Remove`` key wrote, which are finished once the object's
     # ``additionalProperties`` is known.
@@ -624,6 +627,9 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # Canonical names an ``Alias`` claims without accepting, which no other key gets
     # to declare; collected up front because the alias may come later.
     claimed_names = claimed_canonical_names(node)
+    # Names a literal key owns before a forbidden ``Any`` is tried, wherever
+    # it is declared.
+    literal_names = literal_key_names(node)
     for key, value in node.items():
         facets = resolve_key(key)
         marker = facets.marker
@@ -639,6 +645,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 properties,
                 handed_elsewhere,
                 claimed_names,
+                literal_names,
                 nothing=partial(_oa_nothing, version),
                 widen=_open,
             )
@@ -734,6 +741,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             )
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):
+                    removing_keys.append(pkey)
                     removing_values.append(pval)
             else:
                 keeping_keys.append(pkey)
@@ -741,6 +749,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     if forbids_every_other_name(node, closed=closed, widen=_open):
         # Only the ``Remove`` keys tried before it still let a name through; every
         # other variable key is never reached.
+        variable_keys = removing_keys
         variable_values = removing_values
         keeping_keys = []
         additional = either(removing_values) if removing_values else dict(_NOTHING)

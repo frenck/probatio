@@ -3481,3 +3481,78 @@ def test_a_partial_forbidden_key_leaves_the_rest_to_a_catch_all_key(
 
     with pytest.raises(probatio.SchemaError, match="Forbidden key"):
         to_openapi(schema, openapi_version=version, strict=True)
+
+
+# A name a literal key owns, or a ``Remove`` literal passes on, beside a forbidden
+# ``Any`` or a ``Forbidden`` key that takes every other name.
+_FORBIDDEN_BESIDE_LITERAL_OWNERS = {
+    "Any of names owned by later literals": (
+        {
+            probatio.Forbidden(str): object,
+            probatio.Forbidden(probatio.Any("a", "b")): object,
+            "a": int,
+            "b": int,
+        },
+        probatio.PREVENT_EXTRA,
+    ),
+    "Any of names beside markers on literals": (
+        {
+            probatio.Forbidden(probatio.Any("a", "b")): object,
+            probatio.Optional("a"): int,
+            probatio.Required("b"): str,
+        },
+        probatio.PREVENT_EXTRA,
+    ),
+    "Any of names beside a forbidden literal": (
+        {
+            probatio.Forbidden(probatio.Any("a", "b")): object,
+            probatio.Forbidden("a"): int,
+        },
+        probatio.ALLOW_EXTRA,
+    ),
+    "Any of names rejecting what a Remove literal passes on": (
+        {probatio.Forbidden(probatio.Any("a", "b")): object, probatio.Remove("a"): int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "Any of names after a Remove literal, closed": (
+        {probatio.Remove("a"): int, probatio.Forbidden(probatio.Any("a", "b")): object},
+        probatio.PREVENT_EXTRA,
+    ),
+    "Remove literal before a discarded key": (
+        {
+            probatio.Remove("a"): str,
+            probatio.Remove(str): int,
+            probatio.Forbidden(str): object,
+            int: object,
+        },
+        probatio.PREVENT_EXTRA,
+    ),
+}
+_LITERAL_OWNER_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"a": None},
+    {"b": 1},
+    {"b": "x"},
+    {"z": 1},
+    {"z": "x"},
+    {"a": 1, "b": 1},
+]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_BESIDE_LITERAL_OWNERS.values(),
+    ids=list(_FORBIDDEN_BESIDE_LITERAL_OWNERS),
+)
+def test_a_forbidden_key_leaves_a_literal_name_to_its_owner(
+    mapping: dict[Any, Any], extra: int, version: str
+) -> None:
+    """A literal key keeps its name, and what a ``Remove`` passes on meets the rest."""
+    schema = Schema(mapping, extra=extra)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in _LITERAL_OWNER_VALUES:
+        assert _validates(document, version, value) is _accepts(schema, value), value

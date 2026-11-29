@@ -4276,3 +4276,60 @@ def test_a_partial_forbidden_key_leaves_the_rest_to_a_catch_all_key(
 
     with pytest.raises(SchemaError, match="Forbidden key"):
         to_json_schema(schema, strict=True)
+
+
+# A name a literal key owns, or a ``Remove`` literal passes on, beside a forbidden
+# ``Any`` or a ``Forbidden`` key that takes every other name.
+_FORBIDDEN_BESIDE_LITERAL_OWNERS = {
+    "Any of names owned by later literals": (
+        {Forbidden(str): object, Forbidden(Any("a", "b")): object, "a": int, "b": int},
+        PREVENT_EXTRA,
+    ),
+    "Any of names beside markers on literals": (
+        {Forbidden(Any("a", "b")): object, Optional("a"): int, Required("b"): str},
+        PREVENT_EXTRA,
+    ),
+    "Any of names beside a forbidden literal": (
+        {Forbidden(Any("a", "b")): object, Forbidden("a"): int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names rejecting what a Remove literal passes on": (
+        {Forbidden(Any("a", "b")): object, Remove("a"): int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names after a Remove literal, closed": (
+        {Remove("a"): int, Forbidden(Any("a", "b")): object},
+        PREVENT_EXTRA,
+    ),
+    "Remove literal before a discarded key": (
+        {Remove("a"): str, Remove(str): int, Forbidden(str): object, int: object},
+        PREVENT_EXTRA,
+    ),
+}
+_LITERAL_OWNER_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"a": None},
+    {"b": 1},
+    {"b": "x"},
+    {"z": 1},
+    {"z": "x"},
+    {"a": 1, "b": 1},
+]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_BESIDE_LITERAL_OWNERS.values(),
+    ids=list(_FORBIDDEN_BESIDE_LITERAL_OWNERS),
+)
+def test_a_forbidden_key_leaves_a_literal_name_to_its_owner(
+    mapping: dict[object, object], extra: int
+) -> None:
+    """A literal key keeps its name, and what a ``Remove`` passes on meets the rest."""
+    schema = Schema(mapping, extra=extra)
+    document = to_json_schema(schema, strict=True)
+
+    for value in _LITERAL_OWNER_VALUES:
+        assert _document_validates(document, value) is _accepts(schema, value), value

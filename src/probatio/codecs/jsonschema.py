@@ -55,6 +55,7 @@ from probatio.codecs._shared import (
     key_presence_constraint,
     let_removed_properties_pass_on,
     literal_any_names,
+    literal_key_names,
     may_match_a_name,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
@@ -468,8 +469,10 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # ``Remove`` is left out: it never rejects, it passes the key on, so it does
     # not stand between a property and the extra-key policy.
     keeping_keys: list[tuple[Any, dict[str, Any]]] = []
-    # The value schemas of the variable ``Remove`` keys, which are what a name
-    # can still hold when a ``Forbidden`` key rejects everything after them.
+    # The variable ``Remove`` keys that may match a name, and their value
+    # schemas: what a name can still hold when a ``Forbidden`` key rejects
+    # everything after them.
+    removing_keys: list[Any] = []
     removing_values: list[dict[str, Any]] = []
     # The properties a ``Remove`` key wrote, which are finished once the object's
     # ``additionalProperties`` is known.
@@ -479,7 +482,9 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # because precedence does not follow declaration order.
     contested = contested_names(node)
     handed_elsewhere = names_handed_elsewhere_first(node)
+    # Names a key owns before a forbidden ``Any`` is tried, wherever declared.
     claimed_names = claimed_canonical_names(node)
+    literal_names = literal_key_names(node)
     groups = _Groups(abandoned_group_names(node, contested))
     for key, value in node.items():
         # Resolve the marker chain first, so a nested marker (``Secret(Remove(...))``)
@@ -499,6 +504,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 properties,
                 handed_elsewhere,
                 claimed_names,
+                literal_names,
                 nothing=lambda: False,
                 widen=_open,
             )
@@ -542,6 +548,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             )
             if isinstance(marker, Remove):
                 if may_match_a_name(name):
+                    removing_keys.append(name)
                     removing_values.append(value_schema)
             else:
                 keeping_keys.append((name, value_schema))
@@ -588,6 +595,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
         # just reported as a widening.
         keeping_keys = []
         variable_keys = []
+        variable_key_names = removing_keys
         additional = either(removing_values) if removing_values else False
     else:
         additional = _additional_properties(
