@@ -119,24 +119,32 @@ def overridden_base(node: Any) -> type | None:
     module, the rule ``_SafeValidator`` withdraws its safe flag by. Judging the
     class rather than the function keeps an override decorated with
     ``functools.wraps`` from passing for the original, and reading the class
-    dictionaries runs no descriptor or ``__getattr__`` hook. None means there is
+    dictionaries through ``type``'s own descriptors runs no hook of the class or
+    of its metaclass. None means there is
     nothing to widen: Probatio wrote the ``__call__``, or the object is not an
     instance of any Probatio class at all.
 
     A subclass that changes what it accepts by overriding some other method
     cannot be told apart from its base, and renders as it.
     """
-    mro = type(node).__mro__
-    owner = next((cls for cls in mro if "__call__" in vars(cls)), None)
+    mro = _MRO_OF.__get__(type(node))
+    owner = next((cls for cls in mro if "__call__" in _NAMESPACE_OF.__get__(cls)), None)
     if owner is None or _defined_by_probatio(owner):
         return None
 
     return next((cls for cls in mro if _defined_by_probatio(cls)), None)
 
 
+# This gate runs on every node, a caller's own callables included. ``cls.__mro__``
+# and ``vars(cls)`` go through the metaclass, which may be the caller's code;
+# ``type``'s own descriptors read the same slots without asking it.
+_MRO_OF = type.__dict__["__mro__"]
+_NAMESPACE_OF = type.__dict__["__dict__"]
+
+
 def _defined_by_probatio(cls: type) -> bool:
     """Whether a class is defined inside the ``probatio`` package."""
-    module = vars(cls).get("__module__")
+    module = _NAMESPACE_OF.__get__(cls).get("__module__")
     return isinstance(module, str) and (
         module == "probatio" or module.startswith("probatio.")
     )

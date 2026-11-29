@@ -87,6 +87,7 @@ from probatio import (
     Unique,
     Url,
 )
+from probatio.codecs._shared import overridden_base
 from probatio.codecs.jsonschema import _WhenType, from_json_schema, to_json_schema
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
@@ -4487,3 +4488,27 @@ def test_a_typed_wrapper_subclass_with_its_own_call_is_not_its_contents() -> Non
     assert to_json_schema(schema) == {}
     with pytest.raises(SchemaError, match="with its own __call__"):
         to_json_schema(schema, strict=True)
+
+
+def test_the_override_check_asks_no_metaclass() -> None:
+    """A caller's callable is inspected without running its metaclass's hooks."""
+
+    class Guarded(type):
+        """A metaclass that refuses to show a class's dictionary or MRO."""
+
+        def __getattribute__(cls, name: str) -> object:
+            """Raise for the two attributes a naive inspection would read."""
+            if name in ("__dict__", "__mro__"):
+                message = "not for you"
+                raise RuntimeError(message)
+
+            return super().__getattribute__(name)
+
+    class Callable(metaclass=Guarded):
+        """A plain callable with nothing of Probatio in it."""
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    assert overridden_base(Callable()) is None
