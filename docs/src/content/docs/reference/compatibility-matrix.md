@@ -558,7 +558,8 @@ Probatio does.
   four: the subclass validates as a plain `Schema`, and a validator with
   `__voluptuous_compile__` is used as a plain callable (its `__call__` runs). An
   object that has the hook and no `__call__` is not a validator to Probatio at all:
-  it is a literal, matched by equality. These are private hooks, not public API.
+  it is a literal, matched by equality. A class that has the hook is a type check
+  like any other class (`isinstance`). These are private hooks, not public API.
   For custom validation write a callable validator, or define
   `__probatio_validate__` on a type.
 
