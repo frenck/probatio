@@ -482,6 +482,16 @@ Probatio does.
   error is "expected a mapping" at `[0]`, no deeper than the first branch's `[1]`,
   and Probatio reports the first branch: `expected int` at `[1]`. What is accepted
   is unchanged; only the reported error differs.
+- **The error for a set item, and for an empty list or set schema.** For a set
+  item that fails (`{int}` against `{"x"}`), voluptuous reports "invalid value in
+  set" (or "in frozenset") at the set itself, once per failing item, without
+  saying which item or why. Probatio reports the item's own error ("expected int")
+  with its position in the path. A set has no order, so that position is where
+  the item came up while iterating: use it to tell the errors apart, not to index
+  the set. For an empty schema that is given items (`[]` against `["x"]`),
+  voluptuous reports one "not a valid value" whose path holds the list's own
+  items, and "invalid value in set" for a set. Probatio reports "invalid value"
+  per item, at the item's position. What is accepted is the same.
 - **A set schema with a transforming element (`{Coerce(int)}`).** voluptuous
   returns the set with its elements untransformed (bug, [issue #400](https://github.com/alecthomas/voluptuous/issues/400)). Probatio
   applies the element schema to set items like it does to a list, so a `Coerce`
