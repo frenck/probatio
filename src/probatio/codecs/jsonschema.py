@@ -42,6 +42,7 @@ from probatio.codecs._shared import (
     contested_names,
     covers_every_property_name,
     custom_field,
+    demands_presence,
     either,
     encoding_root,
     ensure_list_branches,
@@ -69,7 +70,6 @@ from probatio.codecs._shared import (
     referenced_definition,
     regex_flags_change_meaning,
     render_self,
-    shape_key_demands_presence,
     some_of_after_dropped_keys,
     widenings,
 )
@@ -88,6 +88,7 @@ from probatio.error import (
 from probatio.markers import (
     Alias,
     Exclusive,
+    Extra,
     Forbidden,
     Inclusive,
     Marker,
@@ -554,8 +555,9 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             # A type/callable key is a variable key. ``Remove`` still validates a
             # present value before dropping it, so its value schema still applies
             # to the keys it matches, the same as a plain variable key.
-            if shape_key_demands_presence(
-                key, marker, required_default=required_default
+            # A raw ``Extra`` is the catch-all, which the engine never demands.
+            if key is not Extra and demands_presence(
+                marker, required_default=required_default
             ):
                 # No keyword says "some property matching this must exist", so
                 # the document accepts an object without one.

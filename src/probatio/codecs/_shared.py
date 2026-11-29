@@ -26,6 +26,7 @@ from probatio.markers import (
     Remove,
     Required,
     Self,
+    Undefined,
     resolve_key,
 )
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
@@ -1012,28 +1013,29 @@ def merge_dependent_required(groups: Iterable[list[str]]) -> dict[str, list[str]
     return dependent
 
 
-def shape_key_demands_presence(
-    key: Any, marker: Any, *, required_default: bool
-) -> bool:
-    """Whether a key that matches by shape must match at least one property.
+def demands_presence(marker: Any, *, required_default: bool) -> bool:
+    """Whether a key demands presence, given its marker and the schema's policy.
 
-    ``key`` is the raw mapping key and ``marker`` what it resolved to. The engine
-    demands a match for ``Required(str)``, and for a bare ``str`` under
-    ``required=True``. A default does not help a key that names no property, so
-    ``Required(str, default=...)`` demands one too. A raw ``Extra`` is the
-    catch-all and never does, whatever the policy; the markers that make a key
-    optional, or drop or forbid it, never do either.
+    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
+    ``Required`` marker demands presence unless it carries a default: the engine
+    fills a defaulted key in when it is absent, so the mapping accepts input
+    without it, and emitting ``required`` for it would reject what the mapping
+    accepts. Under a schema-wide ``required=True`` every other key is demanded
+    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
+    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
+    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
+    which carries its own ``required`` flag and is handled by its own branch in each encoder.
 
-    No keyword says "some property matching this must exist", so an encoder
-    reports a key this is true for as a widening.
+    Only the *presence* of a factory is consulted, never what it returns. A factory
+    may decline (return an ``Undefined``), and it may decline this time and yield a
+    value the next, so a document built from one sample of it could demand a key the
+    very next validation fills in. Declining is reported under ``strict`` instead,
+    where a false alarm costs nothing and a wrong document costs correctness.
     """
-    if key is Extra:
-        return False
     if isinstance(marker, Required):
-        return True
+        return isinstance(marker.default, Undefined)
     if isinstance(marker, Optional | Remove | Forbidden | Alias):
         return False
-
     return required_default
 
 

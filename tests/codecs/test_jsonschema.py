@@ -4540,7 +4540,6 @@ def test_the_override_check_trusts_only_a_plain_module_name() -> None:
 
 _REQUIRED_SHAPE_KEYS = {
     "Required(str)": ({Required(str): int}, False),
-    "Required(str) with a default": ({Required(str, default="x"): int}, False),
     "Required(Extra)": ({Required(Extra): int}, False),
     "str under required": ({str: int}, True),
     "a callable under required": ({Coerce(str): int}, True),
@@ -4566,13 +4565,18 @@ def test_a_required_key_matched_by_shape_is_a_widening(
 
 @pytest.mark.parametrize(
     "mapping",
-    [{Extra: int}, {Optional(str): int}, {Remove(str): int}],
-    ids=["Extra", "Optional(str)", "Remove(str)"],
+    [
+        {Extra: int},
+        {Optional(str): int},
+        {Remove(str): int},
+        {Required(str, default=1): int},
+    ],
+    ids=["Extra", "Optional(str)", "Remove(str)", "Required(str) with a default"],
 )
 def test_a_shape_key_that_demands_nothing_stays_exact_under_required(
     mapping: dict[object, object],
 ) -> None:
-    """The catch-all and the optional or removing markers never demand a match."""
+    """The catch-all, a default, and the optional or removing markers demand no match."""
     schema = Schema(mapping, required=True)
     document = to_json_schema(schema, strict=True)
 
