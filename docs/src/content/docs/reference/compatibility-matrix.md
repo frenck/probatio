@@ -553,6 +553,23 @@ Probatio does.
   (`Schema(s.schema, required=s.required, extra=ALLOW_EXTRA)`). Reassigning `required`
   has no effect in voluptuous, and in Probatio only in that same window before a
   deferred build.
+- **Giving a marker a default after the schema is built.** Both libraries read a
+  marker's `default` when they validate, so a default reassigned later, or one a
+  marker subclass computes in a `default` property, applies to the next
+  validation. One case differs: an optional marker built without a default.
+  With `m = Optional("b")` and `s = Schema({m: int})`, setting
+  `m.default = lambda: 5` makes voluptuous fill in `{"b": 5}`, while Probatio
+  still returns `{}`. Probatio reads the default of a `Required` key, of a marker
+  that had a default when the schema was built, and of a marker whose class
+  defines `default` as a property or other descriptor; reading every optional
+  key's marker on every validation would cost the common case. This applies to
+  `Optional`, `Inclusive`, `Exclusive`, and `Alias`. Give the marker its default
+  before you build the schema, or compute it in a property.
+- **How often a marker's `default` is read.** voluptuous reads it twice for a
+  missing key, and once more for every key that is present. Probatio reads it
+  once, and only when the key is missing. So a `default` property that raises
+  raises only when its key is missing, where voluptuous raises on every
+  validation, the key present or not.
 - **Overriding voluptuous's compile internals (`_compile`, `_compile_mapping`, or
   `_compile_dict` on a `Schema` subclass, `__voluptuous_compile__` on a
   validator).** voluptuous calls them while building the schema, so an override

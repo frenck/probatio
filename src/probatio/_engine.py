@@ -26,7 +26,14 @@ from probatio.error import (
     SequenceTypeInvalid,
     TypeInvalid,
 )
-from probatio.markers import UNDEFINED, Undefined, VirtualPathComponent
+from probatio.markers import (
+    UNDEFINED,
+    Alias,
+    Optional,
+    Required,
+    Undefined,
+    VirtualPathComponent,
+)
 
 # How a mapping schema treats keys that are not in the schema.
 PREVENT_EXTRA = 0  # reject them (the default)
@@ -34,6 +41,10 @@ ALLOW_EXTRA = 1  # keep them as-is
 REMOVE_EXTRA = 2  # drop them from the result
 
 type CompiledSchema = Callable[[Any], Any]
+
+# The markers that carry a ``default`` (``Inclusive`` and ``Exclusive`` are
+# ``Optional``).
+type DefaultMarker = Required | Optional | Alias
 
 # Shared empty set for the common mapping that has no secret keys, so building one
 # does not allocate a fresh frozenset per compiled mapping.
@@ -62,7 +73,17 @@ class _Candidate(NamedTuple):
     check_key: CompiledSchema
     check_value: CompiledSchema
     required: bool
-    default: Callable[[], Any] | Undefined
+    # The marker whose ``default`` fills this key in when it is absent, or None
+    # for a key that is never filled in (a bare key, ``Remove``, ``Forbidden``, or
+    # an optional marker with no default; see ``reads_default_live``). The marker
+    # is held, not its default, because the default is read when the key is
+    # found missing, the way voluptuous reads it: once per missing key, never
+    # for a key that is present. A subclass may compute ``default`` in a
+    # property and a default may be reassigned after the build, so the read is
+    # user code, and whatever it raises propagates unchanged. It is a plain
+    # attribute read at each site, not ``getattr`` with a fallback, which would
+    # turn an ``AttributeError`` from such a property into "no default".
+    default_marker: DefaultMarker | None
     remove: bool
     is_literal: bool
     forbidden: bool = False
@@ -126,8 +147,8 @@ class _MappingValidator:
         #   the pool for "did you mean ...?" on an unknown key (Remove/Forbidden
         #   excluded; suggesting a dropped or must-be-absent key would be wrong).
         # ``_finalizers``: the candidates that can apply a default or report a
-        #   missing required key; a mapping of purely optional keys needs none, so
-        #   it skips seen-tracking and finalization entirely.
+        #   missing required key; a mapping of purely optional keys with no default
+        #   needs none, so it skips seen-tracking and finalization entirely.
         # ``exclusive``/``inclusive``: group member lists, built once so a grouped
         #   validation does not rebuild them per call.
         self._literal: dict[Any, tuple[int, _Candidate]] = {}
@@ -165,7 +186,7 @@ class _MappingValidator:
                 inclusive[candidate.inclusive_group].append(index)
             if candidate.required or (
                 candidate.is_literal
-                and not isinstance(candidate.default, Undefined)
+                and candidate.default_marker is not None
                 # An Exclusive member's default is group-level: it fills in only
                 # when the whole group is empty, applied in the group pass, not
                 # here where it would fire whenever this one key is absent.
@@ -184,6 +205,20 @@ class _MappingValidator:
         self._has_groups = bool(self._exclusive_groups or self._inclusive_groups)
         self._track_seen = bool(self._finalizers) or self._has_groups
         self._build_alias_index(alias_candidates)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _MappingValidator:
+        """Share this validator with the copy instead of copying it.
+
+        The validator reads each marker's ``default`` live, so whichever markers
+        it holds are the ones a schema reads. The cold engine and the generated
+        one must read the same markers: a generated validator is a function,
+        which ``deepcopy`` always shares, so the interpreted one is shared too.
+        Otherwise a deep copy would read copies of the markers until it turned
+        hot, and the original's from then on. Sharing is safe because a
+        validator is never changed after it is built. A deep copy of a schema
+        reads the original's markers, the same as in voluptuous.
+        """
+        return self
 
     def _build_alias_index(self, alias_candidates: list[_Candidate]) -> None:
         """Map each alias input name to its canonical key (rare; needs the literals).
@@ -544,8 +579,11 @@ class _MappingValidator:
         for index, candidate in self._finalizers:
             if seen[index]:
                 continue
-            if not isinstance(candidate.default, Undefined):
-                default = candidate.default()
+
+            marker = candidate.default_marker
+            factory = UNDEFINED if marker is None else marker.default
+            if not isinstance(factory, Undefined):
+                default = factory()
                 if not isinstance(default, Undefined):
                     # The default is validated through the value schema, the way
                     # voluptuous does: a default is coerced (``default="1"``
@@ -565,6 +603,10 @@ class _MappingValidator:
                 # Required still reports the missing key below.
                 if not candidate.required:
                     continue
+            elif not candidate.required:
+                # An optional key with no default right now is simply left absent.
+                continue
+
             if candidate.complex_keys is not None:
                 # Required(Any("a", "b")): at least one of the listed keys must be
                 # present (voluptuous 0.16.0). A custom marker msg still wins.
@@ -577,7 +619,7 @@ class _MappingValidator:
                     ),
                 )
             else:
-                # A finalizer reaching here is required and unfilled: it had no
+                # A finalizer reaching here is required and unfilled: it has no
                 # default, or its default callable declined. A Required marker's
                 # own ``msg`` wins, matching voluptuous.
                 errors.append(
@@ -603,8 +645,10 @@ class _MappingValidator:
         """
         for index in members:
             candidate = self._candidates[index]
-            if not isinstance(candidate.default, Undefined):
-                default = candidate.default()
+            marker = candidate.default_marker
+            factory = UNDEFINED if marker is None else marker.default
+            if not isinstance(factory, Undefined):
+                default = factory()
                 if not isinstance(default, Undefined):
                     self._store(
                         candidate.key_schema,

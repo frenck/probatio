@@ -10,6 +10,7 @@ voluptuous is a dev-only oracle here; no code is copied from it.
 
 from __future__ import annotations
 
+import copy
 import itertools
 from typing import Any
 
@@ -152,6 +153,169 @@ def some_of(lib: Any) -> Any:
     return lib.Schema(lib.SomeOf(min_valid=2, validators=[lib.Range(1, 5), int, 3]))
 
 
+# The default builders below change a marker's ``default`` after the schema is
+# built and validated a few times (enough to compile it in the ``--lazy-auto``
+# lane), so the case checks the default is read at validation time in both.
+_WARM_UP_CALLS = 3
+
+
+def _warm(schema: Any, data: Any) -> Any:
+    """Validate ``data`` a few times, then hand the schema back."""
+    for _ in range(_WARM_UP_CALLS):
+        schema(dict(data))
+    return schema
+
+
+def reassigned_optional_default(lib: Any) -> Any:
+    """An Optional default replaced after the build."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.default = lambda: 5
+    return schema
+
+
+def removed_optional_default(lib: Any) -> Any:
+    """An Optional default set to UNDEFINED after the build."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.default = lib.UNDEFINED
+    return schema
+
+
+def removed_required_default(lib: Any) -> Any:
+    """A Required default set to UNDEFINED after the build: a missing key fails."""
+    marker = lib.Required("b", default=1)
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.default = lib.UNDEFINED
+    return schema
+
+
+def gained_required_default(lib: Any) -> Any:
+    """A Required marker given a default after the build."""
+    marker = lib.Required("b")
+    schema = _warm(lib.Schema({marker: int}), {"b": 1})
+    marker.default = lib.default_factory(5)
+    return schema
+
+
+def reassigned_inclusive_default(lib: Any) -> Any:
+    """An Inclusive default replaced after the build."""
+    marker = lib.Inclusive("b", "group", default=1)
+    schema = _warm(lib.Schema({marker: int, lib.Inclusive("c", "group"): int}), {})
+    marker.default = lambda: 5
+    return schema
+
+
+def reassigned_default_failing_its_schema(lib: Any) -> Any:
+    """A replaced default is still checked by the value schema."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.default = lambda: "x"
+    return schema
+
+
+def reassigned_default_coerced(lib: Any) -> Any:
+    """A replaced default is still coerced by the value schema."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({marker: lib.Coerce(str)}), {})
+    marker.default = lambda: 5
+    return schema
+
+
+def reassigned_nested_default(lib: Any) -> Any:
+    """A default replaced on a marker inside a nested mapping."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({"n": {marker: int}}), {"n": {}})
+    marker.default = lambda: 5
+    return schema
+
+
+def extended_reassigned_default(lib: Any) -> Any:
+    """``extend`` keeps the marker, so a default replaced later reaches the result."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(lib.Schema({marker: int}).extend({"c": int}), {"c": 1})
+    marker.default = lambda: 5
+    return schema
+
+
+def deep_copied_reassigned_default(lib: Any) -> Any:
+    """A deep copy reads the original's marker, before and after it is hot."""
+    marker = lib.Optional("b", default=1)
+    schema = _warm(copy.deepcopy(_warm(lib.Schema({marker: int}), {})), {})
+    marker.default = lambda: 5
+    return schema
+
+
+def _platform_default_marker(lib: Any, base: Any, *args: Any) -> Any:
+    """Build an ESPHome-style marker: a ``default`` property read from context."""
+
+    class PlatformDefault(base):  # type: ignore[misc, valid-type]
+        """A key whose default is computed from the selected platform."""
+
+        platform = "esp32"
+
+        @property
+        def default(self) -> Any:
+            """Return the selected platform's default factory, or UNDEFINED."""
+            defaults = {"esp32": 4, "esp8266": 2}
+            if self.platform not in defaults:
+                return lib.UNDEFINED
+            value = defaults[self.platform]
+            return lambda: value
+
+        @default.setter
+        def default(self, value: Any) -> None:
+            """Ignore the assignment the base ``__init__`` makes."""
+
+    return PlatformDefault(*args)
+
+
+def property_default_switched(lib: Any) -> Any:
+    """A ``default`` property whose context changes after the build."""
+    marker = _platform_default_marker(lib, lib.Optional, "pin")
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.platform = "esp8266"
+    return schema
+
+
+def property_default_declined(lib: Any) -> Any:
+    """A ``default`` property that has no default for the current context."""
+    marker = _platform_default_marker(lib, lib.Optional, "pin")
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.platform = "host"
+    return schema
+
+
+def property_default_required(lib: Any) -> Any:
+    """A Required ``default`` property: no default for the context is an error."""
+    marker = _platform_default_marker(lib, lib.Required, "pin")
+    schema = _warm(lib.Schema({marker: int}), {})
+    marker.platform = "host"
+    return schema
+
+
+def property_default_exclusive(lib: Any) -> Any:
+    """An Exclusive ``default`` property fills its empty group."""
+    marker = _platform_default_marker(lib, lib.Exclusive, "pin", "group")
+    schema = _warm(lib.Schema({marker: int, lib.Exclusive("other", "group"): int}), {})
+    marker.platform = "esp8266"
+    return schema
+
+
+def late_assigned_default(lib: Any) -> Any:
+    """A subclass that assigns ``self.default`` after the base ``__init__``."""
+
+    class LateDefault(lib.Optional):  # type: ignore[misc, name-defined]
+        """An optional key that sets its default late."""
+
+        def __init__(self, key: str) -> None:
+            """Build without a default, then assign one."""
+            super().__init__(key)
+            self.default = lambda: "late"
+
+    return _warm(lib.Schema({LateDefault("b"): str}), {})
+
+
 CASES: list[tuple[Any, Any]] = [
     (basic_mapping, {"name": "app"}),
     (basic_mapping, {"name": "app", "port": 3}),
@@ -206,6 +370,25 @@ CASES: list[tuple[Any, Any]] = [
     (extend_over_remove, {"a": 1}),
     (some_of, 3),
     (some_of, 7),
+    (reassigned_optional_default, {}),
+    (reassigned_optional_default, {"b": 7}),
+    (removed_optional_default, {}),
+    (removed_required_default, {}),
+    (removed_required_default, {"b": 7}),
+    (gained_required_default, {}),
+    (reassigned_inclusive_default, {}),
+    (reassigned_inclusive_default, {"c": 1}),
+    (reassigned_default_failing_its_schema, {}),
+    (reassigned_default_coerced, {}),
+    (reassigned_nested_default, {"n": {}}),
+    (extended_reassigned_default, {"c": 1}),
+    (deep_copied_reassigned_default, {}),
+    (property_default_switched, {}),
+    (property_default_switched, {"pin": 9}),
+    (property_default_declined, {}),
+    (property_default_required, {}),
+    (property_default_exclusive, {}),
+    (late_assigned_default, {}),
 ]
 
 

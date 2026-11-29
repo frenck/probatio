@@ -12,12 +12,16 @@ import pytest
 
 from probatio import (
     Any,
+    BuildPolicy,
     CompilePolicy,
     DataclassSchema,
+    Optional,
     Required,
     Schema,
     TypedDictSchema,
+    get_build_policy,
     get_compile_policy,
+    set_build_policy,
     set_compile_policy,
 )
 from probatio._compile_policy import _DEFAULT_POLICY
@@ -288,3 +292,28 @@ def test_crossing_the_auto_threshold_leaves_nothing_for_the_collector(
         gc.enable()
 
     assert unreachable == 0
+
+
+def test_a_lazy_auto_schema_reads_the_default_afresh_once_compiled() -> None:
+    """A lazily built AUTO schema reads the marker's default after it compiles.
+
+    The schema builds on first use, counts its calls, and swaps in the generated
+    validator at the threshold. A default changed after that must still be the one
+    the generated code fills in, since it reads the marker, not a copy.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(BuildPolicy.LAZY)
+    try:
+        marker = Optional("b", default=1)
+        schema = Schema({marker: int, "a": int})
+        for _ in range(_AUTO_COMPILE_THRESHOLD + 1):
+            assert schema({"a": 0}) == {"a": 0, "b": 1}
+    finally:
+        set_build_policy(original_build_policy)
+
+    assert schema._compiled.__name__ == "_validate"
+
+    marker.default = lambda: 5
+
+    assert schema({"a": 0}) == {"a": 0, "b": 5}

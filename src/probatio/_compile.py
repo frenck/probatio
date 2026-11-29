@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 from probatio._engine import (
     PREVENT_EXTRA,
     CompiledSchema,
+    DefaultMarker,
     _Candidate,
     _MappingValidator,
     _ObjectValidator,
@@ -37,7 +38,6 @@ from probatio.error import (
     ValueInvalid,
 )
 from probatio.markers import (
-    UNDEFINED,
     Alias,
     Exclusive,
     Extra,
@@ -49,6 +49,7 @@ from probatio.markers import (
     Remove,
     Required,
     Self,
+    Undefined,
     resolve_key,
 )
 
@@ -488,6 +489,80 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     return _SequenceValidator(base_type, element_checks, remove_flags)
 
 
+# A class's MRO and namespace, read through ``type``'s own descriptors.
+# ``cls.__mro__`` and ``vars(cls)`` go through the metaclass, which may be a
+# caller's code; these read the same slots without asking it.
+MRO_OF = type.__dict__["__mro__"]
+NAMESPACE_OF = type.__dict__["__dict__"]
+
+# The markers Probatio defines, none of which puts ``default`` on the class.
+_OWN_DEFAULT_MARKERS = frozenset({Required, Optional, Inclusive, Exclusive, Alias})
+
+# Not found on any class in the MRO (``None`` is a value a class may hold).
+_ABSENT = object()
+
+
+def _class_attribute(cls: type, name: str) -> Any:
+    """Return ``name`` as the first class in ``cls``'s MRO defines it, or ``_ABSENT``.
+
+    Only class dictionaries are read, so no descriptor, ``__getattr__``, or
+    metaclass hook runs.
+    """
+    for klass in MRO_OF.__get__(cls):
+        namespace = NAMESPACE_OF.__get__(klass)
+        if name in namespace:
+            return namespace[name]
+    return _ABSENT
+
+
+def reads_default_live(marker: DefaultMarker, *, required: bool) -> bool:
+    """Whether the engines read ``marker.default`` each time its key is missing.
+
+    The default is read at validation time, not copied at build, so a default
+    reassigned later or computed by a property applies (voluptuous semantics).
+    Reading it costs every validation that finds the key missing, so it is only
+    done for a marker that has a default, or can come to have one:
+
+    - a required key (``Required``, or an ``Alias`` with ``required=True``): it is
+      checked on every validation anyway, and a default decides whether a
+      missing one is an error;
+    - a marker whose class defines ``default`` as a data descriptor, such as a
+      property computing it from runtime context, or a ``__slots__`` entry;
+    - a marker that has a default now, stored on the instance or on its class.
+
+    That leaves one case unread: an optional marker built with no default that is
+    assigned one afterwards. This is a documented deviation from voluptuous.
+
+    A property is recognized from the class dictionaries, without calling it, so
+    a default that is computed is never computed at build time.
+    """
+    if required:
+        return True
+
+    marker_type = type(marker)
+    if marker_type in _OWN_DEFAULT_MARKERS:
+        # Probatio's own markers keep ``default`` on the instance only, so the
+        # class walk below would find nothing; skipping it keeps the build cheap.
+        # A plain read, not ``marker.__dict__``: asking an instance for its
+        # dictionary makes Python build one, at a cost in memory per marker.
+        return not isinstance(marker.default, Undefined)
+
+    on_class = _class_attribute(marker_type, "default")
+    if on_class is not _ABSENT:
+        descriptor_type = type(on_class)
+        if (
+            _class_attribute(descriptor_type, "__set__") is not _ABSENT
+            or _class_attribute(descriptor_type, "__delete__") is not _ABSENT
+        ):
+            # A data descriptor wins over the instance dictionary, and may compute
+            # a different default on every read.
+            return True
+
+    # Anything else resolves to a stored value, on the instance or on the class,
+    # which a plain read returns as it stands.
+    return not isinstance(marker.default, Undefined)
+
+
 def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
     """Turn one ``schema`` item into a compiled candidate."""
     if key is Extra:
@@ -499,14 +574,15 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
             check_key=_match_any_key,
             check_value=compile_node(value_schema, ctx),
             required=False,
-            default=UNDEFINED,
+            default_marker=None,
             remove=False,
             is_literal=False,
         )
 
     # Classify the key's markers into facets: the presence marker that governs
     # it, the bare key underneath, whether it is ``Secret`` (redact its value on
-    # failure), the message, the default, and whether it is required. ``Required``
+    # failure), the message, the marker whose default fills it in (read when the
+    # key is missing, never here), and whether it is required. ``Required``
     # and ``Optional`` dominate real schemas, so they are matched by exact type
     # and skip both the isinstance ladder and the chain resolver. A bare key is
     # next. Everything else (the other markers, a lone ``Secret``, or markers
@@ -527,7 +603,7 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         msg = key.msg
         is_required = key_type is Required
         is_optional = not is_required
-        default = key.default
+        default_marker = key
         required = is_required or (ctx.required and not is_optional)
     elif not isinstance(key, Marker):
         marker = None
@@ -535,7 +611,7 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         secret = False
         msg = None
         is_required = is_optional = False
-        default = UNDEFINED
+        default_marker = None
         required = ctx.required
     else:
         facets = resolve_key(key)
@@ -554,13 +630,11 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         is_inclusive = isinstance(marker, Inclusive)
         if marker is None:
             # A key wrapped only in ``Secret`` carries no presence semantics.
-            default = UNDEFINED
+            default_marker = None
             required = ctx.required
         else:
-            default = (
-                marker.default
-                if (is_required or is_optional or is_alias)
-                else UNDEFINED
+            default_marker = (
+                marker if (is_required or is_optional or is_alias) else None
             )
             # An Alias carries its own required flag and is self-contained, so a
             # schema-wide ``required`` does not force it (like Optional).
@@ -572,6 +646,13 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
                     and not (is_optional or is_remove or is_forbidden or is_alias)
                 )
             )
+
+    if default_marker is not None and not reads_default_live(
+        default_marker, required=required
+    ):
+        # No default now and no way to get one at validation time: the key is
+        # never filled in, so the engines need not look at it when it is missing.
+        default_marker = None
 
     # A ``Secret`` around a type or callable key is rejected inside
     # ``resolve_key`` (the general path above), so it never reaches here.
@@ -595,7 +676,7 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         check_key=check_key,
         check_value=check_value,
         required=required,
-        default=default,
+        default_marker=default_marker,
         remove=is_remove,
         forbidden=is_forbidden,
         is_literal=is_literal,
