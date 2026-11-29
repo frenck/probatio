@@ -102,7 +102,10 @@ document.
 The parts of an `All` are rendered together, as one description of one value.
 They are not chained the way validation chains them, where each part gets what
 the part before it returned. So a pipeline whose parts expect different forms,
-like `All(str, Coerce(int))`, renders a document nothing satisfies.
+like `All(str, Coerce(int))`, renders a document nothing satisfies. Where the
+encoder knows a part changes the value in a way the later parts depend on (a
+mapping that drops unknown keys, a subclass with its own `__call__`), it leaves
+those later parts out and reports that as a widening.
 
 ## Widening the encoder, and overriding it
 
