@@ -62,6 +62,7 @@ from probatio.codecs._shared import (
     names_handed_elsewhere_first,
     note_widening,
     only_string_members,
+    overridden_base,
     passing_on_is_exact,
     referenced_definition,
     regex_flags_change_meaning,
@@ -293,7 +294,10 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
     mapping can render open or closed and a pipeline can tell a mapping that
     drops keys (``REMOVE_EXTRA``) from one that keeps them.
     """
-    if isinstance(node, Schema):
+    # A ``Schema`` subclass with its own ``__call__`` is not unwrapped: the
+    # override decides what it accepts, and the gate below widens it once the
+    # custom hook has had its say.
+    if isinstance(node, Schema) and overridden_base(node) is None:
         return hoisted_scope(
             lambda: _convert(
                 node.schema, required_default=node.required, extra=node.extra
@@ -316,6 +320,12 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
         result = custom(node)
         if result is not UNSUPPORTED:
             return cast("dict[str, Any]", result)
+
+    base = overridden_base(node)
+    if base is not None:
+        return _open(
+            f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
+        )
 
     if isinstance(node, dict):
         return _convert_mapping(node, required_default=required_default, extra=extra)
@@ -1138,9 +1148,13 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
     # The custom hook still gets first refusal: an override for that node is the
-    # caller's answer, not ours.
+    # caller's answer, not ours. A subclass with its own ``__call__`` is not read
+    # as one: it is converted like any other part, and ``_convert`` widens it.
+    first = validators[0] if validators else None
     head = (
-        validators[0] if validators and isinstance(validators[0], EnsureList) else None
+        first
+        if isinstance(first, EnsureList) and overridden_base(first) is None
+        else None
     )
     # One visit per node: ask the hook once and keep what it said, rather than
     # asking again while converting the member it claimed.

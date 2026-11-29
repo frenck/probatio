@@ -60,6 +60,7 @@ from probatio.codecs._shared import (
     nested_self_scope,
     note_widening,
     only_string_members,
+    overridden_base,
     passing_on_is_exact,
     regex_flags_change_meaning,
     self_is_document_root,
@@ -433,8 +434,11 @@ def _oa(
     ``Maybe``, so a bare dict in any of those is as open as the mapping around it.
     """
     # A ``Schema`` value is itself a valid validator, so schemas can nest. Unwrap
-    # every layer: the innermost one does the validation, so its policy wins.
-    if isinstance(node, Schema):
+    # every layer: the innermost one does the validation, so its policy wins. A
+    # subclass with its own ``__call__`` is not unwrapped: the override decides
+    # what it accepts, and the gate below widens it once the custom hook has had
+    # its say.
+    if isinstance(node, Schema) and overridden_base(node) is None:
         with nested_self_scope(node):
             return _oa(
                 node.schema,
@@ -448,6 +452,12 @@ def _oa(
         result = custom(node)
         if result is not UNSUPPORTED:
             return cast("dict[str, Any]", result)
+
+    base = overridden_base(node)
+    if base is not None:
+        return _open(
+            f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
+        )
 
     if node is Self:
         # ``Self`` is the recursive reference to the whole enclosing schema; ``#``
@@ -1430,9 +1440,13 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
     # The custom hook still gets first refusal: an override for that node is the
-    # caller's answer, not ours.
+    # caller's answer, not ours. A subclass with its own ``__call__`` is not read
+    # as one: it is converted like any other part, and ``_oa`` widens it.
+    first = validators[0] if validators else None
     head = (
-        validators[0] if validators and isinstance(validators[0], EnsureList) else None
+        first
+        if isinstance(first, EnsureList) and overridden_base(first) is None
+        else None
     )
     # One visit per node: ask the hook once and keep what it said, rather than
     # asking again while converting the member it claimed.
@@ -1612,8 +1626,9 @@ def _oa_all_part(
     they apply to, and ``_retarget_length`` moves them onto that type's keyword.
     On its own a ``Length`` renders one branch per sized type, which has no place
     in a merge. A ``custom_serializer`` still gets the first say, as in ``_oa``.
+    A subclass with its own ``__call__`` is not a ``Length`` here: ``_oa`` widens it.
     """
-    if isinstance(validator, Length):
+    if isinstance(validator, Length) and overridden_base(validator) is None:
         override = custom(validator) if custom is not None else UNSUPPORTED
         if override is UNSUPPORTED:
             return _RawLength(_oa_length(validator))

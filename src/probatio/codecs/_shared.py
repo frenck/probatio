@@ -104,6 +104,44 @@ class ExclusiveGroup:
     has_default: bool = False
 
 
+def overridden_base(node: Any) -> type | None:
+    """Return the Probatio class whose ``__call__`` ``node`` no longer runs, or None.
+
+    The encoders render a validator by the Probatio class it is an instance of,
+    which only describes what it accepts while that class's ``__call__`` is the
+    one that runs. A subclass from outside the package that brings its own, or
+    gets one from a mixin, decides for itself what it accepts, so it has no known
+    rendering. Probatio's own subclasses (``Union``, ``DataclassSchema``, the
+    decoder's validators) define ``__call__`` too and keep their rendering.
+
+    So what counts is who wrote the ``__call__`` that runs: the class that defines
+    it, found by walking the MRO the way the instance call does and judged by its
+    module, the rule ``_SafeValidator`` withdraws its safe flag by. Judging the
+    class rather than the function keeps an override decorated with
+    ``functools.wraps`` from passing for the original, and reading the class
+    dictionaries runs no descriptor or ``__getattr__`` hook. None means there is
+    nothing to widen: Probatio wrote the ``__call__``, or the object is not an
+    instance of any Probatio class at all.
+
+    A subclass that changes what it accepts by overriding some other method
+    cannot be told apart from its base, and renders as it.
+    """
+    mro = type(node).__mro__
+    owner = next((cls for cls in mro if "__call__" in vars(cls)), None)
+    if owner is None or _defined_by_probatio(owner):
+        return None
+
+    return next((cls for cls in mro if _defined_by_probatio(cls)), None)
+
+
+def _defined_by_probatio(cls: type) -> bool:
+    """Whether a class is defined inside the ``probatio`` package."""
+    module = vars(cls).get("__module__")
+    return isinstance(module, str) and (
+        module == "probatio" or module.startswith("probatio.")
+    )
+
+
 def literal_any_names(key: Any) -> list[str] | None:
     """Return the names an ``Any`` key lists, or None when it is not such a key.
 

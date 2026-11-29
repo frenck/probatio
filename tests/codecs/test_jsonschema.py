@@ -89,6 +89,7 @@ from probatio import (
 )
 from probatio.codecs.jsonschema import from_json_schema, to_json_schema
 from probatio.codecs.openapi import to_openapi
+from tests.codecs import call_overrides
 
 
 def test_primitive_types() -> None:
@@ -4374,3 +4375,68 @@ def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
     for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
         if _accepts(schema, value):
             assert _document_validates(document, value)
+
+
+def _rendered_or_refused(schema: object, *, strict: bool) -> object:
+    """Render the schema, or name the error a refusal raised."""
+    try:
+        return to_json_schema(schema, strict=strict)
+    except SchemaError as exc:
+        return type(exc)
+
+
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_with_its_own_call_never_renders_narrower(
+    base: str, placement: str
+) -> None:
+    """A subclass that overrides ``__call__`` widens, and strict mode says so."""
+    schema = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.overriding)
+    )
+    document = to_json_schema(schema)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_that_keeps_its_call_renders_as_its_base(
+    base: str, placement: str, *, strict: bool
+) -> None:
+    """A subclass that leaves ``__call__`` alone renders exactly as its base class."""
+    extended = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.extending)
+    )
+    original = call_overrides.PLACEMENTS[placement](call_overrides.build(base))
+
+    assert _rendered_or_refused(extended, strict=strict) == _rendered_or_refused(
+        original, strict=strict
+    )
+
+
+@pytest.mark.parametrize("placement", ["document root", "mapping value"])
+@pytest.mark.parametrize("base", call_overrides.BASES)
+def test_a_custom_serializer_answers_for_a_subclass_with_its_own_call(
+    base: str, placement: str
+) -> None:
+    """The caller's rendering of an overriding subclass is used, and is no widening."""
+    node = call_overrides.build(base, call_overrides.overriding)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding subclass, and defer on everything else."""
+        return answer if candidate is node else UNSUPPORTED
+
+    document = to_json_schema(
+        call_overrides.PLACEMENTS[placement](node),
+        strict=True,
+        custom_serializer=serializer,
+    )
+
+    rendered = document if placement == "document root" else document["properties"]["k"]
+    assert rendered == answer
