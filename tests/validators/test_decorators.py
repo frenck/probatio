@@ -182,6 +182,18 @@ def test_message_rejects_a_non_invalid_class() -> None:
             return int(value)  # type: ignore[call-overload]
 
 
+@pytest.mark.parametrize("override", [ValueError, Exception, "IntegerInvalid"])
+def test_message_rejects_a_non_invalid_override(override: object) -> None:
+    """A per-use clsoverride that is not an Invalid subclass fails at build time."""
+
+    @message("not an integer")
+    def isint(value: object) -> int:
+        return int(value)  # type: ignore[call-overload]
+
+    with pytest.raises(SchemaError, match="clsoverride must be a subclass of Invalid"):
+        isint(clsoverride=override)
+
+
 def test_truth_returns_the_value_when_the_predicate_is_truthy() -> None:
     """A truthy predicate returns the value unchanged."""
 

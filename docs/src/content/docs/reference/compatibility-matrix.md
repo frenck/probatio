@@ -520,12 +520,13 @@ Probatio does.
   `Msg` takes `validator` (voluptuous `schema`); `DefaultTo` takes `default`
   (voluptuous `default_value`). Positional calls are unaffected; only keyword
   callers using the old names need to update.
-- **`clsoverride` on the built-in message validators.** voluptuous's `IsTrue`,
-  `IsFalse`, `Boolean`, `Email`, `Url`, `FqdnUrl`, `IsFile`, `IsDir`, and
-  `PathExists` accept a `clsoverride` keyword that sets the error class they raise.
-  Probatio accepts it on `Boolean` and on functions you decorate with `message`,
-  where it does the same; the others raise `TypeError`. `msg` works on all of them
-  in both libraries.
+- **A `clsoverride` that is not an `Invalid` subclass.** `IsTrue`, `IsFalse`,
+  `Boolean`, `Email`, `Url`, `FqdnUrl`, `IsFile`, `IsDir`, `PathExists`, and the
+  functions you decorate with `message` take a `clsoverride` keyword that sets the
+  error class they raise, in both libraries. voluptuous raises whatever class it
+  is given, so a `ValueError` comes out of the schema as a generic "not a valid
+  value" and any other exception escapes it. Probatio raises `SchemaError` when
+  the validator is built from a class that is not an `Invalid` subclass.
 - **`Inclusive` positional argument order.** Probatio is
   `Inclusive(key, group, msg=None, default=UNDEFINED, description=None)`, matching
   the other markers; voluptuous puts `description` before `default`. Pass `default`

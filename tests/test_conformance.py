@@ -556,3 +556,168 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
     builder = _through(wrapper, policy)
     for data in ({"k": {"x": 1, "y": 2}}, {"k": {"x": 1}}, {"k": None}):
         assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
+
+
+# Each name voluptuous builds with its ``message`` decorator, with a value it
+# accepts, values it rejects with the overridable error, and values it rejects
+# with its fixed error (the filesystem checks keep theirs for an empty value).
+# The paths are filled in from ``tmp_path`` by ``_clsoverride_values``.
+_CLSOVERRIDE_NAMES = {
+    "IsTrue": (1, [0, ""], []),
+    "IsFalse": (0, [1, "x"], []),
+    "Boolean": ("yes", ["maybe"], []),
+    "Email": ("a@example.com", ["nope", 5], []),
+    "Url": ("http://example.com", ["nope", 5], []),
+    "FqdnUrl": ("http://example.com", ["http://localhost"], []),
+    "IsFile": ("<file>", ["<dir>"], [""]),
+    "IsDir": ("<dir>", ["<file>"], [""]),
+    "PathExists": ("<dir>", ["<missing>"], [""]),
+    "message function": ("3", ["x"], []),
+}
+
+_CLSOVERRIDE_FORMS = {
+    "none": ((), {}),
+    "msg positional": (("m",), {}),
+    "msg keyword": ((), {"msg": "m"}),
+    "clsoverride keyword": ((), {"clsoverride": "<E>"}),
+    "both positional": (("m", "<E>"), {}),
+    "both keyword": ((), {"msg": "m", "clsoverride": "<E>"}),
+    "both None": ((), {"msg": None, "clsoverride": None}),
+}
+
+
+def _clsoverride_values(tmp_path: Any, value: Any) -> Any:
+    """Swap a path placeholder for a real path under ``tmp_path``."""
+    file = tmp_path / "file.txt"
+    file.write_text("x")
+    paths = {"<file>": file, "<dir>": tmp_path, "<missing>": tmp_path / "missing"}
+    return str(paths[value]) if value in paths else value
+
+
+def _clsoverride_factory(lib: Any, name: str) -> Any:
+    """Return the validator factory ``name`` names, or a ``message``-decorated one."""
+    if name != "message function":
+        return getattr(lib, name)
+
+    @lib.message("not an int")
+    def isint(value: Any) -> int:
+        return int(value)
+
+    return isint
+
+
+def _clsoverride_class(lib: Any, shape: str) -> type:
+    """Return an override built on ``lib``, constructed by the library or by itself."""
+    if shape == "plain":
+
+        class MyInvalid(lib.Invalid):
+            pass
+
+        return MyInvalid
+
+    class MessageOnly(lib.Invalid):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+
+    return MessageOnly
+
+
+def _clsoverride_outcome(
+    lib: Any, name: str, form: str, value: Any, shape: str = "plain"
+) -> Any:
+    """Run one value through a validator built in one form, inside a schema.
+
+    The error is reported by class name (each library has its own ``Invalid``),
+    path, message, and whether ``args`` and ``msg`` carry that message. A message
+    that is not the custom ``"m"`` is reported as whether it is the one the
+    validator raises when built bare: probatio words some of these defaults
+    differently on purpose.
+    """
+    override = _clsoverride_class(lib, shape)
+    args, kwargs = _CLSOVERRIDE_FORMS[form]
+    swap = {"<E>": override}
+    args = tuple(swap.get(arg, arg) for arg in args)
+    kwargs = {key: swap.get(arg, arg) for key, arg in kwargs.items()}
+    factory = _clsoverride_factory(lib, name)
+
+    try:
+        return ("ok", lib.Schema({"k": factory(*args, **kwargs)})({"k": value}))
+    except lib.MultipleInvalid as exc:
+        error = exc.errors[0]
+
+    text: Any = error.error_message
+    carried = error.args == (text,) and error.msg == text
+    if text != "m":
+        with pytest.raises(lib.MultipleInvalid) as plain:
+            lib.Schema({"k": factory()})({"k": value})
+        text = text == plain.value.errors[0].error_message
+
+    return ("error", type(error).__name__, error.path, text, carried)
+
+
+@pytest.mark.parametrize("shape", ["plain", "message-only constructor"])
+@pytest.mark.parametrize("form", _CLSOVERRIDE_FORMS)
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_matches_voluptuous(
+    tmp_path: Any, name: str, form: str, shape: str
+) -> None:
+    """Every call form of a message validator raises what voluptuous raises."""
+    good, overridable, fixed = _CLSOVERRIDE_NAMES[name]
+
+    for raw in [good, *overridable, *fixed]:
+        value = _clsoverride_values(tmp_path, raw)
+        assert _clsoverride_outcome(probatio, name, form, value, shape) == (
+            _clsoverride_outcome(voluptuous, name, form, value, shape)
+        ), raw
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_rejects_unknown_keywords_like_voluptuous(name: str) -> None:
+    """A message validator refuses a keyword it does not know, in both libraries."""
+    for lib in (probatio, voluptuous):
+        with pytest.raises(TypeError):
+            _clsoverride_factory(lib, name)(bogus=1)
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_outside_invalid_is_refused_where_voluptuous_raises_it(
+    tmp_path: Any, name: str
+) -> None:
+    """A deliberate deviation: a non-``Invalid`` override fails at build, not at run.
+
+    voluptuous raises whatever class it is handed, so a ``ValueError`` comes out of
+    the schema as a generic error and anything else escapes it. Probatio refuses
+    the class up front. Pinned from both sides, like the compatibility matrix.
+    """
+    _, overridable, _ = _CLSOVERRIDE_NAMES[name]
+    value = _clsoverride_values(tmp_path, overridable[0])
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        _clsoverride_factory(voluptuous, name)(clsoverride=ValueError)(value)
+    with pytest.raises(probatio.SchemaError, match="subclass of Invalid"):
+        _clsoverride_factory(probatio, name)(clsoverride=ValueError)
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_that_needs_more_than_the_message_fails_alike(
+    tmp_path: Any, name: str
+) -> None:
+    """An override whose constructor needs a second argument raises TypeError in both.
+
+    Both libraries call such a class with the message alone, so its constructor
+    fails on the first value that does not validate, and the error escapes the
+    schema.
+    """
+    _, overridable, _ = _CLSOVERRIDE_NAMES[name]
+    value = _clsoverride_values(tmp_path, overridable[0])
+
+    for lib in (voluptuous, probatio):
+
+        class TwoArguments(lib.Invalid):  # type: ignore[misc, name-defined]
+            def __init__(self, message: str, extra: str) -> None:
+                super().__init__(f"{message} ({extra})")
+
+        schema = lib.Schema({"k": _clsoverride_factory(lib, name)("m", TwoArguments)})
+
+        with pytest.raises(TypeError):
+            schema({"k": value})

@@ -38,6 +38,7 @@ from probatio import (
 )
 from probatio.error import (
     EmailInvalid,
+    Invalid,
     LengthInvalid,
     MatchInvalid,
     SchemaError,
@@ -182,6 +183,80 @@ def test_fqdn_url_requires_a_dotted_host() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         Schema(FqdnUrl())("https://localhost")
     assert isinstance(caught.value.errors[0], UrlInvalid)
+
+
+class _CustomInvalid(Invalid):
+    """An error class to pass as ``clsoverride``."""
+
+
+# Per format validator: a value failing each of its checks, with the message
+# and translation key that failure carries without an override.
+_CLSOVERRIDE_FAILURES = {
+    "Email": (
+        Email,
+        [
+            (5, "expected an email address", "expected_email_address"),
+            ("a@nodot", "expected an email address", "expected_email_address"),
+        ],
+    ),
+    "Url": (
+        Url,
+        [
+            (5, "expected a URL", "expected_url"),
+            ("nope", "expected a URL", "expected_url"),
+        ],
+    ),
+    "FqdnUrl": (
+        FqdnUrl,
+        [
+            ("nope", "expected a URL", "expected_url"),
+            (
+                "http://localhost",
+                "expected a URL with a fully-qualified domain name",
+                "expected_url_with_fqdn",
+            ),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("compile_schema", [False, True])
+@pytest.mark.parametrize("name", _CLSOVERRIDE_FAILURES)
+def test_format_clsoverride_swaps_the_error_class(
+    name: str, *, compile_schema: bool
+) -> None:
+    """clsoverride raises its class on every failure, keeping message and key."""
+    factory, failures = _CLSOVERRIDE_FAILURES[name]
+    schema = Schema({"k": factory(clsoverride=_CustomInvalid)}, compile=compile_schema)
+
+    for bad, text, key in failures:
+        with pytest.raises(MultipleInvalid) as caught:
+            schema({"k": bad})
+
+        error = caught.value.errors[0]
+        assert type(error) is _CustomInvalid
+        assert error.path == ["k"]
+        assert error.error_message == text
+        assert error.translation_key == key
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_FAILURES)
+def test_format_clsoverride_with_a_message_positionally(name: str) -> None:
+    """The voluptuous positional form ``X(msg, clsoverride)`` sets both."""
+    factory, failures = _CLSOVERRIDE_FAILURES[name]
+
+    for bad, _, _ in failures:
+        with pytest.raises(_CustomInvalid, match=r"^custom$"):
+            factory("custom", _CustomInvalid)(bad)
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_FAILURES)
+def test_format_clsoverride_must_be_an_invalid_subclass(name: str) -> None:
+    """A class that is not an Invalid subclass is refused when the schema is built."""
+    factory, _ = _CLSOVERRIDE_FAILURES[name]
+
+    with pytest.raises(SchemaError, match="clsoverride must be a subclass of Invalid"):
+        factory(clsoverride=ValueError)  # type: ignore[arg-type]
 
 
 def test_fqdn_url_ignores_a_dot_in_the_userinfo() -> None:
