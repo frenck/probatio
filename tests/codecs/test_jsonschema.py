@@ -3947,14 +3947,13 @@ def test_a_pipeline_that_sees_the_input_stays_exact(
 
 @pytest.mark.parametrize(
     "catch_all",
-    [Extra, str, object, Optional(str), Optional(Extra), Required(Extra)],
+    [Extra, str, object, Optional(str), Optional(Extra)],
     ids=[
         "Extra",
         "str",
         "object",
         "Optional(str)",
         "Optional(Extra)",
-        "Required(Extra)",
     ],
 )
 def test_a_mapping_that_catches_every_key_drops_none(catch_all: object) -> None:
@@ -4537,3 +4536,49 @@ def test_the_override_check_trusts_only_a_plain_module_name() -> None:
     Callable.__module__ = Loud("elsewhere")
 
     assert overridden_base(Callable()) is None
+
+
+_REQUIRED_SHAPE_KEYS = {
+    "Required(str)": ({Required(str): int}, False),
+    "Required(Extra)": ({Required(Extra): int}, False),
+    "str under required": ({str: int}, True),
+    "a callable under required": ({Coerce(str): int}, True),
+}
+
+
+@pytest.mark.parametrize(
+    ("mapping", "required"), _REQUIRED_SHAPE_KEYS.values(), ids=_REQUIRED_SHAPE_KEYS
+)
+def test_a_required_key_matched_by_shape_is_a_widening(
+    mapping: dict[object, object], *, required: bool
+) -> None:
+    """No keyword demands a property matching a shape, so strict refuses it."""
+    schema = Schema(mapping, required=required)
+    document = to_json_schema(schema)
+
+    assert not _accepts(schema, {})
+    assert _document_validates(document, {"z": 1}) is _accepts(schema, {"z": 1})
+
+    with pytest.raises(SchemaError, match="matched by shape"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {Extra: int},
+        {Optional(str): int},
+        {Remove(str): int},
+        {Required(str, default=1): int},
+    ],
+    ids=["Extra", "Optional(str)", "Remove(str)", "Required(str) with a default"],
+)
+def test_a_shape_key_that_demands_nothing_stays_exact_under_required(
+    mapping: dict[object, object],
+) -> None:
+    """The catch-all, a default, and the optional or removing markers demand no match."""
+    schema = Schema(mapping, required=True)
+    document = to_json_schema(schema, strict=True)
+
+    for value in ({}, {"z": 1}, {"z": "s"}):
+        assert _document_validates(document, value) is _accepts(schema, value)

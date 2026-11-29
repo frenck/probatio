@@ -18,7 +18,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
 
 from probatio._compile import matching_rank
-from probatio.markers import Alias, Extra, Forbidden, Remove, Self, resolve_key
+from probatio.markers import (
+    Alias,
+    Extra,
+    Forbidden,
+    Optional,
+    Remove,
+    Required,
+    Self,
+    Undefined,
+    resolve_key,
+)
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     ASCII,
@@ -1001,6 +1011,32 @@ def merge_dependent_required(groups: Iterable[list[str]]) -> dict[str, list[str]
             for member in members:
                 dependent[member] = [other for other in members if other != member]
     return dependent
+
+
+def demands_presence(marker: Any, *, required_default: bool) -> bool:
+    """Whether a key demands presence, given its marker and the schema's policy.
+
+    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
+    ``Required`` marker demands presence unless it carries a default: the engine
+    fills a defaulted key in when it is absent, so the mapping accepts input
+    without it, and emitting ``required`` for it would reject what the mapping
+    accepts. Under a schema-wide ``required=True`` every other key is demanded
+    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
+    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
+    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
+    which carries its own ``required`` flag and is handled by its own branch in each encoder.
+
+    Only the *presence* of a factory is consulted, never what it returns. A factory
+    may decline (return an ``Undefined``), and it may decline this time and yield a
+    value the next, so a document built from one sample of it could demand a key the
+    very next validation fills in. Declining is reported under ``strict`` instead,
+    where a false alarm costs nothing and a wrong document costs correctness.
+    """
+    if isinstance(marker, Required):
+        return isinstance(marker.default, Undefined)
+    if isinstance(marker, Optional | Remove | Forbidden | Alias):
+        return False
+    return required_default
 
 
 def covers_every_property_name(key: Any) -> bool:

@@ -3716,3 +3716,20 @@ def test_a_custom_serializer_answer_keeps_the_parts_after_an_override(
     )
 
     assert document == {**answer, "type": "array", "items": {"type": "integer"}}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "key",
+    [probatio.Required(str, default=1), probatio.Required(1, default=0)],
+    ids=["a shape key", "a literal that is not a name"],
+)
+def test_a_required_key_with_a_default_demands_no_match(
+    key: object, version: str
+) -> None:
+    """The engine fills a defaulted key in, so its absence is no widening."""
+    schema = Schema({key: int})
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert _accepts(schema, {})
+    assert _validates(document, version, {})

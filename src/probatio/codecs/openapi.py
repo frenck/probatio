@@ -39,6 +39,7 @@ from probatio.codecs._shared import (
     contested_names,
     covers_every_property_name,
     custom_field,
+    demands_presence,
     either,
     encoding_root,
     ensure_list_branches,
@@ -539,32 +540,6 @@ def _resolve_default(marker: Any) -> Any:
     return factory()
 
 
-def _demands_presence(marker: Any, *, required_default: bool) -> bool:
-    """Whether a key demands presence, given its marker and the schema's policy.
-
-    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
-    ``Required`` marker demands presence unless it carries a default: the engine
-    fills a defaulted key in when it is absent, so the mapping accepts input
-    without it, and emitting ``required`` for it would reject what the mapping
-    accepts. Under a schema-wide ``required=True`` every other key is demanded
-    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
-    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
-    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
-    which carries its own ``required`` flag and is handled by its own branch here.
-
-    Only the *presence* of a factory is consulted, never what it returns. A factory
-    may decline (return an ``Undefined``), and it may decline this time and yield a
-    value the next, so a document built from one sample of it could demand a key the
-    very next validation fills in. Declining is reported under ``strict`` instead,
-    where a false alarm costs nothing and a wrong document costs correctness.
-    """
-    if isinstance(marker, Required):
-        return isinstance(marker.default, Undefined)
-    if isinstance(marker, Optional | Remove | Forbidden | Alias):
-        return False
-    return required_default
-
-
 def _record_variable_key(
     pkey: Any,
     pval: dict[str, Any],
@@ -694,7 +669,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         # schema-wide policy says. A *wrapped* one (``Required(Extra)``) resolves to
         # the same key but follows ordinary marker rules, so the test is on the raw
         # mapping key, not on what it resolves to.
-        demands = key is not Extra and _demands_presence(
+        demands = key is not Extra and demands_presence(
             marker, required_default=required_default
         )
         # Only a concrete string key can be named in ``required``. A key that
@@ -712,7 +687,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             props, any_group = _expand_any_key(
                 any_names,
                 pval,
-                required=_demands_presence(marker, required_default=required_default),
+                required=demands_presence(marker, required_default=required_default),
                 wildcard=value is object,
             )
             # A name an alias claims is dropped before this key could match it,
