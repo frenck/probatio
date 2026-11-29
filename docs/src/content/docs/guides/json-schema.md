@@ -99,16 +99,19 @@ generated client, an LLM filling in a tool call. So the document is not a filter
 for raw input. A value the schema only accepts by converting it may not pass the
 document.
 
-In an `All`, every part is rendered against the same value, the one that needs no
-converting. A pipeline no single value passes unconverted, like
-`All(str, Coerce(int))`, renders a document nothing satisfies.
+The parts of an `All` are rendered together, as one description of one value.
+They are not chained the way validation chains them, where each part gets what
+the part before it returned. So a pipeline whose parts expect different forms,
+like `All(str, Coerce(int))`, renders a document nothing satisfies.
 
 ## Widening the encoder, and overriding it
 
-Converting aside, `to_json_schema` does not reject what the schema accepts. Where
-it cannot express a construct exactly it widens (an open `{}`, or a looser
-keyword), so the emitted schema stays a superset of what Probatio validates. Two
-options tune that:
+Converting aside, `to_json_schema` is built not to reject what the schema
+accepts. Where it cannot express a construct exactly it widens (an open `{}`, or
+a looser keyword), so the emitted schema stays a superset of what Probatio
+validates. One more place where the two part ways is equality: Python counts
+`True` equal to `1`, so `Equal(1)` and `In([1, 2])` accept `True`, and JSON Schema
+does not let `true` match `1`. Two options tune the widening:
 
 - `strict=True` raises `SchemaError` for a construct with no JSON Schema form (an
   unknown validator, a `Coerce` with a non-type target, an `enum` member with no
