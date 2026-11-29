@@ -87,6 +87,8 @@ def test_an_override_with_its_own_constructor_gets_the_message_alone(
     assert default.msg == default.error_message == "value was not true"
     assert custom.args == ("custom",)
     assert custom.msg == "custom"
+    # The key still rides along, for a consumer that renders its own language.
+    assert default.translation_key == custom.translation_key == "value_was_not_true"
 
 
 def test_a_message_only_override_without_a_key_keeps_none() -> None:

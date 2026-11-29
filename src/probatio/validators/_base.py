@@ -85,8 +85,9 @@ def _error_factory(
     An override that leaves construction to Probatio's error classes is called
     like them, so its message still renders from the catalog. One that brings
     its own ``__init__`` or ``__new__`` is called the way voluptuous calls it,
-    with the message text as its only argument. Whatever that constructor
-    raises is the caller's to see, so nothing here catches it.
+    with the message text as its only argument, and is given the translation
+    key afterwards. Whatever that constructor raises is the caller's to see,
+    so nothing here catches it.
     """
     if clsoverride is None:
         return default
@@ -103,7 +104,13 @@ def _error_factory(
         if message is None and translation_key is not None:
             message = render(translation_key, None)
 
-        return clsoverride(message)
+        error = clsoverride(message)
+        if translation_key is not None and error.translation_key is None:
+            # The constructor took the text only, so the key rides along here,
+            # for a consumer that renders the message in its own language.
+            error._translation_key = translation_key  # noqa: SLF001
+
+        return error
 
     return build
 
