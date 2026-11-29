@@ -3592,9 +3592,11 @@ def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
         extra=probatio.ALLOW_EXTRA,
     )
 
+    # Without strict the encoder has to render; with it, refusing is an answer too.
     try:
         document = to_openapi(schema, openapi_version=version, strict=strict)
     except probatio.SchemaError:
+        assert strict
         return
 
     for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
