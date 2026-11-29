@@ -45,6 +45,17 @@ class _WithMeta(Invalid, metaclass=_Meta):
     """Built by a custom metaclass that does not change construction."""
 
 
+class _CallingMeta(type):
+    """A metaclass with its own ``__call__``, which takes the message alone."""
+
+    def __call__(cls, message: str) -> Any:
+        return super().__call__(message)
+
+
+class _WithCallingMeta(Invalid, metaclass=_CallingMeta):
+    """Built through a metaclass ``__call__`` the caller wrote."""
+
+
 def test_no_override_returns_the_default_class() -> None:
     """Without an override the default class itself builds the error."""
     assert _error_factory(None, TrueInvalid) is TrueInvalid
@@ -61,7 +72,7 @@ def test_an_override_probatio_constructs_is_used_as_is(override: type[Invalid]) 
     assert error.msg == "value was not true"
 
 
-@pytest.mark.parametrize("override", [_OwnInit, _OwnNew, _Grandchild])
+@pytest.mark.parametrize("override", [_OwnInit, _OwnNew, _Grandchild, _WithCallingMeta])
 def test_an_override_with_its_own_constructor_gets_the_message_alone(
     override: type[Invalid],
 ) -> None:

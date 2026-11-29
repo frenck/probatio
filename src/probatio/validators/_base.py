@@ -109,25 +109,32 @@ def _error_factory(
 
 
 def _constructed_by_probatio(cls: type) -> bool:
-    """Whether ``cls`` leaves ``__init__`` and ``__new__`` to Probatio or to Python.
+    """Whether ``cls`` leaves its construction to Probatio or to Python.
+
+    Construction is ``__init__``, ``__new__`` and the metaclass's ``__call__``.
 
     Each is looked up the way Python finds it, by reading the class
     dictionaries along the MRO through ``type``'s own descriptors, so no hook
     of the class or of its metaclass runs. The first class that defines the
     method decides: one of Probatio's takes the keywords Probatio passes, and
-    so does a built-in such as ``BaseException``, which has no ``__module__``
-    entry of its own. Any other class is the caller's.
+    so does a built-in such as ``BaseException`` or ``type``. Any other class
+    is the caller's.
     """
-    for name in ("__init__", "__new__"):
-        # ``object`` defines both, so some class along the MRO always does.
+    # A metaclass with its own ``__call__`` decides how the class is called too.
+    lookups = ((cls, "__init__"), (cls, "__new__"), (type(cls), "__call__"))
+    for owner, name in lookups:
+        # ``object`` and ``type`` define these, so some class along the MRO does.
         module = next(
             NAMESPACE_OF.__get__(klass).get("__module__")
-            for klass in MRO_OF.__get__(cls)
+            for klass in MRO_OF.__get__(owner)
             if name in NAMESPACE_OF.__get__(klass)
         )
 
-        # An exact ``str``: a subclass could answer the comparison itself.
-        ours = module is None or (
+        # A class statement always stores its module name as a string. A
+        # built-in class stores none, or a descriptor (``type`` does), so
+        # anything that is not a string marks one of Python's own. An exact
+        # ``str``: a subclass could answer the comparison itself.
+        ours = not isinstance(module, str) or (
             type(module) is str
             and (module == "probatio" or module.startswith("probatio."))
         )
