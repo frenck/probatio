@@ -11,6 +11,7 @@ against the ``openapi-schema-validator`` reference implementation.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 import os
@@ -3356,3 +3357,227 @@ def test_a_forbidden_name_another_key_takes_first_stays_open(version: str) -> No
     assert _validates(document, version, {"a": "x"})
     with pytest.raises(probatio.SchemaError, match="tried for first"):
         to_openapi(schema, openapi_version=version, strict=True)
+
+
+# A ``Forbidden`` key that matches by shape beside other variable keys, each with
+# the policy it runs under. The engine tries ``Remove`` keys first, then markers,
+# callables, types and ``probatio.Extra`` last, so these render exactly.
+_FORBIDDEN_BESIDE_SHAPE_KEYS = {
+    # ``Forbidden`` compares equal to its key, so ``str`` lands on the same entry.
+    "beside str": ({probatio.Forbidden(str): object, str: int}, probatio.ALLOW_EXTRA),
+    "before object": (
+        {probatio.Forbidden(str): object, object: int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "before object, open": (
+        {probatio.Forbidden(str): object, object: int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "object before str": (
+        {probatio.Forbidden(object): object, str: int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "before probatio.Extra": (
+        {probatio.Forbidden(str): object, probatio.Extra: int},
+        probatio.REMOVE_EXTRA,
+    ),
+    "before int": ({probatio.Forbidden(str): object, int: int}, probatio.ALLOW_EXTRA),
+    "matching no name": (
+        {probatio.Forbidden(int): object, str: int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "after a Remove": (
+        {probatio.Forbidden(str): object, probatio.Remove(str): int},
+        probatio.PREVENT_EXTRA,
+    ),
+    "after a Remove taking any value": (
+        {probatio.Forbidden(str): object, probatio.Remove(str): object},
+        probatio.PREVENT_EXTRA,
+    ),
+    "after two Remove keys": (
+        {
+            probatio.Remove(str): int,
+            probatio.Remove(str): str,
+            probatio.Forbidden(str): object,
+        },
+        probatio.ALLOW_EXTRA,
+    ),
+    "after a Remove matching no name": (
+        {probatio.Forbidden(str): object, probatio.Remove(int): int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "beside a literal": (
+        {probatio.Forbidden(str): object, "a": int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "probatio.Extra after str": (
+        {str: int, probatio.Forbidden(probatio.Extra): object},
+        probatio.PREVENT_EXTRA,
+    ),
+    "probatio.Extra after an optional literal": (
+        {probatio.Forbidden(probatio.Extra): object, probatio.Optional("a"): int},
+        probatio.ALLOW_EXTRA,
+    ),
+    "partial on a closed mapping": (
+        {probatio.Forbidden(probatio.Coerce(int)): object},
+        probatio.PREVENT_EXTRA,
+    ),
+}
+_SHAPE_KEY_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"z": 1},
+    {"z": "x"},
+    {"1": 1},
+    {"a": 1, "z": 1},
+]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_BESIDE_SHAPE_KEYS.values(),
+    ids=list(_FORBIDDEN_BESIDE_SHAPE_KEYS),
+)
+def test_a_forbidden_shape_key_follows_the_matching_order(
+    mapping: dict[Any, Any], extra: int, version: str
+) -> None:
+    """The document rejects what the forbidden key gets first, and only that."""
+    schema = Schema(mapping, extra=extra)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in _SHAPE_KEY_VALUES:
+        assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+# What a ``Forbidden`` key that matches by shape rejects here depends on which
+# names another key gets first, which no keyword can say.
+_FORBIDDEN_SHAPE_KEYS_WIDENED = {
+    "partial on an open mapping": (
+        {probatio.Forbidden(probatio.Coerce(int)): object},
+        probatio.ALLOW_EXTRA,
+    ),
+    "after a partial key": (
+        {
+            probatio.Optional(probatio.Coerce(int)): int,
+            probatio.Forbidden(str): object,
+        },
+        probatio.PREVENT_EXTRA,
+    ),
+    "after a partial Remove": (
+        {probatio.Remove(probatio.Coerce(int)): int, probatio.Forbidden(str): object},
+        probatio.ALLOW_EXTRA,
+    ),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_SHAPE_KEYS_WIDENED.values(),
+    ids=list(_FORBIDDEN_SHAPE_KEYS_WIDENED),
+)
+def test_a_forbidden_shape_key_it_cannot_place_is_refused(
+    mapping: dict[Any, Any], extra: int, version: str
+) -> None:
+    """The document is never narrower, and strict refuses the widening."""
+    schema = Schema(mapping, extra=extra)
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in _SHAPE_KEY_VALUES:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+
+    with pytest.raises(probatio.SchemaError):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+_OBJECT_PART_VALUES = [[], [["a", 1]], [1], {}, {"a": 1}, "", "ab", 1, None]
+
+# Parts that reject anything but an object, so the All keeps the object type.
+_CHECKING_OBJECT_PARTS = {
+    "dict": probatio.All(dict),
+    "dict with a length": probatio.All(dict, probatio.Length(min=1)),
+    "dict before a mapping": probatio.All(dict, {"a": int}),
+    "Schema(dict)": probatio.All(Schema(dict)),
+    "Msg(dict)": probatio.All(probatio.Msg(dict, "an object, please")),
+    "Any(dict)": probatio.All(probatio.Any(dict)),
+    "empty mapping": probatio.All({}),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "pipeline", _CHECKING_OBJECT_PARTS.values(), ids=list(_CHECKING_OBJECT_PARTS)
+)
+def test_an_all_part_that_checks_for_an_object_keeps_the_type(
+    pipeline: object, version: str
+) -> None:
+    """A part that rejects every non-object renders exactly as an object."""
+    schema = Schema(pipeline, extra=probatio.ALLOW_EXTRA)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in _OBJECT_PART_VALUES:
+        assert _validates(document, version, value) is _accepts(schema, value), value
+
+
+# Parts that turn their input into an object, whose rendering describes the
+# output: typing the input as an object would reject the list of pairs they take.
+_CONVERTING_OBJECT_PARTS = {
+    "Coerce(dict) after list": probatio.All(list, probatio.Coerce(dict)),
+    "Coerce(dict) alone": probatio.All(probatio.Coerce(dict)),
+    "Coerce(dict) with a length": probatio.All(
+        probatio.Coerce(dict), probatio.Length(min=1)
+    ),
+    "Coerce(dict) after str": probatio.All(str, probatio.Coerce(dict)),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "pipeline", _CONVERTING_OBJECT_PARTS.values(), ids=list(_CONVERTING_OBJECT_PARTS)
+)
+def test_an_all_part_that_converts_to_an_object_is_refused(
+    pipeline: object, version: str
+) -> None:
+    """The document is never narrower, and strict refuses the dropped part."""
+    schema = Schema(pipeline)
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in _OBJECT_PART_VALUES:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+
+    with pytest.raises(probatio.SchemaError, match="its output, not its input"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_an_all_with_a_parameterized_dict_is_refused(version: str) -> None:
+    """``dict[str, Any]`` converts a list of pairs, so its object type is not kept."""
+    schema = Schema(probatio.All(dict[str, Any]))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, [["a", 1]])
+    assert _validates(document, version, [["a", 1]])
+    with pytest.raises(probatio.SchemaError, match="its output, not its input"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@dataclasses.dataclass
+class _Point:
+    """A dataclass whose schema ends on its constructor."""
+
+    x: int
+    y: int = 0
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_dataclass_constructor_part_is_left_out_quietly(version: str) -> None:
+    """The constructor renders its output, so it adds nothing and strict allows it."""
+    schema = probatio.DataclassSchema(_Point)
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    for value in ({"x": 1}, {"x": 1, "y": 2}, {"x": "s"}, {"y": 1}, {"z": 1}, [], 1):
+        assert _validates(document, version, value) is _accepts(schema, value), value
