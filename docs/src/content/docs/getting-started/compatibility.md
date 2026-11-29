@@ -108,9 +108,11 @@ dev-only oracle in Probatio's development dependencies (no code is copied from
 it), and three layers of evidence back the claim:
 
 - **voluptuous's own test suite runs against Probatio.** Through the shim,
-  upstream `tests.py` at 0.16.0 imports Probatio instead of voluptuous. A clean
-  run is all green: every divergence is one of the documented deviations above,
-  marked as expected with a reason, so any new break shows up loudly. This is
+  upstream `tests.py` at 0.16.0 imports Probatio instead of voluptuous. Of its
+  167 tests, 115 pass. The other 52 are known divergences, each marked as a
+  strict expected failure with its reason: a documented deviation, a reworded
+  message, or a voluptuous internal the test reaches into. Strict means a new
+  break fails the run, and so does a test that starts passing. This is
   voluptuous's own authors' notion of the contract, checked.
 - **Differential tests in Probatio's suite** (`tests/test_conformance.py`,
   `tests/test_fidelity.py`, `tests/test_v0_16.py`). The same schemas and inputs
