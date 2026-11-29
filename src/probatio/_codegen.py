@@ -6,9 +6,9 @@ This is the first cut of the compiled variant (the ``compile`` flag and
 inlining type-value checks and reusing the already-compiled value validators.
 
 It is deliberately *safe by construction*. The generated function is a fast
-**success** path only: on the first sign of any failure (a missing required key,
-a type mismatch, a value validator raising, an unexpected key, a declining
-default), it raises ``_Bail`` and the caller re-runs the original interpreted
+**success** path only: on the first sign of any failure (a missing required key
+that no default fills, a type mismatch, a value validator raising, an unexpected
+key), it raises ``_Bail`` and the caller re-runs the original interpreted
 ``_MappingValidator``, which produces the exact errors, paths, codes, and order.
 Valid data, the overwhelming common case, stays on the fast path, bar the few
 values the generated code defers on (a float for ``Coerce(int)``, say). Only a
@@ -17,7 +17,8 @@ same error, and the generator only has to get the *happy* path right.
 
 The one observable seam is side effects on a bail. The fast path runs fields
 optimistically, so a validator or ``default`` factory that already ran before some
-later field bails runs a second time in the interpreted re-run. For pure validators
+later field bails runs a second time in the interpreted re-run, and so does a
+marker's ``default`` read (a property computing it). For pure validators
 the value and the error are still identical; only the count of calls differs, and
 only when the fast path bails. Probatio's own validators are pure, so this is
 invisible for them; a user validator or default factory that mutates state should
@@ -40,6 +41,7 @@ from probatio._engine import (
     PREVENT_EXTRA,
     REMOVE_EXTRA,
     _MappingValidator,
+    stores_its_default,
 )
 from probatio.error import Invalid
 from probatio.markers import Undefined
@@ -555,13 +557,20 @@ def _maybe_compile_nested(check_value: Any) -> Any:
 
 
 def _emit_field(
-    index: int, candidate: _Candidate, namespace: dict[str, Any], target: str
+    index: int,
+    candidate: _Candidate,
+    namespace: dict[str, Any],
+    target: str,
+    *,
+    constructing: bool,
 ) -> list[str]:
     """Emit the fast-path lines for one literal key, storing into ``target``.
 
     ``target`` is the left-hand side the validated value is assigned to: ``out[k]``
     for a plain mapping, or a local ``_a{i}`` when the result is splatted straight
-    into a dataclass constructor (so no intermediate dict is built).
+    into a dataclass constructor (so no intermediate dict is built). When
+    ``constructing``, every local must end up assigned, so a key left without a
+    value bails instead of being skipped.
     """
     krepr = repr(candidate.key_schema)
     value_type = candidate.value_type
@@ -590,34 +599,62 @@ def _emit_field(
             "            raise _Bail",
         ]
 
-    if candidate.required and isinstance(candidate.default, Undefined):
-        # A required key with no default fetches by subscript: one specialized
-        # ``BINARY_SUBSCR`` instead of a bound ``dict.get`` call plus a sentinel
-        # test per field. The ``KeyError`` fires only when the key is missing,
-        # which is the failure path and bails to the interpreted engine anyway.
+    # A missing key that ends up with no value: a required one is the failure
+    # path, and so is a field the dataclass constructor needs a value for. An
+    # optional mapping key is simply not stored, as the interpreted engine does.
+    unfilled = "raise _Bail" if candidate.required or constructing else "pass"
+
+    marker = candidate.default_marker
+    if marker is None or (
+        # A required key with no default at this moment, on a marker that stores
+        # its default (no property to compute one): missing is the failure path.
+        # Should the marker be given a default later, the bail hands the call to
+        # the interpreted engine, which reads it. That keeps the default block
+        # out of the generated code for every plain required key.
+        candidate.required
+        and stores_its_default(marker)
+        and isinstance(marker.default, Undefined)
+    ):
+        absent = [f"        {unfilled}"]
+    else:
+        # The marker's default is read only here, when the key is missing, the
+        # way the interpreted engine reads it. The two odd outcomes, a default
+        # that is ``UNDEFINED`` right now and a factory that declines, bail: the
+        # interpreted engine knows what each means for this key, and spelling
+        # that out per key would grow the generated source for cases that are
+        # rare.
+        namespace[f"_m{index}"] = marker
+        absent = [
+            f"        _f = _m{index}.default",
+            "        if isinstance(_f, _UNDEFINED_CLS):",
+            "            raise _Bail",
+            "        _v = _f()",
+            "        if isinstance(_v, _UNDEFINED_CLS):",
+            "            raise _Bail",
+            *store,
+        ]
+
+    if candidate.required:
+        # A required key fetches by subscript: one specialized ``BINARY_SUBSCR``
+        # instead of a bound ``dict.get`` call plus a sentinel test per field. The
+        # ``KeyError`` fires only when the key is missing, which is either the
+        # failure path (it bails to the interpreted engine) or a default.
         return [
             "    try:",
             f"        _v = data[{krepr}]",
             "    except KeyError:",
-            "        raise _Bail",
+            *absent,
             "    else:",
             *store,
         ]
 
-    lines = [f"    _v = data.get({krepr}, _MISSING)", "    if _v is _MISSING:"]
-    if not isinstance(candidate.default, Undefined):
-        namespace[f"_d{index}"] = candidate.default
-        lines.append(f"        _v = _d{index}()")
-        lines.append("        if isinstance(_v, _UNDEFINED_CLS):")
-        lines.append("            raise _Bail")
-        lines.extend(store)
-    else:
-        # Optional, no default: an absent key is simply not stored.
-        lines.append("        pass")
-
-    lines.append("    else:")
-    lines.extend(store)
-    return lines
+    return [
+        f"    _v = data.get({krepr}, _MISSING)",
+        "    if _v is _MISSING:",
+        *absent,
+        "    else:",
+        *store,
+    ]
 
 
 def _emit_seed(
@@ -741,9 +778,10 @@ def compile_mapping(
         else:
             target = f"_a{index}"
             kwargs.append(f"{candidate.key_schema}=_a{index}")
-        body += [
-            "    " + line for line in _emit_field(index, candidate, namespace, target)
-        ]
+        field_lines = _emit_field(
+            index, candidate, namespace, target, constructing=construct is not None
+        )
+        body += ["    " + line for line in field_lines]
     body += [
         "    " + line
         for line in _emit_extra(validator._extra, allowed, namespace)  # noqa: SLF001

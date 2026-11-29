@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
 
-from probatio._compile import matching_rank
+from probatio._compile import MRO_OF, NAMESPACE_OF, matching_rank
 from probatio.markers import (
     Alias,
     Extra,
@@ -137,24 +137,17 @@ def overridden_base(node: Any) -> type | None:
     A subclass that changes what it accepts by overriding some other method
     cannot be told apart from its base, and renders as it.
     """
-    mro = _MRO_OF.__get__(type(node))
-    owner = next((cls for cls in mro if "__call__" in _NAMESPACE_OF.__get__(cls)), None)
+    mro = MRO_OF.__get__(type(node))
+    owner = next((cls for cls in mro if "__call__" in NAMESPACE_OF.__get__(cls)), None)
     if owner is None or _defined_by_probatio(owner):
         return None
 
     return next((cls for cls in mro if _defined_by_probatio(cls)), None)
 
 
-# This gate runs on every node, a caller's own callables included. ``cls.__mro__``
-# and ``vars(cls)`` go through the metaclass, which may be the caller's code;
-# ``type``'s own descriptors read the same slots without asking it.
-_MRO_OF = type.__dict__["__mro__"]
-_NAMESPACE_OF = type.__dict__["__dict__"]
-
-
 def _defined_by_probatio(cls: type) -> bool:
     """Whether a class is defined inside the ``probatio`` package."""
-    module = _NAMESPACE_OF.__get__(cls).get("__module__")
+    module = NAMESPACE_OF.__get__(cls).get("__module__")
     # An exact ``str``: a subclass could answer the comparisons below itself.
     return type(module) is str and (
         module == "probatio" or module.startswith("probatio.")
