@@ -278,8 +278,15 @@ carries forward an upstream request.
 
 ## Intentional deviations
 
-Compatibility is the target, so this list is short. Each entry is a deliberate
-improvement over a sharp edge, not a regression.
+Compatibility is the target, and what is not listed here is meant to behave the
+same: a difference you find that is not on this list is a bug, so please report it.
+Most entries are deliberate improvements over a sharp edge. A few are voluptuous
+internals Probatio does not reproduce, or corners where neither behavior is
+useful; those say so. voluptuous's own 0.16.0 test suite runs against Probatio in
+CI: 115 tests pass, and the other 52 are known divergences, marked as strict
+expected failures. A failure in one of the 115 fails the run, and so does a marked
+test that starts to pass. A new difference inside a test that is already marked
+would not show there; Probatio's own differential tests are for that.
 
 Each entry reads the same way: the behavior, then what voluptuous does, then what
 Probatio does.
@@ -289,10 +296,15 @@ Probatio does.
   PEP 484 numeric tower: an `int` is a valid `float` value, so it is accepted and
   normalized to `float` (`5` becomes `5.0`), while `bool`, a string, and `None` are
   still rejected. This aligns the validator with the `{"type": "number"}` that
-  `to_json_schema` already emits. A strict widening: only a value voluptuous would
-  have rejected is affected, and a `float` matcher now matches an `int` too (so
-  `Remove(float)` in a list drops ints, and a `{float: ...}` type key matches an int
-  key).
+  `to_json_schema` already emits. On its own, `float` only widens: a value
+  voluptuous rejected is now accepted. Beside something that would have taken the
+  `int`, it changes results voluptuous already had: `Any(float, int)(5)` returns
+  `5.0` where voluptuous returns `5` through the `int` branch (the same for `Union`
+  and for a list `[float, int]`). A `float` matcher now matches an `int` too, so
+  `Remove(float)` in a list drops ints, and a `{float: ...}` type key takes an int
+  key before an `int` key can: `{float: int, int: str}` rejects `{5: "x"}`, which
+  voluptuous accepts. Put `int` first (`Any(int, float)`) to keep an `int` an
+  `int`.
 - **`Extra` beside another key that matches by shape (`{Extra: int, str: str}`).**
   voluptuous tries the keys that match rather than name a key in a fixed order:
   `Remove` keys, other markers, callables, then types. Its source says `Extra`
@@ -342,6 +354,9 @@ Probatio does.
   value:N != target:M", and "Element #N (...) is not valid against any
   validator". The filesystem predicates lose their stray capitals ("not a
   directory", not "Not a directory"). `Boolean` reads "expected a boolean".
+  `FqdnUrl` reads "expected a URL" for a value that is no URL at all and "expected
+  a URL with a fully-qualified domain name" for one whose host is not fully
+  qualified, instead of "expected a fully qualified domain name URL" for both.
   Classes, paths, and translation keys are unaffected; only the sentence
   changed.
 - **Recursive `Self` on cyclic or very deep data.** voluptuous crashes with
@@ -355,6 +370,14 @@ Probatio does.
   pathologically deep document with `SchemaError`.
 - **`MultipleInvalid.error_type`.** voluptuous has no such attribute. Probatio
   proxies the first error's type. Additive, so existing code is unaffected.
+- **`args` of a validation error (`err.errors[0].args`).** voluptuous builds each
+  error with its message, so `args[0]` is the message. Probatio renders a built-in
+  message on first use: an error raised without an explicit message (`Range(min=5)`
+  against `1`, a failed type check) holds `(None,)` in `args` until `.msg`,
+  `error_message`, or `str(err)` is read, and the message after that. An error with
+  an explicit message has it in `args` from the start: one you construct yourself
+  (`Invalid("boom")`), and one from a validator given `msg=`. `MultipleInvalid.args`
+  holds the list of errors in both. Read `.msg` or `error_message`, not `args`.
 - **Comparing a `Remove` marker (`Remove("b") == "b"`).** voluptuous compares a
   `Remove` to the key underneath it, so that is `True`, while hashing it by
   identity, so equal markers hash differently and the hash/equality contract is
@@ -368,6 +391,22 @@ Probatio does.
   it twice (the "at least one of [...]" error plus a redundant "required key not
   provided"). Probatio reports the single meaningful error; the first error matches
   voluptuous.
+- **A presence marker wrapping another (`Required(Exclusive("a", "g"))`,
+  `Optional(Required("a"))`).** voluptuous builds the schema and honors only the
+  outer marker; the inner one is silently ignored. So
+  `Required(Exclusive("a", "g"))` beside `Exclusive("b", "g")` accepts
+  `{"a": 1, "b": 2}`, and
+  `Optional(Required("a"))` accepts `{}`. Probatio raises `SchemaError` when the
+  schema is built ("a mapping key carries two presence markers"), so the conflict
+  surfaces instead of half applying. `Secret` is not a presence marker and still
+  nests (`Optional(Secret("password"))`).
+- **A required key that matches by shape, with a default
+  (`{Required(str, default=1): int}`).** voluptuous rejects every input with this
+  schema, `{}` and `{"k": 2}` alike, with `expected str` at the path `[str]`.
+  Probatio fills the default under the key `str` itself, so `{}` returns
+  `{str: 1}`, and `{"k": 2}` passes unchanged. With `Optional` instead, Probatio
+  fills nothing (`{}` stays `{}`) and voluptuous rejects the same way. Neither
+  reading is useful: give a default only to a literal key.
 - **Non-dict `Mapping` input (a `MappingProxyType`, a multidict, a custom
   mapping).** voluptuous rejects it with "expected a dictionary". Probatio
   validates any object implementing the `Mapping` protocol and returns a plain
@@ -428,6 +467,39 @@ Probatio does.
   voluptuous stops at the first failing nested item, reporting one error (open
   request, [issue #171](https://github.com/alecthomas/voluptuous/issues/171)). Probatio reports every failing item, each with its index in
   the path. Existing error-iterating code is unaffected.
+- **A list with several element schemas (`[{"a": int}, {"a": str}]`).** voluptuous
+  tries the candidates in order and stops at the first one that fails below the
+  item (inside a nested mapping or list), so `[{"a": "s"}]` is rejected with
+  `expected int` at `[0, 'a']` and `{"a": str}` is never tried. Probatio tries every
+  candidate and accepts it. A candidate that fails at the item itself (`[int, str]`
+  against `["s"]`) moves on to the next one in both. A strict widening.
+- **A failing `Any` (or `Union`) whose branches are lists
+  (`Any([int], [{"a": int}])` against `[1, {"a": "x"}]`).** Both reject, but they
+  can report a different branch. `Any` reports the branch whose first error is
+  deepest. A voluptuous list stops at the first item that fails below the item and
+  keeps only that error, so the second branch's first error is at `[1, 'a']` and
+  wins. A Probatio list reports every failing item in order, so that branch's first
+  error is "expected a mapping" at `[0]`, no deeper than the first branch's `[1]`,
+  and Probatio reports the first branch: `expected int` at `[1]`. Here only the
+  reported error differs. A list branch with several element schemas can also
+  accept more, which is the entry above.
+- **`FqdnUrl` and a dot outside the host, and URLs as bytes.** voluptuous looks for
+  a dot anywhere before the path, so `FqdnUrl` accepts `http://user.name@localhost`
+  there: the dot is in the user name, and the host is not fully qualified. Probatio
+  looks at the host and rejects it. Bytes differ too: `FqdnUrl` accepts
+  `b"http://example.com"` in Probatio and rejects it in voluptuous, and `Url`
+  rejects `bytearray(b"http://example.com")` in Probatio and accepts it in
+  voluptuous. `Url` accepts `bytes` in both.
+- **The error for a set item, and for an empty list or set schema.** For a set
+  item that fails (`{int}` against `{"x"}`), voluptuous reports "invalid value in
+  set" (or "in frozenset") at the set itself, once per failing item, without
+  saying which item or why. Probatio reports the item's own error ("expected int")
+  with its position in the path. A set has no order, so that position is where
+  the item came up while iterating: use it to tell the errors apart, not to index
+  the set. For an empty schema that is given items (`[]` against `["x"]`),
+  voluptuous reports one "not a valid value" whose path holds the list's own
+  items, and "invalid value in set" for a set. Probatio reports "invalid value"
+  per item, at the item's position. What is accepted is the same.
 - **A set schema with a transforming element (`{Coerce(int)}`).** voluptuous
   returns the set with its elements untransformed (bug, [issue #400](https://github.com/alecthomas/voluptuous/issues/400)). Probatio
   applies the element schema to set items like it does to a list, so a `Coerce`
@@ -448,6 +520,12 @@ Probatio does.
   `Msg` takes `validator` (voluptuous `schema`); `DefaultTo` takes `default`
   (voluptuous `default_value`). Positional calls are unaffected; only keyword
   callers using the old names need to update.
+- **`clsoverride` on the built-in message validators.** voluptuous's `IsTrue`,
+  `IsFalse`, `Boolean`, `Email`, `Url`, `FqdnUrl`, `IsFile`, `IsDir`, and
+  `PathExists` accept a `clsoverride` keyword that sets the error class they raise.
+  Probatio accepts it on `Boolean` and on functions you decorate with `message`,
+  where it does the same; the others raise `TypeError`. `msg` works on all of them
+  in both libraries.
 - **`Inclusive` positional argument order.** Probatio is
   `Inclusive(key, group, msg=None, default=UNDEFINED, description=None)`, matching
   the other markers; voluptuous puts `description` before `default`. Pass `default`
@@ -462,6 +540,30 @@ Probatio does.
   order in Probatio, and hash (set) order in voluptuous. The first error still
   matches whenever any non-missing error is present; only the ordering among
   several all-missing keys differs.
+- **Reassigning `schema.extra` after construction.** voluptuous reads it when it
+  validates, so `s = Schema({"a": int})` followed by `s.extra = ALLOW_EXTRA` then
+  accepts an extra key, and the reverse change rejects one. Probatio compiles the
+  policy into the schema once, when the schema is built, so reassigning `extra`
+  after that does not change validation. With the default eager build that is at
+  construction. With `BuildPolicy.LAZY` the build can wait, at the latest until
+  the first validation, and a change made before it still takes effect. When
+  exactly a lazy schema builds is not something to plan around (a subclass, an
+  explicit `compile=` and a call to `.compile()` all build sooner), so build a new
+  schema instead, carrying over what the old one had
+  (`Schema(s.schema, required=s.required, extra=ALLOW_EXTRA)`). Reassigning `required`
+  has no effect in voluptuous, and in Probatio only in that same window before a
+  deferred build.
+- **Overriding voluptuous's compile internals (`_compile`, `_compile_mapping`, or
+  `_compile_dict` on a `Schema` subclass, `__voluptuous_compile__` on a
+  validator).** voluptuous calls them while building the schema, so an override
+  changes how it validates. Probatio has its own compiler and calls none of the
+  four: the subclass validates as a plain `Schema`, and a validator with
+  `__voluptuous_compile__` is used as a plain callable (its `__call__` runs). An
+  object that has the hook and no `__call__` is not a validator to Probatio at all:
+  it is a literal, matched by equality. A class that has the hook is a type check
+  like any other class (`isinstance`). These are private hooks, not public API.
+  For custom validation write a callable validator, or define
+  `__probatio_validate__` on a type.
 
 These match what the [Compatibility](/getting-started/compatibility/) and
 [Migrating from voluptuous](/getting-started/migrating-from-voluptuous/) pages
