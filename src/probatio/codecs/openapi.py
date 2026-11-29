@@ -20,11 +20,11 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from inspect import isroutine, signature
 from types import UnionType
 from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
-from probatio._compile import matching_rank
 from probatio.codecs._shared import (
     FORMAT_BY_TYPE,
     INLINE_REGEX_FLAGS,
@@ -39,15 +39,20 @@ from probatio.codecs._shared import (
     contested_names,
     covers_every_property_name,
     custom_field,
+    either,
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
     first_part_dropping_keys,
+    forbid_listed_names,
+    forbids_every_other_name,
     inclusive_constraints,
     is_one_of,
     key_presence_constraint,
     let_removed_properties_pass_on,
     literal_any_names,
+    literal_key_names,
+    may_match_a_name,
     member_present,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
@@ -597,8 +602,10 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
     keeping_keys: list[Any] = []
-    # The value schemas of the variable ``Remove`` keys, which are what a name
-    # can still hold when a ``Forbidden`` key rejects everything after them.
+    # The variable ``Remove`` keys that may match a name, and their value
+    # schemas: what a name can still hold when a ``Forbidden`` key rejects
+    # everything after them.
+    removing_keys: list[Any] = []
     removing_values: list[dict[str, Any]] = []
     # The properties a ``Remove`` key wrote, which are finished once the object's
     # ``additionalProperties`` is known.
@@ -620,6 +627,9 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # Canonical names an ``Alias`` claims without accepting, which no other key gets
     # to declare; collected up front because the alias may come later.
     claimed_names = claimed_canonical_names(node)
+    # Names a literal key owns before a forbidden ``Any`` is tried, wherever
+    # it is declared.
+    literal_names = literal_key_names(node)
     for key, value in node.items():
         facets = resolve_key(key)
         marker = facets.marker
@@ -628,9 +638,17 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             # Checked before the value is rendered: the engine never validates it,
             # so it says nothing about what the object accepts, and a value with
             # no OpenAPI form must not make strict mode refuse. One that matches by
-            # shape names no property; ``_forbidden_shape_keys`` weighs it once
+            # shape names no property; ``forbids_every_other_name`` weighs it once
             # every key is known, since what it rejects depends on the others.
-            _forbid_names(pkey, version, properties, handed_elsewhere, claimed_names)
+            forbid_listed_names(
+                pkey,
+                properties,
+                handed_elsewhere,
+                claimed_names,
+                literal_names,
+                nothing=partial(_oa_nothing, version),
+                widen=_open,
+            )
             continue
 
         pval = _oa(
@@ -722,21 +740,20 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 pkey, pval, variable_keys, variable_values, demands=demands
             )
             if isinstance(marker, Remove):
-                if _may_match_a_name(pkey):
+                if may_match_a_name(pkey):
+                    removing_keys.append(pkey)
                     removing_values.append(pval)
             else:
                 keeping_keys.append(pkey)
 
-    forbidden = _forbidden_shape_keys(node, closed=closed)
-    if forbidden is _Forbids.EVERY_OTHER_NAME:
+    if forbids_every_other_name(node, closed=closed, widen=_open):
         # Only the ``Remove`` keys tried before it still let a name through; every
         # other variable key is never reached.
+        variable_keys = removing_keys
         variable_values = removing_values
         keeping_keys = []
-        additional = _either(removing_values) if removing_values else dict(_NOTHING)
+        additional = either(removing_values) if removing_values else dict(_NOTHING)
     else:
-        if forbidden is _Forbids.SOME_NAMES:
-            _open("a Forbidden key beside another key that matches by shape")
         additional = _absorb_extra(
             variable_values, keeping_keys, additional, closed=closed
         )
@@ -786,168 +803,6 @@ def _declare_alias(
 
     if marker.required and isinstance(marker.default, Undefined):
         constraint_groups.append(names)
-
-
-def _forbid_names(
-    name: Any,
-    version: str,
-    properties: dict[str, Any],
-    handed_elsewhere: frozenset[str],
-    claimed_names: frozenset[str],
-) -> None:
-    """Declare the properties a ``Forbidden`` key rejects whatever they hold.
-
-    A key that matches by shape names no property, and declares nothing here.
-
-    A literal key is looked up before anything else is tried, so it always owns
-    its name. An ``Any`` of names is tried in rank order like any shape key, so it
-    gets the same treatment as one that keeps its value: a name another key owns
-    is left to that key, and a name another key may take first stays open.
-    """
-    if isinstance(name, str):
-        properties[name] = _oa_nothing(version)
-        return
-
-    for listed in _listed_names(name) or ():
-        if listed in claimed_names or listed in properties:
-            continue
-        properties[listed] = (
-            _open("a property for a name another key is tried for first")
-            if listed in handed_elsewhere
-            else _oa_nothing(version)
-        )
-
-
-class _Forbids(Enum):
-    """What the ``Forbidden`` keys that match by shape do to the undeclared names."""
-
-    # None of them is ever reached, or none of them can match a property name.
-    NOTHING = "nothing"
-    # Every undeclared name a ``Remove`` does not take first is rejected.
-    EVERY_OTHER_NAME = "every other name"
-    # They reject some names and not others, which no keyword here can tell apart.
-    SOME_NAMES = "some names"
-
-
-def _forbidden_shape_keys(node: dict[Any, Any], *, closed: bool) -> _Forbids:
-    """Decide what the mapping's ``Forbidden`` keys that match by shape reject.
-
-    An undeclared name goes to the variable keys in the order the engine tries
-    them, and the first one that matches decides. A ``Remove`` comes first and
-    only takes a name whose value it accepts, passing the rest on. A ``Forbidden``
-    key that matches every name and comes before every key that keeps a value
-    rejects whatever reaches it, and so does a closed mapping whose only keys
-    after the ``Remove`` keys are ``Forbidden``: what they do not match, the
-    extra-key policy rejects. A key that keeps every name it matches ends the
-    walk, since nothing after it is reached, and keeps whatever the ``Forbidden``
-    keys before it did not match.
-
-    A ``Remove`` that does not match every name accepts its value schema under a
-    name it never sees, so beside a rejecting key it is reported as a widening.
-    """
-    forbids = False
-    partial_keeper = False
-    partial_remove = False
-    kept_by_a_later_key = False
-    for key in _variable_keys_in_order(node):
-        facets = resolve_key(key)
-        marker = facets.marker
-        every_name = covers_every_property_name(facets.key)
-        if isinstance(marker, Remove):
-            partial_remove = partial_remove or not every_name
-            continue
-        if isinstance(marker, Forbidden):
-            if every_name and not partial_keeper:
-                return _rejects_the_rest(partial_remove=partial_remove)
-            forbids = True
-            continue
-        if every_name:
-            # What the keys before it did not match, this one keeps.
-            kept_by_a_later_key = True
-            break
-        partial_keeper = True
-
-    if not forbids:
-        return _Forbids.NOTHING
-    if closed and not partial_keeper and not kept_by_a_later_key:
-        return _rejects_the_rest(partial_remove=partial_remove)
-    return _Forbids.SOME_NAMES
-
-
-def _rejects_the_rest(*, partial_remove: bool) -> _Forbids:
-    """Report a partial ``Remove`` before a rejecting key; every other name is out."""
-    if partial_remove:
-        _open("a Remove key that does not match every name, before a Forbidden key")
-    return _Forbids.EVERY_OTHER_NAME
-
-
-def _variable_keys_in_order(node: dict[Any, Any]) -> list[Any]:
-    """List the keys that may match an undeclared JSON name, in the order tried."""
-    tried: list[tuple[int, int, Any]] = []
-    for position, key in enumerate(node):
-        name = resolve_key(key).key
-        if not _may_match_a_name(name):
-            continue
-
-        rank = matching_rank(key, catches_all=name is Extra)
-        tried.append((rank, position, key))
-
-    tried.sort(key=lambda entry: entry[:2])
-    return [key for _, _, key in tried]
-
-
-def _may_match_a_name(name: Any) -> bool:
-    """Whether a mapping key may match a JSON name the object does not declare.
-
-    A literal key is found by lookup, and an ``Any`` of names matches only names
-    the object declares. A plain class other than ``str`` and ``object`` matches by
-    ``isinstance``, which a JSON name (always a ``str``) never passes, unless it
-    validates itself through ``__probatio_validate__``. The class's own type is
-    checked by identity, so no metaclass hook is asked.
-    """
-    if name is Extra:
-        return True
-    if not (isinstance(name, type) or callable(name)):
-        return False
-    if _listed_names(name) is not None:
-        return False
-    if type(name) is not type or name is str or name is object:
-        return True
-    return _validates_itself(name)
-
-
-def _listed_names(name: Any) -> list[str] | None:
-    """Return the names an ``Any`` key matches, or None when it matches by shape.
-
-    Only the built-in ``Any`` is taken at its word. A subclass may override
-    ``__call__`` and match names it does not list, so here it is a shape key.
-    """
-    if type(name) is not AnyValidator:
-        return None
-    return literal_any_names(name)
-
-
-def _validates_itself(klass: type) -> bool:
-    """Whether a plain class key validates through ``__probatio_validate__``.
-
-    The engine uses the hook instead of ``isinstance`` when the class has one, so
-    such a key may match a string name. The class dictionaries are read directly,
-    so no descriptor or ``__getattr__`` hook runs.
-    """
-    return any("__probatio_validate__" in vars(base) for base in klass.__mro__)
-
-
-def _either(values: list[dict[str, Any]]) -> Any:
-    """Render a name that may hold a value matching any one of ``values``.
-
-    One open value takes everything, which ``additionalProperties`` says as
-    ``true``: the empty schema there would read as no schema at all.
-    """
-    if any(not value for value in values):
-        return True
-    if len(values) == 1:
-        return values[0]
-    return {"anyOf": values}
 
 
 def _oa_nothing(version: str) -> Any:

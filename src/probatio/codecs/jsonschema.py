@@ -37,20 +37,26 @@ from probatio.codecs._shared import (
     ExclusiveGroup,
     abandoned_group_names,
     claimed_canonical_name,
+    claimed_canonical_names,
     conditional_required_constraint,
     contested_names,
     covers_every_property_name,
     custom_field,
+    either,
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
     first_part_dropping_keys,
+    forbid_listed_names,
+    forbids_every_other_name,
     hoisted_scope,
     inclusive_constraints,
     is_one_of,
     key_presence_constraint,
     let_removed_properties_pass_on,
     literal_any_names,
+    literal_key_names,
+    may_match_a_name,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
     names_handed_elsewhere_first,
@@ -463,18 +469,22 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # ``Remove`` is left out: it never rejects, it passes the key on, so it does
     # not stand between a property and the extra-key policy.
     keeping_keys: list[tuple[Any, dict[str, Any]]] = []
+    # The variable ``Remove`` keys that may match a name, and their value
+    # schemas: what a name can still hold when a ``Forbidden`` key rejects
+    # everything after them.
+    removing_keys: list[Any] = []
+    removing_values: list[dict[str, Any]] = []
     # The properties a ``Remove`` key wrote, which are finished once the object's
     # ``additionalProperties`` is known.
     removed: dict[str, dict[str, Any]] = {}
-    # A ``Forbidden`` over a type/callable key (``Forbidden(str)`` forbids every
-    # string key, so every JSON key) closes the object regardless of the extra
-    # policy.
-    forbid_extra = False
     # A name two keys can match belongs to whichever the engine tries first, so a
     # constraint over it would not agree with validation; collected up front
     # because precedence does not follow declaration order.
     contested = contested_names(node)
     handed_elsewhere = names_handed_elsewhere_first(node)
+    # Names a key owns before a forbidden ``Any`` is tried, wherever declared.
+    claimed_names = claimed_canonical_names(node)
+    literal_names = literal_key_names(node)
     groups = _Groups(abandoned_group_names(node, contested))
     for key, value in node.items():
         # Resolve the marker chain first, so a nested marker (``Secret(Remove(...))``)
@@ -482,18 +492,25 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
         facets = resolve_key(key)
         marker = facets.marker
         name = facets.key
-        value_schema = _convert(value, required_default=required_default, extra=extra)
-
         if isinstance(marker, Forbidden):
-            # A literal forbidden key is a rejected property; a type/callable one
-            # forbids a class of keys, which for JSON (string keys) closes the
-            # object. Checked before the variable-key branch so ``Forbidden(str)``
-            # does not fall through into an accepting ``additionalProperties``.
-            if isinstance(name, str):
-                properties[name] = False
-            else:
-                forbid_extra = True
+            # Checked before the value is rendered: the engine never validates it,
+            # so it says nothing about what the object accepts, and a value with
+            # no JSON Schema form must not make strict mode refuse. One that
+            # matches by shape names no property; ``forbids_every_other_name``
+            # weighs it once every key is known, since what it rejects depends on
+            # the others.
+            forbid_listed_names(
+                name,
+                properties,
+                handed_elsewhere,
+                claimed_names,
+                literal_names,
+                nothing=lambda: False,
+                widen=_open,
+            )
             continue
+
+        value_schema = _convert(value, required_default=required_default, extra=extra)
 
         if (names := literal_any_names(name)) is not None:
             # ``Any`` over literal names is a fixed set of properties, not a
@@ -529,7 +546,11 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             _record_variable_key(
                 name, value_schema, variable_values, variable_keys, variable_key_names
             )
-            if not isinstance(marker, Remove):
+            if isinstance(marker, Remove):
+                if may_match_a_name(name):
+                    removing_keys.append(name)
+                    removing_values.append(value_schema)
+            else:
                 keeping_keys.append((name, value_schema))
             continue
 
@@ -565,13 +586,21 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             required_default=required_default,
         )
 
-    additional: Any = (
-        False
-        if forbid_extra
-        else _additional_properties(
+    additional: Any
+    if forbids_every_other_name(node, closed=not allow_extra, widen=_open):
+        # Only the ``Remove`` keys tried before it still let a name through; every
+        # other variable key is never reached, so its key and value schemas say
+        # nothing about the object. No key schema is left for ``propertyNames``:
+        # a ``Remove`` that matches every name has none, and one that does not was
+        # just reported as a widening.
+        keeping_keys = []
+        variable_keys = []
+        variable_key_names = removing_keys
+        additional = either(removing_values) if removing_values else False
+    else:
+        additional = _additional_properties(
             variable_values, keeping_keys, allow_extra=allow_extra
         )
-    )
     let_removed_properties_pass_on(
         node,
         properties,

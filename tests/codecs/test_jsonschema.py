@@ -43,6 +43,7 @@ from probatio import (
     ExactSequence,
     Exclusive,
     Extra,
+    Forbidden,
     Fqdn,
     FqdnUrl,
     FromEpoch,
@@ -676,8 +677,6 @@ def test_empty_description_is_emitted() -> None:
 
 def test_forbidden_type_key_closes_the_object() -> None:
     """Forbidden(str) rejects every string key at runtime, so the schema closes."""
-    from probatio.markers import Forbidden  # noqa: PLC0415
-
     result = to_json_schema(Schema({"a": int, Forbidden(str): object}))
     assert result["properties"] == {"a": {"type": "integer"}}
     assert result["additionalProperties"] is False
@@ -685,8 +684,6 @@ def test_forbidden_type_key_closes_the_object() -> None:
 
 def test_forbidden_type_key_closes_over_allow_extra() -> None:
     """A Forbidden type key closes the object even under ALLOW_EXTRA."""
-    from probatio.markers import Forbidden  # noqa: PLC0415
-
     result = to_json_schema(Schema({Forbidden(str): object}, extra=ALLOW_EXTRA))
     assert result["additionalProperties"] is False
 
@@ -4001,3 +3998,379 @@ def test_a_some_of_counting_none_after_dropped_keys_opens() -> None:
     )
 
     assert to_json_schema(schema) == {}
+
+
+def _unhinted(value: object) -> object:
+    """Pass the value through; a plain function has no JSON Schema form."""
+    return value
+
+
+_FORBIDDEN_MAPPINGS = {
+    "literal": ({Forbidden("a"): object, "b": int}, PREVENT_EXTRA),
+    "literal under ALLOW_EXTRA": ({Forbidden("a"): object, "b": int}, ALLOW_EXTRA),
+    "literal with a value schema": ({Forbidden("a"): int, "b": int}, PREVENT_EXTRA),
+    "literal with a message": (
+        {Forbidden("a", msg="not here"): object, "b": int},
+        ALLOW_EXTRA,
+    ),
+    "literal with an unrenderable value": (
+        {Forbidden("a"): _unhinted, "b": int},
+        PREVENT_EXTRA,
+    ),
+    "type key": ({Forbidden(str): object, "b": int}, PREVENT_EXTRA),
+    "type key under ALLOW_EXTRA": ({Forbidden(str): object, "b": int}, ALLOW_EXTRA),
+    "type key under REMOVE_EXTRA": (
+        {Forbidden(str): object, "b": int},
+        REMOVE_EXTRA,
+    ),
+    "key matching no JSON name": ({Forbidden(int): object, "b": int}, PREVENT_EXTRA),
+    "key matching no JSON name under ALLOW_EXTRA": (
+        {Forbidden(int): object, "b": int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names": ({Forbidden(Any("a", "c")): object, "b": int}, PREVENT_EXTRA),
+    "Any of names under ALLOW_EXTRA": (
+        {Forbidden(Any("a", "c")): object, "b": int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names under REMOVE_EXTRA": (
+        {Forbidden(Any("a", "c")): object, "b": int},
+        REMOVE_EXTRA,
+    ),
+    "Any of names beside a literal": (
+        {Forbidden(Any("a", "c")): object, "a": int},
+        PREVENT_EXTRA,
+    ),
+    "Any of names after a literal": (
+        {"a": int, Forbidden(Any("a", "c")): object},
+        PREVENT_EXTRA,
+    ),
+    "beside a removed key": ({Forbidden(str): object, Remove("b"): int}, ALLOW_EXTRA),
+}
+_FORBIDDEN_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"a": None},
+    {"b": 1},
+    {"b": "x"},
+    {"a": 1, "b": 1},
+    {"c": 1},
+    {"c": "x"},
+    {"b": 1, "c": 1},
+    1,
+]
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+@pytest.mark.parametrize(
+    ("mapping", "extra"), _FORBIDDEN_MAPPINGS.values(), ids=list(_FORBIDDEN_MAPPINGS)
+)
+def test_a_forbidden_key_is_rejected_by_the_document(
+    mapping: dict[object, object], extra: int, *, required: bool
+) -> None:
+    """The document rejects an input carrying a forbidden key, and only that."""
+    schema = Schema(mapping, extra=extra, required=required)
+    document = to_json_schema(schema, strict=True)
+
+    for value in _FORBIDDEN_VALUES:
+        assert _document_validates(document, value) is _accepts(schema, value), value
+
+
+def test_a_forbidden_key_matching_no_json_name_leaves_the_object_open() -> None:
+    """No JSON name is an int, so ``Forbidden(int)`` rejects nothing there."""
+    schema = Schema({Forbidden(int): object}, extra=ALLOW_EXTRA)
+
+    assert to_json_schema(schema, strict=True) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    }
+
+
+def test_a_forbidden_any_of_names_rejects_only_those_names() -> None:
+    """``Forbidden(Any("a", "b"))`` renders each listed name as ``false``."""
+    schema = Schema({Forbidden(Any("a", "b")): object}, extra=ALLOW_EXTRA)
+
+    assert to_json_schema(schema, strict=True) == {
+        "type": "object",
+        "properties": {"a": False, "b": False},
+        "additionalProperties": True,
+    }
+
+
+def test_a_forbidden_name_another_key_takes_first_stays_open() -> None:
+    """A ``Remove`` is tried before a forbidden ``Any``, so its names stay open."""
+    schema = Schema({Forbidden(Any("a", "b")): object, Remove(str): str})
+    document = to_json_schema(schema)
+
+    assert _accepts(schema, {"a": "x"})
+    assert _document_validates(document, {"a": "x"})
+    with pytest.raises(SchemaError, match="tried for first"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+def test_a_decoded_forbidden_property_renders_back_the_same(*, closed: bool) -> None:
+    """A ``false`` property decodes to ``Forbidden`` and re-encodes as ``false``."""
+    document: dict[str, object] = {"type": "object", "properties": {"a": False}}
+    if closed:
+        document["additionalProperties"] = False
+
+    rendered = to_json_schema(from_json_schema(document), strict=True)
+
+    assert rendered["properties"] == {"a": False}
+    assert to_json_schema(from_json_schema(rendered), strict=True) == rendered
+
+
+class _NumericName:
+    """A key class that validates itself, matching any name that reads as a number."""
+
+    @classmethod
+    def __probatio_validate__(cls, value: object) -> int:
+        """Accept a name that converts to an integer."""
+        return int(str(value))
+
+
+class _EveryName(Any):
+    """An ``Any`` of names whose own ``__call__`` matches every name."""
+
+    def __call__(self, value: object) -> object:
+        """Match whatever it is given, whatever names it lists."""
+        return value
+
+
+# A ``Forbidden`` key that matches by shape beside other variable keys, each with
+# the policy it runs under. The engine tries ``Remove`` keys first, then markers,
+# callables, types and ``Extra`` last, so these render exactly.
+_FORBIDDEN_BESIDE_SHAPE_KEYS = {
+    # ``Forbidden`` compares equal to its key, so ``str`` lands on the same entry.
+    "beside str": ({Forbidden(str): object, str: int}, ALLOW_EXTRA),
+    "before object": ({Forbidden(str): object, object: int}, PREVENT_EXTRA),
+    "before object, open": ({Forbidden(str): object, object: int}, ALLOW_EXTRA),
+    "object before str": ({Forbidden(object): object, str: int}, ALLOW_EXTRA),
+    "before Extra": ({Forbidden(str): object, Extra: int}, REMOVE_EXTRA),
+    "before int": ({Forbidden(str): object, int: int}, ALLOW_EXTRA),
+    "before a partial key": (
+        {Forbidden(str): object, Match("^z"): int, "a": int},
+        PREVENT_EXTRA,
+    ),
+    "matching no name": ({Forbidden(int): object, str: int}, ALLOW_EXTRA),
+    "matching no name before a partial key": (
+        {Forbidden(int): object, Match("^z"): int},
+        PREVENT_EXTRA,
+    ),
+    "after a Remove": ({Forbidden(str): object, Remove(str): int}, PREVENT_EXTRA),
+    "after a Remove taking any value": (
+        {Forbidden(str): object, Remove(str): object},
+        PREVENT_EXTRA,
+    ),
+    "after two Remove keys": (
+        {Remove(str): int, Remove(str): str, Forbidden(str): object},
+        ALLOW_EXTRA,
+    ),
+    "after a Remove matching no name": (
+        {Forbidden(str): object, Remove(int): int},
+        ALLOW_EXTRA,
+    ),
+    "beside a literal": ({Forbidden(str): object, "a": int}, ALLOW_EXTRA),
+    "Extra after str": ({str: int, Forbidden(Extra): object}, PREVENT_EXTRA),
+    "Extra after an optional literal": (
+        {Forbidden(Extra): object, Optional("a"): int},
+        ALLOW_EXTRA,
+    ),
+    "self-validating class on a closed mapping": (
+        {Forbidden(_NumericName): object},
+        PREVENT_EXTRA,
+    ),
+    "Any subclass on a closed mapping": (
+        {Forbidden(_EveryName("a", "b")): object},
+        PREVENT_EXTRA,
+    ),
+    "partial on a closed mapping": ({Forbidden(Coerce(int)): object}, PREVENT_EXTRA),
+}
+_SHAPE_KEY_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"z": 1},
+    {"z": "x"},
+    {"1": 1},
+    {"a": 1, "z": 1},
+]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_BESIDE_SHAPE_KEYS.values(),
+    ids=list(_FORBIDDEN_BESIDE_SHAPE_KEYS),
+)
+def test_a_forbidden_shape_key_follows_the_matching_order(
+    mapping: dict[object, object], extra: int
+) -> None:
+    """The document rejects what the forbidden key gets first, and only that."""
+    schema = Schema(mapping, extra=extra)
+    document = to_json_schema(schema, strict=True)
+
+    for value in _SHAPE_KEY_VALUES:
+        assert _document_validates(document, value) is _accepts(schema, value), value
+
+
+# What a ``Forbidden`` key that matches by shape rejects here depends on which
+# names another key gets first, which no keyword can say.
+_FORBIDDEN_SHAPE_KEYS_WIDENED = {
+    "self-validating class on an open mapping": (
+        {Forbidden(_NumericName): object},
+        ALLOW_EXTRA,
+    ),
+    "Any subclass on an open mapping": (
+        {Forbidden(_EveryName("a", "b")): object},
+        ALLOW_EXTRA,
+    ),
+    "partial on an open mapping": ({Forbidden(Coerce(int)): object}, ALLOW_EXTRA),
+    "partial under REMOVE_EXTRA": ({Forbidden(Coerce(int)): object}, REMOVE_EXTRA),
+    "after a partial key": (
+        {Optional(Coerce(int)): int, Forbidden(str): object},
+        PREVENT_EXTRA,
+    ),
+    "after a partial Remove": (
+        {Remove(Coerce(int)): int, Forbidden(str): object},
+        ALLOW_EXTRA,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_SHAPE_KEYS_WIDENED.values(),
+    ids=list(_FORBIDDEN_SHAPE_KEYS_WIDENED),
+)
+def test_a_forbidden_shape_key_it_cannot_place_is_refused(
+    mapping: dict[object, object], extra: int
+) -> None:
+    """The document is never narrower, and strict refuses the widening."""
+    schema = Schema(mapping, extra=extra)
+    document = to_json_schema(schema)
+
+    for value in _SHAPE_KEY_VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "catch_all", [str, object, Extra], ids=["str", "object", "Extra"]
+)
+def test_a_partial_forbidden_key_leaves_the_rest_to_a_catch_all_key(
+    catch_all: object,
+) -> None:
+    """A name a partial ``Forbidden`` key does not match still reaches the key after it."""
+    schema = Schema({Forbidden(Coerce(int)): object, catch_all: int})
+    document = to_json_schema(schema)
+
+    for value in ({"a": 1}, {"a": "s"}, {"7": 1}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
+
+    with pytest.raises(SchemaError, match="Forbidden key"):
+        to_json_schema(schema, strict=True)
+
+
+# A name a literal key owns, or a ``Remove`` literal passes on, beside a forbidden
+# ``Any`` or a ``Forbidden`` key that takes every other name.
+_FORBIDDEN_BESIDE_LITERAL_OWNERS = {
+    "Any of names owned by later literals": (
+        {Forbidden(str): object, Forbidden(Any("a", "b")): object, "a": int, "b": int},
+        PREVENT_EXTRA,
+    ),
+    "Any of names beside markers on literals": (
+        {Forbidden(Any("a", "b")): object, Optional("a"): int, Required("b"): str},
+        PREVENT_EXTRA,
+    ),
+    "Any of names beside a forbidden literal": (
+        {Forbidden(Any("a", "b")): object, Forbidden("a"): int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names rejecting what a Remove literal passes on": (
+        {Forbidden(Any("a", "b")): object, Remove("a"): int},
+        ALLOW_EXTRA,
+    ),
+    "Any of names after a Remove literal, closed": (
+        {Remove("a"): int, Forbidden(Any("a", "b")): object},
+        PREVENT_EXTRA,
+    ),
+    "Remove literal before a discarded key": (
+        {Remove("a"): str, Remove(str): int, Forbidden(str): object, int: object},
+        PREVENT_EXTRA,
+    ),
+}
+_LITERAL_OWNER_VALUES = [
+    {},
+    {"a": 1},
+    {"a": "x"},
+    {"a": None},
+    {"b": 1},
+    {"b": "x"},
+    {"z": 1},
+    {"z": "x"},
+    {"a": 1, "b": 1},
+]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "extra"),
+    _FORBIDDEN_BESIDE_LITERAL_OWNERS.values(),
+    ids=list(_FORBIDDEN_BESIDE_LITERAL_OWNERS),
+)
+def test_a_forbidden_key_leaves_a_literal_name_to_its_owner(
+    mapping: dict[object, object], extra: int
+) -> None:
+    """A literal key keeps its name, and what a ``Remove`` passes on meets the rest."""
+    schema = Schema(mapping, extra=extra)
+    document = to_json_schema(schema, strict=True)
+
+    for value in _LITERAL_OWNER_VALUES:
+        assert _document_validates(document, value) is _accepts(schema, value), value
+
+
+def test_an_any_subclass_tried_first_keeps_a_removed_property_open() -> None:
+    """An ``Any`` subclass may take a name it does not list, so the name is contested."""
+    schema = Schema(
+        {
+            Remove("a"): int,
+            Optional(_EveryName("b")): str,
+            Forbidden(Any("a")): object,
+        },
+        extra=ALLOW_EXTRA,
+    )
+    document = to_json_schema(schema)
+
+    for value in ({"a": "x"}, {"a": 1}, {"b": "x"}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
+
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
+    *, strict: bool
+) -> None:
+    """What its ``__call__`` matches decides, so the names it lists get no property."""
+    schema = Schema(
+        {Remove(str): int, Optional(_EveryName("b")): str}, extra=ALLOW_EXTRA
+    )
+
+    # Without strict the encoder has to render; with it, refusing is an answer too.
+    try:
+        document = to_json_schema(schema, strict=strict)
+    except SchemaError:
+        assert strict
+        return
+
+    for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
