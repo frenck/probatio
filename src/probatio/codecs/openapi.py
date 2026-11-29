@@ -232,6 +232,10 @@ def to_openapi(
     for each node and may return a dict to override the default, or ``UNSUPPORTED``
     to defer.
 
+    The document describes the validated value, as ``to_json_schema`` does: what
+    the schema returns, with a validator that converts rendered as the type it
+    produces.
+
     By default a construct with no OpenAPI form widens to an open schema (``{}``).
     With ``strict=True`` such a construct raises ``SchemaError`` instead, so a
     lossy conversion is caught rather than silently accepted, the same as

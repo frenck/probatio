@@ -198,8 +198,11 @@ instead, like any other widening.
 
 ## Strict mode
 
-By default a construct with no OpenAPI form widens to an open schema (`{}`), so
-the emitted document stays a superset of what Probatio validates. Pass
+Like `to_json_schema`, `to_openapi`
+[describes the validated value](/guides/json-schema/#what-the-document-describes):
+what the schema returns, not every input it converts. By default a construct with
+no OpenAPI form widens to an open schema (`{}`), so the emitted document stays a
+superset of what Probatio validates to. Pass
 `strict=True` to raise `SchemaError` instead, so a lossy conversion is caught
 rather than silently accepted, the same as [`to_json_schema`](/guides/json-schema/#widening-the-encoder-and-overriding-it):
 

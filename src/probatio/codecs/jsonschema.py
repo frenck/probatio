@@ -212,6 +212,11 @@ def to_json_schema(
 ) -> dict[str, Any]:
     """Convert a schema (or ``Schema``) into a JSON Schema dictionary.
 
+    The document describes the validated value: every value the schema returns
+    is accepted by it. A validator that converts renders the type it produces
+    (``Coerce(int)`` is an ``integer``), so a value the schema only accepts by
+    converting it may not pass the document.
+
     By default a construct with no JSON Schema form widens to an open schema
     (``{}``). With ``strict=True`` such a construct raises ``SchemaError`` instead,
     so a lossy conversion is caught rather than silently accepted.

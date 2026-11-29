@@ -70,11 +70,34 @@ below). Treat a round trip as "the validatable shape survives", not "byte for
 byte identical".
 :::
 
+## What the document describes
+
+The document describes the validated value: what the schema returns, not every
+input it is willing to convert. A validator that converts renders the type it
+produces, so `Coerce(int)` is an `integer`:
+
+```python
+from probatio import All, Coerce, Range, Schema, to_json_schema
+
+schema = Schema({"port": All(Coerce(int), Range(min=1, max=65535))})
+
+schema({"port": "8080"})  # {'port': 8080}
+to_json_schema(schema)["properties"]["port"]
+# {'type': 'integer', 'minimum': 1, 'maximum': 65535}
+```
+
+The schema accepts the string `"8080"` and turns it into a number. The document
+asks for the number. That is the form a producer should send (a form, a
+generated client, an LLM filling in a tool call), and a value in that form
+validates: a converter accepts what it produces. It does mean the document is not
+a filter for raw input: a value the schema only accepts by converting it may not
+pass the document.
+
 ## Widening the encoder, and overriding it
 
-By default `to_json_schema` never rejects an input the schema accepts: where it
+The document never rejects a value the schema returns. Where `to_json_schema`
 cannot express a construct exactly it widens (an open `{}`, or a looser keyword),
-so the emitted schema stays a superset of what Probatio validates. Two options
+so the emitted schema stays a superset of what Probatio validates to. Two options
 tune that:
 
 - `strict=True` raises `SchemaError` for a construct with no JSON Schema form (an
