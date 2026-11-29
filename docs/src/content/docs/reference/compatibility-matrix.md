@@ -483,6 +483,11 @@ Probatio does.
   and Probatio reports the first branch: `expected int` at `[1]`. Here only the
   reported error differs. A list branch with several element schemas can also
   accept more, which is the entry above.
+- **`Url` and `FqdnUrl` on bytes.** For text both libraries accept and reject the
+  same URLs. Bytes are where they part: `FqdnUrl` accepts `b"http://example.com"`
+  in Probatio and rejects it in voluptuous, and `Url` rejects
+  `bytearray(b"http://example.com")` in Probatio and accepts it in voluptuous.
+  `Url` accepts `bytes` in both. Pass a `str`.
 - **The error for a set item, and for an empty list or set schema.** For a set
   item that fails (`{int}` against `{"x"}`), voluptuous reports "invalid value in
   set" (or "in frozenset") at the set itself, once per failing item, without
