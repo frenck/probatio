@@ -200,7 +200,8 @@ instead, like any other widening.
 
 Like `to_json_schema`, `to_openapi`
 [describes the values to send](/guides/json-schema/#what-the-document-describes),
-which for a validator that converts is not every input it takes. That aside, a
+which for a validator that converts, or takes a second spelling of a value, is
+not every input it takes. That aside, a
 construct with no OpenAPI form widens to an open schema (`{}`) by default, so the
 emitted document stays a superset of what Probatio validates. Pass
 `strict=True` to raise `SchemaError` instead, so a lossy conversion is caught

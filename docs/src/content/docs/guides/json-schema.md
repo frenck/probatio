@@ -112,7 +112,7 @@ those later parts out and reports that as a widening.
 
 ## Widening the encoder, and overriding it
 
-Converting aside, `to_json_schema` is built not to reject what the schema
+Those three kinds aside, `to_json_schema` is built not to reject what the schema
 accepts. Where it cannot express a construct exactly it widens (an open `{}`, or
 a looser keyword), so the emitted schema stays a superset of what Probatio
 validates. One more place where the two part ways is equality: Python counts
