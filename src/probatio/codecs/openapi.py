@@ -233,7 +233,8 @@ def to_openapi(
     to defer.
 
     The document describes the values to send, as ``to_json_schema`` does: a
-    validator that converts to a JSON type renders that type, so a value the
+    validator that converts to a JSON type renders that type, and one that
+    parses into a Python object renders the form it reads, so a value the
     schema only accepts by converting it may not pass the document.
 
     By default a construct with no OpenAPI form widens to an open schema (``{}``).
