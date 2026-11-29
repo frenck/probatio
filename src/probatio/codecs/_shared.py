@@ -145,7 +145,8 @@ _NAMESPACE_OF = type.__dict__["__dict__"]
 def _defined_by_probatio(cls: type) -> bool:
     """Whether a class is defined inside the ``probatio`` package."""
     module = _NAMESPACE_OF.__get__(cls).get("__module__")
-    return isinstance(module, str) and (
+    # An exact ``str``: a subclass could answer the comparisons below itself.
+    return type(module) is str and (
         module == "probatio" or module.startswith("probatio.")
     )
 

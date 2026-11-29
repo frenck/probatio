@@ -4512,3 +4512,28 @@ def test_the_override_check_asks_no_metaclass() -> None:
             return value
 
     assert overridden_base(Callable()) is None
+
+
+def test_the_override_check_trusts_only_a_plain_module_name() -> None:
+    """A module name that is a ``str`` subclass is not asked what it starts with."""
+
+    class Loud(str):
+        """A string that refuses to be compared."""
+
+        __slots__ = ()
+
+        def startswith(self, *_args: object) -> bool:
+            """Raise instead of answering."""
+            message = "not for you"
+            raise RuntimeError(message)
+
+    class Callable:
+        """A plain callable whose module name is such a string."""
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    Callable.__module__ = Loud("elsewhere")
+
+    assert overridden_base(Callable()) is None
