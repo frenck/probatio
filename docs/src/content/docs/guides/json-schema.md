@@ -72,9 +72,16 @@ byte identical".
 
 ## What the document describes
 
-The document describes the validated value: what the schema returns, not every
-input it is willing to convert. A validator that converts renders the type it
-produces, so `Coerce(int)` is an `integer`:
+The document describes the values to send. For most schemas that is exactly what
+the schema accepts. A validator that converts is the exception, and there are two
+kinds:
+
+- One that converts to a JSON type renders that type. `Coerce(int)` is an
+  `integer` and `Boolean()` is a `boolean`. The schema also takes `"8080"` or
+  `"yes"` and converts them; the document does not.
+- One that parses into a Python object renders the form it reads. `FromEpoch()`
+  returns a `datetime` and renders as a `number`, and `AsDatetime()` renders as a
+  `date-time` string.
 
 ```python
 from probatio import All, Coerce, Range, Schema, to_json_schema
@@ -87,18 +94,21 @@ to_json_schema(schema)["properties"]["port"]
 ```
 
 The schema accepts the string `"8080"` and turns it into a number. The document
-asks for the number. That is the form a producer should send (a form, a
-generated client, an LLM filling in a tool call), and a value in that form
-validates: a converter accepts what it produces. It does mean the document is not
-a filter for raw input: a value the schema only accepts by converting it may not
-pass the document.
+asks for the number, which is the form a producer should send: a form, a
+generated client, an LLM filling in a tool call. So the document is not a filter
+for raw input. A value the schema only accepts by converting it may not pass the
+document.
+
+In an `All`, every part is rendered against the same value, the one that needs no
+converting. A pipeline no single value passes unconverted, like
+`All(str, Coerce(int))`, renders a document nothing satisfies.
 
 ## Widening the encoder, and overriding it
 
-The document never rejects a value the schema returns. Where `to_json_schema`
-cannot express a construct exactly it widens (an open `{}`, or a looser keyword),
-so the emitted schema stays a superset of what Probatio validates to. Two options
-tune that:
+Converting aside, `to_json_schema` does not reject what the schema accepts. Where
+it cannot express a construct exactly it widens (an open `{}`, or a looser
+keyword), so the emitted schema stays a superset of what Probatio validates. Two
+options tune that:
 
 - `strict=True` raises `SchemaError` for a construct with no JSON Schema form (an
   unknown validator, a `Coerce` with a non-type target, an `enum` member with no
