@@ -199,8 +199,9 @@ The transforms are plain functions; use them bare (`Lower`, not `Lower()`).
   transforms.
 - `Replace(pattern, substitution, msg=None)`: replace every match of a regular
   expression in a string.
-- `Email()`, `Url()`, `FqdnUrl()`: format validators that avoid backtracking
-  regular expressions.
+- `Email(msg=None, clsoverride=None)`, `Url(msg=None, clsoverride=None)`,
+  `FqdnUrl(msg=None, clsoverride=None)`: format validators that avoid
+  backtracking regular expressions. Call them: `Email()`.
 - `Slug(msg=None)`: validate a slug (lowercase alphanumerics, hyphen/underscore
   separators).
 - `IsRegex(msg=None)`: the value is itself a compilable regular expression.
@@ -245,13 +246,16 @@ The transforms are plain functions; use them bare (`Lower`, not `Lower()`).
 
 ### Filesystem
 
-- `IsDir(msg=None)`: an existing directory path.
-- `IsFile(msg=None)`: an existing file path.
-- `PathExists(msg=None)`: a path that exists, of any kind.
-- `IsSymlink(msg=None)`: an existing symbolic link.
-- `IsSocket(msg=None)`: an existing socket.
-- `IsFifo(msg=None)`: an existing named pipe (FIFO).
-- `IsBlockDevice(msg=None)`: an existing block device.
+Each takes `(msg=None, clsoverride=None)`. Both apply when the path test fails;
+an empty value keeps the validator's own error and message.
+
+- `IsDir`: an existing directory path.
+- `IsFile`: an existing file path.
+- `PathExists`: a path that exists, of any kind.
+- `IsSymlink`: an existing symbolic link.
+- `IsSocket`: an existing socket.
+- `IsFifo`: an existing named pipe (FIFO).
+- `IsBlockDevice`: an existing block device.
 
 ### Network and identifiers
 
@@ -307,8 +311,8 @@ Python object.
 
 ### Truthiness
 
-- `IsTrue(msg=None)`: the value must be truthy.
-- `IsFalse(msg=None)`: the value must be falsy.
+- `IsTrue(msg=None, clsoverride=None)`: the value must be truthy.
+- `IsFalse(msg=None, clsoverride=None)`: the value must be falsy.
 
 ### Cross-field rules
 

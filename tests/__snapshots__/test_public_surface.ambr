@@ -425,6 +425,7 @@
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'EmailInvalid': dict({
@@ -632,6 +633,7 @@
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'FromEpoch': dict({
@@ -821,30 +823,35 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsDir': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFalse': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFifo': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFile': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsRegex': dict({
@@ -857,18 +864,21 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsSymlink': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsTrue': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'JSONString': dict({
@@ -1225,6 +1235,7 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'PathInvalid': dict({
@@ -1765,6 +1776,7 @@
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'UrlInvalid': dict({

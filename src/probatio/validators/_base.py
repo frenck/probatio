@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from probatio.error import Invalid, SchemaError
+
 
 class _SafeValidator:
     """Base for validators that always raise ``Invalid`` on failure.
@@ -57,3 +59,24 @@ class _SafeValidator:
         # wrapped function's ``__module__`` and would pass for probatio's own.
         if not owner.__module__.startswith("probatio."):
             cls.__probatio_safe__ = False
+
+
+def _error_class(
+    clsoverride: type[Invalid] | None, default: type[Invalid]
+) -> type[Invalid]:
+    """Return the error class a validator raises: the override, else its default.
+
+    voluptuous raises whatever class it is handed, so a plain ``Exception``
+    subclass escapes the schema untouched and a ``ValueError`` turns into a
+    generic "not a valid value". Neither is what the caller meant, and the
+    second would break the safe-validator contract here, so anything that is
+    not an ``Invalid`` subclass is rejected when the schema is built.
+    """
+    if clsoverride is None:
+        return default
+
+    if not (isinstance(clsoverride, type) and issubclass(clsoverride, Invalid)):
+        problem = "clsoverride must be a subclass of Invalid"
+        raise SchemaError(problem)
+
+    return clsoverride
