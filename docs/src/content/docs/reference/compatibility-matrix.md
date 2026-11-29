@@ -523,11 +523,13 @@ Probatio does.
   accepts an extra key, and the reverse change rejects one. Probatio compiles the
   policy into the schema once, when the schema is built, so reassigning `extra`
   after that does not change validation. With the default eager build that is at
-  construction. With `BuildPolicy.LAZY` it is at the first validation, so a change
-  made before then still takes effect. Do not lean on either: build a new schema
-  instead (`Schema(s.schema, extra=ALLOW_EXTRA)`). Reassigning `required` has no
-  effect in voluptuous, and in Probatio only in that same window before a lazy
-  build.
+  construction. With `BuildPolicy.LAZY` the build can wait, at the latest until
+  the first validation, and a change made before it still takes effect. When
+  exactly a lazy schema builds is not something to plan around (a subclass, an
+  explicit `compile=` and a call to `.compile()` all build sooner), so build a new
+  schema instead (`Schema(s.schema, extra=ALLOW_EXTRA)`). Reassigning `required`
+  has no effect in voluptuous, and in Probatio only in that same window before a
+  deferred build.
 - **Overriding voluptuous's compile internals (`_compile`, `_compile_mapping`, or
   `_compile_dict` on a `Schema` subclass, `__voluptuous_compile__` on a
   validator).** voluptuous calls them while building the schema, so an override
