@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 from probatio._engine import (
     ALLOW_EXTRA,
+    OWN_DEFAULT_MARKERS,
     PREVENT_EXTRA,
     REMOVE_EXTRA,
     _MappingValidator,
@@ -604,23 +605,33 @@ def _emit_field(
     unfilled = "raise _Bail" if candidate.required or constructing else "pass"
 
     marker = candidate.default_marker
-    if marker is None:
+    if marker is None or (
+        # A required key with no default at this moment, on a marker that stores
+        # its default (no property to compute one): missing is the failure path.
+        # Should the marker be given a default later, the bail hands the call to
+        # the interpreted engine, which reads it. That keeps the default block
+        # out of the generated code for every plain required key.
+        candidate.required
+        and type(marker) in OWN_DEFAULT_MARKERS
+        and isinstance(marker.default, Undefined)
+    ):
         absent = [f"        {unfilled}"]
     else:
         # The marker's default is read only here, when the key is missing, the
-        # way the interpreted engine reads it. A default that is ``UNDEFINED``
-        # right now, or a factory that declines, leaves the key unfilled.
+        # way the interpreted engine reads it. The two odd outcomes, a default
+        # that is ``UNDEFINED`` right now and a factory that declines, bail: the
+        # interpreted engine knows what each means for this key, and spelling
+        # that out per key would grow the generated source for cases that are
+        # rare.
         namespace[f"_m{index}"] = marker
         absent = [
             f"        _f = _m{index}.default",
             "        if isinstance(_f, _UNDEFINED_CLS):",
-            f"            {unfilled}",
-            "        else:",
-            "            _v = _f()",
-            "            if isinstance(_v, _UNDEFINED_CLS):",
-            f"                {unfilled}",
-            "            else:",
-            *["        " + line for line in store],
+            "            raise _Bail",
+            "        _v = _f()",
+            "        if isinstance(_v, _UNDEFINED_CLS):",
+            "            raise _Bail",
+            *store,
         ]
 
     if candidate.required:

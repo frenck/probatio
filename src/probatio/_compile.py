@@ -21,6 +21,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from probatio._engine import (
+    OWN_DEFAULT_MARKERS,
     PREVENT_EXTRA,
     CompiledSchema,
     DefaultMarker,
@@ -495,9 +496,6 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
 MRO_OF = type.__dict__["__mro__"]
 NAMESPACE_OF = type.__dict__["__dict__"]
 
-# The markers Probatio defines, none of which puts ``default`` on the class.
-_OWN_DEFAULT_MARKERS = frozenset({Required, Optional, Inclusive, Exclusive, Alias})
-
 # Not found on any class in the MRO (``None`` is a value a class may hold).
 _ABSENT = object()
 
@@ -540,7 +538,7 @@ def reads_default_live(marker: DefaultMarker, *, required: bool) -> bool:
         return True
 
     marker_type = type(marker)
-    if marker_type in _OWN_DEFAULT_MARKERS:
+    if marker_type in OWN_DEFAULT_MARKERS:
         # Probatio's own markers keep ``default`` on the instance only, so the
         # class walk below would find nothing; skipping it keeps the build cheap.
         # A plain read, not ``marker.__dict__``: asking an instance for its

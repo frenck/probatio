@@ -29,6 +29,8 @@ from probatio.error import (
 from probatio.markers import (
     UNDEFINED,
     Alias,
+    Exclusive,
+    Inclusive,
     Optional,
     Required,
     Undefined,
@@ -45,6 +47,11 @@ type CompiledSchema = Callable[[Any], Any]
 # The markers that carry a ``default`` (``Inclusive`` and ``Exclusive`` are
 # ``Optional``).
 type DefaultMarker = Required | Optional | Alias
+
+# The marker classes Probatio defines. None of them puts ``default`` on the
+# class, so an instance of exactly one of these holds a stored default that is
+# safe to read whenever, where a subclass may compute it in a property.
+OWN_DEFAULT_MARKERS = frozenset({Required, Optional, Inclusive, Exclusive, Alias})
 
 # Shared empty set for the common mapping that has no secret keys, so building one
 # does not allocate a fresh frozenset per compiled mapping.
