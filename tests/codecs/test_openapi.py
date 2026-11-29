@@ -54,6 +54,7 @@ from probatio import (
     Time,
     to_openapi,
 )
+from tests.codecs import call_overrides
 from tests.strategies import canonical_openapi
 
 _ORACLE_VERSION = {"3.0": OpenApiVersion.V3, "3.1.0": OpenApiVersion.V3_1}
@@ -3602,3 +3603,116 @@ def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
     for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
         if _accepts(schema, value):
             assert _validates(document, version, value)
+
+
+def _rendered_or_refused(schema: object, version: str, *, strict: bool) -> object:
+    """Render the schema, or name the error a refusal raised."""
+    try:
+        return to_openapi(schema, openapi_version=version, strict=strict)
+    except probatio.SchemaError as exc:
+        return type(exc)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_with_its_own_call_never_renders_narrower(
+    base: str, placement: str, version: str
+) -> None:
+    """A subclass that overrides ``__call__`` widens, and strict mode says so."""
+    schema = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.overriding)
+    )
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+
+    # OpenAPI has no keyword for what a key matches, so a key that matches by
+    # shape is never rendered, an overriding one no more than any other.
+    if placement == "mapping key":
+        return
+
+    with pytest.raises(probatio.SchemaError):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_that_keeps_its_call_renders_as_its_base(
+    base: str, placement: str, version: str, *, strict: bool
+) -> None:
+    """A subclass that leaves ``__call__`` alone renders exactly as its base class."""
+    extended = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.extending)
+    )
+    original = call_overrides.PLACEMENTS[placement](call_overrides.build(base))
+
+    assert _rendered_or_refused(
+        extended, version, strict=strict
+    ) == _rendered_or_refused(original, version, strict=strict)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("placement", ["document root", "mapping value"])
+@pytest.mark.parametrize("base", call_overrides.BASES)
+def test_a_custom_serializer_answers_for_a_subclass_with_its_own_call(
+    base: str, placement: str, version: str
+) -> None:
+    """The caller's rendering of an overriding subclass is used, and is no widening."""
+    node = call_overrides.build(base, call_overrides.overriding)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding subclass, and defer on everything else."""
+        return answer if candidate is node else UNSUPPORTED
+
+    document = to_openapi(
+        call_overrides.PLACEMENTS[placement](node),
+        openapi_version=version,
+        strict=True,
+        custom_serializer=serializer,
+    )
+
+    rendered = document if placement == "document root" else document["properties"]["k"]
+    assert rendered == answer
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("name", call_overrides.PIPELINES)
+def test_the_parts_after_a_subclass_with_its_own_call_are_left_out(
+    name: str, version: str
+) -> None:
+    """What follows an override validates its unknown output, so it constrains nothing."""
+    schema = call_overrides.PIPELINES[name]()
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+
+    with pytest.raises(probatio.SchemaError, match="with its own __call__"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_custom_serializer_answer_keeps_the_parts_after_an_override(
+    version: str,
+) -> None:
+    """The caller's rendering of an overriding part is used, and what follows renders."""
+    boxed = call_overrides.boxing(probatio.Range)(min=0)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding part, and defer on everything else."""
+        return answer if candidate is boxed else UNSUPPORTED
+
+    document = to_openapi(
+        Schema(probatio.All(boxed, [int])),
+        openapi_version=version,
+        strict=True,
+        custom_serializer=serializer,
+    )
+
+    assert document == {**answer, "type": "array", "items": {"type": "integer"}}

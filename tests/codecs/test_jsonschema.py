@@ -87,8 +87,10 @@ from probatio import (
     Unique,
     Url,
 )
-from probatio.codecs.jsonschema import from_json_schema, to_json_schema
+from probatio.codecs._shared import overridden_base
+from probatio.codecs.jsonschema import _WhenType, from_json_schema, to_json_schema
 from probatio.codecs.openapi import to_openapi
+from tests.codecs import call_overrides
 
 
 def test_primitive_types() -> None:
@@ -4374,3 +4376,164 @@ def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
     for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
         if _accepts(schema, value):
             assert _document_validates(document, value)
+
+
+def _rendered_or_refused(schema: object, *, strict: bool) -> object:
+    """Render the schema, or name the error a refusal raised."""
+    try:
+        return to_json_schema(schema, strict=strict)
+    except SchemaError as exc:
+        return type(exc)
+
+
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_with_its_own_call_never_renders_narrower(
+    base: str, placement: str
+) -> None:
+    """A subclass that overrides ``__call__`` widens, and strict mode says so."""
+    schema = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.overriding)
+    )
+    document = to_json_schema(schema)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+@pytest.mark.parametrize(("base", "placement"), call_overrides.CASES)
+def test_a_subclass_that_keeps_its_call_renders_as_its_base(
+    base: str, placement: str, *, strict: bool
+) -> None:
+    """A subclass that leaves ``__call__`` alone renders exactly as its base class."""
+    extended = call_overrides.PLACEMENTS[placement](
+        call_overrides.build(base, call_overrides.extending)
+    )
+    original = call_overrides.PLACEMENTS[placement](call_overrides.build(base))
+
+    assert _rendered_or_refused(extended, strict=strict) == _rendered_or_refused(
+        original, strict=strict
+    )
+
+
+@pytest.mark.parametrize("placement", ["document root", "mapping value"])
+@pytest.mark.parametrize("base", call_overrides.BASES)
+def test_a_custom_serializer_answers_for_a_subclass_with_its_own_call(
+    base: str, placement: str
+) -> None:
+    """The caller's rendering of an overriding subclass is used, and is no widening."""
+    node = call_overrides.build(base, call_overrides.overriding)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding subclass, and defer on everything else."""
+        return answer if candidate is node else UNSUPPORTED
+
+    document = to_json_schema(
+        call_overrides.PLACEMENTS[placement](node),
+        strict=True,
+        custom_serializer=serializer,
+    )
+
+    rendered = document if placement == "document root" else document["properties"]["k"]
+    assert rendered == answer
+
+
+@pytest.mark.parametrize("name", call_overrides.PIPELINES)
+def test_the_parts_after_a_subclass_with_its_own_call_are_left_out(name: str) -> None:
+    """What follows an override validates its unknown output, so it constrains nothing."""
+    schema = call_overrides.PIPELINES[name]()
+    document = to_json_schema(schema)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+    with pytest.raises(SchemaError, match="with its own __call__"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_custom_serializer_answer_keeps_the_parts_after_an_override() -> None:
+    """The caller's rendering of an overriding part is used, and what follows renders."""
+    boxed = call_overrides.boxing(Range)(min=0)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding part, and defer on everything else."""
+        return answer if candidate is boxed else UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(boxed, [int])), strict=True, custom_serializer=serializer
+    )
+
+    assert document == {**answer, "type": "array", "items": {"type": "integer"}}
+
+
+class _EveryValueWhenTyped(_WhenType):
+    """A typed wrapper whose own ``__call__`` accepts every value."""
+
+    def __call__(self, value: object) -> object:
+        """Accept whatever it is given, whatever its contents say."""
+        return value
+
+
+def test_a_typed_wrapper_subclass_with_its_own_call_is_not_its_contents() -> None:
+    """The decoder's typed wrapper widens too when a subclass overrides ``__call__``."""
+    schema = Schema(_EveryValueWhenTyped(str, Length(min=2)))
+
+    assert to_json_schema(schema) == {}
+    with pytest.raises(SchemaError, match="with its own __call__"):
+        to_json_schema(schema, strict=True)
+
+
+def test_the_override_check_asks_no_metaclass() -> None:
+    """A caller's callable is inspected without running its metaclass's hooks."""
+
+    class Guarded(type):
+        """A metaclass that refuses to show a class's dictionary or MRO."""
+
+        def __getattribute__(cls, name: str) -> object:
+            """Raise for the two attributes a naive inspection would read."""
+            if name in ("__dict__", "__mro__"):
+                message = "not for you"
+                raise RuntimeError(message)
+
+            return super().__getattribute__(name)
+
+    class Callable(metaclass=Guarded):
+        """A plain callable with nothing of Probatio in it."""
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    assert overridden_base(Callable()) is None
+
+
+def test_the_override_check_trusts_only_a_plain_module_name() -> None:
+    """A module name that is a ``str`` subclass is not asked what it starts with."""
+
+    class Loud(str):
+        """A string that refuses to be compared."""
+
+        __slots__ = ()
+
+        def startswith(self, *_args: object) -> bool:
+            """Raise instead of answering."""
+            message = "not for you"
+            raise RuntimeError(message)
+
+    class Callable:
+        """A plain callable whose module name is such a string."""
+
+        def __call__(self, value: object) -> object:
+            """Hand the value back."""
+            return value
+
+    Callable.__module__ = Loud("elsewhere")
+
+    assert overridden_base(Callable()) is None

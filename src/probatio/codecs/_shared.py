@@ -104,6 +104,97 @@ class ExclusiveGroup:
     has_default: bool = False
 
 
+def overridden_base(node: Any) -> type | None:
+    """Return the Probatio class whose ``__call__`` ``node`` no longer runs, or None.
+
+    The encoders render a validator by the Probatio class it is an instance of,
+    which only describes what it accepts while that class's ``__call__`` is the
+    one that runs. A subclass from outside the package that brings its own, or
+    gets one from a mixin, decides for itself what it accepts, so it has no known
+    rendering. Probatio's own subclasses (``Union``, ``DataclassSchema``, the
+    decoder's validators) define ``__call__`` too and keep their rendering.
+
+    So what counts is who wrote the ``__call__`` that runs: the class that defines
+    it, found by walking the MRO the way the instance call does and judged by its
+    module, the rule ``_SafeValidator`` withdraws its safe flag by. Judging the
+    class rather than the function keeps an override decorated with
+    ``functools.wraps`` from passing for the original, and reading the class
+    dictionaries through ``type``'s own descriptors runs no hook of the class or
+    of its metaclass. None means there is
+    nothing to widen: Probatio wrote the ``__call__``, or the object is not an
+    instance of any Probatio class at all.
+
+    A subclass that changes what it accepts by overriding some other method
+    cannot be told apart from its base, and renders as it.
+    """
+    mro = _MRO_OF.__get__(type(node))
+    owner = next((cls for cls in mro if "__call__" in _NAMESPACE_OF.__get__(cls)), None)
+    if owner is None or _defined_by_probatio(owner):
+        return None
+
+    return next((cls for cls in mro if _defined_by_probatio(cls)), None)
+
+
+# This gate runs on every node, a caller's own callables included. ``cls.__mro__``
+# and ``vars(cls)`` go through the metaclass, which may be the caller's code;
+# ``type``'s own descriptors read the same slots without asking it.
+_MRO_OF = type.__dict__["__mro__"]
+_NAMESPACE_OF = type.__dict__["__dict__"]
+
+
+def _defined_by_probatio(cls: type) -> bool:
+    """Whether a class is defined inside the ``probatio`` package."""
+    module = _NAMESPACE_OF.__get__(cls).get("__module__")
+    # An exact ``str``: a subclass could answer the comparisons below itself.
+    return type(module) is str and (
+        module == "probatio" or module.startswith("probatio.")
+    )
+
+
+def overridden_call(node: Any, base: type) -> str:
+    """Describe a subclass with its own ``__call__``, for the report of its widening."""
+    return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
+
+
+def pipeline_parts(
+    parts: list[Any],
+    custom: Any,
+    *,
+    render: Callable[[Any], dict[str, Any]],
+    widen: Callable[[str], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Render the parts of an ``All`` in order, up to one whose output is unknown.
+
+    Each part validates what the one before it returned. A subclass with its own
+    ``__call__`` renders open, and nobody can say what it returns, so the parts
+    after it constrain a value the document never sees: ``All(Wrap(), [int])``
+    accepts ``1`` when ``Wrap`` hands it to ``EnsureList``, and ``[int]`` alone
+    would reject it. Those parts are left out. The open part reports the
+    widening, so leaving them out needs no report of its own.
+
+    A custom serializer's answer for such a part is the caller's rendering of
+    what it does, so the parts after it stay. ``render`` converts any other part
+    and ``widen`` is the encoder's report of a widening.
+    """
+    rendered: list[dict[str, Any]] = []
+    for part in parts:
+        base = overridden_base(part)
+        if base is None:
+            rendered.append(render(part))
+            continue
+
+        # Asked here rather than through ``render``, so the hook sees the part once.
+        claimed = custom_field(part, custom)
+        if claimed is not None:
+            rendered.append(claimed)
+            continue
+
+        rendered.append(widen(overridden_call(part, base)))
+        break
+
+    return rendered
+
+
 def literal_any_names(key: Any) -> list[str] | None:
     """Return the names an ``Any`` key lists, or None when it is not such a key.
 

@@ -84,6 +84,10 @@ tune that:
   override the rendering, or the `UNSUPPORTED` sentinel to defer to the default,
   the same hook [`to_openapi`](/guides/openapi/) takes.
 
+A subclass of a Probatio validator (or of `Schema`) that brings its own `__call__`
+counts as an unknown validator: the override decides what it accepts, so it
+widens, and a `custom_serializer` can still render it.
+
 ```python
 from probatio import Schema, to_json_schema
 from probatio.codecs import UNSUPPORTED
