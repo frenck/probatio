@@ -587,7 +587,11 @@ Probatio does.
   subclass, or building a schema that uses a class with `__voluptuous_compile__`,
   emits a `UserWarning`, once per class, that names the class and the method.
   Every such message starts with "Probatio never calls the voluptuous compile
-  hook", for a `filterwarnings` pattern. These are private hooks, not public API.
+  hook", for a `filterwarnings` pattern. The warning covers a schema node: a
+  validator, a class, a literal, or a mapping or sequence. A marker subclass with
+  the hook (a `Required` or `Remove` of your own) is not checked, and neither is
+  a hook attached to a class after it was defined. These are private hooks, not
+  public API.
   For custom validation write a callable validator, or define
   `__probatio_validate__` on a type.
 
