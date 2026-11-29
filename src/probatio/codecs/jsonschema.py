@@ -63,7 +63,9 @@ from probatio.codecs._shared import (
     note_widening,
     only_string_members,
     overridden_base,
+    overridden_call,
     passing_on_is_exact,
+    pipeline_parts,
     referenced_definition,
     regex_flags_change_meaning,
     render_self,
@@ -305,7 +307,7 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
             node,
         )
 
-    if isinstance(node, _WhenType):
+    if isinstance(node, _WhenType) and overridden_base(node) is None:
         # The wrapper carries "applies only to this JSON type", which is what a
         # JSON Schema keyword already means, so it re-emits as its contents with
         # the type dropped. Keeping the ``type`` the inner renderer adds would
@@ -323,9 +325,7 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
 
     base = overridden_base(node)
     if base is not None:
-        return _open(
-            f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
-        )
+        return _open(overridden_call(node, base))
 
     if isinstance(node, dict):
         return _convert_mapping(node, required_default=required_default, extra=extra)
@@ -1169,7 +1169,12 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         members = members[: cut + 1]
 
-    parts = [_branch(validator, extra=extra) for validator in members]
+    parts = pipeline_parts(
+        members,
+        _options().custom,
+        render=partial(_branch, extra=extra),
+        widen=_open,
+    )
     if claimed is not None:
         parts.insert(0, claimed)
     merged: dict[str, Any] = {}

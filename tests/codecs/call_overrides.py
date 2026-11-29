@@ -46,6 +46,40 @@ def extending(base: type) -> type:
     )
 
 
+def _hand_to_base(self: Any, value: object) -> object:
+    """Hand the value to the base class, so it returns what the base would."""
+    return super(type(self), self).__call__(value)
+
+
+def _box(_self: object, value: object) -> list[object]:
+    """Return the value wrapped in a list, whatever it is."""
+    return [value]
+
+
+def delegating(base: type) -> type:
+    """Subclass ``base`` with a ``__call__`` of its own that hands on to the base."""
+    return type(f"Delegating{base.__name__}", (base,), {"__call__": _hand_to_base})
+
+
+def boxing(base: type) -> type:
+    """Subclass ``base`` with a ``__call__`` of its own that returns ``[value]``."""
+    return type(f"Boxing{base.__name__}", (base,), {"__call__": _box})
+
+
+# An ``All`` hands each part what the part before it returned, so a part after
+# an override validates a value nobody can predict.
+PIPELINES: dict[str, Callable[[], Any]] = {
+    "delegating EnsureList at the head": lambda: Schema(
+        All(delegating(EnsureList)(), [int])
+    ),
+    "delegating EnsureList later": lambda: Schema(
+        All(object, delegating(EnsureList)(), [int])
+    ),
+    "boxing Range at the head": lambda: Schema(All(boxing(Range)(min=0), [int])),
+    "boxing Range later": lambda: Schema(All(str, boxing(Range)(min=0), [str])),
+}
+
+
 # Each base class, with how to build one of it (or of a subclass of it).
 BASES: dict[str, tuple[type, Callable[[type], Any]]] = {
     "Range": (Range, lambda cls: cls(min=5, max=9)),
@@ -114,7 +148,9 @@ VALUES: list[object] = [
     "bcd",
     "z",
     [],
+    -1,
     [1],
+    [[1]],
     ["b"],
     [1, "a"],
     {},

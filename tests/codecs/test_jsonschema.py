@@ -87,7 +87,7 @@ from probatio import (
     Unique,
     Url,
 )
-from probatio.codecs.jsonschema import from_json_schema, to_json_schema
+from probatio.codecs.jsonschema import _WhenType, from_json_schema, to_json_schema
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
 
@@ -4440,3 +4440,50 @@ def test_a_custom_serializer_answers_for_a_subclass_with_its_own_call(
 
     rendered = document if placement == "document root" else document["properties"]["k"]
     assert rendered == answer
+
+
+@pytest.mark.parametrize("name", call_overrides.PIPELINES)
+def test_the_parts_after_a_subclass_with_its_own_call_are_left_out(name: str) -> None:
+    """What follows an override validates its unknown output, so it constrains nothing."""
+    schema = call_overrides.PIPELINES[name]()
+    document = to_json_schema(schema)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+    with pytest.raises(SchemaError, match="with its own __call__"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_custom_serializer_answer_keeps_the_parts_after_an_override() -> None:
+    """The caller's rendering of an overriding part is used, and what follows renders."""
+    boxed = call_overrides.boxing(Range)(min=0)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding part, and defer on everything else."""
+        return answer if candidate is boxed else UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(boxed, [int])), strict=True, custom_serializer=serializer
+    )
+
+    assert document == {**answer, "type": "array", "items": {"type": "integer"}}
+
+
+class _EveryValueWhenTyped(_WhenType):
+    """A typed wrapper whose own ``__call__`` accepts every value."""
+
+    def __call__(self, value: object) -> object:
+        """Accept whatever it is given, whatever its contents say."""
+        return value
+
+
+def test_a_typed_wrapper_subclass_with_its_own_call_is_not_its_contents() -> None:
+    """The decoder's typed wrapper widens too when a subclass overrides ``__call__``."""
+    schema = Schema(_EveryValueWhenTyped(str, Length(min=2)))
+
+    assert to_json_schema(schema) == {}
+    with pytest.raises(SchemaError, match="with its own __call__"):
+        to_json_schema(schema, strict=True)

@@ -3677,3 +3677,42 @@ def test_a_custom_serializer_answers_for_a_subclass_with_its_own_call(
 
     rendered = document if placement == "document root" else document["properties"]["k"]
     assert rendered == answer
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("name", call_overrides.PIPELINES)
+def test_the_parts_after_a_subclass_with_its_own_call_are_left_out(
+    name: str, version: str
+) -> None:
+    """What follows an override validates its unknown output, so it constrains nothing."""
+    schema = call_overrides.PIPELINES[name]()
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in call_overrides.VALUES:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+
+    with pytest.raises(probatio.SchemaError, match="with its own __call__"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_custom_serializer_answer_keeps_the_parts_after_an_override(
+    version: str,
+) -> None:
+    """The caller's rendering of an overriding part is used, and what follows renders."""
+    boxed = call_overrides.boxing(probatio.Range)(min=0)
+    answer = {"description": "rendered by the caller"}
+
+    def serializer(candidate: object) -> object:
+        """Render the overriding part, and defer on everything else."""
+        return answer if candidate is boxed else UNSUPPORTED
+
+    document = to_openapi(
+        Schema(probatio.All(boxed, [int])),
+        openapi_version=version,
+        strict=True,
+        custom_serializer=serializer,
+    )
+
+    assert document == {**answer, "type": "array", "items": {"type": "integer"}}

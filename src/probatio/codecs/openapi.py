@@ -61,7 +61,9 @@ from probatio.codecs._shared import (
     note_widening,
     only_string_members,
     overridden_base,
+    overridden_call,
     passing_on_is_exact,
+    pipeline_parts,
     regex_flags_change_meaning,
     self_is_document_root,
     some_of_after_dropped_keys,
@@ -455,9 +457,7 @@ def _oa(
 
     base = overridden_base(node)
     if base is not None:
-        return _open(
-            f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
-        )
+        return _open(overridden_call(node, base))
 
     if node is Self:
         # ``Self`` is the recursive reference to the whole enclosing schema; ``#``
@@ -1461,9 +1461,13 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
-    for part in ([claimed] if claimed is not None else []) + [
-        _oa_all_part(validator, custom, version, extra=extra) for validator in rest
-    ]:
+    parts = pipeline_parts(
+        rest,
+        custom,
+        render=partial(_oa_all_part, custom=custom, version=version, extra=extra),
+        widen=_open,
+    )
+    for part in ([claimed] if claimed is not None else []) + parts:
         if not part or _listed(part, all_of) or part == _OPEN_OBJECT:
             continue
         if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
@@ -1626,9 +1630,10 @@ def _oa_all_part(
     they apply to, and ``_retarget_length`` moves them onto that type's keyword.
     On its own a ``Length`` renders one branch per sized type, which has no place
     in a merge. A ``custom_serializer`` still gets the first say, as in ``_oa``.
-    A subclass with its own ``__call__`` is not a ``Length`` here: ``_oa`` widens it.
+    A subclass with its own ``__call__`` never gets here: ``pipeline_parts``
+    widens it.
     """
-    if isinstance(validator, Length) and overridden_base(validator) is None:
+    if isinstance(validator, Length):
         override = custom(validator) if custom is not None else UNSUPPORTED
         if override is UNSUPPORTED:
             return _RawLength(_oa_length(validator))

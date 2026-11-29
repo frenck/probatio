@@ -142,6 +142,50 @@ def _defined_by_probatio(cls: type) -> bool:
     )
 
 
+def overridden_call(node: Any, base: type) -> str:
+    """Describe a subclass with its own ``__call__``, for the report of its widening."""
+    return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
+
+
+def pipeline_parts(
+    parts: list[Any],
+    custom: Any,
+    *,
+    render: Callable[[Any], dict[str, Any]],
+    widen: Callable[[str], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Render the parts of an ``All`` in order, up to one whose output is unknown.
+
+    Each part validates what the one before it returned. A subclass with its own
+    ``__call__`` renders open, and nobody can say what it returns, so the parts
+    after it constrain a value the document never sees: ``All(Wrap(), [int])``
+    accepts ``1`` when ``Wrap`` hands it to ``EnsureList``, and ``[int]`` alone
+    would reject it. Those parts are left out. The open part reports the
+    widening, so leaving them out needs no report of its own.
+
+    A custom serializer's answer for such a part is the caller's rendering of
+    what it does, so the parts after it stay. ``render`` converts any other part
+    and ``widen`` is the encoder's report of a widening.
+    """
+    rendered: list[dict[str, Any]] = []
+    for part in parts:
+        base = overridden_base(part)
+        if base is None:
+            rendered.append(render(part))
+            continue
+
+        # Asked here rather than through ``render``, so the hook sees the part once.
+        claimed = custom_field(part, custom)
+        if claimed is not None:
+            rendered.append(claimed)
+            continue
+
+        rendered.append(widen(overridden_call(part, base)))
+        break
+
+    return rendered
+
+
 def literal_any_names(key: Any) -> list[str] | None:
     """Return the names an ``Any`` key lists, or None when it is not such a key.
 
