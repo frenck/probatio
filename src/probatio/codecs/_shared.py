@@ -116,6 +116,10 @@ def literal_any_names(key: Any) -> list[str] | None:
     """
     if not isinstance(key, AnyValidator) or not key.validators:
         return None
+    # A subclass with its own ``__call__`` matches whatever that says, which may
+    # be names it does not list, so it is a key that matches by shape.
+    if type(key).__call__ is not AnyValidator.__call__:
+        return None
     if not all(isinstance(item, str) for item in key.validators):
         return None
     # ``Any("a", "a")`` names one property, so dedupe rather than emit the same
@@ -191,8 +195,7 @@ def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
 
     Whether an earlier key really matches a name is a question for the key, which
     may be any callable, so it is not asked: every key tried earlier counts,
-    except another ``Any`` of names, which takes exactly the names it lists. An
-    ``Any`` subclass is not one: its override decides what it matches.
+    except another ``Any`` of names, which takes exactly the names it lists.
     Literal keys are not in this order at all. They are found by lookup, and the
     codecs already let a literal key keep its own property.
     """
@@ -204,7 +207,7 @@ def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
             continue
 
         rank = matching_rank(key, catches_all=catches_all)
-        tried.append((rank, position, _listed_names(name)))
+        tried.append((rank, position, literal_any_names(name)))
 
     tried.sort(key=lambda entry: entry[:2])
 
@@ -345,14 +348,14 @@ def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
     """Names a forbidden ``Any`` gets before any other key that matches by shape.
 
     Whatever is passed on under such a name is rejected, so a ``Remove`` property
-    for it takes only what the ``Remove`` takes. Only the built-in ``Any`` counts;
-    a subclass may match names it does not list.
+    for it takes only what the ``Remove`` takes. An ``Any`` with its own
+    ``__call__`` is not one of names: it may match names it does not list.
     """
     forbidden: set[str] = set()
     for key in node:
         facets = resolve_key(key)
         if isinstance(facets.marker, Forbidden):
-            forbidden.update(_listed_names(facets.key) or ())
+            forbidden.update(literal_any_names(facets.key) or ())
 
     return frozenset(forbidden) - names_handed_elsewhere_first(node)
 
@@ -976,7 +979,7 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
         properties[name] = nothing()
         return
 
-    for listed in _listed_names(name) or ():
+    for listed in literal_any_names(name) or ():
         if listed in claimed_names or listed in properties:
             continue
         properties[listed] = (
@@ -1090,22 +1093,11 @@ def may_match_a_name(name: Any) -> bool:
         return True
     if not (isinstance(name, type) or callable(name)):
         return False
-    if _listed_names(name) is not None:
+    if literal_any_names(name) is not None:
         return False
     if type(name) is not type or name is str or name is object:
         return True
     return _validates_itself(name)
-
-
-def _listed_names(name: Any) -> list[str] | None:
-    """Return the names an ``Any`` key matches, or None when it matches by shape.
-
-    Only the built-in ``Any`` is taken at its word. A subclass may override
-    ``__call__`` and match names it does not list, so here it is a shape key.
-    """
-    if type(name) is not AnyValidator:
-        return None
-    return literal_any_names(name)
 
 
 def _validates_itself(klass: type) -> bool:

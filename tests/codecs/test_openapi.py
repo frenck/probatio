@@ -3579,3 +3579,24 @@ def test_an_any_subclass_tried_first_keeps_a_removed_property_open(
 
     with pytest.raises(probatio.SchemaError):
         to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
+    *, strict: bool, version: str
+) -> None:
+    """What its ``__call__`` matches decides, so the names it lists get no property."""
+    schema = Schema(
+        {probatio.Remove(str): int, probatio.Optional(_EveryName("b")): str},
+        extra=probatio.ALLOW_EXTRA,
+    )
+
+    try:
+        document = to_openapi(schema, openapi_version=version, strict=strict)
+    except probatio.SchemaError:
+        return
+
+    for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)

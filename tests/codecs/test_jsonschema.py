@@ -4353,3 +4353,22 @@ def test_an_any_subclass_tried_first_keeps_a_removed_property_open() -> None:
 
     with pytest.raises(SchemaError):
         to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["plain", "strict"])
+def test_an_any_subclass_with_its_own_call_is_not_a_set_of_names(
+    *, strict: bool
+) -> None:
+    """What its ``__call__`` matches decides, so the names it lists get no property."""
+    schema = Schema(
+        {Remove(str): int, Optional(_EveryName("b")): str}, extra=ALLOW_EXTRA
+    )
+
+    try:
+        document = to_json_schema(schema, strict=strict)
+    except SchemaError:
+        return
+
+    for value in ({"b": 1}, {"b": "x"}, {"z": 1}, {"z": "x"}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
