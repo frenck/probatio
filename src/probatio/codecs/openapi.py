@@ -808,7 +808,7 @@ def _forbid_names(
         properties[name] = _oa_nothing(version)
         return
 
-    for listed in literal_any_names(name) or ():
+    for listed in _listed_names(name) or ():
         if listed in claimed_names or listed in properties:
             continue
         properties[listed] = (
@@ -901,16 +901,40 @@ def _may_match_a_name(name: Any) -> bool:
 
     A literal key is found by lookup, and an ``Any`` of names matches only names
     the object declares. A plain class other than ``str`` and ``object`` matches by
-    ``isinstance``, which a JSON name (always a ``str``) never passes; the class's
-    own type is checked by identity, so no metaclass hook is asked.
+    ``isinstance``, which a JSON name (always a ``str``) never passes, unless it
+    validates itself through ``__probatio_validate__``. The class's own type is
+    checked by identity, so no metaclass hook is asked.
     """
     if name is Extra:
         return True
     if not (isinstance(name, type) or callable(name)):
         return False
-    if literal_any_names(name) is not None:
+    if _listed_names(name) is not None:
         return False
-    return not (type(name) is type and name is not str and name is not object)
+    if type(name) is not type or name is str or name is object:
+        return True
+    return _validates_itself(name)
+
+
+def _listed_names(name: Any) -> list[str] | None:
+    """Return the names an ``Any`` key matches, or None when it matches by shape.
+
+    Only the built-in ``Any`` is taken at its word. A subclass may override
+    ``__call__`` and match names it does not list, so here it is a shape key.
+    """
+    if type(name) is not AnyValidator:
+        return None
+    return literal_any_names(name)
+
+
+def _validates_itself(klass: type) -> bool:
+    """Whether a plain class key validates through ``__probatio_validate__``.
+
+    The engine uses the hook instead of ``isinstance`` when the class has one, so
+    such a key may match a string name. The class dictionaries are read directly,
+    so no descriptor or ``__getattr__`` hook runs.
+    """
+    return any("__probatio_validate__" in vars(base) for base in klass.__mro__)
 
 
 def _either(values: list[dict[str, Any]]) -> Any:
@@ -1568,20 +1592,10 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
-    # A part checks the input only while every part before it handed the value on
-    # as it found it; after a converter it checks the converter's output.
-    sees_the_input = head is None
-    parts = [claimed] if claimed is not None else []
-    for validator in rest:
-        parts.append(
-            _oa_all_part(
-                validator, custom, version, extra=extra, sees_the_input=sees_the_input
-            )
-        )
-        sees_the_input = sees_the_input and _checks_for_an_object(validator)
-
-    for part in parts:
-        if not part or _listed(part, all_of):
+    for part in ([claimed] if claimed is not None else []) + [
+        _oa_all_part(validator, custom, version, extra=extra) for validator in rest
+    ]:
+        if not part or _listed(part, all_of) or part == _OPEN_OBJECT:
             continue
         if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
             fallback = True
@@ -1735,7 +1749,7 @@ def _oa_bound(
 
 
 def _oa_all_part(
-    validator: Any, custom: Any, version: str, *, extra: int, sees_the_input: bool
+    validator: Any, custom: Any, version: str, *, extra: int
 ) -> dict[str, Any]:
     """Render one part of an All for the merge.
 
@@ -1749,50 +1763,7 @@ def _oa_all_part(
         if override is UNSUPPORTED:
             return _RawLength(_oa_length(validator))
         return cast("dict[str, Any]", override)
-
-    part = _oa(validator, custom, version, extra=extra)
-    if part != _OPEN_OBJECT:
-        return part
-
-    if _checks_for_an_object(validator) and sees_the_input:
-        # "Any object" contributes only its type. Its open ``additionalProperties``
-        # is the default anyway, and keeping it would clash with a mapping part's
-        # closed one and push the merge into ``allOf``. Dropping the whole part
-        # loses the type: ``All(dict)`` would take a string.
-        return {"type": "object"}
-
-    # The same rendering from a part that turns its input into an object
-    # (``Coerce(dict)`` takes a list of pairs) describes its output, not what it
-    # accepts. Typing the input as an object would reject that list, so the part
-    # is left out, and a known converter is reported as the widening it is.
-    if isinstance(validator, Coerce) or get_origin(validator) is dict:
-        return _open("an All part whose object rendering is its output, not its input")
-
-    # Anything else is left out without a report. A check that follows a converter
-    # is about the converter's output. Any other rendering came from a return hint
-    # or a custom serializer, which says what the part hands back. The constructor
-    # a ``DataclassSchema`` ends on is one, and it runs on what the mapping before
-    # it accepted.
-    return {}
-
-
-def _checks_for_an_object(validator: Any) -> bool:
-    """Whether an All part rejects every input that is not a JSON object.
-
-    Only the parts known to check, never to convert: the ``dict`` type, a mapping,
-    and the wrappers that only pass the value on (``Schema``, ``Msg``, an ``Any``
-    of such parts). A ``dict[str, Any]`` converts a list of pairs, like
-    ``Coerce(dict)``. Exact types, so a subclass with its own ``__call__`` is not
-    mistaken for what it wraps.
-    """
-    while type(validator) in (Msg, Schema):
-        validator = validator.validator if type(validator) is Msg else validator.schema
-
-    if validator is dict or type(validator) is dict:
-        return True
-    if type(validator) is AnyValidator and validator.validators:
-        return all(map(_checks_for_an_object, validator.validators))
-    return False
+    return _oa(validator, custom, version, extra=extra)
 
 
 def _oa_length(node: Length) -> dict[str, Any]:
