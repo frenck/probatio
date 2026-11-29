@@ -480,8 +480,9 @@ Probatio does.
   keeps only that error, so the second branch's first error is at `[1, 'a']` and
   wins. A Probatio list reports every failing item in order, so that branch's first
   error is "expected a mapping" at `[0]`, no deeper than the first branch's `[1]`,
-  and Probatio reports the first branch: `expected int` at `[1]`. What is accepted
-  is unchanged; only the reported error differs.
+  and Probatio reports the first branch: `expected int` at `[1]`. Here only the
+  reported error differs. A list branch with several element schemas can also
+  accept more, which is the entry above.
 - **The error for a set item, and for an empty list or set schema.** For a set
   item that fails (`{int}` against `{"x"}`), voluptuous reports "invalid value in
   set" (or "in frozenset") at the set itself, once per failing item, without
@@ -541,7 +542,8 @@ Probatio does.
   the first validation, and a change made before it still takes effect. When
   exactly a lazy schema builds is not something to plan around (a subclass, an
   explicit `compile=` and a call to `.compile()` all build sooner), so build a new
-  schema instead (`Schema(s.schema, extra=ALLOW_EXTRA)`). Reassigning `required`
+  schema instead, carrying over what the old one had
+  (`Schema(s.schema, required=s.required, extra=ALLOW_EXTRA)`). Reassigning `required`
   has no effect in voluptuous, and in Probatio only in that same window before a
   deferred build.
 - **Overriding voluptuous's compile internals (`_compile`, `_compile_mapping`, or
