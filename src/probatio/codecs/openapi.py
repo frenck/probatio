@@ -66,6 +66,7 @@ from probatio.codecs._shared import (
     pipeline_parts,
     regex_flags_change_meaning,
     self_is_document_root,
+    shape_key_demands_presence,
     some_of_after_dropped_keys,
     widenings,
 )
@@ -576,9 +577,9 @@ def _record_variable_key(
     """Record a key that matches by shape, reporting a presence rule it cannot carry.
 
     A shape key has no name to put in ``required``. If the mapping demands one
-    anyway (a bare type key under ``required=True``, or ``Required(str)``), no
-    keyword says "some property matching this must exist", so the document accepts
-    its absence: a widening, which strict mode refuses.
+    anyway (see ``shape_key_demands_presence``), no keyword says "some property
+    matching this must exist", so the document accepts its absence: a widening,
+    which strict mode refuses.
     """
     if demands:
         _open("a required key matched by shape rather than by name")
@@ -747,7 +748,13 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 properties[pkey] = removed[pkey] = pval.copy()
         else:
             _record_variable_key(
-                pkey, pval, variable_keys, variable_values, demands=demands
+                pkey,
+                pval,
+                variable_keys,
+                variable_values,
+                demands=shape_key_demands_presence(
+                    key, marker, required_default=required_default
+                ),
             )
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):

@@ -69,6 +69,7 @@ from probatio.codecs._shared import (
     referenced_definition,
     regex_flags_change_meaning,
     render_self,
+    shape_key_demands_presence,
     some_of_after_dropped_keys,
     widenings,
 )
@@ -553,6 +554,13 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             # A type/callable key is a variable key. ``Remove`` still validates a
             # present value before dropping it, so its value schema still applies
             # to the keys it matches, the same as a plain variable key.
+            if shape_key_demands_presence(
+                key, marker, required_default=required_default
+            ):
+                # No keyword says "some property matching this must exist", so
+                # the document accepts an object without one.
+                _open("a required key matched by shape rather than by name")
+
             _record_variable_key(
                 name, value_schema, variable_values, variable_keys, variable_key_names
             )

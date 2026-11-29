@@ -18,7 +18,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
 
 from probatio._compile import matching_rank
-from probatio.markers import Alias, Extra, Forbidden, Remove, Self, resolve_key
+from probatio.markers import (
+    Alias,
+    Extra,
+    Forbidden,
+    Optional,
+    Remove,
+    Required,
+    Self,
+    resolve_key,
+)
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     ASCII,
@@ -1001,6 +1010,31 @@ def merge_dependent_required(groups: Iterable[list[str]]) -> dict[str, list[str]
             for member in members:
                 dependent[member] = [other for other in members if other != member]
     return dependent
+
+
+def shape_key_demands_presence(
+    key: Any, marker: Any, *, required_default: bool
+) -> bool:
+    """Whether a key that matches by shape must match at least one property.
+
+    ``key`` is the raw mapping key and ``marker`` what it resolved to. The engine
+    demands a match for ``Required(str)``, and for a bare ``str`` under
+    ``required=True``. A default does not help a key that names no property, so
+    ``Required(str, default=...)`` demands one too. A raw ``Extra`` is the
+    catch-all and never does, whatever the policy; the markers that make a key
+    optional, or drop or forbid it, never do either.
+
+    No keyword says "some property matching this must exist", so an encoder
+    reports a key this is true for as a widening.
+    """
+    if key is Extra:
+        return False
+    if isinstance(marker, Required):
+        return True
+    if isinstance(marker, Optional | Remove | Forbidden | Alias):
+        return False
+
+    return required_default
 
 
 def covers_every_property_name(key: Any) -> bool:

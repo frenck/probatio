@@ -3716,3 +3716,14 @@ def test_a_custom_serializer_answer_keeps_the_parts_after_an_override(
     )
 
     assert document == {**answer, "type": "array", "items": {"type": "integer"}}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_required_shape_key_with_a_default_is_a_widening(version: str) -> None:
+    """A default cannot fill a key that names no property, so a match is still demanded."""
+    schema = Schema({probatio.Required(str, default="x"): int})
+
+    assert not _accepts(schema, {})
+
+    with pytest.raises(probatio.SchemaError, match="matched by shape"):
+        to_openapi(schema, openapi_version=version, strict=True)
