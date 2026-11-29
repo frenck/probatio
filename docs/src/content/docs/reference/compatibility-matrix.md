@@ -283,7 +283,9 @@ entries are deliberate improvements over a sharp edge. A few are voluptuous
 internals Probatio does not reproduce, or corners where neither behavior is
 useful; those say so. voluptuous's own 0.16.0 test suite runs against Probatio in
 CI: 115 tests pass, and the other 52 are known divergences, marked as strict
-expected failures, so a new difference fails the run.
+expected failures. A failure in one of the 115 fails the run, and so does a marked
+test that starts to pass. A new difference inside a test that is already marked
+would not show there; Probatio's own differential tests are for that.
 
 Each entry reads the same way: the behavior, then what voluptuous does, then what
 Probatio does.
@@ -365,12 +367,13 @@ Probatio does.
 - **`MultipleInvalid.error_type`.** voluptuous has no such attribute. Probatio
   proxies the first error's type. Additive, so existing code is unaffected.
 - **`args` of a validation error (`err.errors[0].args`).** voluptuous builds each
-  error with its message, so `args[0]` is the message. Probatio renders the message
-  on first use: an `Invalid` raised by the engine or a built-in validator holds
-  `(None,)` in `args` until `.msg`, `error_message`, or `str(err)` is read, and the
-  message after that. An `Invalid` you construct yourself (`Invalid("boom")`) has
-  the message in `args` from the start, and `MultipleInvalid.args` holds the list
-  of errors in both. Read `.msg` or `error_message`, not `args`.
+  error with its message, so `args[0]` is the message. Probatio renders a built-in
+  message on first use: an error raised without an explicit message (`Range(min=5)`
+  against `1`, a failed type check) holds `(None,)` in `args` until `.msg`,
+  `error_message`, or `str(err)` is read, and the message after that. An error with
+  an explicit message has it in `args` from the start: one you construct yourself
+  (`Invalid("boom")`), and one from a validator given `msg=`. `MultipleInvalid.args`
+  holds the list of errors in both. Read `.msg` or `error_message`, not `args`.
 - **Comparing a `Remove` marker (`Remove("b") == "b"`).** voluptuous compares a
   `Remove` to the key underneath it, so that is `True`, while hashing it by
   identity, so equal markers hash differently and the hash/equality contract is
@@ -526,9 +529,11 @@ Probatio does.
   validator).** voluptuous calls them while building the schema, so an override
   changes how it validates. Probatio has its own compiler and calls none of the
   four: the subclass validates as a plain `Schema`, and a validator with
-  `__voluptuous_compile__` is used as a plain callable (its `__call__` runs). These
-  are private hooks, not public API. For custom validation write a callable
-  validator, or define `__probatio_validate__` on a type.
+  `__voluptuous_compile__` is used as a plain callable (its `__call__` runs). An
+  object that has the hook and no `__call__` is not a validator to Probatio at all:
+  it is a literal, matched by equality. These are private hooks, not public API.
+  For custom validation write a callable validator, or define
+  `__probatio_validate__` on a type.
 
 These match what the [Compatibility](/getting-started/compatibility/) and
 [Migrating from voluptuous](/getting-started/migrating-from-voluptuous/) pages
