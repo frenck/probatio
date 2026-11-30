@@ -477,8 +477,14 @@ class _SuggestionInvalid(Invalid):
         methods, so neither the value nor a pool entry runs code here, and the
         comparison and hashing difflib does are all ``str``'s.
         """
+        # Asked by type, not by identity with the sentinel: a copied or unpickled
+        # error holds a different sentinel object. The pool is the caller's list
+        # and may have grown since the error was built, so its size is asked again.
         value = self._suggest_value
-        if value is _NO_SUGGESTION:
+        if (
+            not issubclass(type(value), str)
+            or len(self._suggest_pool) > _SUGGESTION_MAX_POOL
+        ):
             return []
 
         exclude = self._suggest_exclude
@@ -499,10 +505,19 @@ class _SuggestionInvalid(Invalid):
         self._suggest_pool = ()
         self._suggest_exclude = _NO_SUGGESTION
 
+    def _suppress_hint(self) -> None:
+        """Settle on no hint without matching, for an error past the cap.
+
+        The empty result is cached, so the error stays settled when it is copied
+        or pickled, where a released value alone would not survive as such.
+        """
+        self._candidates = []
+        self._release_suggestion()
+
     def _may_hint(self) -> bool:
         """Whether this error has, or could still compute, a hint."""
         if self._candidates is None:
-            return self._suggest_value is not _NO_SUGGESTION
+            return issubclass(type(self._suggest_value), str)
         return bool(self._candidates)
 
     def _suffix_text(self) -> str:
@@ -555,23 +570,30 @@ class _SuggestionInvalid(Invalid):
         return output
 
 
-def _limit_hints(errors: list[Invalid]) -> None:
+def _limit_hints(errors: list[Invalid]) -> int:
     """Keep the hint on the first few errors that can carry one, drop the rest.
 
     The count lives in this call, on errors this validation just built, so a
     schema used from several threads shares nothing. A hint already computed is
-    left alone (it was paid for and may have been read), and it counts.
+    left alone (it was paid for and may have been read), and it counts. Returns
+    how many errors could carry a hint.
     """
     hinted = 0
     for error in errors:
         if isinstance(error, _SuggestionInvalid) and error._may_hint():  # noqa: SLF001
             hinted += 1
             if hinted > _SUGGESTION_MAX_HINTED and error._candidates is None:  # noqa: SLF001
-                error._release_suggestion()  # noqa: SLF001
+                error._suppress_hint()  # noqa: SLF001
+
+    return hinted
 
 
 class MultipleInvalid(Invalid):
     """A collection of validation errors gathered from one validation pass."""
+
+    # How many collected errors could carry a hint, once that has been counted.
+    # A class-level default, so the common small collection stores nothing.
+    _hinted: int | None = None
 
     def __init__(self, errors: list[Invalid] | None = None) -> None:
         """Wrap the given child errors (a shallow copy is kept)."""
@@ -582,7 +604,7 @@ class MultipleInvalid(Invalid):
         # so capping here caps the whole validation. Only a collection longer than
         # the cap can exceed it, which keeps the common small one at a length check.
         if len(copied) > _SUGGESTION_MAX_HINTED:
-            _limit_hints(copied)
+            self._hinted = _limit_hints(copied)
 
     def __repr__(self) -> str:
         """Show the wrapped errors."""
@@ -648,6 +670,21 @@ class MultipleInvalid(Invalid):
     def add(self, error: Invalid) -> None:
         """Append another error to the collection."""
         self.errors.append(error)
+
+        # A collection built up one error at a time is capped like one built at
+        # once. Only an error that could carry a hint is of interest, and the
+        # errors already here are counted once, on the first such error.
+        if not (isinstance(error, _SuggestionInvalid) and error._may_hint()):  # noqa: SLF001
+            return
+
+        hinted = self._hinted
+        if hinted is None:
+            self._hinted = _limit_hints(self.errors)
+            return
+
+        self._hinted = hinted + 1
+        if hinted >= _SUGGESTION_MAX_HINTED and error._candidates is None:  # noqa: SLF001
+            error._suppress_hint()  # noqa: SLF001
 
     def prepend(self, path: list[Any]) -> None:
         """Prepend the path segments to every wrapped error."""

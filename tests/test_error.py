@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import gc
+import pickle
 import weakref
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -839,3 +841,70 @@ def test_hint_from_a_concurrent_read_wins() -> None:
 
     error._match = match_while_another_read_finishes  # type: ignore[method-assign]
     assert error.candidates == ["name"]
+
+
+def test_a_pool_grown_past_the_cap_after_the_error_was_built_gives_no_hint() -> None:
+    """The pool is the caller's list, so its size is asked again when matching."""
+    pool = ["name"]
+    error = InInvalid(suggest_value="nmae", suggest_pool=pool)
+    pool.extend(f"option_{index}" for index in range(error_module._SUGGESTION_MAX_POOL))
+
+    assert error.candidates == []
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [copy.deepcopy, lambda e: pickle.loads(pickle.dumps(e))],  # noqa: S301
+)
+def test_a_copied_error_still_renders(duplicate: Callable[[Any], Any]) -> None:
+    """A copy holds another sentinel object, and reads as the original would."""
+    cap = error_module._SUGGESTION_MAX_HINTED
+    children: list[Invalid] = [
+        InInvalid(suggest_value="nmae", suggest_pool=["name"]) for _ in range(cap + 1)
+    ]
+    collection = probatio.MultipleInvalid(children)
+    unhintable = InInvalid(suggest_value=5, suggest_pool=["name"])
+
+    assert duplicate(collection.errors[0]).candidates == ["name"]
+    assert duplicate(collection.errors[cap]).candidates == []
+    assert duplicate(unhintable).candidates == []
+    assert "did you mean" not in duplicate(collection.errors[cap]).msg
+
+
+@pytest.mark.parametrize("start", [0, 5, 30])
+def test_errors_added_one_at_a_time_are_capped(start: int) -> None:
+    """A collection filled through ``add`` hints as many errors as one built at once."""
+    cap = error_module._SUGGESTION_MAX_HINTED
+
+    def hintable() -> Invalid:
+        return InInvalid(suggest_value="nmae", suggest_pool=["name"])
+
+    collection = probatio.MultipleInvalid([hintable() for _ in range(start)])
+    collection.add(Invalid("plain"))
+    for _ in range(100):
+        collection.add(hintable())
+
+    hinted = [bool(getattr(child, "candidates", [])) for child in collection.errors]
+
+    # The first errors that can carry a hint keep it, in the order they came.
+    assert sum(hinted) == cap
+    assert sum(hinted[:start]) == min(start, cap)
+
+
+def test_a_callable_that_collects_its_own_errors_is_capped() -> None:
+    """A validator that raises a collection it filled with ``add`` matches only the cap."""
+
+    def collect(value: list[str]) -> list[str]:
+        errors = probatio.MultipleInvalid()
+        for item in value:
+            try:
+                In(["name", "port"])(item)
+            except Invalid as error:
+                errors.add(error)
+        raise errors
+
+    with pytest.raises(probatio.MultipleInvalid) as caught:
+        Schema(collect)(["nmae"] * 500)
+
+    hinted = sum("did you mean" in child.msg for child in caught.value.errors)
+    assert hinted == error_module._SUGGESTION_MAX_HINTED
