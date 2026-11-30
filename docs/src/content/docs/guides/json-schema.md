@@ -78,7 +78,8 @@ of the same value, is the exception. There are three kinds:
 
 - One that converts to a JSON type renders that type. `Coerce(int)` is an
   `integer` and `Boolean()` is a `boolean`. The schema also takes `"8080"` or
-  `"yes"` and converts them; the document does not.
+  `"yes"` and converts them; the document does not. `Clamp(0, 10)` renders its
+  range: the schema also takes `15` and returns `10`.
 - One that parses into a Python object renders the form it reads. `FromEpoch()`
   returns a `datetime` and renders as a `number`, and `AsDatetime()` renders as a
   `date-time` string.

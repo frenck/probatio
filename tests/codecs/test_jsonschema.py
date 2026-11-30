@@ -32,6 +32,7 @@ from probatio import (
     Base64,
     Boolean,
     ByteLength,
+    Clamp,
     Coerce,
     Contains,
     Date,
@@ -175,6 +176,18 @@ def test_range_bounds() -> None:
     assert to_json_schema(Schema(Range(min=0, min_included=False))) == {
         "exclusiveMinimum": 0,
     }
+
+
+def test_clamp_renders_its_range_like_openapi() -> None:
+    """Clamp renders inclusive bounds, the value worth sending, as to_openapi does."""
+    for schema in (
+        Schema(Clamp(min=0, max=10)),
+        Schema(All(int, Clamp(min=0, max=10))),
+        Schema(Clamp(min=1)),
+    ):
+        document = to_json_schema(schema, strict=True)
+        assert document == to_openapi(schema)
+    assert to_json_schema(Schema(Clamp(min=0, max=10))) == {"minimum": 0, "maximum": 10}
 
 
 def test_length_bounds() -> None:

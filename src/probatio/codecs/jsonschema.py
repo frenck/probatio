@@ -111,6 +111,7 @@ from probatio.validators import (
     Base64,
     Boolean,
     Capitalize,
+    Clamp,
     Coerce,
     Contains,
     Date,
@@ -1367,7 +1368,7 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if equality is not None:
         return equality
 
-    if isinstance(node, Range):
+    if isinstance(node, Range | Clamp):
         return _convert_range(node)
 
     if isinstance(node, Length):
@@ -1559,20 +1560,26 @@ def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
     return {"type": "string", "pattern": anchored}
 
 
-def _convert_range(node: Range) -> dict[str, Any]:
-    """Render a Range as JSON Schema minimum/maximum bounds.
+def _convert_range(node: Range | Clamp) -> dict[str, Any]:
+    """Render a Range or Clamp as JSON Schema minimum/maximum bounds.
+
+    A ``Clamp`` accepts any number and returns one inside its bounds, so like any
+    converter it renders the value worth sending: the range, inclusive (as
+    ``to_openapi`` and voluptuous-openapi render it).
 
     A non-numeric bound (a ``datetime``, say) has no JSON Schema numeric keyword
     and would make the output non-serializable, so such a bound is omitted rather
     than emitted raw.
     """
+    min_included = not isinstance(node, Range) or node.min_included
+    max_included = not isinstance(node, Range) or node.max_included
     result: dict[str, Any] = {}
     minimum = _json_safe(node.min)
     maximum = _json_safe(node.max)
     if node.min is not None and isinstance(minimum, int | float):
-        result["minimum" if node.min_included else "exclusiveMinimum"] = minimum
+        result["minimum" if min_included else "exclusiveMinimum"] = minimum
     if node.max is not None and isinstance(maximum, int | float):
-        result["maximum" if node.max_included else "exclusiveMaximum"] = maximum
+        result["maximum" if max_included else "exclusiveMaximum"] = maximum
 
     return result
 
