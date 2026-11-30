@@ -1732,11 +1732,15 @@ def single_item_type(args: tuple[Any, ...]) -> Any:
     """Return the one item type a ``list``/``set``/``tuple`` alias declares.
 
     ``tuple[int, ...]`` and ``tuple[int, int]`` declare ``int``; ``tuple[int,
-    str]`` declares no single item type, so it gives ``MIXED_ITEMS``. Asked without
-    ``==``, which a class with its own metaclass could answer with code of its own
-    (see ``same_declared``).
+    str]`` declares no single item type, and neither does ``list[...]``, which
+    names no type at all: both give ``MIXED_ITEMS``. Asked without ``==``, which a
+    class with its own metaclass could answer with code of its own (see
+    ``same_declared``).
     """
     items = [arg for arg in args if arg is not Ellipsis]
+    if not items:
+        return MIXED_ITEMS
+
     first = items[0]
     return first if all(same_declared(item, first) for item in items) else MIXED_ITEMS
 

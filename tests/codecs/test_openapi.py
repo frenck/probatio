@@ -218,6 +218,12 @@ def test_a_tuple_repeating_one_parameterized_type_keeps_its_items() -> None:
     }
 
 
+@pytest.mark.parametrize("alias", [list[...], tuple[...]], ids=["list", "tuple"])
+def test_an_alias_naming_no_item_type_renders_a_plain_array(alias: object) -> None:
+    """``list[...]`` names no type: a plain array, not a crash."""
+    assert to_openapi(Schema(alias)) == {"type": "array", "items": {}}
+
+
 def test_a_required_wildcard_any_key_names_its_keys_openly() -> None:
     """The names stay allowed with open schemas; omitting them would forbid them.
 

@@ -365,6 +365,7 @@ def test_a_non_finite_default_is_left_out() -> None:
             {"type": "array"},
         ),
         (list[None], {"type": "array", "items": {"type": "null"}}),
+        (list[...], {"type": "array"}),
         (
             dict[str, int],
             {
@@ -384,6 +385,7 @@ def test_a_non_finite_default_is_left_out() -> None:
         "tuple-repeated-generic",
         "tuple-mixed-generic",
         "list-of-none",
+        "list-of-ellipsis",
         "dict",
         "dict-any",
         "unique",
