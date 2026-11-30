@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from typing import Any, cast
 
-from probatio._messages import plain_strings, render
+from probatio._messages import render
 
 # A single rendered path segment is capped at this length, so an error string
 # cannot be blown up by a huge attacker-controlled mapping key. Far longer than
@@ -348,6 +348,27 @@ class Invalid(Error):
 # reader can already see, where an unknown key has only the hint to go on.
 _SUGGESTION_CUTOFF = 0.7
 
+# The longest value a hint is matched for. Keys and option values are identifiers,
+# a few dozen characters at most, so a longer value is not a typo of one. difflib
+# pays for the value's length (a 1,000,000 character key took 150 to 300 ms to
+# hint), so the value an attacker controls is capped. The pool needs no cap of its
+# own: an entry more than about 1.86 times the value's length cannot reach the
+# cutoff, and difflib rejects it on the two lengths alone, without comparing.
+_SUGGESTION_MAX_LENGTH = 200
+
+# The largest pool a hint is matched against. A typo-shaped value costs about two
+# microseconds per entry, so a pool this size costs about 2 ms per hinted error.
+# Real option sets stay well under it (the IANA time zones are about 600), and an
+# ``In`` this large already lists every allowed value in its message.
+_SUGGESTION_MAX_POOL = 1000
+
+# How many errors of one validation get a hint. Each hint is a match against the
+# whole pool, so a payload with many unknown keys multiplies the cost: 10,000 of
+# them against a 500-key schema took 17 seconds to render. Past this many, the
+# reader faces a wall of errors rather than a typo. Twenty hints against a
+# 20-key schema render in about 1 ms, and against the largest pool in about 40 ms.
+_SUGGESTION_MAX_HINTED = 20
+
 _NO_SUGGESTION = object()
 
 
@@ -360,7 +381,23 @@ class _SuggestionInvalid(Invalid):
     never pays for it; a surfaced error pays exactly once and caches the result.
     The "``, did you mean ...?``" suffix is appended to the default message only
     (a custom ``msg`` still records candidates but keeps its own text).
+
+    The value is untrusted input, so the match never runs its code: only a
+    ``str`` (or subclass) is matched, read through ``str``'s own methods, and
+    the value is kept only while a hint can still use it. Past the limits above
+    (value length, pool size, hints per validation) ``candidates`` is empty, as
+    when nothing was close.
     """
+
+    # Class-level defaults, as on ``Invalid``: an error that cannot hint (and every
+    # error before its first read) skips these stores, and the stores skipped pay
+    # for the value checks in ``__init__`` on the reject path.
+    _suggest_value: Any = _NO_SUGGESTION
+    _suggest_pool: tuple[str, ...] | list[str] = ()
+    _suggest_exclude: Any = _NO_SUGGESTION
+    _with_suffix = True
+    _candidates: list[str] | None = None
+    _suffix_cache: str | None = None
 
     def __init__(
         self,
@@ -384,12 +421,24 @@ class _SuggestionInvalid(Invalid):
         unknown key must not suggest itself back); it is applied lazily with the
         match, so the raiser can pass its prebuilt pool without copying it.
         """
-        self._suggest_value = suggest_value
-        self._suggest_pool = suggest_pool
-        self._suggest_exclude = suggest_exclude
-        self._with_suffix = suffix
-        self._candidates: list[str] | None = None
-        self._suffix_cache: str | None = None
+        # Keep the value only when a hint can use it, so an error that outlives
+        # the payload does not pin a large input. The value is read through
+        # ``type()`` and ``str.__len__`` only, never through a method a subclass
+        # can override; a plain ``str`` takes the cheaper ``len``.
+        value_type = type(suggest_value)
+        if value_type is str:
+            hintable = len(suggest_value) <= _SUGGESTION_MAX_LENGTH
+        else:
+            hintable = (
+                issubclass(value_type, str)
+                and str.__len__(suggest_value) <= _SUGGESTION_MAX_LENGTH
+            )
+        if hintable and 0 < len(suggest_pool) <= _SUGGESTION_MAX_POOL:
+            self._suggest_value = suggest_value
+            self._suggest_pool = suggest_pool
+            self._suggest_exclude = suggest_exclude
+        if not suffix:
+            self._with_suffix = False
 
         super().__init__(
             message,
@@ -405,19 +454,56 @@ class _SuggestionInvalid(Invalid):
     @property
     def candidates(self) -> list[str]:
         """The close matches among the allowed values, computed on first read."""
+        cached = self._candidates
+        if cached is not None:
+            return cached
+
+        matches = self._match()
+
+        # A concurrent read may have matched first and released the value, which
+        # leaves this read with an empty match; its result wins.
+        cached = self._candidates
+        if cached is not None:
+            return cached
+
+        self._candidates = matches
+        self._release_suggestion()
+        return matches
+
+    def _match(self) -> list[str]:
+        """Match the value against the pool, on plain ``str`` copies only.
+
+        ``str.__str__`` copies a subclass's characters without calling its own
+        methods, so neither the value nor a pool entry runs code here, and the
+        comparison and hashing difflib does are all ``str``'s.
+        """
+        value = self._suggest_value
+        if value is _NO_SUGGESTION:
+            return []
+
+        exclude = self._suggest_exclude
+        plain_exclude = str.__str__(exclude) if issubclass(type(exclude), str) else None
+        pool = [
+            str.__str__(name)
+            for name in self._suggest_pool
+            if issubclass(type(name), str)
+        ]
+        if plain_exclude is not None:
+            pool = [name for name in pool if name != plain_exclude]
+
+        return get_close_matches(str.__str__(value), pool, cutoff=_SUGGESTION_CUTOFF)
+
+    def _release_suggestion(self) -> None:
+        """Drop the value and its pool; no hint will be matched from them again."""
+        self._suggest_value = _NO_SUGGESTION
+        self._suggest_pool = ()
+        self._suggest_exclude = _NO_SUGGESTION
+
+    def _may_hint(self) -> bool:
+        """Whether this error has, or could still compute, a hint."""
         if self._candidates is None:
-            value = self._suggest_value
-            if isinstance(value, str):
-                pool: tuple[str, ...] | list[str] = self._suggest_pool
-                if self._suggest_exclude is not _NO_SUGGESTION:
-                    exclude = self._suggest_exclude
-                    pool = [name for name in pool if name != exclude]
-                self._candidates = plain_strings(
-                    get_close_matches(value, pool, cutoff=_SUGGESTION_CUTOFF)
-                )
-            else:
-                self._candidates = []
-        return self._candidates
+            return self._suggest_value is not _NO_SUGGESTION
+        return bool(self._candidates)
 
     def _suffix_text(self) -> str:
         """Return the ``, did you mean ...?`` fragment for the message, cached.
@@ -469,12 +555,34 @@ class _SuggestionInvalid(Invalid):
         return output
 
 
+def _limit_hints(errors: list[Invalid]) -> None:
+    """Keep the hint on the first few errors that can carry one, drop the rest.
+
+    The count lives in this call, on errors this validation just built, so a
+    schema used from several threads shares nothing. A hint already computed is
+    left alone (it was paid for and may have been read), and it counts.
+    """
+    hinted = 0
+    for error in errors:
+        if isinstance(error, _SuggestionInvalid) and error._may_hint():  # noqa: SLF001
+            hinted += 1
+            if hinted > _SUGGESTION_MAX_HINTED and error._candidates is None:  # noqa: SLF001
+                error._release_suggestion()  # noqa: SLF001
+
+
 class MultipleInvalid(Invalid):
     """A collection of validation errors gathered from one validation pass."""
 
     def __init__(self, errors: list[Invalid] | None = None) -> None:
         """Wrap the given child errors (a shallow copy is kept)."""
-        self.errors: list[Invalid] = list(errors) if errors else []
+        copied: list[Invalid] = list(errors) if errors else []
+        self.errors = copied
+
+        # The engines flatten every collected error into the outermost collection,
+        # so capping here caps the whole validation. Only a collection longer than
+        # the cap can exceed it, which keeps the common small one at a length check.
+        if len(copied) > _SUGGESTION_MAX_HINTED:
+            _limit_hints(copied)
 
     def __repr__(self) -> str:
         """Show the wrapped errors."""
