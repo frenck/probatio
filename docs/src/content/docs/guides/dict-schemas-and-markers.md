@@ -131,7 +131,8 @@ error past the first 20 that could carry one in a single validation: a payload
 with ten thousand unknown keys gets the same errors, without paying for ten
 thousand matches. An `In` with more than 1,000 options suggests nothing either; its
 message already lists them. Past a limit the error is otherwise unchanged:
-`candidates` is empty, as when nothing was close.
+`candidates` is empty, as when nothing was close. A `SomeOf` joins the messages of
+its failed branches while it validates, so those carry no suggestion at all.
 
 The three policies are `PREVENT_EXTRA` (the default), `ALLOW_EXTRA` (keep unknown
 keys untouched), and `REMOVE_EXTRA` (drop them from the result):
