@@ -595,6 +595,21 @@ def _limit_hints(errors: list[Invalid], hinted: int = 0) -> int:
     return hinted
 
 
+def settle_hints(errors: list[Invalid]) -> None:
+    """Settle every error that has not matched a hint yet on having none.
+
+    For a caller that renders messages while it validates. A hint is matched
+    when a message is first read, which is a cost the reader of an error
+    chooses to pay; rendering during validation would charge it for every
+    failing value of a payload, before anyone asked for a message.
+    """
+    for error in errors:
+        if isinstance(error, MultipleInvalid):
+            settle_hints(error.errors)
+        elif isinstance(error, _SuggestionInvalid) and error._candidates is None:  # noqa: SLF001
+            error._suppress_hint()  # noqa: SLF001
+
+
 class MultipleInvalid(Invalid):
     """A collection of validation errors gathered from one validation pass."""
 

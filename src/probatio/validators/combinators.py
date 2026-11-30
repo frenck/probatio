@@ -23,6 +23,7 @@ from probatio.error import (
     NotEnoughValid,
     SchemaError,
     TooManyValid,
+    settle_hints,
 )
 from probatio.markers import Remove
 from probatio.schema import PREVENT_EXTRA, Schema, compile_schema
@@ -882,7 +883,15 @@ class SomeOf(_Combinator):
             if self.min_valid <= passed <= self.max_valid:
                 return value
 
-            message = self.msg or ", ".join(str(error) for error in errors)
+            if self.msg:
+                message = self.msg
+            else:
+                # The message joins the branch messages now, for every failing
+                # value, so it leaves the "did you mean" hints out: a list of
+                # values that all miss would pay for a match each.
+                settle_hints(errors)
+                message = ", ".join(str(error) for error in errors)
+
             if passed > self.max_valid:
                 # Joining branch errors matches voluptuous, but when every branch
                 # passed there are no errors and the message would be empty ("");

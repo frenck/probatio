@@ -14,6 +14,7 @@ from probatio import (
     And,
     Any,
     Coerce,
+    In,
     Invalid,
     MultipleInvalid,
     Or,
@@ -27,6 +28,7 @@ from probatio import (
     TaggedUnion,
     Union,
 )
+from probatio import error as error_module
 from probatio.error import (
     AnyInvalid,
     NotEnoughValid,
@@ -732,3 +734,58 @@ def test_any_float_shortcut_does_not_hash_the_type_of_a_value() -> None:
     value = Odd("x")
 
     assert Schema(Any(float, str))(value) is value
+
+
+def test_some_of_joins_branch_messages_without_a_hint() -> None:
+    """SomeOf renders while it validates, so its message carries no "did you mean"."""
+    schema = Schema(SomeOf([In(["name"]), {"name": int}], min_valid=1))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema("nmae")
+
+    message = str(caught.value)
+    assert "value must be one of ['name']" in message
+    assert "did you mean" not in message
+
+
+def test_some_of_does_not_match_a_hint_for_every_failing_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A list of values that all miss inside a SomeOf asks the matcher for nothing."""
+    calls = 0
+    real_match = error_module.get_close_matches
+
+    def counting(*args: object, **kwargs: object) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return real_match(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(error_module, "get_close_matches", counting)
+    schema = Schema([SomeOf([In(["name", "port"])], min_valid=1)])
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(["nmae"] * 200)
+
+    assert len(caught.value.errors) == 200
+    assert [str(error) for error in caught.value.errors]
+    assert calls == 0
+
+
+@pytest.mark.parametrize(("msg", "candidates"), [("custom", ["name"]), (None, [])])
+def test_some_of_settles_branch_hints_only_when_it_renders_them(
+    msg: str | None, candidates: list[str]
+) -> None:
+    """With ``msg`` set nothing is rendered, so a branch error keeps its hint."""
+    raised: list[Invalid] = []
+
+    def branch(value: object) -> object:
+        try:
+            return In(["name"])(value)
+        except Invalid as error:
+            raised.append(error)
+            raise
+
+    with pytest.raises(MultipleInvalid):
+        Schema(SomeOf([branch], min_valid=1, msg=msg))("nmae")
+
+    assert raised[0].candidates == candidates  # type: ignore[attr-defined]
