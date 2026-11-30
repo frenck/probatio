@@ -75,6 +75,32 @@ def test_validate_config_compiled(benchmark: Any) -> None:
     assert result["port"] == 443
 
 
+# The same schema with only the required key given, so every defaulted key is
+# absent. The payload above supplies them all, which leaves filling a default (the
+# marker's ``default`` is read on each validation) and running a factory unmeasured.
+CONFIG_DEFAULTS_PAYLOAD = {"name": "service"}
+CONFIG_DEFAULTS_RESULT = {
+    "name": "service",
+    "port": 8080,
+    "host": "localhost",
+    "tags": [],
+}
+
+
+def test_validate_config_defaults(benchmark: Any) -> None:
+    """Validate a payload that leaves every defaulted key absent (interpreted)."""
+    result = benchmark(CONFIG, CONFIG_DEFAULTS_PAYLOAD)
+    # Assert every default was filled, so the benchmark cannot look faster by
+    # skipping one.
+    assert result == CONFIG_DEFAULTS_RESULT
+
+
+def test_validate_config_defaults_compiled(benchmark: Any) -> None:
+    """Fill the same defaults through the generated validator."""
+    result = benchmark(CONFIG_COMPILED, CONFIG_DEFAULTS_PAYLOAD)
+    assert result == CONFIG_DEFAULTS_RESULT
+
+
 def test_compile_config(benchmark: Any) -> None:
     """Build the full configuration schema from scratch (no code generation)."""
     result = benchmark(lambda: probatio.Schema(_config_schema(), compile=False))
