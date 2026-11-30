@@ -190,6 +190,25 @@ def test_clamp_renders_its_range_like_openapi() -> None:
     assert to_json_schema(Schema(Clamp(min=0, max=10))) == {"minimum": 0, "maximum": 10}
 
 
+@pytest.mark.parametrize(
+    ("validator", "bounds"),
+    [
+        (Clamp(min=True), {"minimum": 1}),
+        (Clamp(max=False), {"maximum": 0}),
+        (Range(min=True, max=5), {"minimum": 1, "maximum": 5}),
+    ],
+    ids=["clamp-min", "clamp-max", "range-min"],
+)
+def test_a_boolean_bound_renders_as_the_number_it_compares_as(
+    validator: object, bounds: dict[str, int]
+) -> None:
+    """A bool bound is a number in Python, not in JSON; both encoders render one."""
+    document = to_json_schema(Schema(validator), strict=True)
+    jsonschema.Draft202012Validator.check_schema(document)
+    assert document == bounds
+    assert to_openapi(Schema(validator), strict=True) == bounds
+
+
 def test_length_bounds() -> None:
     """Length exports minLength/maxLength."""
     assert to_json_schema(Schema(Length(min=1, max=3))) == {

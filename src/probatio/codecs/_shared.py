@@ -1723,6 +1723,24 @@ def ordered_values(values: Any) -> list[Any]:
     return list(values)
 
 
+def numeric_bound(value: Any) -> int | float | None:
+    """Return a range bound as a JSON number, or None when it renders no keyword.
+
+    ``minimum`` and ``maximum`` take a number. A ``bool`` is one in Python, where
+    ``True`` compares as ``1``, but not in JSON, so it becomes the number it
+    compares as. A bound with no numeric form (a ``datetime``, say) renders none.
+    """
+    if value is None:
+        return None
+
+    safe = json_safe(value)
+    if isinstance(safe, bool):
+        return int(safe)
+    if isinstance(safe, int | float):
+        return safe
+    return None
+
+
 def json_safe(value: Any) -> Any:  # noqa: PLR0911
     """Convert a value to a JSON-representable form, or ``UNREPRESENTABLE``.
 

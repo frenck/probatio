@@ -75,6 +75,7 @@ from probatio.codecs._shared import (
 )
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
+from probatio.codecs._shared import numeric_bound as _numeric_bound
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.error import (
     ContainsInvalid,
@@ -1569,16 +1570,16 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
 
     A non-numeric bound (a ``datetime``, say) has no JSON Schema numeric keyword
     and would make the output non-serializable, so such a bound is omitted rather
-    than emitted raw.
+    than emitted raw. A ``bool`` bound becomes the number it compares as.
     """
     min_included = not isinstance(node, Range) or node.min_included
     max_included = not isinstance(node, Range) or node.max_included
     result: dict[str, Any] = {}
-    minimum = _json_safe(node.min)
-    maximum = _json_safe(node.max)
-    if node.min is not None and isinstance(minimum, int | float):
+    minimum = _numeric_bound(node.min)
+    maximum = _numeric_bound(node.max)
+    if minimum is not None:
         result["minimum" if min_included else "exclusiveMinimum"] = minimum
-    if node.max is not None and isinstance(maximum, int | float):
+    if maximum is not None:
         result["maximum" if max_included else "exclusiveMaximum"] = maximum
 
     return result
