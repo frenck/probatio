@@ -165,6 +165,14 @@ def test_some_of_keys_too_many_passes_with_failed_branches() -> None:
     assert error.placeholders == {"passed": 2, "max": 1}
 
 
+def test_some_of_keeps_the_empty_text_when_every_branch_passed_too_few() -> None:
+    """A ``min_valid`` above the branch count fails with voluptuous's empty text."""
+    error = _first_error(Schema(SomeOf([int], min_valid=2)), 1)
+    assert str(error) == ""
+    assert error.translation_key == "not_enough_valid"
+    assert error.placeholders == {"passed": 1, "min": 2}
+
+
 def test_check_carries_the_generic_key() -> None:
     """A failed ``Check`` keeps its message and carries the generic key."""
     error = _first_error(Schema(Check(lambda value: value > 0, "must be positive")), -1)

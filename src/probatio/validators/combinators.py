@@ -893,17 +893,20 @@ class SomeOf(_Combinator):
 
             # The text joins the branch errors, as voluptuous does; the key names
             # the count that went wrong, so a translation can say that instead.
-            # When every branch passed there is nothing to join and the message
-            # would be empty (""), so the key's own sentence says it.
-            error_class: type[Invalid]
             if passed > self.max_valid:
-                error_class, key = TooManyValid, "too_many_valid"
-                placeholders = {"passed": passed, "max": self.max_valid}
-            else:
-                error_class, key = NotEnoughValid, "not_enough_valid"
-                placeholders = {"passed": passed, "min": self.min_valid}
-            raise error_class(
-                message or None, translation_key=key, placeholders=placeholders
+                # When every branch passed there is nothing to join and the text
+                # would be empty (""), so the key's own sentence says it instead.
+                raise TooManyValid(
+                    message or None,
+                    translation_key="too_many_valid",
+                    placeholders={"passed": passed, "max": self.max_valid},
+                )
+            # Kept as voluptuous has it, even empty: a ``min_valid`` above the
+            # number of branches fails with every branch passed and nothing joined.
+            raise NotEnoughValid(
+                message,
+                translation_key="not_enough_valid",
+                placeholders={"passed": passed, "min": self.min_valid},
             )
         finally:
             # On every way out; see ``Invalid``.

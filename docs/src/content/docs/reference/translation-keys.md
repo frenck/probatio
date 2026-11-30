@@ -16,8 +16,10 @@ validator replaces the rendered text but keeps the key. On `All`, `Any` and
 `Maybe`, which report the error of the part that failed, that is the key the
 failing part's error carries. `SomeOf` joins its branch errors into the text, as
 voluptuous does, and keys the count that went wrong (`not_enough_valid`,
-`too_many_valid`). `Check` has no sentence of its own, so its key is the generic
-`not_a_valid_value`.
+`too_many_valid`). `Check` has no sentence of its own, so a predicate that returns
+false, or raises something other than `Invalid`, gets the generic
+`not_a_valid_value`; an `Invalid` the predicate raises passes through with its
+own key.
 
 Templates are `str.format` style. The canonical source is the catalog in
 `probatio._messages`; this table mirrors it. One entry is a fragment rather
