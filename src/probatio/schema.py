@@ -700,40 +700,14 @@ class Schema:
             message = "extend expects a mapping schema"
             raise SchemaError(message)
 
-        merged = dict(self.schema)
-        # Match on the bare key underneath every marker, so an extension key
-        # replaces the existing one whatever marker either side wears: a bare key
-        # overrides a ``Required`` one, and a ``Remove`` overrides both. Popping by
-        # the key object instead would rely on marker hashing, which ``Remove``
-        # breaks by hashing on identity: the pop misses and the shadowed key stays
-        # in the merged schema, neither removed nor optional (issue #352).
-        existing_keys = _literal_index(merged)
-
-        for key, value in schema.items():
-            try:
-                # Consumed from the map as well as from ``merged``, so a second
-                # extension key for the same literal adds rather than pops twice.
-                existing_key = existing_keys.pop(_key_literal(key), _NO_MATCH)
-            except TypeError:
-                # An unhashable literal is not in the index, so nothing matches
-                # there. The marker around it is still hashable (``Remove`` hashes
-                # by identity), so fall back to the key object: an extension that
-                # reuses the very same marker addresses the entry it already keys,
-                # and a nested mapping under it still merges rather than replaces.
-                existing_key = key if key in merged else _NO_MATCH
-            existing = (
-                merged.pop(existing_key) if existing_key is not _NO_MATCH else _NO_MATCH
-            )
-            # When both sides are mappings, merge them recursively rather than
-            # replacing wholesale, so an extension touching one nested key keeps
-            # the base's other nested keys (voluptuous semantics).
-            if isinstance(existing, dict) and isinstance(value, dict):
-                merged[key] = Schema(existing).extend(value).schema
-            else:
-                merged[key] = value
         # Rebuild as the same class, so extending a Schema subclass returns that
-        # subclass (voluptuous PR, parity with ``type(self)``).
-        return type(self)(merged, required=result_required, extra=result_extra)
+        # subclass (voluptuous PR, parity with ``type(self)``). The merge itself
+        # only moves dictionary entries; the result is compiled once, here.
+        return type(self)(
+            _merge_mappings(self.schema, schema),
+            required=result_required,
+            extra=result_extra,
+        )
 
     @staticmethod
     def _normalize_schema_extension(
@@ -768,6 +742,47 @@ class Schema:
             )
 
         return result
+
+
+def _merge_mappings(base: dict[Any, Any], extension: dict[Any, Any]) -> dict[Any, Any]:
+    """Return ``base`` with ``extension``'s keys merged in, for ``Schema.extend``.
+
+    A key in ``extension`` replaces the matching one in ``base``, marker and value
+    both. Where both values are mappings they merge the same way, so an extension
+    touching one nested key keeps the base's other nested keys (voluptuous
+    semantics).
+    """
+    merged = dict(base)
+    # Match on the bare key underneath every marker, so an extension key
+    # replaces the existing one whatever marker either side wears: a bare key
+    # overrides a ``Required`` one, and a ``Remove`` overrides both. Popping by
+    # the key object instead would rely on marker hashing, which ``Remove``
+    # breaks by hashing on identity: the pop misses and the shadowed key stays
+    # in the merged schema, neither removed nor optional (issue #352).
+    existing_keys = _literal_index(merged)
+
+    for key, value in extension.items():
+        try:
+            # Consumed from the map as well as from ``merged``, so a second
+            # extension key for the same literal adds rather than pops twice.
+            existing_key = existing_keys.pop(_key_literal(key), _NO_MATCH)
+        except TypeError:
+            # An unhashable literal is not in the index, so nothing matches
+            # there. The marker around it is still hashable (``Remove`` hashes
+            # by identity), so fall back to the key object: an extension that
+            # reuses the very same marker addresses the entry it already keys,
+            # and a nested mapping under it still merges rather than replaces.
+            existing_key = key if key in merged else _NO_MATCH
+        existing = (
+            merged.pop(existing_key) if existing_key is not _NO_MATCH else _NO_MATCH
+        )
+
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _merge_mappings(existing, value)
+        else:
+            merged[key] = value
+
+    return merged
 
 
 def compile_schema(
