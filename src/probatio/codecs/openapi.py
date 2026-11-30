@@ -1567,8 +1567,9 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     OpenAPI 3.0 (Draft 4) spells an exclusive bound as a boolean flag beside the
     inclusive keyword (``minimum`` plus ``exclusiveMinimum: true``); 3.1 (JSON
     Schema) uses the numeric ``exclusiveMinimum`` form. A non-numeric bound (a
-    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted. A ``bool``
-    bound becomes the number it compares as.
+    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted: a
+    widening, which strict mode refuses. A ``bool`` bound becomes the number it
+    compares as.
     """
     result: dict[str, Any] = {}
     min_exclusive = isinstance(node, Range) and not node.min_included
@@ -1583,6 +1584,12 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
         result.update(
             _oa_bound("maximum", maximum, exclusive=max_exclusive, version=version)
         )
+
+    if (node.min is not None and minimum is None) or (
+        node.max is not None and maximum is None
+    ):
+        _imprecise(f"a non-numeric bound of {node!r}")
+
     return result
 
 

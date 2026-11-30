@@ -299,6 +299,24 @@ def _open(reason: str) -> dict[str, Any]:
     return {}
 
 
+def _imprecise(reason: str) -> None:
+    """Report a rendering that is kept but says a little more than the schema.
+
+    Unlike ``_open`` the rest of the document stands, one shade looser than what
+    it describes. Strict mode refuses it all the same, since a caller asking for
+    strict wants the document to be exact. Mirrors ``to_openapi``'s ``_imprecise``.
+    """
+    if not _options().strict:
+        note_widening()
+        return
+
+    message = (
+        f"to_json_schema cannot represent {reason} exactly; the rendering is wider "
+        "than the schema (pass strict=False to allow it)"
+    )
+    raise SchemaError(message)
+
+
 def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]:
     """Dispatch a schema node to the right JSON Schema renderer.
 
@@ -1570,7 +1588,8 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
 
     A non-numeric bound (a ``datetime``, say) has no JSON Schema numeric keyword
     and would make the output non-serializable, so such a bound is omitted rather
-    than emitted raw. A ``bool`` bound becomes the number it compares as.
+    than emitted raw: a widening, which strict mode refuses. A ``bool`` bound
+    becomes the number it compares as.
     """
     min_included = not isinstance(node, Range) or node.min_included
     max_included = not isinstance(node, Range) or node.max_included
@@ -1581,6 +1600,11 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
         result["minimum" if min_included else "exclusiveMinimum"] = minimum
     if maximum is not None:
         result["maximum" if max_included else "exclusiveMaximum"] = maximum
+
+    if (node.min is not None and minimum is None) or (
+        node.max is not None and maximum is None
+    ):
+        _imprecise(f"a non-numeric bound of {node!r}")
 
     return result
 

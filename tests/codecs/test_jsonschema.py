@@ -209,6 +209,26 @@ def test_a_boolean_bound_renders_as_the_number_it_compares_as(
     assert to_openapi(Schema(validator), strict=True) == bounds
 
 
+@pytest.mark.parametrize(
+    "validator",
+    [
+        Range(min=dt.datetime(2026, 1, 1), max=5),
+        Clamp(min=dt.datetime(2026, 1, 1)),
+    ],
+    ids=["range", "clamp"],
+)
+def test_a_bound_with_no_numeric_form_is_refused_under_strict(
+    validator: object,
+) -> None:
+    """A dropped bound widens the document: strict refuses, otherwise it is left out."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError, match="non-numeric bound"):
+            encode(Schema(validator), strict=True)
+    expected = {"maximum": 5} if isinstance(validator, Range) else {}
+    assert to_json_schema(Schema(validator)) == expected
+    assert to_openapi(Schema(validator)) == expected
+
+
 def test_length_bounds() -> None:
     """Length exports minLength/maxLength."""
     assert to_json_schema(Schema(Length(min=1, max=3))) == {
