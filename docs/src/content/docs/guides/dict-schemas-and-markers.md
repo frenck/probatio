@@ -125,6 +125,14 @@ prefix and differ after it (`device_class` against `device_info`) are different
 fields, not a typo of one another, so no suggestion is offered: a hint pointing at
 the wrong field costs more than no hint at all.
 
+The match runs on data you did not write, so it is bounded. A key longer than 200
+characters gets no suggestion (no real key is that long), and neither does any
+error past the first 20 that could carry one in a single validation: a payload
+with ten thousand unknown keys gets the same errors, without paying for ten
+thousand matches. An `In` with more than 1,000 options suggests nothing either; its
+message already lists them. Past a limit the error is otherwise unchanged:
+`candidates` is empty, as when nothing was close.
+
 The three policies are `PREVENT_EXTRA` (the default), `ALLOW_EXTRA` (keep unknown
 keys untouched), and `REMOVE_EXTRA` (drop them from the result):
 
