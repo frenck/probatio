@@ -475,3 +475,136 @@ def test_compile_deep(benchmark: Any) -> None:
     """Build a deeply nested schema, where construction cost actually lives."""
     result = benchmark(lambda: probatio.Schema(_deep_schema(16), compile=False))
     assert isinstance(result, probatio.Schema)
+
+
+def test_validate_nested_compiled_reject(benchmark: Any) -> None:
+    """Reject a nested payload through generated code (the bail to the engine)."""
+    payload = {"entity_id": "light.kitchen", "data": {"brightness": "dim"}}
+
+    def run() -> bool:
+        try:
+            NESTED_COMPILED(payload)
+        except probatio.MultipleInvalid:
+            return True
+        return False
+
+    # Assert the value was rejected, so the benchmark cannot look faster by
+    # quietly accepting it.
+    assert benchmark(run) is True
+
+
+ANY_FLOAT = probatio.Schema(probatio.Any(None, str, float), compile=False)
+
+
+def test_validate_any_float_hit(benchmark: Any) -> None:
+    """Accept a number through an ``Any`` with a float branch (the float tower)."""
+    result = benchmark(ANY_FLOAT, 21)
+    # The int is taken by the float branch, which converts it.
+    assert result == 21.0
+    assert isinstance(result, float)
+
+
+def _any_mapping_auto_schema() -> probatio.Schema:
+    """An ``Any`` over mapping branches, built and warmed under ``AUTO``."""
+    previous = probatio.get_compile_policy()
+    probatio.set_compile_policy(probatio.CompilePolicy.AUTO)
+    try:
+        schema = probatio.Schema(
+            probatio.Any(
+                {probatio.Required("light"): str},
+                {probatio.Required("switch"): str},
+                {probatio.Required("sensor"): str},
+            )
+        )
+        for _ in range(200):  # past the AUTO threshold, so the engine is steady
+            schema(ANY_MAPPING_PAYLOAD)
+    finally:
+        probatio.set_compile_policy(previous)
+    return schema
+
+
+ANY_MAPPING_PAYLOAD = {"sensor": "temperature"}
+ANY_MAPPING_AUTO = _any_mapping_auto_schema()
+
+
+def test_any_mapping_auto_measures_compiled_branches() -> None:
+    """Guard: the fall-through benchmark runs warmed, generated branches."""
+    for branch in ANY_MAPPING_AUTO.schema._compiled:
+        assert getattr(branch, "__func__", None) is probatio.Schema._bootstrap
+        assert _is_compiled(branch.__self__)
+
+
+def test_validate_any_mapping_fallthrough_auto(benchmark: Any) -> None:
+    """Fall through two mapping branches to the third, under ``AUTO``."""
+    result = benchmark(ANY_MAPPING_AUTO, ANY_MAPPING_PAYLOAD)
+    assert result == ANY_MAPPING_PAYLOAD
+
+
+MANY_FIELDS = probatio.Schema(
+    {probatio.Required(f"field_{index:02d}"): int for index in range(20)},
+    compile=False,
+)
+MANY_FIELDS_BAD = {f"field_{index:02d}": "x" for index in range(20)}
+
+
+def test_validate_many_errors_as_dict(benchmark: Any) -> None:
+    """Reject twenty bad fields and render the errors with ``as_dict()``."""
+
+    def run() -> int:
+        try:
+            MANY_FIELDS(MANY_FIELDS_BAD)
+        except probatio.MultipleInvalid as err:
+            return len(err.as_dict()["errors"])
+        return 0
+
+    assert benchmark(run) == 20
+
+
+def test_validate_unknown_keys_with_hints(benchmark: Any) -> None:
+    """Reject near-miss unknown keys and render their "did you mean" hints."""
+    payload = {f"fieldx_{index:02d}": 1 for index in range(5)}
+
+    def run() -> str:
+        try:
+            MANY_FIELDS(payload)
+        except probatio.MultipleInvalid as err:
+            return str(err)
+        return ""
+
+    # Rendering the message matches the hints, which is the cost measured.
+    assert "did you mean" in benchmark(run)
+
+
+EXTEND_BASE = probatio.Schema(_nested_schema(), compile=False)
+EXTEND_WITH = {
+    probatio.Optional("data", default=dict): {probatio.Optional("transition"): int},
+    probatio.Optional("timeout", default=10): int,
+}
+
+
+def test_extend(benchmark: Any) -> None:
+    """Extend the nested schema: a new key, and one merged into a sub-mapping."""
+    result = benchmark(EXTEND_BASE.extend, EXTEND_WITH)
+    # The sub-mapping kept its own keys beside the new one.
+    assert len(result.schema["data"]) == 3
+
+
+def test_encode_json_schema(benchmark: Any) -> None:
+    """Encode the config schema as a JSON Schema document."""
+    result = benchmark(probatio.to_json_schema, CONFIG)
+    assert result["type"] == "object"
+
+
+def test_encode_openapi(benchmark: Any) -> None:
+    """Encode the config schema as an OpenAPI schema object."""
+    result = benchmark(probatio.to_openapi, CONFIG)
+    assert result["type"] == "object"
+
+
+CONFIG_DOCUMENT = probatio.to_json_schema(CONFIG)
+
+
+def test_decode_json_schema(benchmark: Any) -> None:
+    """Decode a JSON Schema document back into a schema."""
+    result = benchmark(probatio.from_json_schema, CONFIG_DOCUMENT)
+    assert isinstance(result, probatio.Schema)
