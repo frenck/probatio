@@ -1034,7 +1034,8 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
         return {"type": "null"}
 
     if isinstance(node, str | int | float | bool):
-        return {"const": node}
+        # Through ``_const``, so an infinity or NaN opens instead of landing raw.
+        return _const(node)
 
     validator = _convert_validator(node, extra=extra)
     return validator if validator is not None else _open(f"the validator {node!r}")

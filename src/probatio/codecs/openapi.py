@@ -1125,6 +1125,9 @@ def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, A
     if isinstance(node, Coerce):
         node = node.type
     if isinstance(node, str | int | float | bool):
+        # An infinity or NaN is no JSON number: open, never emitted raw.
+        if _json_safe(node) is _UNREPRESENTABLE:
+            return _open("a literal with no JSON form")
         return {"type": _OPENAPI_TYPES[type(node)], "enum": [node]}
     if node is None:
         return _oa_null(version)

@@ -237,8 +237,14 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
         (Clamp(min=0, max=math.inf), {"minimum": 0}),
         (Range(min=-math.inf, max=5), {"maximum": 5}),
         (Range(min=0, max=Decimal("Infinity")), {"minimum": 0}),
+        (Range(min=Decimal("-Infinity"), max=3), {"maximum": 3}),
     ],
-    ids=["clamp-max-inf", "range-min-neg-inf", "decimal-infinity"],
+    ids=[
+        "clamp-max-inf",
+        "range-min-neg-inf",
+        "decimal-infinity",
+        "decimal-neg-infinity",
+    ],
 )
 def test_an_infinite_bound_on_its_own_side_is_left_out(
     validator: object, bounds: dict[str, int]
@@ -276,13 +282,27 @@ def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> 
         Literal(Decimal("1e400")),
         In([Decimal("Infinity")]),
         Literal(Decimal("sNaN")),
+        math.inf,
+        math.nan,
+        Range(min=Decimal("sNaN")),
+        Clamp(max=Decimal("sNaN")),
     ],
-    ids=["enum-inf", "const-nan", "decimal-beyond-float", "decimal-inf", "snan"],
+    ids=[
+        "enum-inf",
+        "const-nan",
+        "decimal-beyond-float",
+        "decimal-inf",
+        "snan",
+        "bare-inf",
+        "bare-nan",
+        "range-snan",
+        "clamp-snan",
+    ],
 )
 def test_a_value_json_has_no_number_for_is_refused_under_strict(
     validator: object,
 ) -> None:
-    """An infinity or NaN in an enum or const is no JSON number: never emitted raw."""
+    """An infinity or NaN is no JSON number: never emitted raw, never a crash."""
     for encode in (to_json_schema, to_openapi):
         with pytest.raises(SchemaError):
             encode(Schema(validator), strict=True)
