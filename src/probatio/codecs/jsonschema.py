@@ -1434,12 +1434,21 @@ def _convert_contains_count(node: _ContainsCount) -> dict[str, Any]:
     ``minContains`` is emitted only when it differs from the spec default of 1,
     and ``maxContains`` only when a bound was set, so a plain ``contains`` round
     trips as a plain ``contains``.
+
+    An item subschema rendered wider than its validator matches more items, which
+    a ``minContains`` only makes easier but a ``maxContains`` turns into rejecting
+    an array the validator accepts. So ``maxContains`` is then left out: a widening
+    on top, which strict mode refuses (as it already did the inner one).
     """
+    before = widenings()
     result: dict[str, Any] = {"contains": _child(node.item)}
     if node.minimum != 1:
         result["minContains"] = node.minimum
     if node.maximum is not None:
-        result["maxContains"] = node.maximum
+        if widenings() != before:
+            _open("a maxContains over an item subschema that renders wider")
+        else:
+            result["maxContains"] = node.maximum
     return result
 
 

@@ -325,6 +325,20 @@ def test_a_negation_with_no_json_form_opens_instead_of_rejecting_everything(
     assert to_json_schema(schema) == {}
 
 
+def test_a_max_contains_over_a_widened_item_is_left_out() -> None:
+    """A wider contains item makes maxContains reject valid arrays: it is dropped."""
+    schema = from_json_schema(
+        {"type": "array", "contains": {"enum": [1, math.inf]}, "maxContains": 1}
+    )
+    assert schema([1, 2]) == [1, 2]
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+    document = to_json_schema(schema)
+    assert "maxContains" not in document
+    jsonschema.Draft202012Validator(document).validate([1, 2])
+
+
 def test_a_non_finite_default_is_left_out() -> None:
     """A default JSON cannot hold is left out; the document stays valid JSON."""
     schema = Schema({Optional("x", default=math.inf): float})
