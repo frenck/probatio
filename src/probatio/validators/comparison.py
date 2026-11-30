@@ -946,10 +946,6 @@ class In(_SafeValidator):
         """
         return any(candidate == self._normalize(member) for member in self.container)
 
-    def _string_members(self) -> list[str]:
-        """Return the string members, the pool a 'did you mean ...?' hint matches."""
-        return [member for member in self.container if isinstance(member, str)]
-
     def __call__(self, value: typing.Any) -> typing.Any:
         """Return the (normalized) value if it is in the container, else raise."""
         # The common ``In`` has no case-folding and no space normalization, so the
@@ -966,15 +962,18 @@ class In(_SafeValidator):
 
         if not present:
             # The suggestion match is deferred to the error, so a miss inside a
-            # combinator branch that is then discarded never pays for difflib.
+            # combinator branch that is then discarded never pays for difflib. The
+            # hint matches the same list the message lists (the match skips the
+            # members that are not strings), but only when it holds a string: a
+            # pool with nothing to suggest must not count toward the hint cap.
+            values = plain_strings(_sorted_for_message(self.container))
+            has_string = any(isinstance(member, str) for member in values)
             raise InInvalid(
                 self.msg,
                 translation_key="value_one_of",
-                placeholders={
-                    "values": plain_strings(_sorted_for_message(self.container))
-                },
+                placeholders={"values": values},
                 suggest_value=value,
-                suggest_pool=self._string_members(),
+                suggest_pool=values if has_string else (),
                 suffix=self.msg is None,
             )
         return candidate
