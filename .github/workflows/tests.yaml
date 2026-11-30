@@ -129,6 +129,44 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  free-threaded:
+    name: Free-threaded 3.14t
+    runs-on: ubuntu-latest
+    env:
+      # Keep the GIL off even if a dependency's extension module does not declare
+      # free-threading support: the interpreter would otherwise turn it back on
+      # quietly, and this job would test the regular build by another name.
+      PYTHON_GIL: "0"
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python 3.14t
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          python-version: "3.14t"
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # The suite's threaded tests (lazy build, the AUTO compile bootstrap,
+      # shared defaults, concurrent hint reads) run truly in parallel here. No
+      # coverage: the regular jobs measure that.
+      - name: 🚀 Run pytest
+        run: >
+          uv run --no-sync pytest tests -o addopts="" -p no:cacheprovider
+          --junitxml=junit-free-threaded.xml -o junit_family=legacy
+      - name: 🚀 Run the compiled parity lane
+        run: >
+          uv run --no-sync pytest --compiled -o addopts=""
+          -p no:cacheprovider --junitxml=junit-free-threaded-compiled.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
   upstream:
     name: Upstream voluptuous suite ${{ matrix.python }}
     runs-on: ubuntu-latest
