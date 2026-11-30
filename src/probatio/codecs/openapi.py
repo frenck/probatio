@@ -72,7 +72,7 @@ from probatio.codecs._shared import (
 )
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
-from probatio.codecs._shared import numeric_bound as _numeric_bound
+from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.codecs.jsonschema import _JsonNumberType, _JsonPattern, _JsonPrefixItems
 from probatio.error import SchemaError
@@ -1574,8 +1574,7 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     min_exclusive = isinstance(node, Range) and not node.min_included
     max_exclusive = isinstance(node, Range) and not node.max_included
-    minimum = _numeric_bound(node.min)
-    maximum = _numeric_bound(node.max)
+    minimum, maximum, lost = _numeric_bounds(node.min, node.max)
     if minimum is not None:
         result.update(
             _oa_bound("minimum", minimum, exclusive=min_exclusive, version=version)
@@ -1585,10 +1584,8 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
             _oa_bound("maximum", maximum, exclusive=max_exclusive, version=version)
         )
 
-    if (node.min is not None and minimum is None) or (
-        node.max is not None and maximum is None
-    ):
-        _imprecise(f"a non-numeric bound of {node!r}")
+    if lost:
+        _imprecise(f"a bound with no JSON number form in {node!r}")
 
     return result
 

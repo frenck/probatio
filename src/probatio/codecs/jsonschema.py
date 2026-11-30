@@ -75,7 +75,7 @@ from probatio.codecs._shared import (
 )
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
-from probatio.codecs._shared import numeric_bound as _numeric_bound
+from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.error import (
     ContainsInvalid,
@@ -1594,17 +1594,14 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
     min_included = not isinstance(node, Range) or node.min_included
     max_included = not isinstance(node, Range) or node.max_included
     result: dict[str, Any] = {}
-    minimum = _numeric_bound(node.min)
-    maximum = _numeric_bound(node.max)
+    minimum, maximum, lost = _numeric_bounds(node.min, node.max)
     if minimum is not None:
         result["minimum" if min_included else "exclusiveMinimum"] = minimum
     if maximum is not None:
         result["maximum" if max_included else "exclusiveMaximum"] = maximum
 
-    if (node.min is not None and minimum is None) or (
-        node.max is not None and maximum is None
-    ):
-        _imprecise(f"a non-numeric bound of {node!r}")
+    if lost:
+        _imprecise(f"a bound with no JSON number form in {node!r}")
 
     return result
 

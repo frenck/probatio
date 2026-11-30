@@ -6,6 +6,7 @@ import datetime as dt
 import enum
 import itertools
 import json
+import math
 import re
 from decimal import Decimal
 
@@ -184,6 +185,7 @@ def test_clamp_renders_its_range_like_openapi() -> None:
         Schema(Clamp(min=0, max=10)),
         Schema(All(int, Clamp(min=0, max=10))),
         Schema(Clamp(min=1)),
+        Schema(Clamp(min=0.5, max=1.5)),
     ):
         document = to_json_schema(schema, strict=True)
         assert document == to_openapi(schema)
@@ -222,11 +224,42 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
 ) -> None:
     """A dropped bound widens the document: strict refuses, otherwise it is left out."""
     for encode in (to_json_schema, to_openapi):
-        with pytest.raises(SchemaError, match="non-numeric bound"):
+        with pytest.raises(SchemaError, match="no JSON number form"):
             encode(Schema(validator), strict=True)
     expected = {"maximum": 5} if isinstance(validator, Range) else {}
     assert to_json_schema(Schema(validator)) == expected
     assert to_openapi(Schema(validator)) == expected
+
+
+@pytest.mark.parametrize(
+    ("validator", "bounds"),
+    [
+        (Clamp(min=0, max=math.inf), {"minimum": 0}),
+        (Range(min=-math.inf, max=5), {"maximum": 5}),
+    ],
+    ids=["clamp-max-inf", "range-min-neg-inf"],
+)
+def test_an_infinite_bound_on_its_own_side_is_left_out(
+    validator: object, bounds: dict[str, int]
+) -> None:
+    """An infinity on its own side bounds nothing: left out, exact, valid JSON."""
+    for encode in (to_json_schema, to_openapi):
+        document = encode(Schema(validator), strict=True)
+        assert document == bounds
+        json.dumps(document, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [Clamp(min=math.inf), Range(max=-math.inf), Range(min=math.nan)],
+    ids=["min-inf", "max-neg-inf", "nan"],
+)
+def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> None:
+    """Any other non-finite bound has no JSON number: strict refuses, else left out."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError, match="no JSON number form"):
+            encode(Schema(validator), strict=True)
+        assert encode(Schema(validator)) == {}
 
 
 def test_length_bounds() -> None:
