@@ -1723,6 +1723,45 @@ def ordered_values(values: Any) -> list[Any]:
     return list(values)
 
 
+type _Bound = int | float | None
+
+
+def numeric_bounds(low: Any, high: Any) -> tuple[_Bound, _Bound, bool]:
+    """Return a range's bounds as JSON numbers, and whether one was lost.
+
+    ``minimum`` and ``maximum`` take a finite number. A ``bool`` is a number in
+    Python, where ``True`` compares as ``1``, but not in JSON, so it becomes the
+    number it compares as. An infinite bound on its own side (``-inf`` low,
+    ``inf`` high) bounds nothing, so leaving it out is exact. Any other bound has
+    no JSON form (a ``datetime``, the other infinity, ``nan``): it is left out
+    too, and the third value says so, because the document is then wider.
+    """
+    minimum, low_lost = _numeric_bound(low, open_end=-math.inf)
+    maximum, high_lost = _numeric_bound(high, open_end=math.inf)
+    return minimum, maximum, low_lost or high_lost
+
+
+def _numeric_bound(value: Any, *, open_end: float) -> tuple[_Bound, bool]:
+    """Return one bound as a JSON number (or None), and whether it was lost."""
+    if value is None:
+        return None, False
+
+    safe = json_safe(value)
+    if isinstance(safe, bool):
+        return int(safe), False
+    if isinstance(safe, int):
+        return safe, False
+    if isinstance(safe, float) and math.isfinite(safe):
+        return safe, False
+
+    # Only a bound that is the open-ended infinity bounds nothing. A finite
+    # ``Decimal`` too large for a float turns into one on the way, and it still
+    # bounds. Asked of the exact types only, so no subclass comparison runs.
+    if type(value) in {float, Decimal} and value == open_end:
+        return None, False
+    return None, True
+
+
 def json_safe(value: Any) -> Any:  # noqa: PLR0911
     """Convert a value to a JSON-representable form, or ``UNREPRESENTABLE``.
 

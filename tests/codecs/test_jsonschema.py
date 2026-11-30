@@ -6,6 +6,7 @@ import datetime as dt
 import enum
 import itertools
 import json
+import math
 import re
 from decimal import Decimal
 
@@ -32,6 +33,7 @@ from probatio import (
     Base64,
     Boolean,
     ByteLength,
+    Clamp,
     Coerce,
     Contains,
     Date,
@@ -175,6 +177,95 @@ def test_range_bounds() -> None:
     assert to_json_schema(Schema(Range(min=0, min_included=False))) == {
         "exclusiveMinimum": 0,
     }
+
+
+def test_clamp_renders_its_range_like_openapi() -> None:
+    """Clamp renders inclusive bounds, the value worth sending, as to_openapi does."""
+    for schema in (
+        Schema(Clamp(min=0, max=10)),
+        Schema(All(int, Clamp(min=0, max=10))),
+        Schema(Clamp(min=1)),
+        Schema(Clamp(min=0.5, max=1.5)),
+    ):
+        document = to_json_schema(schema, strict=True)
+        assert document == to_openapi(schema)
+    assert to_json_schema(Schema(Clamp(min=0, max=10))) == {"minimum": 0, "maximum": 10}
+
+
+@pytest.mark.parametrize(
+    ("validator", "bounds"),
+    [
+        (Clamp(min=True), {"minimum": 1}),
+        (Clamp(max=False), {"maximum": 0}),
+        (Range(min=True, max=5), {"minimum": 1, "maximum": 5}),
+    ],
+    ids=["clamp-min", "clamp-max", "range-min"],
+)
+def test_a_boolean_bound_renders_as_the_number_it_compares_as(
+    validator: object, bounds: dict[str, int]
+) -> None:
+    """A bool bound is a number in Python, not in JSON; both encoders render one."""
+    document = to_json_schema(Schema(validator), strict=True)
+    jsonschema.Draft202012Validator.check_schema(document)
+    assert document == bounds
+    assert to_openapi(Schema(validator), strict=True) == bounds
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        Range(min=dt.datetime(2026, 1, 1), max=5),
+        Clamp(min=dt.datetime(2026, 1, 1)),
+    ],
+    ids=["range", "clamp"],
+)
+def test_a_bound_with_no_numeric_form_is_refused_under_strict(
+    validator: object,
+) -> None:
+    """A dropped bound widens the document: strict refuses, otherwise it is left out."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError, match="no JSON number form"):
+            encode(Schema(validator), strict=True)
+    expected = {"maximum": 5} if isinstance(validator, Range) else {}
+    assert to_json_schema(Schema(validator)) == expected
+    assert to_openapi(Schema(validator)) == expected
+
+
+@pytest.mark.parametrize(
+    ("validator", "bounds"),
+    [
+        (Clamp(min=0, max=math.inf), {"minimum": 0}),
+        (Range(min=-math.inf, max=5), {"maximum": 5}),
+        (Range(min=0, max=Decimal("Infinity")), {"minimum": 0}),
+    ],
+    ids=["clamp-max-inf", "range-min-neg-inf", "decimal-infinity"],
+)
+def test_an_infinite_bound_on_its_own_side_is_left_out(
+    validator: object, bounds: dict[str, int]
+) -> None:
+    """An infinity on its own side bounds nothing: left out, exact, valid JSON."""
+    for encode in (to_json_schema, to_openapi):
+        document = encode(Schema(validator), strict=True)
+        assert document == bounds
+        json.dumps(document, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        Clamp(min=math.inf),
+        Range(max=-math.inf),
+        Range(min=math.nan),
+        Range(max=Decimal("1e1000")),
+    ],
+    ids=["min-inf", "max-neg-inf", "nan", "decimal-beyond-float"],
+)
+def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> None:
+    """Any other non-finite bound has no JSON number: strict refuses, else left out."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError, match="no JSON number form"):
+            encode(Schema(validator), strict=True)
+        assert encode(Schema(validator)) == {}
 
 
 def test_length_bounds() -> None:

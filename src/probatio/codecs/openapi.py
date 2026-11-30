@@ -72,6 +72,7 @@ from probatio.codecs._shared import (
 )
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
+from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.codecs.jsonschema import _JsonNumberType, _JsonPattern, _JsonPrefixItems
 from probatio.error import SchemaError
@@ -1566,21 +1567,26 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     OpenAPI 3.0 (Draft 4) spells an exclusive bound as a boolean flag beside the
     inclusive keyword (``minimum`` plus ``exclusiveMinimum: true``); 3.1 (JSON
     Schema) uses the numeric ``exclusiveMinimum`` form. A non-numeric bound (a
-    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted.
+    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted: a
+    widening, which strict mode refuses. A ``bool`` bound becomes the number it
+    compares as.
     """
     result: dict[str, Any] = {}
     min_exclusive = isinstance(node, Range) and not node.min_included
     max_exclusive = isinstance(node, Range) and not node.max_included
-    minimum = _json_safe(node.min)
-    maximum = _json_safe(node.max)
-    if node.min is not None and isinstance(minimum, int | float):
+    minimum, maximum, lost = _numeric_bounds(node.min, node.max)
+    if minimum is not None:
         result.update(
             _oa_bound("minimum", minimum, exclusive=min_exclusive, version=version)
         )
-    if node.max is not None and isinstance(maximum, int | float):
+    if maximum is not None:
         result.update(
             _oa_bound("maximum", maximum, exclusive=max_exclusive, version=version)
         )
+
+    if lost:
+        _imprecise(f"a bound with no JSON number form in {node!r}")
+
     return result
 
 

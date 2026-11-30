@@ -75,6 +75,7 @@ from probatio.codecs._shared import (
 )
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
+from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.error import (
     ContainsInvalid,
@@ -111,6 +112,7 @@ from probatio.validators import (
     Base64,
     Boolean,
     Capitalize,
+    Clamp,
     Coerce,
     Contains,
     Date,
@@ -295,6 +297,24 @@ def _open(reason: str) -> dict[str, Any]:
 
     note_widening()
     return {}
+
+
+def _imprecise(reason: str) -> None:
+    """Report a rendering that is kept but says a little more than the schema.
+
+    Unlike ``_open`` the rest of the document stands, one shade looser than what
+    it describes. Strict mode refuses it all the same, since a caller asking for
+    strict wants the document to be exact. Mirrors ``to_openapi``'s ``_imprecise``.
+    """
+    if not _options().strict:
+        note_widening()
+        return
+
+    message = (
+        f"to_json_schema cannot represent {reason} exactly; the rendering is wider "
+        "than the schema (pass strict=False to allow it)"
+    )
+    raise SchemaError(message)
 
 
 def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]:
@@ -1367,7 +1387,7 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if equality is not None:
         return equality
 
-    if isinstance(node, Range):
+    if isinstance(node, Range | Clamp):
         return _convert_range(node)
 
     if isinstance(node, Length):
@@ -1559,20 +1579,29 @@ def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
     return {"type": "string", "pattern": anchored}
 
 
-def _convert_range(node: Range) -> dict[str, Any]:
-    """Render a Range as JSON Schema minimum/maximum bounds.
+def _convert_range(node: Range | Clamp) -> dict[str, Any]:
+    """Render a Range or Clamp as JSON Schema minimum/maximum bounds.
+
+    A ``Clamp`` accepts any number and returns one inside its bounds, so like any
+    converter it renders the value worth sending: the range, inclusive (as
+    ``to_openapi`` and voluptuous-openapi render it).
 
     A non-numeric bound (a ``datetime``, say) has no JSON Schema numeric keyword
     and would make the output non-serializable, so such a bound is omitted rather
-    than emitted raw.
+    than emitted raw: a widening, which strict mode refuses. A ``bool`` bound
+    becomes the number it compares as.
     """
+    min_included = not isinstance(node, Range) or node.min_included
+    max_included = not isinstance(node, Range) or node.max_included
     result: dict[str, Any] = {}
-    minimum = _json_safe(node.min)
-    maximum = _json_safe(node.max)
-    if node.min is not None and isinstance(minimum, int | float):
-        result["minimum" if node.min_included else "exclusiveMinimum"] = minimum
-    if node.max is not None and isinstance(maximum, int | float):
-        result["maximum" if node.max_included else "exclusiveMaximum"] = maximum
+    minimum, maximum, lost = _numeric_bounds(node.min, node.max)
+    if minimum is not None:
+        result["minimum" if min_included else "exclusiveMinimum"] = minimum
+    if maximum is not None:
+        result["maximum" if max_included else "exclusiveMaximum"] = maximum
+
+    if lost:
+        _imprecise(f"a bound with no JSON number form in {node!r}")
 
     return result
 
