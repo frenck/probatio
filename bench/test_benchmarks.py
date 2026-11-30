@@ -156,6 +156,29 @@ def test_validate_any_miss(benchmark: Any) -> None:
     assert benchmark(run) is True
 
 
+# A miss on an ``In`` with a realistic number of string options: the message lists
+# them all, sorted, and the error keeps them for a "did you mean" hint. The hint
+# itself is matched only when read, so this measures building the error, not difflib.
+IN_MISS = probatio.Schema(
+    probatio.In([f"option_{index:02d}" for index in range(50)]), compile=False
+)
+
+
+def test_validate_in_miss(benchmark: Any) -> None:
+    """Reject a value that is not one of fifty string options."""
+
+    def run() -> bool:
+        try:
+            IN_MISS("option_xx")
+        except probatio.MultipleInvalid:
+            return True
+        return False
+
+    # Assert the value was actually rejected, so the benchmark cannot look faster
+    # by quietly accepting it.
+    assert benchmark(run) is True
+
+
 def test_validate_exclusive_group(benchmark: Any) -> None:
     """Validate a mapping carrying an exclusive group (the group post-pass)."""
     schema = probatio.Schema(
