@@ -236,8 +236,9 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
     [
         (Clamp(min=0, max=math.inf), {"minimum": 0}),
         (Range(min=-math.inf, max=5), {"maximum": 5}),
+        (Range(min=0, max=Decimal("Infinity")), {"minimum": 0}),
     ],
-    ids=["clamp-max-inf", "range-min-neg-inf"],
+    ids=["clamp-max-inf", "range-min-neg-inf", "decimal-infinity"],
 )
 def test_an_infinite_bound_on_its_own_side_is_left_out(
     validator: object, bounds: dict[str, int]
@@ -251,8 +252,13 @@ def test_an_infinite_bound_on_its_own_side_is_left_out(
 
 @pytest.mark.parametrize(
     "validator",
-    [Clamp(min=math.inf), Range(max=-math.inf), Range(min=math.nan)],
-    ids=["min-inf", "max-neg-inf", "nan"],
+    [
+        Clamp(min=math.inf),
+        Range(max=-math.inf),
+        Range(min=math.nan),
+        Range(max=Decimal("1e1000")),
+    ],
+    ids=["min-inf", "max-neg-inf", "nan", "decimal-beyond-float"],
 )
 def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> None:
     """Any other non-finite bound has no JSON number: strict refuses, else left out."""

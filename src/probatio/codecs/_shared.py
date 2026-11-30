@@ -1753,7 +1753,11 @@ def _numeric_bound(value: Any, *, open_end: float) -> tuple[_Bound, bool]:
         return safe, False
     if isinstance(safe, float) and math.isfinite(safe):
         return safe, False
-    if isinstance(safe, float) and safe == open_end:
+
+    # Only a bound that is the open-ended infinity bounds nothing. A finite
+    # ``Decimal`` too large for a float turns into one on the way, and it still
+    # bounds. Asked of the exact types only, so no subclass comparison runs.
+    if type(value) in {float, Decimal} and value == open_end:
         return None, False
     return None, True
 
