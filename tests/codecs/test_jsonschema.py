@@ -237,8 +237,14 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
         (Clamp(min=0, max=math.inf), {"minimum": 0}),
         (Range(min=-math.inf, max=5), {"maximum": 5}),
         (Range(min=0, max=Decimal("Infinity")), {"minimum": 0}),
+        (Range(min=Decimal("-Infinity"), max=3), {"maximum": 3}),
     ],
-    ids=["clamp-max-inf", "range-min-neg-inf", "decimal-infinity"],
+    ids=[
+        "clamp-max-inf",
+        "range-min-neg-inf",
+        "decimal-infinity",
+        "decimal-neg-infinity",
+    ],
 )
 def test_an_infinite_bound_on_its_own_side_is_left_out(
     validator: object, bounds: dict[str, int]
@@ -266,6 +272,80 @@ def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> 
         with pytest.raises(SchemaError, match="no JSON number form"):
             encode(Schema(validator), strict=True)
         assert encode(Schema(validator)) == {}
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        In([1.0, math.inf]),
+        Literal(math.nan),
+        Literal(Decimal("1e400")),
+        In([Decimal("Infinity")]),
+        Literal(Decimal("sNaN")),
+        math.inf,
+        math.nan,
+        Range(min=Decimal("sNaN")),
+        Clamp(max=Decimal("sNaN")),
+    ],
+    ids=[
+        "enum-inf",
+        "const-nan",
+        "decimal-beyond-float",
+        "decimal-inf",
+        "snan",
+        "bare-inf",
+        "bare-nan",
+        "range-snan",
+        "clamp-snan",
+    ],
+)
+def test_a_value_json_has_no_number_for_is_refused_under_strict(
+    validator: object,
+) -> None:
+    """An infinity or NaN is no JSON number: never emitted raw, never a crash."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError):
+            encode(Schema(validator), strict=True)
+        json.dumps(encode(Schema(validator)), allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{"not": {"const": math.inf}}, {"not": {"enum": [1, math.inf]}}],
+    ids=["const", "enum"],
+)
+def test_a_negation_with_no_json_form_opens_instead_of_rejecting_everything(
+    document: dict[str, object],
+) -> None:
+    """A not around a widened subschema opens; it never becomes a reject-all."""
+    schema = from_json_schema(document)
+    assert schema(5) == 5
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+    assert to_json_schema(schema) == {}
+
+
+def test_a_max_contains_over_a_widened_item_is_left_out() -> None:
+    """A wider contains item makes maxContains reject valid arrays: it is dropped."""
+    schema = from_json_schema(
+        {"type": "array", "contains": {"enum": [1, math.inf]}, "maxContains": 1}
+    )
+    assert schema([1, 2]) == [1, 2]
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+    document = to_json_schema(schema)
+    assert "maxContains" not in document
+    jsonschema.Draft202012Validator(document).validate([1, 2])
+
+
+def test_a_non_finite_default_is_left_out() -> None:
+    """A default JSON cannot hold is left out; the document stays valid JSON."""
+    schema = Schema({Optional("x", default=math.inf): float})
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        assert "default" not in document["properties"]["x"]
+        json.dumps(document, allow_nan=False)
 
 
 def test_length_bounds() -> None:

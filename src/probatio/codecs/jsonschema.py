@@ -1034,7 +1034,8 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
         return {"type": "null"}
 
     if isinstance(node, str | int | float | bool):
-        return {"const": node}
+        # Through ``_const``, so an infinity or NaN opens instead of landing raw.
+        return _const(node)
 
     validator = _convert_validator(node, extra=extra)
     return validator if validator is not None else _open(f"the validator {node!r}")
@@ -1433,12 +1434,21 @@ def _convert_contains_count(node: _ContainsCount) -> dict[str, Any]:
     ``minContains`` is emitted only when it differs from the spec default of 1,
     and ``maxContains`` only when a bound was set, so a plain ``contains`` round
     trips as a plain ``contains``.
+
+    An item subschema rendered wider than its validator matches more items, which
+    a ``minContains`` only makes easier but a ``maxContains`` turns into rejecting
+    an array the validator accepts. So ``maxContains`` is then left out: a widening
+    on top, which strict mode refuses (as it already did the inner one).
     """
+    before = widenings()
     result: dict[str, Any] = {"contains": _child(node.item)}
     if node.minimum != 1:
         result["minContains"] = node.minimum
     if node.maximum is not None:
-        result["maxContains"] = node.maximum
+        if widenings() != before:
+            _open("a maxContains over an item subschema that renders wider")
+        else:
+            result["maxContains"] = node.maximum
     return result
 
 
@@ -1450,7 +1460,14 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
     ``{"contains": ...}`` round-trips instead of collapsing to an open schema.
     """
     if isinstance(node, _Not):
-        return {"not": _child(node.subschema)}
+        # A subschema rendered wider than its validator makes the negation narrower
+        # (``{"not": {}}`` rejects everything), so the whole negation opens instead.
+        # Strict mode already refused the inner widening.
+        before = widenings()
+        negated = _child(node.subschema)
+        if widenings() != before:
+            return _open("a not whose subschema renders wider than its validator")
+        return {"not": negated}
 
     if isinstance(node, _ContainsCount):
         return _convert_contains_count(node)
