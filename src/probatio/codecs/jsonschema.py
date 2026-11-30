@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -1027,6 +1027,10 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
     if json_format is not None:
         return {"type": "string", "format": json_format}
 
+    generic = _convert_generic(node)
+    if generic is not None:
+        return generic
+
     if isinstance(node, type):
         return _convert_type(node)
 
@@ -1039,6 +1043,34 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
 
     validator = _convert_validator(node, extra=extra)
     return validator if validator is not None else _open(f"the validator {node!r}")
+
+
+def _convert_generic(node: Any) -> dict[str, Any] | None:
+    """Render a parameterized ``list``/``set``/``tuple``/``dict`` by its declared type.
+
+    The schema calls the alias (``list[int](value)`` is ``list(value)``), so it
+    takes any iterable and never checks the items. The type the author declared
+    is still the value worth sending, so the document names it, as ``to_openapi``
+    and voluptuous-openapi do. A tuple of mixed types declares no single item
+    type and renders as a plain array. Anything else (a bare type,
+    ``frozenset[int]``) returns None.
+    """
+    origin = get_origin(node)
+    args = get_args(node)
+
+    if origin in (list, set, tuple) and args:
+        items = [arg for arg in args if arg is not Ellipsis]
+        if any(item is not items[0] for item in items):
+            return {"type": "array"}
+        return _convert_sequence([items[0]])
+    if origin is dict and len(args) == 2:
+        key_type, value_type = args
+        if value_type is Any or isinstance(value_type, TypeVar):
+            return {"type": "object"}
+        return _convert_mapping(
+            {key_type: value_type}, required_default=False, extra=PREVENT_EXTRA
+        )
+    return None
 
 
 def _convert_type(node: type) -> dict[str, Any]:
@@ -1406,10 +1438,14 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if isinstance(node, FromEpoch):
         return {"type": "number"}
 
-    # ``Unique`` and the decoder's JSON-value uniqueness check (which re-emits its
-    # keyword so a decoded schema round-trips) both render as ``uniqueItems``.
-    if isinstance(node, Unique | _JsonUnique):
+    # The decoder's JSON-value uniqueness check re-emits its keyword as it came,
+    # so a decoded schema round-trips.
+    if isinstance(node, _JsonUnique):
         return {"uniqueItems": True}
+    if isinstance(node, Unique):
+        # ``Unique()`` takes any collection, but an array of distinct items is
+        # what it is declared for, as ``to_openapi`` renders it.
+        return {"type": "array", "uniqueItems": True}
 
     if isinstance(node, Contains):
         return {"contains": _child(node.item)}

@@ -503,17 +503,23 @@ def _oa(
 def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     """Render a parameterized ``list``/``set``/``tuple``/``dict``, or None.
 
-    Mirrors voluptuous-openapi: a parameterized sequence describes its items by
-    the first type argument only (``tuple[int, str]`` becomes an array of int);
-    a ``dict[K, V]`` becomes an object whose ``additionalProperties`` come from
-    the ``{K: V}`` mapping, with ``V`` being ``Any`` or a ``TypeVar`` meaning an
-    open object. Anything else (a bare type, ``frozenset[int]``) returns None.
+    Mirrors voluptuous-openapi: the schema calls the alias and never checks the
+    items, so the document names the type the author declared. A parameterized
+    sequence is an array of its item type; a tuple of mixed types declares no
+    single item type and is a plain array (voluptuous-openapi renders the first
+    type, which rejects the declared rest). A ``dict[K, V]`` becomes an object
+    whose ``additionalProperties`` come from the ``{K: V}`` mapping, with ``V``
+    being ``Any`` or a ``TypeVar`` meaning an open object. Anything else (a bare
+    type, ``frozenset[int]``) returns None.
     """
     origin = get_origin(node)
     args = get_args(node)
 
     if origin in (list, set, tuple) and args:
-        return _oa_sequence([args[0]], custom, version)
+        items = [arg for arg in args if arg is not Ellipsis]
+        if any(item is not items[0] for item in items):
+            return _oa_type(list, version)
+        return _oa_sequence([items[0]], custom, version)
     if origin is dict and len(args) == 2:
         key_type, value_type = args
         if value_type is Any or isinstance(value_type, TypeVar):

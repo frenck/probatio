@@ -166,8 +166,10 @@ def build(lib: Any) -> dict[str, Any]:
 # rest passes. An ``All`` whose ``Length`` has no sized sibling keeps the
 # length's typed branches and intersects the rest with them
 # (``All(Range(min=1), Length(min=2))`` satisfies nothing, and the document says
-# so); the oracle merges the bounds raw, which constrains strings only. They are
-# asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
+# so); the oracle merges the bounds raw, which constrains strings only. A tuple of
+# mixed types (``tuple[int, str]``) declares no single item type and renders a plain
+# array; the oracle renders an array of its first type, rejecting the declared
+# ``str``. They are asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
 # covers them property-based.
 _DIVERGING = frozenset(
     {
@@ -180,6 +182,7 @@ _DIVERGING = frozenset(
         "bare_list",
         "match",
         "all_conflict",
+        "generic_tuple",
     },
 )
 _CASES = [case for case in build(voluptuous) if case not in _DIVERGING]
@@ -198,6 +201,13 @@ def test_matches_voluptuous_openapi(case: str, version: str) -> None:
     # ``to_openapi`` renders a closed mapping's ``additionalProperties`` and a
     # null enum member more correctly than the oracle; compare the rest.
     assert canonical_openapi(actual) == canonical_openapi(expected)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_tuple_of_mixed_types_renders_a_plain_array(version: str) -> None:
+    """A mixed tuple declares no single item type, so its items stay open."""
+    document = to_openapi(Schema(tuple[int, str]), openapi_version=version)
+    assert document == {"type": "array", "items": {}}
 
 
 def test_a_required_wildcard_any_key_names_its_keys_openly() -> None:
