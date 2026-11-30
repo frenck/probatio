@@ -268,6 +268,36 @@ def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> 
         assert encode(Schema(validator)) == {}
 
 
+@pytest.mark.parametrize(
+    "validator",
+    [
+        In([1.0, math.inf]),
+        Literal(math.nan),
+        Literal(Decimal("1e400")),
+        In([Decimal("Infinity")]),
+        Literal(Decimal("sNaN")),
+    ],
+    ids=["enum-inf", "const-nan", "decimal-beyond-float", "decimal-inf", "snan"],
+)
+def test_a_value_json_has_no_number_for_is_refused_under_strict(
+    validator: object,
+) -> None:
+    """An infinity or NaN in an enum or const is no JSON number: never emitted raw."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError):
+            encode(Schema(validator), strict=True)
+        json.dumps(encode(Schema(validator)), allow_nan=False)
+
+
+def test_a_non_finite_default_is_left_out() -> None:
+    """A default JSON cannot hold is left out; the document stays valid JSON."""
+    schema = Schema({Optional("x", default=math.inf): float})
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        assert "default" not in document["properties"]["x"]
+        json.dumps(document, allow_nan=False)
+
+
 def test_length_bounds() -> None:
     """Length exports minLength/maxLength."""
     assert to_json_schema(Schema(Length(min=1, max=3))) == {

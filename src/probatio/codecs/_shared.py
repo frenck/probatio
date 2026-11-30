@@ -1771,14 +1771,20 @@ def json_safe(value: Any) -> Any:  # noqa: PLR0911
     render ISO, a ``Decimal`` renders a float, an ``Enum`` member renders its
     value, and a tuple or set renders a list (JSON has no tuple, and a value on
     the wire arrives as a list anyway). Anything with no clean JSON form is
-    reported unrepresentable so the caller can omit it.
+    reported unrepresentable so the caller can omit it. That includes an infinity
+    or a NaN: JSON has no such number, and ``json.dumps`` writes one only as the
+    non-standard ``Infinity`` or ``NaN``.
     """
-    if value is None or isinstance(value, bool | int | float | str):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else UNREPRESENTABLE
+    if value is None or isinstance(value, bool | int | str):
         return value
     if isinstance(value, Enum):
         return json_safe(value.value)
     if isinstance(value, Decimal):
-        return float(value)
+        # A signalling NaN raises on conversion, and a finite Decimal beyond a
+        # float's range converts to an infinity; neither is a JSON number.
+        return json_safe(float(value)) if value.is_finite() else UNREPRESENTABLE
     if isinstance(value, dt.datetime | dt.date | dt.time):
         return value.isoformat()
     if isinstance(value, list | tuple | set | frozenset):
