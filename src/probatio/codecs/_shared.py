@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
@@ -1721,6 +1721,49 @@ def ordered_values(values: Any) -> list[Any]:
     if isinstance(values, set | frozenset):
         return sorted(values, key=repr)
     return list(values)
+
+
+# What ``single_item_type`` returns for a tuple of mixed types. Not ``None``:
+# ``list[None]`` declares ``None`` as its item type.
+MIXED_ITEMS = object()
+
+
+def single_item_type(args: tuple[Any, ...]) -> Any:
+    """Return the one item type a ``list``/``set``/``tuple`` alias declares.
+
+    ``tuple[int, ...]`` and ``tuple[int, int]`` declare ``int``; ``tuple[int,
+    str]`` declares no single item type, and neither does ``list[...]``, which
+    names no type at all: both give ``MIXED_ITEMS``. Asked without ``==``, which a
+    class with its own metaclass could answer with code of its own (see
+    ``same_declared``).
+    """
+    items = [arg for arg in args if arg is not Ellipsis]
+    if not items:
+        return MIXED_ITEMS
+
+    first = items[0]
+    return first if all(same_declared(item, first) for item in items) else MIXED_ITEMS
+
+
+def same_declared(left: Any, right: Any) -> bool:
+    """Whether two type arguments name the same type, without running ``__eq__``.
+
+    Identity settles a plain class. Two parameterized types (``list[int]``, a
+    ``|`` union) are new objects each time they are written, so they match when
+    their origins are the same object and their arguments match the same way.
+    """
+    if left is right:
+        return True
+
+    origin = get_origin(left)
+    if origin is None or origin is not get_origin(right):
+        return False
+
+    left_args, right_args = get_args(left), get_args(right)
+    return len(left_args) == len(right_args) and all(
+        same_declared(left_arg, right_arg)
+        for left_arg, right_arg in zip(left_args, right_args, strict=True)
+    )
 
 
 type _Bound = int | float | None

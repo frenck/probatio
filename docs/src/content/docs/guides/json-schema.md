@@ -74,12 +74,16 @@ byte identical".
 
 The document describes the values to send. For most schemas that is exactly what
 the schema accepts. A validator that converts, or that takes a second spelling
-of the same value, is the exception. There are three kinds:
+of the same value, is the exception. There are four kinds:
 
 - One that converts to a JSON type renders that type. `Coerce(int)` is an
   `integer` and `Boolean()` is a `boolean`. The schema also takes `"8080"` or
   `"yes"` and converts them; the document does not. `Clamp(0, 10)` renders its
   range: the schema also takes `15` and returns `10`.
+- A container type renders as it was declared. `list[int]` is an array of
+  integers and `dict[str, int]` an object of integers, though the schema runs
+  `list(value)` and `dict(value)` and does not check the items. `Unique()` is an
+  array of distinct items, though it takes any collection.
 - One that parses into a Python object renders the form it reads. `FromEpoch()`
   returns a `datetime` and renders as a `number`, and `AsDatetime()` renders as a
   `date-time` string.

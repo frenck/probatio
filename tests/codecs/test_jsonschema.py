@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import re
+import typing
 from decimal import Decimal
 
 import jsonschema
@@ -346,6 +347,56 @@ def test_a_non_finite_default_is_left_out() -> None:
         document = encode(schema, strict=True)
         assert "default" not in document["properties"]["x"]
         json.dumps(document, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("schema", "document"),
+    [
+        (list[int], {"type": "array", "items": {"type": "integer"}}),
+        (set[str], {"type": "array", "items": {"type": "string"}}),
+        (tuple[int, ...], {"type": "array", "items": {"type": "integer"}}),
+        (tuple[int, str], {"type": "array"}),
+        (
+            tuple[list[int], list[int]],
+            {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+        ),
+        (
+            tuple[list[int], list[str]],
+            {"type": "array"},
+        ),
+        (list[None], {"type": "array", "items": {"type": "null"}}),
+        (list[...], {"type": "array"}),
+        (
+            dict[str, int],
+            {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {"type": "integer"},
+            },
+        ),
+        (dict[str, typing.Any], {"type": "object"}),
+        (Unique(), {"type": "array", "uniqueItems": True}),
+    ],
+    ids=[
+        "list",
+        "set",
+        "tuple-homogeneous",
+        "tuple-mixed",
+        "tuple-repeated-generic",
+        "tuple-mixed-generic",
+        "list-of-none",
+        "list-of-ellipsis",
+        "dict",
+        "dict-any",
+        "unique",
+    ],
+)
+def test_a_declared_container_type_renders_as_declared(
+    schema: object, document: dict[str, object]
+) -> None:
+    """The schema never checks the items, but the declared type is what to send."""
+    assert to_json_schema(Schema(schema), strict=True) == document
+    to_openapi(Schema(schema), strict=True)
 
 
 def test_length_bounds() -> None:
