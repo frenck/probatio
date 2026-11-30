@@ -116,6 +116,7 @@ CATALOG: dict[str, str] = {
     "not_a_valid_option": "not a valid option",
     "not_a_valid_value": "not a valid value",
     "not_a_valid_value_detail": "not a valid value: {detail}",
+    "not_enough_valid": "value matched {passed} alternatives, expected at least {min}",
     "path_does_not_exist": "path does not exist",
     "precision_must_equal": "precision must be equal to {precision}",
     "range_max": "value must be at most {max}",

@@ -275,9 +275,11 @@ class Check(_SafeValidator):
         except Exception as exc:
             # A predicate that cannot evaluate (a missing key, a wrong type) is a
             # failed check, reported with the message, not a leaked exception.
-            raise Invalid(self.msg) from exc
+            raise Invalid(self.msg, translation_key="not_a_valid_value") from exc
         if not holds:
-            raise Invalid(self.msg)
+            # The rule is the caller's own, so no sentence of Probatio's names
+            # it; the key is the generic one a translation can fall back on.
+            raise Invalid(self.msg, translation_key="not_a_valid_value")
         return value
 
 

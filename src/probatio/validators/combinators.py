@@ -194,21 +194,34 @@ def _run_any(
                 if depth > best_depth:
                     best, best_depth = exc, depth
 
-        if msg is not None:
-            raise AnyInvalid(msg)
-        if miss_label is not None:
-            raise AnyInvalid(
-                translation_key="expected_type",
-                placeholders={"expected": miss_label},
-            )
-        if best is None:
-            raise AnyInvalid(translation_key="no_valid_value")
-        if isinstance(best, MultipleInvalid):
-            raise best
-        raise MultipleInvalid([best])
+        raise _any_failure(msg, miss_label, best)
     finally:
         # A rejected branch's error is held on every way out; see ``Invalid``.
         del best
+
+
+def _any_failure(
+    msg: str | None, miss_label: str | None, best: Invalid | None
+) -> Invalid:
+    """Build the error an ``Any`` raises when no branch accepts the value.
+
+    When every branch is labelable it is one descriptive ``AnyInvalid("expected a
+    or b")`` (issue #412), which deliberately diverges from voluptuous's terser
+    message. Failing that, the error from the branch that reached the deepest path
+    (``best``) is surfaced, the way voluptuous does. A custom ``msg`` replaces the
+    text of whichever it would have been, and keeps its translation key.
+    """
+    if miss_label is not None:
+        key: str | None = "expected_type"
+        placeholders: dict[str, typing.Any] | None = {"expected": miss_label}
+    elif best is None:
+        key, placeholders = "no_valid_value", None
+    elif msg is None:
+        return best if isinstance(best, MultipleInvalid) else MultipleInvalid([best])
+    else:
+        key, placeholders = best.translation_key, dict(best.placeholders)
+
+    return AnyInvalid(msg, translation_key=key, placeholders=placeholders)
 
 
 def _combinator_repr(combinator: typing.Any) -> str:
@@ -321,13 +334,17 @@ class All[T](_Combinator):
                 return pair[1](pair[0](value))
             for compiled in self._compiled:
                 value = compiled(value)
-        except MultipleInvalid as exc:
-            if self.msg is not None:
-                raise AllInvalid(self.msg) from exc
-            raise
         except Invalid as exc:
             if self.msg is not None:
-                raise AllInvalid(self.msg) from exc
+                # The text is the caller's; the key stays the one the failing
+                # step would have shown, so a translation still fits.
+                raise AllInvalid(
+                    self.msg,
+                    translation_key=exc.translation_key,
+                    placeholders=dict(exc.placeholders),
+                ) from exc
+            if isinstance(exc, MultipleInvalid):
+                raise
             raise MultipleInvalid([exc]) from exc
 
         # Only the three-or-more chain reaches here (the unrolled pair returned
@@ -486,16 +503,7 @@ def _run_typed_any(
     """
     if (allow_none and value is None) or isinstance(value, types):
         return value
-    if msg is not None:
-        raise AnyInvalid(msg)
-    if miss_label is not None:
-        raise AnyInvalid(
-            translation_key="expected_type",
-            placeholders={"expected": miss_label},
-        )
-    # The typed path always labels (every branch is a type), so this fallback
-    # is unreachable; it keeps the type checker honest without a cast.
-    raise AnyInvalid(translation_key="no_valid_value")  # pragma: no cover
+    raise _any_failure(msg, miss_label, None)
 
 
 def _run_float_superset_any(
@@ -536,16 +544,7 @@ def _run_float_superset_any(
 
     if (allow_none and value is None) or isinstance(value, accept_types):
         return _run_any(candidates, value, msg, miss_label)
-    if msg is not None:
-        raise AnyInvalid(msg)
-    if miss_label is not None:
-        raise AnyInvalid(
-            translation_key="expected_type",
-            placeholders={"expected": miss_label},
-        )
-    # A float tower always labels (float and every other branch is a type), so this
-    # fallback is unreachable; kept to satisfy the type checker without a cast.
-    raise AnyInvalid(translation_key="no_valid_value")  # pragma: no cover
+    raise _any_failure(msg, miss_label, None)
 
 
 class Any(_Combinator):
@@ -892,17 +891,23 @@ class SomeOf(_Combinator):
                 settle_hints(errors)
                 message = ", ".join(str(error) for error in errors)
 
+            # The text joins the branch errors, as voluptuous does; the key names
+            # the count that went wrong, so a translation can say that instead.
             if passed > self.max_valid:
-                # Joining branch errors matches voluptuous, but when every branch
-                # passed there are no errors and the message would be empty ("");
-                # say what actually went wrong: too many alternatives matched.
-                if not message:
-                    raise TooManyValid(
-                        translation_key="too_many_valid",
-                        placeholders={"passed": passed, "max": self.max_valid},
-                    )
-                raise TooManyValid(message)
-            raise NotEnoughValid(message)
+                # When every branch passed there is nothing to join and the text
+                # would be empty (""), so the key's own sentence says it instead.
+                raise TooManyValid(
+                    message or None,
+                    translation_key="too_many_valid",
+                    placeholders={"passed": passed, "max": self.max_valid},
+                )
+            # Kept as voluptuous has it, even empty: a ``min_valid`` above the
+            # number of branches fails with every branch passed and nothing joined.
+            raise NotEnoughValid(
+                message,
+                translation_key="not_enough_valid",
+                placeholders={"passed": passed, "min": self.min_valid},
+            )
         finally:
             # On every way out; see ``Invalid``.
             errors.clear()
