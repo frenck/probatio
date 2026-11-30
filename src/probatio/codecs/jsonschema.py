@@ -1451,7 +1451,14 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
     ``{"contains": ...}`` round-trips instead of collapsing to an open schema.
     """
     if isinstance(node, _Not):
-        return {"not": _child(node.subschema)}
+        # A subschema rendered wider than its validator makes the negation narrower
+        # (``{"not": {}}`` rejects everything), so the whole negation opens instead.
+        # Strict mode already refused the inner widening.
+        before = widenings()
+        negated = _child(node.subschema)
+        if widenings() != before:
+            return _open("a not whose subschema renders wider than its validator")
+        return {"not": negated}
 
     if isinstance(node, _ContainsCount):
         return _convert_contains_count(node)

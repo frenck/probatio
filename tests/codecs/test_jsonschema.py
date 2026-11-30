@@ -309,6 +309,22 @@ def test_a_value_json_has_no_number_for_is_refused_under_strict(
         json.dumps(encode(Schema(validator)), allow_nan=False)
 
 
+@pytest.mark.parametrize(
+    "document",
+    [{"not": {"const": math.inf}}, {"not": {"enum": [1, math.inf]}}],
+    ids=["const", "enum"],
+)
+def test_a_negation_with_no_json_form_opens_instead_of_rejecting_everything(
+    document: dict[str, object],
+) -> None:
+    """A not around a widened subschema opens; it never becomes a reject-all."""
+    schema = from_json_schema(document)
+    assert schema(5) == 5
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+    assert to_json_schema(schema) == {}
+
+
 def test_a_non_finite_default_is_left_out() -> None:
     """A default JSON cannot hold is left out; the document stays valid JSON."""
     schema = Schema({Optional("x", default=math.inf): float})
