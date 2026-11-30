@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import warnings
 from typing import TYPE_CHECKING
@@ -141,9 +142,38 @@ def test_probatio_only_names_are_not_importable_via_the_shim() -> None:
     import voluptuous.validators  # noqa: PLC0415
 
     # CreditCard, Alias, and Immutable are probatio additions voluptuous never had.
-    for name in ("CreditCard", "Alias", "Immutable", "TypedDictSchema"):
+    # to_json_schema is one probatio resolves on first access, like __version__.
+    for name in (
+        "CreditCard",
+        "Alias",
+        "Immutable",
+        "TypedDictSchema",
+        "to_json_schema",
+    ):
         assert not hasattr(voluptuous, name)
         assert not hasattr(voluptuous.validators, name)
+
+
+def test_shim_resolves_the_version_only_when_read() -> None:
+    """The shim leaves ``__version__`` lazy, as probatio does, and still serves it."""
+    import probatio._vol_shim as shim  # noqa: PLC0415
+
+    assert "__version__" not in vars(shim)
+    assert "__version__" in shim.__all__
+    assert shim.__version__ == probatio.__version__
+
+
+def test_install_as_voluptuous_skips_the_package_metadata() -> None:
+    """Installing the shim does not import the metadata reader the version needs."""
+    code = (
+        "import sys\n"
+        "from probatio.compat import install_as_voluptuous\n"
+        "install_as_voluptuous()\n"
+        "import voluptuous\n"
+        "assert 'importlib.metadata' not in sys.modules, 'metadata imported'\n"
+        "assert voluptuous.__version__\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)  # noqa: S603 - a fixed program run by this interpreter
 
 
 @pytest.mark.usefixtures("_restore_voluptuous")
