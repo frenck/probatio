@@ -6,6 +6,7 @@ import copy
 import gc
 import pickle
 import weakref
+from difflib import get_close_matches
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -908,3 +909,74 @@ def test_a_callable_that_collects_its_own_errors_is_capped() -> None:
 
     hinted = sum("did you mean" in child.msg for child in caught.value.errors)
     assert hinted == error_module._SUGGESTION_MAX_HINTED
+
+
+def test_a_pool_entry_too_long_to_match_changes_no_hint() -> None:
+    """Leaving out an entry over twice the value's length loses no match."""
+    value = "nmae"
+    twice = "nmae" + "x" * len(value)
+    pool = ["n" * 10_000, "name", twice, twice + "x"]
+    error = InInvalid(suggest_value=value, suggest_pool=pool)
+
+    expected = get_close_matches(value, pool, cutoff=error_module._SUGGESTION_CUTOFF)
+
+    assert error.candidates == expected == ["name"]
+
+
+def test_a_long_pool_does_not_cost_its_length() -> None:
+    """Entries too long to match are skipped by length, without being read."""
+
+    class Unreadable(str):
+        """A pool entry that fails when anything iterates or compares it."""
+
+        __slots__ = ()
+
+        def __iter__(self) -> Any:
+            raise AssertionError
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError
+
+        __hash__ = str.__hash__
+
+    error = InInvalid(
+        suggest_value="nmae", suggest_pool=[Unreadable("n" * 10_000), "name"]
+    )
+
+    assert error.candidates == ["name"]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_nested_collections_share_one_budget(*, incremental: bool) -> None:
+    """Collections a validator nests by hand spend from the budget of the outer one."""
+    cap = error_module._SUGGESTION_MAX_HINTED
+
+    def nest(value: list[str]) -> list[str]:
+        inner: list[Invalid] = []
+        for item in value:
+            try:
+                Schema([In(["name", "port"])])([item])
+            except probatio.MultipleInvalid as error:
+                inner.append(error)
+
+        if not incremental:
+            raise probatio.MultipleInvalid(inner)
+
+        outer = probatio.MultipleInvalid()
+        for error in inner:
+            outer.add(error)
+        raise outer
+
+    # Built at once, only a collection longer than the cap is looked into; one
+    # filled through ``add`` counts from the first nested collection on.
+    for count in (cap - 5, cap + 10) if incremental else (cap + 10,):
+        with pytest.raises(probatio.MultipleInvalid) as caught:
+            Schema({"k": nest})({"k": ["nmae", "prot", "nmae"] * count})
+
+        leaves = [
+            leaf
+            for child in caught.value.errors
+            for leaf in child.errors  # type: ignore[attr-defined]
+        ]
+        assert len(leaves) == 3 * count
+        assert sum("did you mean" in leaf.msg for leaf in leaves) == cap

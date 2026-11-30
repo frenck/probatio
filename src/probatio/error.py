@@ -487,12 +487,16 @@ class _SuggestionInvalid(Invalid):
         ):
             return []
 
+        # An entry more than twice as long as the value cannot reach the cutoff
+        # (difflib's own length bound is 2 * shorter / total), so it is left out
+        # before it is copied: a long entry then costs neither the copy nor a look.
+        longest = 2 * str.__len__(value)
         exclude = self._suggest_exclude
         plain_exclude = str.__str__(exclude) if issubclass(type(exclude), str) else None
         pool = [
             str.__str__(name)
             for name in self._suggest_pool
-            if issubclass(type(name), str)
+            if issubclass(type(name), str) and str.__len__(name) <= longest
         ]
         if plain_exclude is not None:
             pool = [name for name in pool if name != plain_exclude]
@@ -570,17 +574,20 @@ class _SuggestionInvalid(Invalid):
         return output
 
 
-def _limit_hints(errors: list[Invalid]) -> int:
+def _limit_hints(errors: list[Invalid], hinted: int = 0) -> int:
     """Keep the hint on the first few errors that can carry one, drop the rest.
 
     The count lives in this call, on errors this validation just built, so a
     schema used from several threads shares nothing. A hint already computed is
-    left alone (it was paid for and may have been read), and it counts. Returns
-    how many errors could carry a hint.
+    left alone (it was paid for and may have been read), and it counts. A
+    collection among the errors (a validator of the caller's own can nest one)
+    spends from the same budget. Returns how many errors could carry a hint,
+    counting on from ``hinted``.
     """
-    hinted = 0
     for error in errors:
-        if isinstance(error, _SuggestionInvalid) and error._may_hint():  # noqa: SLF001
+        if isinstance(error, MultipleInvalid):
+            hinted = _limit_hints(error.errors, hinted)
+        elif isinstance(error, _SuggestionInvalid) and error._may_hint():  # noqa: SLF001
             hinted += 1
             if hinted > _SUGGESTION_MAX_HINTED and error._candidates is None:  # noqa: SLF001
                 error._suppress_hint()  # noqa: SLF001
@@ -603,6 +610,8 @@ class MultipleInvalid(Invalid):
         # The engines flatten every collected error into the outermost collection,
         # so capping here caps the whole validation. Only a collection longer than
         # the cap can exceed it, which keeps the common small one at a length check.
+        # A few collections nested by hand are each capped on their own: looking
+        # for them here would cost every small collection a third of its build.
         if len(copied) > _SUGGESTION_MAX_HINTED:
             self._hinted = _limit_hints(copied)
 
@@ -674,17 +683,17 @@ class MultipleInvalid(Invalid):
         # A collection built up one error at a time is capped like one built at
         # once. Only an error that could carry a hint is of interest, and the
         # errors already here are counted once, on the first such error.
-        if not (isinstance(error, _SuggestionInvalid) and error._may_hint()):  # noqa: SLF001
+        nested = isinstance(error, MultipleInvalid)
+        if not nested and not (
+            isinstance(error, _SuggestionInvalid) and error._may_hint()  # noqa: SLF001
+        ):
             return
 
         hinted = self._hinted
         if hinted is None:
             self._hinted = _limit_hints(self.errors)
-            return
-
-        self._hinted = hinted + 1
-        if hinted >= _SUGGESTION_MAX_HINTED and error._candidates is None:  # noqa: SLF001
-            error._suppress_hint()  # noqa: SLF001
+        else:
+            self._hinted = _limit_hints([error], hinted)
 
     def prepend(self, path: list[Any]) -> None:
         """Prepend the path segments to every wrapped error."""
