@@ -771,7 +771,21 @@ def test_some_of_does_not_match_a_hint_for_every_failing_value(
     assert calls == 0
 
 
-def test_some_of_with_a_custom_message_leaves_branch_errors_alone() -> None:
-    """With ``msg`` set nothing is rendered, so nothing needs settling."""
-    with pytest.raises(MultipleInvalid, match="custom"):
-        Schema(SomeOf([In(["name"])], min_valid=1, msg="custom"))("nmae")
+@pytest.mark.parametrize(("msg", "candidates"), [("custom", ["name"]), (None, [])])
+def test_some_of_settles_branch_hints_only_when_it_renders_them(
+    msg: str | None, candidates: list[str]
+) -> None:
+    """With ``msg`` set nothing is rendered, so a branch error keeps its hint."""
+    raised: list[Invalid] = []
+
+    def branch(value: object) -> object:
+        try:
+            return In(["name"])(value)
+        except Invalid as error:
+            raised.append(error)
+            raise
+
+    with pytest.raises(MultipleInvalid):
+        Schema(SomeOf([branch], min_valid=1, msg=msg))("nmae")
+
+    assert raised[0].candidates == candidates  # type: ignore[attr-defined]
