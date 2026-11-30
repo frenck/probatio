@@ -53,6 +53,7 @@ from probatio.markers import (
     Optional,
     Remove,
     Required,
+    Secret,
     Self,
     Undefined,
     resolve_key,
@@ -649,7 +650,33 @@ def reads_default_live(marker: DefaultMarker, *, required: bool) -> bool:
     return not isinstance(marker.default, Undefined)
 
 
-def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
+# Markers that mean more than "present or not". A class deriving from one of them
+# (``Inclusive`` and ``Exclusive`` are ``Optional``) takes the general path, which
+# knows what each one adds.
+_COMPOSED_MARKERS = (Inclusive, Exclusive, Alias, Remove, Forbidden, Secret)
+
+# What ``_make_candidate`` files a key under when it is not a marker at all.
+_BARE_KEY = object()
+
+
+def _subclass_presence(key: Marker) -> type[Marker] | None:
+    """Return ``Required`` or ``Optional`` for a subclass that is just that, else None.
+
+    Home Assistant and ESPHome subclass both to carry metadata the engine never
+    reads. Such a marker around a bare key resolves to the same facets as its
+    base, so it can skip the same work. A subclass that also derives from a marker
+    with more meaning, or wraps another marker, cannot.
+    """
+    if not isinstance(key, (Required, Optional)) or isinstance(key, _COMPOSED_MARKERS):
+        return None
+    if isinstance(key.schema, Marker):
+        return None
+    return Required if isinstance(key, Required) else Optional
+
+
+def _make_candidate(  # noqa: PLR0915 - one inline branch per kind of key, see below
+    key: Any, value_schema: Any, ctx: CompileCtx
+) -> _Candidate:
     """Turn one ``schema`` item into a compiled candidate."""
     if key is Extra:
         # A catch-all: it matches any key (its check_key returns the key
@@ -669,36 +696,42 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
     # it, the bare key underneath, whether it is ``Secret`` (redact its value on
     # failure), the message, the marker whose default fills it in (read when the
     # key is missing, never here), and whether it is required. ``Required``
-    # and ``Optional`` dominate real schemas, so they are matched by exact type
-    # and skip both the isinstance ladder and the chain resolver. A bare key is
-    # next. Everything else (the other markers, a lone ``Secret``, or markers
+    # and ``Optional`` dominate real schemas, so they, and a subclass that only
+    # adds metadata, skip both the isinstance ladder and the chain resolver. The
+    # exact types are asked inline, since a call per key is a measurable share of
+    # a build. Everything else (the other markers, a lone ``Secret``, or markers
     # nested to compose facets like ``Optional(Secret("password"))``) takes the
     # general path: resolve the chain, then classify with the full ladder.
     # ``marker`` is typed ``Any`` so the facet-specific attributes
     # (``group_of_exclusion``, ``input_names``) read cleanly under their guards.
     marker: Any
+    presence: object  # Required, Optional, _BARE_KEY, or None for the general path
     is_alias = is_remove = is_forbidden = is_exclusive = is_inclusive = False
     key_type = type(key)
-    if (key_type is Required or key_type is Optional) and not isinstance(
-        key.schema,
-        Marker,
-    ):
-        marker = key
-        key_schema = key.schema
-        secret = False
-        msg = key.msg
-        is_required = key_type is Required
-        is_optional = not is_required
-        default_marker = key
-        required = is_required or (ctx.required and not is_optional)
-    elif not isinstance(key, Marker):
+    if key_type is Required or key_type is Optional:
+        presence = None if isinstance(key.schema, Marker) else key_type
+    elif isinstance(key, Marker):
+        presence = _subclass_presence(key)
+    else:
+        presence = _BARE_KEY
+
+    if presence is _BARE_KEY:
         marker = None
         key_schema = key
         secret = False
         msg = None
-        is_required = is_optional = False
+        is_required = False
         default_marker = None
         required = ctx.required
+    elif presence is not None:
+        marker = key
+        key_schema = key.schema
+        secret = False
+        msg = key.msg
+        # An ``Optional`` is never required, even in a ``required=True`` schema.
+        is_required = presence is Required
+        default_marker = key
+        required = is_required
     else:
         facets = resolve_key(key)
         marker = facets.marker
