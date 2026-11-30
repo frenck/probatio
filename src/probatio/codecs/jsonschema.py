@@ -73,10 +73,12 @@ from probatio.codecs._shared import (
     some_of_after_dropped_keys,
     widenings,
 )
+from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
 from probatio.codecs._shared import json_safe as _json_safe
 from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
+from probatio.codecs._shared import single_item_type as _single_item_type
 from probatio.error import (
     ContainsInvalid,
     Invalid,
@@ -1059,10 +1061,10 @@ def _convert_generic(node: Any) -> dict[str, Any] | None:
     args = get_args(node)
 
     if origin in (list, set, tuple) and args:
-        items = [arg for arg in args if arg is not Ellipsis]
-        if any(item is not items[0] for item in items):
+        item_type = _single_item_type(args)
+        if item_type is _MIXED_ITEMS:
             return {"type": "array"}
-        return _convert_sequence([items[0]])
+        return _convert_sequence([item_type])
     if origin is dict and len(args) == 2:
         key_type, value_type = args
         if value_type is Any or isinstance(value_type, TypeVar):

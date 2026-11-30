@@ -210,6 +210,14 @@ def test_a_tuple_of_mixed_types_renders_a_plain_array(version: str) -> None:
     assert document == {"type": "array", "items": {}}
 
 
+def test_a_tuple_repeating_one_parameterized_type_keeps_its_items() -> None:
+    """Two equal ``list[int]`` are distinct objects but the same declared type."""
+    assert to_openapi(Schema(tuple[list[int], list[int]])) == {
+        "type": "array",
+        "items": {"type": "array", "items": {"type": "integer"}},
+    }
+
+
 def test_a_required_wildcard_any_key_names_its_keys_openly() -> None:
     """The names stay allowed with open schemas; omitting them would forbid them.
 

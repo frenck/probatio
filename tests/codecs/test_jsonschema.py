@@ -357,6 +357,15 @@ def test_a_non_finite_default_is_left_out() -> None:
         (tuple[int, ...], {"type": "array", "items": {"type": "integer"}}),
         (tuple[int, str], {"type": "array"}),
         (
+            tuple[list[int], list[int]],
+            {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+        ),
+        (
+            tuple[list[int], list[str]],
+            {"type": "array"},
+        ),
+        (list[None], {"type": "array", "items": {"type": "null"}}),
+        (
             dict[str, int],
             {
                 "type": "object",
@@ -372,6 +381,9 @@ def test_a_non_finite_default_is_left_out() -> None:
         "set",
         "tuple-homogeneous",
         "tuple-mixed",
+        "tuple-repeated-generic",
+        "tuple-mixed-generic",
+        "list-of-none",
         "dict",
         "dict-any",
         "unique",
