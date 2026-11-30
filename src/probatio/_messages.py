@@ -176,7 +176,14 @@ def plain_strings(values: Iterable[Any]) -> list[Any]:
     ``__str__``: a ``(str, Enum)`` member's ``str()`` is its name
     (``"Field.A"``), which would tell the reader to type the wrong thing.
     """
-    return [str.__str__(value) if isinstance(value, str) else value for value in values]
+    # A plain ``str`` is by far the common member and needs no copy; asking its
+    # exact type first keeps it off the slower ``str.__str__`` call.
+    return [
+        value
+        if type(value) is str or not isinstance(value, str)
+        else str.__str__(value)
+        for value in values
+    ]
 
 
 def render(key: str, placeholders: dict[str, Any] | None) -> str:
