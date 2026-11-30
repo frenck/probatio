@@ -385,7 +385,12 @@ class Maybe[T](_SafeValidator):
             validated: T = self._schema(value)
         except Invalid as exc:
             if self.msg is not None:
-                raise Invalid(self.msg) from exc
+                # The text is the caller's; the key stays the wrapped schema's.
+                raise Invalid(
+                    self.msg,
+                    translation_key=exc.translation_key,
+                    placeholders=dict(exc.placeholders),
+                ) from exc
             raise
 
         return validated
