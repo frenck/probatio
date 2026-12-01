@@ -2089,6 +2089,41 @@ def test_a_key_validator_is_reported_as_dropped_on_3_0() -> None:
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_key_union_with_a_converting_branch_is_dropped(version: str) -> None:
+    """A union branch no name satisfies may still take names by converting them."""
+    schema = Schema({probatio.Any(probatio.Coerce(int), probatio.Match(r"^x")): int})
+
+    document = to_openapi(schema, openapi_version=version)
+
+    assert "propertyNames" not in document
+    assert _accepts(schema, {"1": 1})
+    assert _validates(document, version, {"1": 1})
+    with pytest.raises(probatio.SchemaError, match="cannot match a property name"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def _identity(value: object) -> object:
+    """Return the value unchanged: a key callable with no rendering."""
+    return value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {str: int, probatio.In(["A"], fold_case=True): int},
+        {probatio.Forbidden(str): object, _identity: int},
+    ],
+    ids=["beside a universal key", "behind a forbidden universal key"],
+)
+def test_a_moot_key_is_never_rendered(mapping: dict[Any, Any], version: str) -> None:
+    """A key whose constraint cannot matter is not rendered, so strict does not refuse."""
+    document = to_openapi(Schema(mapping), openapi_version=version, strict=True)
+
+    assert "propertyNames" not in document
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 @pytest.mark.parametrize("key", [1, None, 1.5, True], ids=repr)
 def test_a_non_string_literal_key_adds_nothing(key: object, version: str) -> None:
     """A literal no property name can equal is skipped, as ``to_json_schema`` does."""

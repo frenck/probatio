@@ -912,6 +912,33 @@ def test_non_string_literal_key_is_skipped() -> None:
     assert result["properties"] == {"a": {"type": "integer"}}
 
 
+def test_key_union_with_a_converting_branch_is_dropped() -> None:
+    """A union branch no name satisfies may still take names by converting them."""
+    schema = Schema({Any(Coerce(int), Match(r"^x")): int})
+
+    assert "propertyNames" not in to_json_schema(schema)
+    with pytest.raises(SchemaError, match="cannot match a property name"):
+        to_json_schema(schema, strict=True)
+
+
+def _identity(value: object) -> object:
+    """Return the value unchanged: a key callable with no rendering."""
+    return value
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {str: int, In(["A"], fold_case=True): int},
+        {Forbidden(str): object, _identity: int},
+    ],
+    ids=["beside a universal key", "behind a forbidden universal key"],
+)
+def test_moot_key_is_never_rendered(mapping: dict[typing.Any, typing.Any]) -> None:
+    """A key whose constraint cannot matter is not rendered, so strict does not refuse."""
+    assert "propertyNames" not in to_json_schema(Schema(mapping), strict=True)
+
+
 def test_required_non_string_literal_key_is_reported() -> None:
     """A required non-string key rejects every JSON object, which strict refuses."""
     schema = Schema({Required(1): str})

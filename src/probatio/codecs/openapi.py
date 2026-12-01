@@ -586,7 +586,8 @@ def _record_variable_key(
 
 def _oa_property_names(
     key_names: list[Any],
-    key_schemas: list[dict[str, Any]],
+    constraining_keys: list[Any],
+    custom: Any,
     version: str,
     *,
     every_name_reaches_them: bool,
@@ -600,7 +601,8 @@ def _oa_property_names(
     """
     property_names = property_names_for(
         key_names,
-        key_schemas,
+        constraining_keys,
+        render=lambda key: _oa(key, custom, version),
         every_name_reaches_them=every_name_reaches_them,
         widen=_open,
     )
@@ -633,9 +635,10 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # key must not undo what a universal one established.
     variable_keys: list[Any] = []
     variable_values: list[dict[str, Any]] = []
-    # ...and the renderings of the keys that do not cover every name, which
-    # become ``propertyNames``.
-    key_schemas: list[dict[str, Any]] = []
+    # ...and the keys that do not cover every name, which become
+    # ``propertyNames``. Kept raw and rendered only once it is known they are
+    # needed (see ``property_names_for``).
+    constraining_keys: list[Any] = []
     # The variable keys that keep what they match. A ``Remove`` is left out: it
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
@@ -782,10 +785,10 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 pkey, pval, variable_keys, variable_values, demands=demands
             )
             if not covers_every_property_name(pkey):
-                # A universal key is left unrendered. It constrains nothing, and
+                # A universal key is no constraint. It constrains nothing, and
                 # ``Extra`` has no leaf form, so rendering it would report a
                 # widening that is not happening.
-                key_schemas.append(_oa(pkey, custom, version))
+                constraining_keys.append(pkey)
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):
                     removing_keys.append(pkey)
@@ -801,7 +804,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         variable_keys = removing_keys
         variable_values = removing_values
         keeping_keys = []
-        key_schemas = []
+        constraining_keys = []
         additional = either(removing_values) if removing_values else dict(_NOTHING)
     else:
         additional = _absorb_extra(
@@ -820,7 +823,8 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # them, and an open mapping lets an unmatched key through with any value.
     property_names = _oa_property_names(
         variable_keys,
-        key_schemas,
+        constraining_keys,
+        custom,
         version,
         every_name_reaches_them=closed and not properties,
     )

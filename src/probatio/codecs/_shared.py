@@ -1066,18 +1066,24 @@ def covers_every_property_name(key: Any) -> bool:
 
 def property_names_for(
     key_names: list[Any],
-    key_schemas: list[dict[str, Any]],
+    constraining_keys: list[Any],
     *,
+    render: Callable[[Any], dict[str, Any]],
     every_name_reaches_them: bool,
     widen: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Return the ``propertyNames`` a mapping's variable keys add up to, or None.
 
-    ``key_names`` are the variable keys themselves and ``key_schemas`` the
-    renderings of the ones that do not cover every name, in the encoder's own
-    spelling. The raw keys answer "does this cover every property name": an
-    unrepresentable callable renders ``{}`` exactly as ``object`` does, and the
-    two want opposite answers.
+    ``key_names`` are the variable keys themselves and ``constraining_keys`` the
+    ones still standing that do not cover every name, which ``render`` turns into
+    key schemas in the encoder's own spelling. The raw keys answer "does this
+    cover every property name": an unrepresentable callable renders ``{}``
+    exactly as ``object`` does, and the two want opposite answers.
+
+    The keys are rendered only after that answer. A key with no exact form
+    reports itself when rendered, and beside a universal key its constraint is
+    moot, so rendering it first would make strict mode refuse a mapping that
+    renders exactly.
 
     ``propertyNames`` constrains *every* property name, so it can only be
     emitted where every name really is constrained, which
@@ -1095,6 +1101,7 @@ def property_names_for(
     if any(map(covers_every_property_name, key_names)):
         return None
 
+    key_schemas = [render(key) for key in constraining_keys]
     combined = _combined_key_schema(key_schemas, widen=widen)
     if combined is not None and not every_name_reaches_them:
         # Its open-schema return is not wanted here, only the strict refusal.
@@ -1124,6 +1131,8 @@ def _combined_key_schema(
 
     Several restrictive keys ({In([...]): str, Match(...): int}) become an
     ``anyOf``, since the engine accepts a key that matches any one of them.
+    That ``anyOf`` is the engine's own union, so it is built here, never read
+    back through ``_matches_a_property_name``.
     """
     if not key_schemas or any(key in _ANY_KEY for key in key_schemas):
         return None
@@ -1140,11 +1149,13 @@ def _combined_key_schema(
 def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     """Whether a rendered key schema can match a string, the only kind of key.
 
-    A combinator is read through, with the quantifier its own semantics demand.
-    ``allOf`` holds every branch at once, so a property name has to satisfy all of
-    them; one string branch beside ``{"type": "integer"}`` describes a key nothing
-    can be, and emitting it would reject every object the mapping accepts. A union
-    only needs one branch to work out.
+    A combinator is read through, and every branch has to be a property name.
+    ``allOf`` holds every branch at once, so one string branch beside
+    ``{"type": "integer"}`` describes a key nothing can be, and emitting it would
+    reject every object the mapping accepts. A union needs every branch too: a
+    branch no property name can satisfy may still stand for names the key accepts
+    by converting them (``Any(Coerce(int), Match(...))`` takes ``"1"``), and the
+    union would reject those.
 
     Anything else this cannot read reports False and drops the keyword, which
     widens. Widening is the direction the encoder is allowed to be wrong in.
@@ -1159,20 +1170,13 @@ def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     # A merged ``All`` renders as ``allOf``, which is how a decoded pattern comes
     # back around on a second trip; without this the constraint would be dropped
     # there and the round trip would quietly widen.
-    branches = key_schema.get("allOf")
-    if isinstance(branches, list) and branches:
-        return all(
-            isinstance(branch, dict) and _matches_a_property_name(branch)
-            for branch in branches
-        )
-
-    for combinator in ("anyOf", "oneOf"):
-        union = key_schema.get(combinator)
-        if isinstance(union, list) and any(
-            isinstance(branch, dict) and _matches_a_property_name(branch)
-            for branch in union
-        ):
-            return True
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = key_schema.get(combinator)
+        if isinstance(branches, list) and branches:
+            return all(
+                isinstance(branch, dict) and _matches_a_property_name(branch)
+                for branch in branches
+            )
 
     return False
 

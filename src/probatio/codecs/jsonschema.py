@@ -506,8 +506,10 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # ``additionalProperties`` schema; ``allow_extra`` seeds the default.
     variable_values: list[dict[str, Any]] = []
     # ...and their *key* validators, which become ``propertyNames``: the mirror of
-    # the constraint ``from_json_schema`` reads back out of that keyword.
-    variable_keys: list[dict[str, Any]] = []
+    # the constraint ``from_json_schema`` reads back out of that keyword. Kept raw
+    # and rendered only once it is known they are needed (see
+    # ``property_names_for``).
+    variable_keys: list[Any] = []
     # The raw keys as well. A rendered key schema cannot answer "does this cover
     # every property name": an unrepresentable callable renders ``{}`` exactly as
     # ``object`` does, and the two want opposite answers.
@@ -683,6 +685,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     property_names = property_names_for(
         variable_key_names,
         variable_keys,
+        render=_child,
         every_name_reaches_them=not (properties or allow_extra),
         widen=_open,
     )
@@ -867,12 +870,12 @@ def _record_variable_key(
     name: Any,
     value_schema: dict[str, Any],
     values: list[dict[str, Any]],
-    keys: list[dict[str, Any]],
+    keys: list[Any],
     names: list[Any],
 ) -> None:
-    """Record one variable key: its value schema, the key itself, its rendering.
+    """Record one variable key: its value schema, the key itself, and as a constraint.
 
-    A universal key is deliberately left unrendered. It constrains nothing, so
+    A universal key is deliberately not a constraint. It constrains nothing, so
     the mapping can emit no ``propertyNames`` at all, and asking for a rendering
     would report a widening that is not happening: ``Extra`` has no leaf form, so
     strict mode refused a mapping that renders exactly, as ``additionalProperties``.
@@ -880,7 +883,7 @@ def _record_variable_key(
     values.append(value_schema)
     names.append(name)
     if not covers_every_property_name(name):
-        keys.append(_child(name))
+        keys.append(name)
 
 
 def _decorate_property(
