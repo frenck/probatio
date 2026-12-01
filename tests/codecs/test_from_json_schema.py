@@ -3222,6 +3222,61 @@ def test_default_behind_a_lone_reference_is_filled_in() -> None:
     assert schema({}) == {"a": 1}
 
 
+_CLOSED_Y: dict[str, Any] = {
+    "type": "object",
+    "properties": {"y": {}},
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"anyOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"properties": {"x": _CLOSED_Y}, "additionalProperties": True},
+        {"allOf": [{"properties": {"x": {"properties": {"z": _CLOSED_Y}}}}]},
+        {
+            "allOf": [{"properties": {"x": {"$ref": "#/$defs/C"}}}],
+            "$defs": {"C": _CLOSED_Y},
+        },
+        {
+            "allOf": [
+                {
+                    "properties": {
+                        "x": {
+                            "properties": {"y": {}},
+                            "propertyNames": {"maxLength": 1},
+                        },
+                    },
+                },
+            ],
+        },
+    ],
+    ids=[
+        "allOf",
+        "anyOf",
+        "additionalProperties true parent",
+        "two levels down",
+        "through a reference",
+        "propertyNames",
+    ],
+)
+def test_closed_object_stays_closed_inside_an_open_parent(
+    document: dict[str, Any],
+) -> None:
+    """An open parent's ``extra`` never reaches a nested object that closes itself."""
+    _agrees_with_reference(
+        document,
+        [
+            {"x": {"y": 1}},
+            {"x": {"y": 1, "extra": 1}},
+            {"x": {"z": {"y": 1}}},
+            {"x": {"z": {"y": 1, "extra": 1}}},
+        ],
+    )
+
+
 def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:
     """One ``$defs`` target reads closed beside a property and open under ``not``."""
     schema = from_json_schema(

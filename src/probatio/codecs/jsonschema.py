@@ -3140,9 +3140,14 @@ def _object_base(
     A ``propertyNames`` key schema is the exception to all of that: it constrains
     every key, so the object can never render open. ``ALLOW_EXTRA`` would wave
     through precisely the keys the key schema exists to reject.
+
+    A closed object is a ``Schema`` of its own, never a bare mapping. A bare
+    mapping inherits the ``extra`` of the schema around it, so inside an open
+    parent (``additionalProperties: true``, or anywhere under a combinator) an
+    explicit ``additionalProperties: false`` would quietly accept extra keys.
     """
     if constrained_keys:
-        return mapping
+        return Schema(mapping, extra=PREVENT_EXTRA)
 
     if additional is True:
         return Schema(mapping, extra=ALLOW_EXTRA)
@@ -3150,7 +3155,7 @@ def _object_base(
     if additional is None and (open_object or not declared):
         return Schema(mapping, extra=ALLOW_EXTRA) if mapping else dict
 
-    return mapping
+    return Schema(mapping, extra=PREVENT_EXTRA)
 
 
 def _base_reads_open(
