@@ -34,6 +34,7 @@ from probatio.codecs._shared import (
     claimed_canonical_names,
     conditional_required_constraint,
     constraint_names,
+    contains_count,
     contested_names,
     covers_every_property_name,
     custom_field,
@@ -57,6 +58,7 @@ from probatio.codecs._shared import (
     members_a_json_value_can_equal,
     membership_normalizes_strings,
     names_handed_elsewhere_first,
+    negation,
     nested_self_scope,
     note_widening,
     only_string_members,
@@ -66,6 +68,7 @@ from probatio.codecs._shared import (
     pipeline_parts,
     self_is_document_root,
     some_of_after_dropped_keys,
+    type_scoped,
     widenings,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
@@ -74,7 +77,21 @@ from probatio.codecs._shared import json_safe as _json_safe
 from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.codecs._shared import single_item_type as _single_item_type
-from probatio.codecs.jsonschema import _JsonNumberType, _JsonPattern, _JsonPrefixItems
+from probatio.codecs.jsonschema import (
+    _ContainsCount,
+    _json_equal,
+    _JsonConst,
+    _JsonDateTime,
+    _JsonEnum,
+    _JsonNumberType,
+    _JsonPattern,
+    _JsonPrefixItems,
+    _JsonTime,
+    _JsonUnique,
+    _Not,
+    _unique_key,
+    _WhenType,
+)
 from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
@@ -287,7 +304,16 @@ def _admit_null(node: Any, version: str) -> Any:
         relax = False
         for key, value in node.items():
             before = widenings()
-            result[key] = _admit_null(value, version)
+            if key in _LITERAL_KEYWORDS:
+                # Data, not a schema: ``{"nullable": true}`` in a ``const`` is a
+                # value to match, and rewriting it would change what matches.
+                result[key] = value
+            elif key in _NAME_MAPS and isinstance(value, dict):
+                result[key] = {
+                    name: _admit_null(child, version) for name, child in value.items()
+                }
+            else:
+                result[key] = _admit_null(value, version)
             # The keyword holds a list of branches; a property that happens to be
             # named ``oneOf`` holds a schema.
             if key == "oneOf" and isinstance(value, list):
@@ -304,6 +330,11 @@ def _admit_null(node: Any, version: str) -> Any:
 
 
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+# Keywords whose value is JSON data rather than a schema, and keywords whose value
+# maps names to schemas (so a property named ``enum`` still holds a schema).
+_LITERAL_KEYWORDS = frozenset({"enum", "const", "default", "example", "examples"})
+_NAME_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
 def _one_of_as_any_of(result: dict[str, Any]) -> dict[str, Any]:
@@ -408,9 +439,11 @@ def _ensure_default(value: dict[str, Any]) -> dict[str, Any]:
     value, which is exactly what those validate. voluptuous-openapi stamps
     ``type: string`` on every one of those, and each stamp rejects values the
     validator accepts: the ``1`` in ``In([1, "x"])``, the ``[1]`` a ``Length``
-    takes, anything but a string for ``object``.
+    takes, anything but a string for ``object``. A keyword decoded from a typeless
+    JSON Schema (see ``_TypeScoped``) passes every other type on purpose, and a
+    stamp would take that away.
     """
-    if "$ref" in value:
+    if "$ref" in value or isinstance(value, _TypeScoped):
         return value
     typed = any(key in value for key in ("type", "anyOf", "oneOf", "allOf", "not"))
     bounds = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
@@ -1122,6 +1155,10 @@ def _oa_sequence(
 
 def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, Any]:
     """Render a leaf node: a validator, a literal, a type, or None."""
+    decoded = _oa_decoded(node, custom, version)
+    if decoded is not None:
+        return decoded
+
     combinator = _oa_combinator(node, custom, version, extra=extra)
     if combinator is not None:
         return combinator
@@ -1216,10 +1253,6 @@ def _oa_combinator(
         # A Unix timestamp on the wire is a number (``FromEpoch`` takes an int or a
         # fractional-second float); the datetime is internal.
         return {"type": "number"}
-    if isinstance(node, _JsonPattern):
-        # A decoded JSON Schema ``pattern``. OpenAPI ``pattern`` is an unanchored
-        # search too, so it goes back out exactly as it came in.
-        return {"pattern": node.pattern.pattern}
     if isinstance(node, Match):
         # The same ECMA-262 dialect as JSON Schema, and an unanchored search too,
         # so the start anchor ``Match`` implies has to be written out. ``Match``
@@ -1335,8 +1368,6 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
         if count:
             _open("the per-position types of an ExactSequence on OpenAPI 3.0")
         return {"type": "array", "minItems": count, "maxItems": count}
-    if isinstance(node, _JsonPrefixItems):
-        return _oa_prefix_items(node, custom, version)
     if isinstance(node, Duration | AsTimedelta):
         return {"type": "string", "format": "duration"}
     return None
@@ -1368,6 +1399,105 @@ def _oa_prefix_items(
     return document
 
 
+class _TypeScoped(dict[str, Any]):
+    """Keywords decoded from a typeless JSON Schema, scoped to one type of value.
+
+    ``{"minimum": 1}`` constrains numbers and passes everything else, and so does
+    the validator ``from_json_schema`` builds for it. A type of its own, so
+    ``_ensure_default`` and the ``All`` merge can tell these bounds from those of
+    a ``Range``, which rejects anything but a number and earns its ``type``.
+    """
+
+
+def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
+    """Render a validator ``from_json_schema`` builds, or None if not one.
+
+    Each re-emits the keyword it was decoded from, so a document read back in
+    goes out again with its constraints, as it does through ``to_json_schema``.
+    A recursive ``$ref`` is the one exception, and opens.
+    """
+    if isinstance(node, _WhenType):
+        # A ``Length`` goes in as raw string-length bounds, the way an ``All``
+        # part does: the wrapper already names the one type they apply to. The
+        # wrapper compiles its contents under its own policy, so the enclosing
+        # one stops here.
+        contents = _oa_all_part(node.subschema, custom, version, extra=PREVENT_EXTRA)
+        return _TypeScoped(type_scoped(contents, node.base))
+
+    if isinstance(node, _JsonDateTime | _JsonTime):
+        return {"type": "string", "format": node.__probatio_json_format__}
+
+    if isinstance(node, _JsonNumberType):
+        return {"type": "integer" if node.integer else "number"}
+
+    if isinstance(node, _JsonPattern):
+        # OpenAPI ``pattern`` is an unanchored search too, so it goes back out
+        # exactly as it came in.
+        return {"pattern": node.pattern.pattern}
+
+    if isinstance(node, _JsonEnum):
+        return _oa_enum(node.values)
+
+    if isinstance(node, _JsonConst):
+        return _oa_const(node.value, version)
+
+    if isinstance(node, _JsonUnique):
+        # The decoded check passes anything but an array, as the keyword does.
+        return {"uniqueItems": True}
+
+    if isinstance(node, _Not):
+        # Null is admitted here rather than in the final pass, so a child that
+        # widens doing it (3.0 spells null as a nullable object) opens the
+        # negation instead of narrowing it.
+        return negation(
+            lambda: _admit_null(_oa(node.subschema, custom, version), version),
+            widen=_open,
+        )
+
+    if isinstance(node, _ContainsCount):
+        return _oa_contains_count(node, custom, version)
+
+    if isinstance(node, _JsonPrefixItems):
+        return _oa_prefix_items(node, custom, version)
+
+    return None
+
+
+def _oa_const(value: Any, version: str) -> dict[str, Any]:
+    """Render a decoded ``const``: itself on 3.1, a one-member enum on 3.0.
+
+    OpenAPI 3.0 has no ``const``. An enum of one value says the same, and goes
+    through ``_oa_enum`` the way an ``Equal`` does.
+    """
+    if version != _V3_1:
+        return _oa_enum([value])
+
+    safe = _json_safe(value)
+    if safe is _UNREPRESENTABLE:
+        return _open("a const value with no OpenAPI form")
+
+    return {"const": safe}
+
+
+def _oa_contains_count(
+    node: _ContainsCount, custom: Any, version: str
+) -> dict[str, Any]:
+    """Render a decoded counted ``contains``, which OpenAPI 3.0 has no keyword for.
+
+    On 3.0 the check is dropped, as a ``Contains`` is there. The decoder only
+    builds one behind an array check, which carries the type on its own.
+    """
+    if version != _V3_1:
+        return _open("a contains on OpenAPI 3.0, which has no contains keyword")
+
+    return contains_count(
+        node.minimum,
+        node.maximum,
+        lambda: _ensure_default(_oa(node.item, custom, version)),
+        widen=_open,
+    )
+
+
 def _oa_typed(node: Any) -> dict[str, Any] | None:
     """Render the network, identifier, and numeric-bound validators."""
     for validator_type, json_format in FORMAT_BY_TYPE.items():
@@ -1389,11 +1519,6 @@ def _oa_typed(node: Any) -> dict[str, Any] | None:
     if isinstance(node, Base64):
         return {"type": "string", "contentEncoding": "base64"}
 
-    # The decoder's JSON-strict numeric types re-emit their keyword, so a
-    # decoded schema round-trips.
-    if isinstance(node, _JsonNumberType):
-        return {"type": "integer" if node.integer else "number"}
-
     return None
 
 
@@ -1403,7 +1528,9 @@ def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
     The kind counts: the built-in bounds of a ``Length`` and a
     ``custom_serializer`` answer can look alike and still render differently.
     """
-    return any(type(other) is type(part) and other == part for other in parts)
+    return any(
+        type(other) is type(part) and _json_equal(other, part) for other in parts
+    )
 
 
 class _RawLength(dict[str, Any]):
@@ -1416,10 +1543,6 @@ class _RawLength(dict[str, Any]):
 
 def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[str, Any]:
     """Merge an All's parts, falling back to allOf when keys conflict."""
-    merged: dict[str, Any] = {}
-    all_of: list[dict[str, Any]] = []
-    fallback = False
-
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
@@ -1451,10 +1574,47 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         render=partial(_oa_all_part, custom=custom, version=version, extra=extra),
         widen=_open,
     )
-    for part in ([claimed] if claimed is not None else []) + parts:
+    if claimed is not None:
+        parts.insert(0, claimed)
+
+    # Keywords scoped to one type stay out of the merge until it is done. The
+    # merge types bare bounds as a number and spreads bare length bounds over
+    # every sized type. Both would reject the values these keywords let pass.
+    scoped = [part for part in parts if isinstance(part, _TypeScoped)]
+    unscoped = [part for part in parts if not isinstance(part, _TypeScoped)]
+    rendered = _oa_merge_parts(unscoped, version, leading=leading)
+
+    # After a leading EnsureList the schema checks these on the wrapped list,
+    # while beside the alternatives it offers they would check the value as
+    # sent: a ``contains`` would let the scalar 2 pass that ``[2]`` fails. They
+    # are left out instead, which only widens.
+    if leading and scoped:
+        _imprecise("a keyword scoped to one type after a leading EnsureList")
+        return rendered
+
+    return _with_type_scoped(rendered, scoped)
+
+
+def _oa_merge_parts(
+    parts: list[dict[str, Any]], version: str, *, leading: bool
+) -> dict[str, Any]:
+    """Merge the rendered parts of an All into one schema, or an allOf on a conflict.
+
+    Agreement is judged under JSON's type model, as ``to_json_schema`` judges it:
+    ``enum: [1]`` and ``enum: [true]`` are different there, however Python
+    compares them, so they keep their own branches.
+    """
+    merged: dict[str, Any] = {}
+    all_of: list[dict[str, Any]] = []
+    fallback = False
+
+    for part in parts:
         if not part or _listed(part, all_of) or part == _OPEN_OBJECT:
             continue
-        if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
+        if any(
+            not _json_equal(part[key], merged[key])
+            for key in part.keys() & merged.keys()
+        ):
             fallback = True
         all_of.append(part)
         if not fallback:
@@ -1492,6 +1652,33 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         return _widen_for_ensure_list(sized, version, leading=leading)
     merged.update(bounds)
     return _ensure_default(_widen_for_ensure_list(merged, version, leading=leading))
+
+
+def _with_type_scoped(
+    rendered: dict[str, Any], scoped: list[_TypeScoped]
+) -> dict[str, Any]:
+    """Add the type-scoped keywords of an All to the rest of it, once merged.
+
+    Keywords in one schema all hold at once, and these hold for their own type
+    only, so they join the rest as they are. One the rest already carries with
+    another value keeps its own ``allOf`` branch instead. The result stays
+    type-scoped, so nothing above stamps a type on the bounds it carries.
+    """
+    if not scoped:
+        return rendered
+
+    merged = _TypeScoped(rendered)
+    for part in scoped:
+        if any(
+            not _json_equal(part[key], merged[key])
+            for key in part.keys() & merged.keys()
+        ):
+            branches = [branch for branch in (rendered, *scoped) if branch]
+            return _TypeScoped({"allOf": branches})
+
+        merged.update(part)
+
+    return merged
 
 
 def _widen_for_ensure_list(
@@ -1819,7 +2006,10 @@ def _flatten_any(any_of: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bo
     nullable = False
 
     for item in any_of:
-        if item.get("anyOf"):
+        # Only a branch that is nothing but an ``anyOf`` (and maybe nullable)
+        # unfolds: a keyword beside it holds for every inner branch, and would be
+        # lost once they stand on their own.
+        if item.get("anyOf") and item.keys() <= {"anyOf", "nullable"}:
             flattened.extend(item["anyOf"])
             nullable = nullable or bool(item.get("nullable"))
         else:
@@ -1836,35 +2026,47 @@ def _dedup_preserving_order(values: list[Any]) -> list[Any]:
     duplicates too, but hands the members back in an order that changes from one
     process to the next.
 
-    Hashable members go through a dict, in one pass. A member that is not (an
-    enum of lists or dicts, valid in JSON Schema) falls back to comparing each
-    value with the ones kept so far.
+    Members compare the way JSON compares them, since a JSON consumer reads the
+    enum: ``1`` and ``true`` are two members there, however Python compares
+    them, and an enum decoded from a document holds both. Each member reduces to
+    a hashable key that keeps that apart, in one pass. A member with no such key
+    falls back to comparing it with the ones kept so far.
     """
-    try:
-        return list(dict.fromkeys(values))
-    except TypeError:
-        result: list[Any] = []
-        for value in values:
-            if value not in result:
-                result.append(value)
+    result: list[Any] = []
+    seen: set[Any] = set()
+    for value in values:
+        try:
+            key = _unique_key(value)
+            duplicate = key in seen
+            seen.add(key)
+        except TypeError:
+            duplicate = any(_json_equal(value, kept) for kept in result)
 
-        return result
+        if not duplicate:
+            result.append(value)
+
+    return result
 
 
 def _dedup_any(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """De-duplicate branches, unifying nullable twins and merging same-type enums."""
+    """De-duplicate branches, unifying nullable twins and merging same-type enums.
+
+    Branches compare under JSON's type model: ``enum: [1]`` and ``enum: [true]``
+    are two branches, however Python compares them.
+    """
     out: list[dict[str, Any]] = []
     for item in items:
-        if item in out:
+        if _equal_branch(item, out) is not None:
             continue
         probe = dict(item)
         if item.get("nullable"):
             probe.pop("nullable")
-            if probe in out:
-                out[out.index(probe)]["nullable"] = True
+            twin = _equal_branch(probe, out)
+            if twin is not None:
+                twin["nullable"] = True
                 continue
         probe["nullable"] = True
-        if probe in out:
+        if _equal_branch(probe, out) is not None:
             continue
         twin = _enum_twin(item, out)
         if twin is not None:
@@ -1878,6 +2080,13 @@ def _dedup_any(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.append(item)
 
     return out
+
+
+def _equal_branch(
+    item: dict[str, Any], branches: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Return the branch that JSON-equals ``item``, or None if there is none."""
+    return next((branch for branch in branches if _json_equal(item, branch)), None)
 
 
 def _collapse_any(any_of: list[dict[str, Any]], *, nullable: bool) -> dict[str, Any]:
@@ -1900,7 +2109,7 @@ def _enum_twin(
     item: dict[str, Any],
     merged: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Find an already-merged entry that shares this item's enum type, if any.
+    """Find an already-merged entry whose enum this item's can join, if any.
 
     A *non-empty* enum is required on both sides, matching voluptuous-openapi's
     truthiness check (an empty enum, as ``In([None])`` produces, never merges).
@@ -1908,9 +2117,23 @@ def _enum_twin(
     if not item.get("enum"):
         return None
     for candidate in merged:
-        if candidate.get("enum") and candidate.get("type") == item.get("type"):
+        if candidate.get("enum") and _json_equal(
+            _beside_enum(candidate), _beside_enum(item)
+        ):
             return candidate
     return None
+
+
+def _beside_enum(branch: dict[str, Any]) -> dict[str, Any]:
+    """Everything a branch asserts next to its enum, apart from ``nullable``.
+
+    Two enum branches merge into one only when the rest agrees: under one
+    ``minimum: 2``, the ``0`` of ``enum: [0]`` would no longer pass. A
+    ``nullable`` on either side carries over to the merge, which stays exact.
+    """
+    return {
+        key: value for key, value in branch.items() if key not in ("enum", "nullable")
+    }
 
 
 def _oa_type(node: Any, version: str) -> dict[str, Any] | None:

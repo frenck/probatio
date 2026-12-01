@@ -38,6 +38,7 @@ from probatio.codecs._shared import (
     claimed_canonical_name,
     claimed_canonical_names,
     conditional_required_constraint,
+    contains_count,
     contested_names,
     covers_every_property_name,
     custom_field,
@@ -61,6 +62,7 @@ from probatio.codecs._shared import (
     members_a_json_value_can_equal,
     membership_normalizes_strings,
     names_handed_elsewhere_first,
+    negation,
     note_widening,
     only_string_members,
     overridden_base,
@@ -70,6 +72,7 @@ from probatio.codecs._shared import (
     referenced_definition,
     render_self,
     some_of_after_dropped_keys,
+    type_scoped,
     widenings,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
@@ -339,12 +342,9 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
     if isinstance(node, _WhenType) and overridden_base(node) is None:
         # The wrapper carries "applies only to this JSON type", which is what a
         # JSON Schema keyword already means, so it re-emits as its contents with
-        # the type dropped. Keeping the ``type`` the inner renderer adds would
-        # narrow: ``{"pattern": "x"}`` accepts the number 123 vacuously, and
-        # ``{"type": "string", "pattern": "x"}`` rejects it. The wrapper compiles
-        # its contents under its own policy, so the enclosing one stops here.
-        inner = _child(node.subschema)
-        return {key: value for key, value in inner.items() if key != "type"}
+        # the type dropped (see ``type_scoped``). The wrapper compiles its
+        # contents under its own policy, so the enclosing one stops here.
+        return type_scoped(_child(node.subschema), node.base)
 
     custom = _options().custom
     if custom is not None:
@@ -1465,30 +1465,6 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     return _convert_named(node)
 
 
-def _convert_contains_count(node: _ContainsCount) -> dict[str, Any]:
-    """Render a decoded counted-contains back to ``contains`` with its count bounds.
-
-    ``minContains`` is emitted only when it differs from the spec default of 1,
-    and ``maxContains`` only when a bound was set, so a plain ``contains`` round
-    trips as a plain ``contains``.
-
-    An item subschema rendered wider than its validator matches more items, which
-    a ``minContains`` only makes easier but a ``maxContains`` turns into rejecting
-    an array the validator accepts. So ``maxContains`` is then left out: a widening
-    on top, which strict mode refuses (as it already did the inner one).
-    """
-    before = widenings()
-    result: dict[str, Any] = {"contains": _child(node.item)}
-    if node.minimum != 1:
-        result["minContains"] = node.minimum
-    if node.maximum is not None:
-        if widenings() != before:
-            _open("a maxContains over an item subschema that renders wider")
-        else:
-            result["maxContains"] = node.maximum
-    return result
-
-
 def _convert_misc(node: Any) -> dict[str, Any] | None:
     """Render the small single-keyword validators, or None if not one.
 
@@ -1497,17 +1473,12 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
     ``{"contains": ...}`` round-trips instead of collapsing to an open schema.
     """
     if isinstance(node, _Not):
-        # A subschema rendered wider than its validator makes the negation narrower
-        # (``{"not": {}}`` rejects everything), so the whole negation opens instead.
-        # Strict mode already refused the inner widening.
-        before = widenings()
-        negated = _child(node.subschema)
-        if widenings() != before:
-            return _open("a not whose subschema renders wider than its validator")
-        return {"not": negated}
+        return negation(partial(_child, node.subschema), widen=_open)
 
     if isinstance(node, _ContainsCount):
-        return _convert_contains_count(node)
+        return contains_count(
+            node.minimum, node.maximum, partial(_child, node.item), widen=_open
+        )
 
     if isinstance(node, _JsonPrefixItems):
         return _convert_prefix_items(node)
@@ -2586,17 +2557,18 @@ class _WhenType:
 
     def __init__(self, base: type | tuple[type, ...], subschema: Any) -> None:
         """Compile the subschema and remember the instance type it applies to."""
-        self._base = base
-        # Kept raw (unwrapped) so the encoder can re-emit it.
+        # Both kept raw (read as ``.base`` and ``.subschema``) so the encoders can
+        # re-emit them.
+        self.base = base
         self.subschema = subschema
         self._schema = Schema(subschema)
 
     def __repr__(self) -> str:
         """Render readably for error paths."""
         names = (
-            self._base.__name__
-            if isinstance(self._base, type)
-            else "|".join(base.__name__ for base in self._base)
+            self.base.__name__
+            if isinstance(self.base, type)
+            else "|".join(base.__name__ for base in self.base)
         )
         return f"WhenType({names}, {self._schema.schema!r})"
 
@@ -2605,7 +2577,7 @@ class _WhenType:
         # A JSON boolean is not a string, a number, an array or an object, so it
         # passes vacuously like any other value of the wrong type. Spelled out
         # because Python calls a boolean an ``int`` and JSON does not.
-        if isinstance(value, bool) or not isinstance(value, self._base):
+        if isinstance(value, bool) or not isinstance(value, self.base):
             return value
         return self._schema(value)
 
