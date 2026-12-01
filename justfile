@@ -144,6 +144,20 @@ compat-voluptuous:
     uv run --no-sync python compat/voluptuous/fetch_upstream.py
     uv run --no-sync pytest compat/voluptuous/tests.py -o addopts="" -p no:cacheprovider
 
+# Run from_json_schema against the official JSON-Schema-Test-Suite (draft 7,
+# 2019-09, 2020-12). The suite is checked out at a pinned commit, not vendored;
+# the verdicts are pinned in compat/json-schema-suite/expectations.json.
+json-schema-suite:
+    uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+    uv run --no-sync pytest compat/json-schema-suite/test_json_schema_suite.py -o addopts="" -p no:cacheprovider
+
+# Regenerate the JSON Schema suite expectations after an intended decoder change.
+# Keeps every wrong-reject reason already written; a new one gets a null reason,
+# which the test refuses until someone names it.
+json-schema-suite-update:
+    uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+    uv run --no-sync python compat/json-schema-suite/conformance.py --update
+
 # Build the documentation site.
 docs:
     cd docs && npm ci && npm run build

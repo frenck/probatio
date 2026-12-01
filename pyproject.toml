@@ -210,6 +210,8 @@ ignore = [
 # voluptuous internals (a private _compile_scalar shim) and aliases modules in
 # sys.modules; it is not importable library code and not held to the same rules.
 "compat/**" = ["ANN", "D", "INP001", "SLF001", "EM101", "TRY003", "ARG001"]
+# The compat lanes' own pytest files assert like the suite under tests/ does.
+"compat/*/test_*.py" = ["S101"]
 # The error names (Invalid, MultipleInvalid, RangeInvalid, ...) are voluptuous's
 # fixed public contract. They cannot carry an "Error" suffix without breaking the
 # drop-in promise, so the naming rule does not apply here (N818). Invalid is a
@@ -274,7 +276,7 @@ python-version = "3.12"
 include = ["src/probatio"]
 
 [tool.codespell]
-skip = "*.lock,*package-lock.json,./docs/node_modules,./docs/dist,./.git"
+skip = "*.lock,*package-lock.json,./docs/node_modules,./docs/dist,./.git,./compat/json-schema-suite/suite"
 # "notin" is the NotIn validator; "hass" appears only where the style guide
 # quotes the term it bans; "nmae" is a deliberate fat-finger key in a
 # did-you-mean test fixture; "atleast" is the AtLeast example class in the docs.

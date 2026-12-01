@@ -203,6 +203,37 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  json-schema-suite:
+    name: JSON Schema test suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python 3.14
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # from_json_schema against the official JSON-Schema-Test-Suite, checked
+      # out at a pinned commit. The verdicts are pinned in expectations.json, so
+      # a decoder change that moves a single test fails the job.
+      - name: ⤵️ Fetch the JSON Schema test suite
+        run: uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+      - name: 🚀 Run the JSON Schema test suite
+        run: >
+          uv run --no-sync pytest compat/json-schema-suite/test_json_schema_suite.py
+          -o addopts="" -p no:cacheprovider --junitxml=junit-json-schema-suite.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

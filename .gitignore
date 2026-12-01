@@ -78,3 +78,7 @@ leak-*
 # voluptuous's own test suite, copied in for the drop-in proof (BSD-licensed,
 # not vendored). See compat/voluptuous/README.md.
 compat/voluptuous/tests.py
+
+# The official JSON-Schema-Test-Suite, checked out at a pinned commit for the
+# conformance lane (not vendored). See compat/json-schema-suite/README.md.
+compat/json-schema-suite/suite/
