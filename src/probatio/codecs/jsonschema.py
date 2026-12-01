@@ -40,6 +40,7 @@ from probatio.codecs._shared import (
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
+    compares_numbers,
     conditional_required_constraint,
     contains_count,
     contested_names,
@@ -1297,9 +1298,11 @@ def _all_part(node: Any, *, extra: int) -> dict[str, Any]:
 def _bare_bounds(node: Any) -> RawLength | RawNumber | None:
     """Render the keywords of a bounds validator with no type, or None if not one."""
     if isinstance(node, Range | Clamp):
-        return RawNumber(_convert_range(node))
+        return RawNumber(
+            _convert_range(node), compares=compares_numbers(node.min, node.max)
+        )
     if isinstance(node, MultipleOf):
-        return RawNumber({"multipleOf": node.factor})
+        return RawNumber({"multipleOf": node.factor}, compares=True)
     if isinstance(node, Length):
         return length_bounds(node)
     if isinstance(node, NonEmpty):

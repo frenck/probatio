@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import enum
+import math
 import re
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired, TypedDict
 
@@ -874,6 +875,13 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     ],
     "Range:non-numeric": [
         ("Range(min='a', max='f')", lambda: Range(min="a", max="f")),
+    ],
+    # An infinite bound on its open end bounds nothing, yet only numbers pass it.
+    "Range:infinite": [
+        ("Range(min=-inf)", lambda: Range(min=-math.inf)),
+        ("Range(max=inf)", lambda: Range(max=math.inf)),
+        ("All(str, Range(min=-inf))", lambda: All(str, Range(min=-math.inf))),
+        ("Clamp(min=-inf)", lambda: Clamp(min=-math.inf)),
     ],
     "custom:__probatio_json_format__": [
         ("validator with __probatio_json_format__='email'", lambda: FORMATTED)

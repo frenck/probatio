@@ -1609,6 +1609,42 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "Range:infinite :: All(str, Range(min=-inf))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range:infinite :: Clamp(min=-inf)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range:infinite :: Range(max=inf)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range:infinite :: Range(min=-inf)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "Range:non-numeric :: Range(min='a', max='f')": {
     "field_list": "rendered",
     "json_schema": "open",

@@ -34,6 +34,7 @@ from probatio.codecs._shared import (
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
+    compares_numbers,
     conditional_required_constraint,
     constraint_names,
     contains_count,
@@ -1630,7 +1631,13 @@ def _oa_merge_parts(
     fallback = False
 
     for part in parts:
-        if not part or _listed(part, all_of) or part == _OPEN_OBJECT:
+        # An empty part says nothing, except a ``Range`` with only an infinite
+        # bound: it renders no keyword, yet still turns every non-number away,
+        # and ``settle_bounds`` has to see it to type the merge.
+        compares = isinstance(part, RawNumber) and part.compares
+        if (not part and not compares) or _listed(part, all_of):
+            continue
+        if part == _OPEN_OBJECT:
             continue
         if any(
             not _json_equal(part[key], merged[key])
@@ -1800,9 +1807,11 @@ def _oa_all_part(
 def _oa_bare_bounds(node: Any, version: str) -> RawLength | RawNumber | None:
     """Render the keywords of a bounds validator with no type, or None if not one."""
     if isinstance(node, Clamp | Range):
-        return RawNumber(_oa_range(node, version))
+        return RawNumber(
+            _oa_range(node, version), compares=compares_numbers(node.min, node.max)
+        )
     if isinstance(node, MultipleOf):
-        return RawNumber({"multipleOf": node.factor})
+        return RawNumber({"multipleOf": node.factor}, compares=True)
     if isinstance(node, Length):
         return length_bounds(node)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import datetime as dt
 import math
+import numbers
 import re
 from collections import Counter
 from collections.abc import Hashable
@@ -1666,7 +1667,29 @@ class RawNumber(dict[str, Any]):
     """The bounds of a ``Range``, ``Clamp`` or ``MultipleOf`` in an ``All``, untyped.
 
     A type of its own for the same reason as ``RawLength``.
+
+    ``compares`` says the validator compares the value with a number, whatever
+    keywords survived. An infinite bound on its open end (``Range(min=-inf)``)
+    bounds no number and renders no keyword, but the comparison still turns
+    every non-number away, so the part still types the schema. Only a validator
+    with no bound at all (``Range()``) compares nothing and passes every value.
     """
+
+    def __init__(self, bounds: dict[str, Any], *, compares: bool) -> None:
+        """Keep the bounds, and whether the validator compares at all."""
+        super().__init__(bounds)
+        self.compares = compares or bool(bounds)
+
+
+def compares_numbers(low: Any, high: Any) -> bool:
+    """Whether a range with these bounds compares the value with a number.
+
+    Any numeric bound does, infinite or not: ``Range(min=-inf)`` bounds nothing,
+    yet comparing a string or ``None`` with it fails, so only numbers pass. A
+    bound of another kind (a ``datetime``, a ``str``) compares values of its
+    own kind instead, and says nothing about numbers.
+    """
+    return any(isinstance(bound, numbers.Real | Decimal) for bound in (low, high))
 
 
 def length_bounds(node: Length) -> RawLength:
@@ -1683,13 +1706,14 @@ def length_bounds(node: Length) -> RawLength:
 def standalone(part: dict[str, Any]) -> dict[str, Any]:
     """Render a bare ``All`` part as it stands when nothing beside it types it.
 
-    No bounds at all means the validator never measures the value and passes
-    every one, so that is the empty schema. Any other part is already whole.
+    A validator that never measures the value passes every one, so that is the
+    empty schema: a ``Length`` with no bounds, a ``Range`` that compares nothing.
+    Any other part is already whole.
     """
-    if not isinstance(part, RawLength | RawNumber) or not part:
-        return part
     if isinstance(part, RawNumber):
-        return {"type": "number", **part}
+        return {"type": "number", **part} if part.compares else {}
+    if not isinstance(part, RawLength) or not part:
+        return part
 
     return length_branches(part)
 
@@ -1767,9 +1791,14 @@ def settle_bounds(
     merged = _retarget_length(merged, raw_lengths)
 
     numbers = merged.keys() & raw_numbers
-    if numbers and "type" not in merged:
+    # A part that compares types the schema even when none of its bounds is left
+    # to say so: ``Range(min=-inf)`` turns every non-number away all the same.
+    compares = bool(numbers) or any(
+        isinstance(part, RawNumber) and part.compares for part in parts
+    )
+    if compares and "type" not in merged:
         merged = {"type": "number", **merged}
-    elif numbers and merged["type"] not in ("number", "integer"):
+    elif compares and merged["type"] not in ("number", "integer"):
         # Beside another type (``All(str, Range(...))``) the bounds would only
         # apply to numbers, which that type never is, and let every value of it
         # through. Their own typed branch says what the validator does: nothing
