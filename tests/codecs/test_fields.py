@@ -115,9 +115,24 @@ def test_bare_key_is_not_optional() -> None:
     )
 
 
-def test_any_value_serializes_first_option() -> None:
-    """An Any value serializes using its first usable alternative."""
-    assert to_field_list(Schema(ProbAny(int, str))) == {"type": "integer"}
+def test_any_of_differing_alternatives_is_open() -> None:
+    """A field has one type, so an Any of different alternatives is the open field."""
+    assert to_field_list(Schema(ProbAny(int, str))) == {}
+    assert to_field_list(Schema(ProbAny("a", int))) == {}
+    assert to_field_list(Schema({"v": ProbAny(int, str)})) == [
+        {"name": "v", "required": False}
+    ]
+
+
+def test_any_of_agreeing_alternatives_is_their_field() -> None:
+    """Alternatives that render the same field render as it, with a None admitting null."""
+    assert to_field_list(Schema(ProbAny(int))) == {"type": "integer"}
+    assert to_field_list(Schema(ProbAny(int, int))) == {"type": "integer"}
+    assert to_field_list(Schema(ProbAny(None, int, int))) == {
+        "type": "integer",
+        "allow_none": True,
+    }
+    assert to_field_list(Schema(ProbAny(None, int, str))) == {}
 
 
 def test_coerce_of_non_type_is_open() -> None:
@@ -196,10 +211,10 @@ def test_unsupported_type_raises() -> None:
         to_field_list(Schema(dict))
 
 
-def test_any_skips_empty_alternatives() -> None:
-    """Any skips alternatives that serialize to an empty dict, using the next."""
+def test_any_with_an_open_alternative_is_open() -> None:
+    """An open alternative takes values the typed one rejects, so the field is open."""
     schema = Schema(ProbAny(probatio.Coerce(str.strip), int))
-    assert to_field_list(schema) == {"type": "integer"}
+    assert to_field_list(schema) == {}
 
 
 def test_any_of_only_open_alternatives_is_open() -> None:
@@ -675,3 +690,108 @@ def test_nested_mapping_still_raises() -> None:
                 {voluptuous.Required("outer"): {voluptuous.Required("inner"): int}}
             )
         )
+
+
+def test_schema_required_marks_bare_keys_required() -> None:
+    """``required=True`` makes a bare key required, as voluptuous-serialize reports."""
+    schema = {"a": int, "b": str}
+    assert to_field_list(
+        Schema({**schema, Optional("c"): str}, required=True)
+    ) == voluptuous_serialize.convert(
+        voluptuous.Schema({**schema, voluptuous.Optional("c"): str}, required=True)
+    )
+
+
+@pytest.mark.parametrize("marker", ["Inclusive", "Exclusive"])
+def test_inclusive_and_exclusive_carry_their_own_flag(marker: str) -> None:
+    """``Inclusive`` and ``Exclusive`` are flagged as such, not as ``optional``."""
+    ours = getattr(probatio, marker)
+    theirs = getattr(voluptuous, marker)
+
+    assert to_field_list(
+        Schema({ours("lat", "g"): float, ours("lon", "g"): float})
+    ) == voluptuous_serialize.convert(
+        voluptuous.Schema({theirs("lat", "g"): float, theirs("lon", "g"): float})
+    )
+
+
+def test_an_inclusive_default_stays_beside_its_flag() -> None:
+    """An ``Inclusive`` with a default keeps both, as voluptuous-serialize reports."""
+    assert to_field_list(
+        Schema({probatio.Inclusive("lat", "g", default=1.0): float})
+    ) == voluptuous_serialize.convert(
+        voluptuous.Schema({voluptuous.Inclusive("lat", "g", default=1.0): float})
+    )
+
+
+def test_any_of_choices_is_one_select() -> None:
+    """Constants and selects in an Any are choices from one list, so one select."""
+    assert to_field_list(Schema(ProbAny("a", "b", 5))) == {
+        "type": "select",
+        "options": [("a", "a"), ("b", "b"), (5, 5)],
+    }
+    assert to_field_list(
+        Schema(ProbAny(probatio.In(["a", "b"]), probatio.In({"b": "Bee", "c": "Sea"})))
+    ) == {
+        "type": "select",
+        "options": [("a", "a"), ("b", "b"), ("c", "Sea")],
+    }
+    assert to_field_list(Schema(ProbAny(probatio.In(["a"]), "b", None))) == {
+        "type": "select",
+        "options": [("a", "a"), ("b", "b")],
+        "allow_none": True,
+    }
+
+
+def test_any_keeps_the_null_a_nested_alternative_admits() -> None:
+    """A nested ``Maybe`` alternative still admits null in the combined field."""
+    assert to_field_list(Schema(ProbAny(ProbAny(None, "a"), "b"))) == {
+        "type": "select",
+        "options": [("a", "a"), ("b", "b")],
+        "allow_none": True,
+    }
+    assert to_field_list(Schema(ProbAny(probatio.Maybe(int), int))) == {
+        "type": "integer",
+        "allow_none": True,
+    }
+    assert to_field_list(Schema(ProbAny(probatio.Maybe(int), str))) == {}
+
+
+def test_any_with_an_alternative_that_has_no_field_form_is_open() -> None:
+    """An alternative with no field form may take any value, so the field is open."""
+    assert to_field_list(Schema(ProbAny(int, {"k": int}))) == {}
+    # Wrapped, the gap still reaches the Any.
+    assert to_field_list(Schema(ProbAny(int, All({"k": int})))) == {}
+    assert to_field_list(Schema(ProbAny(int, ProbAny(None, {"k": int})))) == {}
+    assert to_field_list(Schema(ProbAny(int, probatio.Maybe({"k": int})))) == {}
+    assert to_field_list(Schema({"v": ProbAny({"k": int}, str)})) == [
+        {"name": "v", "required": False}
+    ]
+
+
+def test_any_still_surfaces_an_error_from_a_custom_serializer() -> None:
+    """Only the codec's own gap opens the field; a hook's error reaches the caller."""
+
+    def serializer(node: object) -> object:
+        """Fail loudly on ``str``, defer on everything else."""
+        if node is str:
+            message = "no strings here"
+            raise ValueError(message)
+        return UNSUPPORTED
+
+    with pytest.raises(ValueError, match="no strings here"):
+        to_field_list(Schema(ProbAny(int, str)), custom_serializer=serializer)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        pytest.param(lambda: All({"k": int}), id="all"),
+        pytest.param(lambda: probatio.Maybe({"k": int}), id="maybe"),
+        pytest.param(lambda: ProbAny(None, {"k": int}), id="nullable_any"),
+    ],
+)
+def test_a_wrapped_node_with_no_field_form_still_raises_on_its_own(node: Any) -> None:
+    """Outside an Any, a wrapper around a node with no form raises as before."""
+    with pytest.raises(ValueError, match="unable to serialize"):
+        to_field_list(Schema(node()))

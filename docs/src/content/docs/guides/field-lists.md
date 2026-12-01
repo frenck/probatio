@@ -12,7 +12,7 @@ not a published standard. It is the shape
 [voluptuous-serialize](https://github.com/home-assistant-libs/voluptuous-serialize)
 emits, an internal format from the Home Assistant ecosystem, where the config-flow
 frontend turns a schema into a form. Probatio matches it so anything built against
-voluptuous-serialize keeps working on a Probatio schema, apart from [a couple of
+voluptuous-serialize keeps working on a Probatio schema, apart from [a few
 deliberate differences](#where-probatio-differs). That is who this codec is for:
 Home Assistant and the libraries around it. If you are not in that world, reach for
 JSON Schema or OpenAPI instead.
@@ -37,7 +37,9 @@ to_field_list(schema)
 ```
 
 Each field carries what the frontend needs to render it: the `type`, the `name`,
-`required`, an `optional` flag and a `default` when present, and bounds (such as
+`required` (a bare key follows the schema's `required=` setting), an `optional`
+flag (`inclusive` or `exclusive` instead for those markers) and a `default` when
+present, and bounds (such as
 `valueMin`/`valueMax` for a `Range`) where the validator implies them. An
 `In(...)` becomes a `select` field with its `options` as (value, label) pairs,
 which is how a config-flow form renders a dropdown; pass `In` a mapping to give
@@ -68,7 +70,24 @@ The other difference is nullability: `Any(X, None)` renders as a nullable field,
 where the oracle only recognizes the shape when `None` comes first. Both orders
 mean the same thing, so both serialize.
 
-Bounds inside an `All` are the third. Every member of an `All` has to accept the
+An `Any` of other alternatives is the next. A field has one type, so an `Any` can
+only become one when its alternatives all render the same field, or are all
+choices from a list (constants and `In`), which together make one `select`. Any
+other mix, `Any(int, str)` say, or an alternative with no field form at all,
+makes the oracle raise and take down the form; Probatio renders the open field,
+which accepts any value, rather than picking one alternative and turning the
+others away. A `None` alternative, or a nested `Maybe`, still admits null:
+
+```python
+from probatio import Any, In, Schema, to_field_list
+
+to_field_list(Schema({"mode": Any(In(["auto", "manual"]), "off")}))
+# [{'type': 'select', 'options': [('auto', 'auto'), ('manual', 'manual'), ('off', 'off')], 'name': 'mode', 'required': False}]
+to_field_list(Schema({"port": Any(int, str)}))
+# [{'name': 'port', 'required': False}]
+```
+
+Bounds inside an `All` are the fourth. Every member of an `All` has to accept the
 value, so repeated bounds intersect: the narrowest lower bound and the narrowest
 upper bound reach the field, in whatever order the members are written.
 voluptuous-serialize merges members with `dict.update`, so there the last one

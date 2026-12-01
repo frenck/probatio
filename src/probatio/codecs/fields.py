@@ -24,7 +24,9 @@ from probatio.codecs._shared import UNSUPPORTED, custom_field
 from probatio.codecs.jsonschema import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
+    Exclusive,
     Forbidden,
+    Inclusive,
     Optional,
     Required,
     Undefined,
@@ -211,28 +213,39 @@ def to_field_list(schema: Any, *, custom_serializer: Any = None) -> _Serialized:
     is called first for each node and may return a dict to override the default,
     or ``UNSUPPORTED`` to defer.
     """
+    required = False
     if isinstance(schema, Schema):
+        # ``Schema(..., required=True)`` makes every bare key required, so the
+        # field list has to say so too.
+        required = schema.required
         # A dataclass schema wraps its mapping in the construction step; the fields
         # being described live in the mapping.
         schema = (constructed_mapping(schema) or schema).schema
-    return _serialize_node(schema, custom_serializer)
+    return _serialize_node(schema, custom_serializer, required=required)
 
 
-def _serialize_node(node: Any, custom: Any) -> _Serialized:
+def _serialize_node(node: Any, custom: Any, *, required: bool) -> _Serialized:
     """Render a mapping as a field list, or any other node as a value dict."""
     if isinstance(node, dict):
         # A Forbidden key is a prohibition, not an input field, so it is left out
         # of the field list a frontend would render.
         return [
-            _serialize_field(key, value, custom)
+            _serialize_field(key, value, custom, required=required)
             for key, value in node.items()
             if not isinstance(key, Forbidden)
         ]
     return _serialize_value(node, custom)
 
 
-def _serialize_field(key: Any, value: Any, custom: Any) -> dict[str, Any]:
-    """Render one mapping key/value as a field dict."""
+def _serialize_field(
+    key: Any, value: Any, custom: Any, *, required: bool
+) -> dict[str, Any]:
+    """Render one mapping key/value as a field dict.
+
+    A bare key takes the schema's ``required`` setting. ``Inclusive`` and
+    ``Exclusive`` carry their own flag in place of ``optional``, as
+    voluptuous-serialize marks them.
+    """
     facets = resolve_key(key)
     marker = facets.marker
 
@@ -240,8 +253,12 @@ def _serialize_field(key: Any, value: Any, custom: Any) -> dict[str, Any]:
     field["name"] = facets.key
     if facets.description is not None:
         field["description"] = facets.description
-    field["required"] = isinstance(marker, Required)
-    if isinstance(marker, Optional):
+    field["required"] = isinstance(marker, Required) or (marker is None and required)
+    if isinstance(marker, Inclusive):
+        field["inclusive"] = True
+    elif isinstance(marker, Exclusive):
+        field["exclusive"] = True
+    elif isinstance(marker, Optional):
         field["optional"] = True
     if isinstance(marker, Optional | Required) and not isinstance(
         marker.default,
@@ -255,7 +272,17 @@ def _serialize_field(key: Any, value: Any, custom: Any) -> dict[str, Any]:
 
 
 def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
-    """Render a single value schema as a value dict."""
+    """Render a single value schema as a value dict, or raise if it has none."""
+    field = _value_field(node, custom)
+    if field is None:
+        message = f"unable to serialize schema: {node!r}"
+        raise ValueError(message)
+
+    return field
+
+
+def _value_field(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0911
+    """Render a single value schema as a value dict, or None if it has no form."""
     if custom is not None:
         result = custom(node)
         if result is not UNSUPPORTED:
@@ -285,8 +312,8 @@ def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
         # is an ``int`` subclass, so it is covered. ``None`` is not a constant
         # there, so it falls through to the error, matching the oracle.
         return {"type": "constant", "value": node}
-    message = f"unable to serialize schema: {node!r}"
-    raise ValueError(message)
+
+    return None
 
 
 def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0911
@@ -302,8 +329,11 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
         )
         return {"type": "select", "options": options}
 
+    # A wrapper whose member has no field form has none either: the None goes
+    # up to whoever asked, which raises at the top or opens an ``Any`` field.
     if isinstance(node, Maybe):
-        return _allow_none(_serialize_value(node.validator, custom))
+        inner = _value_field(node.validator, custom)
+        return None if inner is None else _allow_none(inner)
 
     if isinstance(node, AnyValidator):
         # ``Maybe(X)`` compiles to ``Any(None, X)``: a two-member Any with one None
@@ -312,19 +342,23 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
         # ``Any(X, None)`` is the same nullable shape, so handle either position.
         non_none = [member for member in node.validators if member is not None]
         if len(node.validators) == 2 and len(non_none) == 1:
-            return _allow_none(_serialize_value(non_none[0], custom))
-        for validator in node.validators:
-            converted = _serialize_value(validator, custom)
-            if converted:
-                return converted
-        return {}
+            inner = _value_field(non_none[0], custom)
+            return None if inner is None else _allow_none(inner)
+        field = _serialize_alternatives(non_none, custom)
+        # A None member still admits null; the open field already does.
+        if field and len(non_none) < len(node.validators):
+            return _allow_none(field)
+        return field
 
     if isinstance(node, All):
         merged: dict[str, Any] = {}
-        for member, rendered in _all_members(node, custom):
+        for member, claimed in _all_members(node, custom):
+            rendered = claimed if claimed is not None else _value_field(member, custom)
+            if rendered is None:
+                return None
             _merge_field(
                 merged,
-                rendered if rendered is not None else _serialize_value(member, custom),
+                rendered,
                 # Clamp bends a value into range instead of rejecting it, so the
                 # bounds it emits describe what comes out, not what may be sent.
                 replace=isinstance(member, Clamp),
@@ -411,6 +445,62 @@ def _narrow(key: str, current: Any, value: Any) -> Any:
         return _SERIALIZE_BOUNDS[key](current, value)
     except Exception:  # noqa: BLE001
         return value
+
+
+def _serialize_alternatives(members: list[Any], custom: Any) -> dict[str, Any]:
+    """Render the members of an ``Any``: their one field, or an open one.
+
+    A field has one type, so it can only stand for an ``Any`` whose members all
+    render the same field, or all offer choices from a list, which together are
+    one select. Members that differ otherwise (``Any(int, str)``), or a member
+    with no field form at all, leave nothing true to say but "any value", the
+    open field. voluptuous-serialize raises there instead, which takes down the
+    whole form.
+    """
+    # A member that admits null (a nested ``Maybe``) says so with ``allow_none``.
+    # That is about null, not about the field, so it is set aside while the
+    # fields are compared and carried over to whatever they become.
+    fields = [_value_field(member, custom) for member in members]
+    rendered = [field for field in fields if field is not None]
+    if len(rendered) < len(fields):
+        # A member with no field form may take any value, so the union may too.
+        return {}
+
+    nullable = any(field.get("allow_none") for field in rendered)
+    rendered = [
+        {key: value for key, value in field.items() if key != "allow_none"}
+        for field in rendered
+    ]
+    field = _one_field(rendered)
+    return _allow_none(field) if field and nullable else field
+
+
+def _one_field(rendered: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine the rendered members of an ``Any`` into one field, or the open one."""
+    if rendered and all(field == rendered[0] for field in rendered):
+        return rendered[0]
+
+    # Constants and selects are all choices from a list, so together they are
+    # one select over every option (``Any("a", "b")``, ``Any(In(...), In(...))``).
+    if rendered and all(
+        field.get("type") in ("constant", "select") for field in rendered
+    ):
+        # One entry per value, under the first label it was given.
+        options: list[Any] = []
+        for field in rendered:
+            choices = (
+                [(field["value"], field["value"])]
+                if field["type"] == "constant"
+                else field["options"]
+            )
+            options.extend(
+                (value, label)
+                for value, label in choices
+                if all(value != seen for seen, _label in options)
+            )
+        return {"type": "select", "options": options}
+
+    return {}
 
 
 def _serialize_typed(node: Any) -> dict[str, Any] | None:
