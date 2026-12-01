@@ -345,6 +345,26 @@ def _admit_null(node: Any, version: str) -> Any:
     return node
 
 
+def _unique_with_items(schema: dict[str, Any], version: str) -> dict[str, Any]:
+    """Give a ``Unique`` array that says nothing of its items an ``items`` on 3.0.
+
+    OpenAPI 3.0 says ``items`` must be present when ``type`` is ``array``. A
+    ``Unique`` types the array without saying what the items are, so where it
+    stands without an ``items`` (on its own, or as an ``allOf`` branch) it gets
+    ``items: {}``, any item, which is what it already meant. Only once it stands
+    alone: merged beside a typed ``items``, an empty one would conflict.
+    """
+    if (
+        version == _V3_0
+        and schema.get("uniqueItems") is True
+        and schema.get("type") == "array"
+        and "items" not in schema
+    ):
+        return {**schema, "items": {}}
+
+    return schema
+
+
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
 
 # Keywords whose value is JSON data rather than a schema, and keywords whose value
@@ -1416,7 +1436,7 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
         # Without an ``All`` around it nothing says what the items are (see
         # ``_oa_all_part``).
         _imprecise(UNIQUE_REASON)
-        return {"type": "array", "uniqueItems": True}
+        return _unique_with_items({"type": "array", "uniqueItems": True}, version)
     if isinstance(node, Contains):
         if version == _V3_1:
             return {
@@ -1633,6 +1653,7 @@ def _oa_all(
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
+    standing = chain is None
     chain = chain if chain is not None else UniqueChain()
     parts = pipeline_parts(
         rest,
@@ -1655,6 +1676,10 @@ def _oa_all(
     scoped = [part for part in parts if isinstance(part, TypeScoped)]
     unscoped = [part for part in parts if not isinstance(part, TypeScoped)]
     rendered = _oa_merge_parts(unscoped, version, leading=leading)
+    # A part of another ``All`` still merges with its siblings, where an empty
+    # ``items`` would conflict with a typed one; only a standing ``All`` gets it.
+    if standing:
+        rendered = _unique_with_items(rendered, version)
 
     # After a leading EnsureList the schema checks these on the wrapped list,
     # while beside the alternatives it offers they would check the value as
@@ -1708,7 +1733,7 @@ def _oa_merge_parts(
     if fallback:
         # A bare part waits for a sibling to type it. With no merge there is no
         # sibling, so it takes the form it has on its own.
-        all_of = [standalone(part) for part in all_of]
+        all_of = [_unique_with_items(standalone(part), version) for part in all_of]
         return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
 
     settled = settle_bounds(merged, all_of)

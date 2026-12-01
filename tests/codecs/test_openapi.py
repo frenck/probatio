@@ -722,10 +722,55 @@ def test_some_of_maps_counts_to_combinators(
 
 
 def test_unique_renders_a_unique_item_array() -> None:
-    """Unique renders an array with uniqueItems set."""
+    """Unique renders an array with uniqueItems set, with the items 3.0 demands."""
     from probatio import Unique  # noqa: PLC0415
 
-    assert to_openapi(Schema(Unique())) == {"type": "array", "uniqueItems": True}
+    assert to_openapi(Schema(Unique()), openapi_version="3.1.0") == {
+        "type": "array",
+        "uniqueItems": True,
+    }
+    # OpenAPI 3.0 wants ``items`` beside ``type: array``.
+    assert to_openapi(Schema(Unique())) == {
+        "type": "array",
+        "uniqueItems": True,
+        "items": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(probatio.All(probatio.Unique()), id="merged"),
+        pytest.param(
+            probatio.All(
+                [str],
+                probatio.All(probatio.Unique()),
+                probatio.Length(min=1),
+                probatio.Length(min=2),
+            ),
+            id="allOf-branch",
+        ),
+    ],
+)
+def test_a_unique_standing_without_items_gets_them_on_3_0(schema: Any) -> None:
+    """Every 3.0 array that ``Unique`` types carries an ``items``, as 3.0 requires."""
+    document = to_openapi(Schema(schema))
+
+    arrays = [document, *document.get("allOf", [])]
+    unique_arrays = [part for part in arrays if part.get("uniqueItems")]
+    assert unique_arrays
+    assert all("items" in part for part in unique_arrays)
+
+
+def test_a_nested_unique_does_not_conflict_with_typed_items_on_3_0() -> None:
+    """Inside another ``All`` the items come from a sibling, so no empty one is added."""
+    schema = Schema(probatio.All([str], probatio.All(probatio.Unique())))
+
+    assert to_openapi(schema, strict=True) == {
+        "type": "array",
+        "items": {"type": "string"},
+        "uniqueItems": True,
+    }
 
 
 def test_contains_uses_the_keyword_only_on_3_1() -> None:

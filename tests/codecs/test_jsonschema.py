@@ -3362,6 +3362,38 @@ def test_unique_without_items_accepts_what_the_schema_rejects() -> None:
     assert _document_accepts(schema, [1, True])
 
 
+class _FloatsAsTwo(Decimal):
+    """A ``Decimal`` whose own ``__float__`` says something else."""
+
+    def __float__(self) -> float:
+        return 2.0
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param(In([Decimal("0.1")]), id="decimal-fraction"),
+        pytest.param(In([Decimal(9007199254740993)]), id="past-2-to-the-53"),
+    ],
+)
+def test_a_decimal_a_float_only_rounds_to_is_reported(validator: object) -> None:
+    """Rendered as its nearest float, the member would match what Python rejects."""
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError):
+            encode(Schema(validator), strict=True)
+
+
+def test_a_decimal_renders_through_the_builtin_conversion() -> None:
+    """A subclass's own ``__float__`` does not change the number excluded."""
+    schema = Schema(NotIn([_FloatsAsTwo(1)]))
+
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        reference = jsonschema.Draft202012Validator(document)
+        assert not reference.is_valid(1)
+        assert reference.is_valid(2)
+
+
 def test_unique_over_float_items_is_reported() -> None:
     """``[float]`` turns integers into floats, and past 2**53 two become one."""
     schema = Schema(All([float], Unique()))

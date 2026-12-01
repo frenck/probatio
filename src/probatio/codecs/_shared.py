@@ -2709,8 +2709,17 @@ def json_safe(value: Any) -> Any:  # noqa: PLR0911
         return json_safe(value.value)
     if isinstance(value, Decimal):
         # A signalling NaN raises on conversion, and a finite Decimal beyond a
-        # float's range converts to an infinity; neither is a JSON number.
-        return json_safe(float(value)) if value.is_finite() else UNREPRESENTABLE
+        # float's range converts to an infinity; neither is a JSON number. Nor is
+        # one the float only rounds to (``Decimal("0.1")``, a 17-digit integer):
+        # rendered, it would match a number the ``Decimal`` does not. The builtin
+        # conversion is used, so a subclass's own ``__float__`` cannot say
+        # otherwise than what the check saw.
+        if not Decimal.is_finite(value):
+            return UNREPRESENTABLE
+        as_float = Decimal.__float__(value)
+        if not math.isfinite(as_float) or not Decimal.__eq__(value, as_float):
+            return UNREPRESENTABLE
+        return as_float
     if isinstance(value, dt.datetime | dt.date | dt.time):
         return value.isoformat()
     if isinstance(value, list | tuple | set | frozenset):
