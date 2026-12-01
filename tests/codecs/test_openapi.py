@@ -1419,7 +1419,12 @@ def test_a_removed_key_beside_a_key_that_cannot_take_it_reports_the_widening() -
 
     removing = {Remove("old"): int, int: object, str: float}
     assert to_openapi(Schema(removing))["properties"] == {"old": {}}
-    with pytest.raises(SchemaError, match="a variable key that may not take it"):
+    # The open value also merges without its key (``{"x": "s"}`` passes the
+    # document, not the mapping), so either report may come first.
+    with pytest.raises(
+        SchemaError,
+        match=r"a variable key that may not take it|hold for different names",
+    ):
         to_openapi(Schema(removing), strict=True)
 
     exactly_one = Schema(SomeOf([removing, {"old": str}], min_valid=1, max_valid=1))
@@ -2112,6 +2117,55 @@ def test_a_key_union_with_a_converting_branch_is_dropped(
         to_openapi(schema, openapi_version=version, strict=True)
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("mapping", "paired"),
+    [
+        ({probatio.Match(r"^a"): int, probatio.Match(r"^b"): str}, False),
+        ({str: object, probatio.Match(r"^a"): int}, True),
+        ({probatio.Match(r"^a"): object, str: int}, False),
+        ({str: int, probatio.Extra: str}, True),
+        ({str: int, probatio.Match(r"^a"): int}, True),
+    ],
+    ids=[
+        "two partial keys",
+        "a universal key takes any value",
+        "a partial key takes any value",
+        "every key universal",
+        "one value schema",
+    ],
+)
+def test_merged_value_schemas_report_lost_pairing(
+    mapping: dict[Any, Any],
+    paired: bool,  # noqa: FBT001
+    version: str,
+) -> None:
+    """One ``additionalProperties`` forgets which value goes with which key."""
+    schema = Schema(mapping)
+
+    if paired:
+        to_openapi(schema, openapi_version=version, strict=True)
+    else:
+        with pytest.raises(probatio.SchemaError, match="hold for different names"):
+            to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_lost_pairing_keeps_an_exactly_one_from_narrowing(version: str) -> None:
+    """A branch that merges unpaired values is wider, so strict refuses the ``oneOf``."""
+    schema = Schema(
+        probatio.SomeOf(
+            [{str: int, probatio.In(["A"], fold_case=True): str}, {str: str}],
+            min_valid=1,
+            max_valid=1,
+        ),
+    )
+
+    assert _accepts(schema, {"x": "s"})
+    with pytest.raises(probatio.SchemaError, match="hold for different names"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
 def _identity(value: object) -> object:
     """Return the value unchanged: a key callable with no rendering."""
     return value
@@ -2202,7 +2256,8 @@ def test_a_key_validator_not_every_name_reaches_is_reported(
 
 def test_two_key_validators_combine_into_any_of_on_3_1() -> None:
     """The engine takes a name either key matches, so the key schemas unite."""
-    schema = Schema({probatio.Match(r"^a"): int, probatio.In(["x", "y"]): str})
+    # One value schema for both, so merging the values loses no pairing.
+    schema = Schema({probatio.Match(r"^a"): int, probatio.In(["x", "y"]): int})
 
     document = to_openapi(schema, openapi_version="3.1.0", strict=True)
 

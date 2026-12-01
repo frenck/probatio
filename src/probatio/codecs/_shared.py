@@ -1064,6 +1064,39 @@ def covers_every_property_name(key: Any) -> bool:
     return key is Extra or key is str or key is object
 
 
+def report_unpaired_values(
+    keys: list[Any],
+    values: list[Any],
+    *,
+    widen: Callable[[str], dict[str, Any]],
+) -> None:
+    """Report variable-key value schemas that merge without their keys.
+
+    Several variable keys render one ``additionalProperties``, the union of
+    their value schemas, and the union forgets which value goes with which key.
+    ``{Match("^a"): int, Match("^b"): str}`` rejects ``{"a": "v"}``: the only key
+    matching ``a`` wants an integer. The union takes it. That is a widening,
+    reported through ``widen``, the encoder's own report.
+
+    Pairing only stops mattering in three cases. Every value schema is the same,
+    so there is nothing to pair. Every key takes every name, so each name may use
+    any of the values: the engine tries the next matching key when a value
+    fails. Or a key that takes every name takes every value too, so every
+    property passes whatever the others say.
+    """
+    if len(values) < 2 or all(value == values[0] for value in values):
+        return
+    if all(map(covers_every_property_name, keys)):
+        return
+    if any(
+        covers_every_property_name(key) and value in ({}, True)
+        for key, value in zip(keys, values, strict=True)
+    ):
+        return
+
+    widen("variable keys whose value schemas hold for different names")
+
+
 def property_names_for(
     key_names: list[Any],
     constraining_keys: list[Any],

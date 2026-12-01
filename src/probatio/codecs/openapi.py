@@ -70,6 +70,7 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     property_names_for,
+    report_unpaired_values,
     self_is_document_root,
     settle_bounds,
     some_of_after_dropped_keys,
@@ -808,7 +809,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         additional = either(removing_values) if removing_values else dict(_NOTHING)
     else:
         additional = _absorb_extra(
-            variable_values, keeping_keys, additional, closed=closed
+            variable_keys, variable_values, keeping_keys, additional, closed=closed
         )
     let_removed_properties_pass_on(
         node,
@@ -1025,6 +1026,7 @@ def _expand_any_key(
 
 
 def _absorb_extra(
+    variable_keys: list[Any],
     variable_values: list[dict[str, Any]],
     keeping_keys: list[Any],
     additional: Any,
@@ -1060,6 +1062,10 @@ def _absorb_extra(
         if keeping_keys:
             _open("a partial variable key on an open mapping")
         return True
+
+    # The merge below forgets which value goes with which key; say so where that
+    # lets a value through under a name whose key would refuse it.
+    report_unpaired_values(variable_keys, variable_values, widen=_open)
 
     # An "any value" value (``object``, an un-hinted callable) folds to the open
     # ``additionalProperties``: ``{}`` and ``true`` say the same thing, and ``true``

@@ -929,6 +929,37 @@ def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
         to_json_schema(schema, strict=True)
 
 
+@pytest.mark.parametrize(
+    ("mapping", "paired"),
+    [
+        ({Match(r"^a"): int, Match(r"^b"): str}, False),
+        ({str: object, Match(r"^a"): int}, True),
+        ({Match(r"^a"): object, str: int}, False),
+        ({str: int, Extra: str}, True),
+        ({str: int, Match(r"^a"): int}, True),
+    ],
+    ids=[
+        "two partial keys",
+        "a universal key takes any value",
+        "a partial key takes any value",
+        "every key universal",
+        "one value schema",
+    ],
+)
+def test_merged_value_schemas_report_lost_pairing(
+    mapping: dict[typing.Any, typing.Any],
+    paired: bool,  # noqa: FBT001
+) -> None:
+    """One ``additionalProperties`` forgets which value goes with which key."""
+    schema = Schema(mapping)
+
+    if paired:
+        to_json_schema(schema, strict=True)
+    else:
+        with pytest.raises(SchemaError, match="hold for different names"):
+            to_json_schema(schema, strict=True)
+
+
 def _identity(value: object) -> object:
     """Return the value unchanged: a key callable with no rendering."""
     return value
@@ -2201,7 +2232,9 @@ def test_a_removed_key_a_remove_of_names_also_lists_is_open() -> None:
 
 def test_a_removed_key_beside_a_key_that_cannot_take_it_reports_the_widening() -> None:
     """The union with a key that never matches the name is wider than the mapping."""
-    removing = {Remove("old"): int, int: str, str: float}
+    # One value schema for both kept keys, so the union loses no pairing and
+    # the removed key is what strict mode weighs.
+    removing = {Remove("old"): int, int: float, str: float}
     assert Schema(removing)({"old": 1.5}) == {"old": 1.5}
 
     document = to_json_schema(Schema(removing))
