@@ -51,6 +51,7 @@ from probatio.codecs._shared import (
     forbids_every_other_name,
     inclusive_constraints,
     is_one_of,
+    is_shape_key,
     key_presence_constraint,
     length_bounds,
     let_removed_properties_pass_on,
@@ -773,7 +774,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 # A dict of its own, so the property can be told from one a later
                 # key writes, whatever a custom serializer hands back.
                 properties[pkey] = removed[pkey] = pval.copy()
-        elif not (isinstance(pkey, type) or callable(pkey)):
+        elif not is_shape_key(pkey):
             # A non-string literal key (``1``, ``None``) never matches a property
             # name, which is always a string, so it adds nothing to the document.
             # Treating it as a shape key would hand its value schema to every

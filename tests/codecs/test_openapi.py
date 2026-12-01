@@ -11,6 +11,7 @@ against the ``openapi-schema-validator`` reference implementation.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import json
 import os
@@ -2187,8 +2188,14 @@ def test_a_moot_key_is_never_rendered(mapping: dict[Any, Any], version: str) -> 
     assert "propertyNames" not in document
 
 
+class _PlainEnum(Enum):
+    """An enum whose members keep ``object``'s identity equality."""
+
+    MEMBER = 1
+
+
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
-@pytest.mark.parametrize("key", [1, None, 1.5, True], ids=repr)
+@pytest.mark.parametrize("key", [1, None, 1.5, True, (1,), _PlainEnum.MEMBER], ids=repr)
 def test_a_non_string_literal_key_adds_nothing(key: object, version: str) -> None:
     """A literal no property name can equal is skipped, as ``to_json_schema`` does."""
     schema = Schema({"a": int, key: str})
@@ -2201,6 +2208,18 @@ def test_a_non_string_literal_key_adds_nothing(key: object, version: str) -> Non
         "additionalProperties": False,
     }
     assert not _validates(document, version, {"a": 1, "x": "y"})
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_literal_key_that_may_equal_a_name_never_narrows(version: str) -> None:
+    """``UserString("a")`` matches the name ``a``, so the object stays open to it."""
+    schema = Schema({collections.UserString("a"): int})
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, {"a": 1})
+    assert _validates(document, version, {"a": 1})
+    with pytest.raises(probatio.SchemaError, match="cannot represent"):
+        to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import enum
 import itertools
@@ -976,6 +977,17 @@ def _identity(value: object) -> object:
 def test_moot_key_is_never_rendered(mapping: dict[typing.Any, typing.Any]) -> None:
     """A key whose constraint cannot matter is not rendered, so strict does not refuse."""
     assert "propertyNames" not in to_json_schema(Schema(mapping), strict=True)
+
+
+def test_literal_key_that_may_equal_a_name_never_narrows() -> None:
+    """``UserString("a")`` matches the name ``a``, so the object stays open to it."""
+    schema = Schema({collections.UserString("a"): int})
+    document = to_json_schema(schema)
+
+    assert schema({"a": 1}) == {"a": 1}
+    assert jsonschema.Draft202012Validator(document).is_valid({"a": 1})
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(schema, strict=True)
 
 
 def test_required_non_string_literal_key_is_reported() -> None:

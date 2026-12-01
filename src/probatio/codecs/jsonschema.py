@@ -57,6 +57,7 @@ from probatio.codecs._shared import (
     hoisted_scope,
     inclusive_constraints,
     is_one_of,
+    is_shape_key,
     key_presence_constraint,
     length_bounds,
     let_removed_properties_pass_on,
@@ -589,7 +590,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 removed.update({listed: properties[listed] for listed in unclaimed})
             continue
 
-        if isinstance(name, type) or callable(name):
+        if is_shape_key(name):
             # A type/callable key is a variable key. ``Remove`` still validates a
             # present value before dropping it, so its value schema still applies
             # to the keys it matches, the same as a plain variable key.

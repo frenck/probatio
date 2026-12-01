@@ -1033,6 +1033,44 @@ def demands_presence(marker: Any, *, required_default: bool) -> bool:
     return required_default
 
 
+# The equality of the builtins that never compare equal to a ``str``, and the
+# identity equality of ``object`` that a plain ``Enum`` member keeps.
+_NAMELESS_EQUALITY = frozenset(
+    {
+        object.__eq__,
+        type(None).__eq__,
+        int.__eq__,
+        float.__eq__,
+        complex.__eq__,
+        bytes.__eq__,
+        tuple.__eq__,
+        frozenset.__eq__,
+    },
+)
+
+
+def is_shape_key(key: Any) -> bool:
+    """Whether a mapping key matches property names by shape rather than by name.
+
+    A type or a callable checks each name. So does, for an encoder, a literal
+    that is not a ``str`` but may still equal one: ``UserString("a")`` hashes and
+    compares like ``"a"``, so the engine's literal lookup finds it under that
+    name. Which names such a key equals is its own ``__eq__``'s answer, user code
+    the encoder does not run, so it is read as a key that may take any name, the
+    side that never narrows. Only a literal whose class keeps the equality of a
+    builtin that never equals a ``str`` (an ``int``, ``None``, a tuple, a plain
+    ``Enum`` member) is known to match no name at all.
+    """
+    if isinstance(key, str):
+        return False
+
+    return (
+        isinstance(key, type)
+        or callable(key)
+        or type(key).__eq__ not in _NAMELESS_EQUALITY
+    )
+
+
 def covers_every_property_name(key: Any) -> bool:
     """Whether a mapping's variable key matches every property name it can carry.
 
