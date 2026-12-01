@@ -2994,6 +2994,27 @@ def test_closed_base_reads_open_once_the_branch_budget_runs_out(
     assert not _accepts(schema, {"c": "x"})
 
 
+def test_spent_branch_budget_leaves_objects_without_combinators_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the budget is gone, a closed object with no combinator still stays closed."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 0)
+    schema = from_json_schema(
+        {
+            "properties": {
+                "spent": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+                "plain": {"properties": {"b": _INTEGER}},
+            },
+        },
+    )
+
+    assert schema({"plain": {"b": 1}}) == {"plain": {"b": 1}}
+    assert not _accepts(schema, {"plain": {"e": 1}})
+
+
 _DEFAULTED_A: dict[str, Any] = {"properties": {"a": {**_INTEGER, "default": 1}}}
 
 
@@ -3007,13 +3028,26 @@ _DEFAULTED_A: dict[str, Any] = {"properties": {"a": {**_INTEGER, "default": 1}}}
             "properties": {"x": {"allOf": [_DEFAULTED_A, {"required": ["a"]}]}},
             "additionalProperties": True,
         },
+        {"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D", "required": ["a"]},
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "properties": {"x": {"$ref": "#/$defs/D", "required": ["a"]}},
+            "additionalProperties": True,
+        },
     ],
-    ids=["allOf", "oneOf", "anyOf into the node's required", "nested allOf"],
+    ids=[
+        "allOf",
+        "oneOf",
+        "anyOf into the node's required",
+        "nested allOf",
+        "$ref beside required",
+        "nested $ref beside required",
+    ],
 )
-def test_default_under_a_combinator_never_satisfies_another_check(
+def test_chained_default_never_satisfies_another_check(
     document: dict[str, Any],
 ) -> None:
-    """A branch's ``default`` is not filled in, so it cannot meet a ``required`` elsewhere."""
+    """A default whose output feeds another check is left out, so it meets no ``required``."""
     _agrees_with_reference(
         document,
         [{}, {"b": 1}, {"a": 1}, {"a": "x"}, {"x": {}}, {"x": {"a": 1}}],
@@ -3025,6 +3059,13 @@ def test_default_under_a_combinator_is_not_filled_in() -> None:
     schema = from_json_schema({"anyOf": [_DEFAULTED_A]})
 
     assert schema({}) == {}
+
+
+def test_default_behind_a_lone_reference_is_filled_in() -> None:
+    """A ``$ref`` with no sibling keyword feeds no other check, so its default fills."""
+    schema = from_json_schema({"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D"})
+
+    assert schema({}) == {"a": 1}
 
 
 def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:

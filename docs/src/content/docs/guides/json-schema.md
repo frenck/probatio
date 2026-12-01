@@ -385,9 +385,10 @@ check runs the decoded schema once, so it is bounded: the default is left out
 without being checked when it is large (more than 256 characters and members
 together), or when the property's schema spreads out to more than ten thousand
 nodes once its references are followed. The larger the default, the smaller that
-second limit. Inside `allOf`, `anyOf`, `oneOf` or `not` a `default` is never
-filled in: one branch's output feeds the next branch and the node's own
-`required`, so a filled-in key would satisfy a `required` the instance never met.
+second limit. Inside `allOf`, `anyOf`, `oneOf` or `not`, and in a `$ref` that
+sits beside other keywords, a `default` is never filled in: that output feeds the
+next branch or the node's other keywords, so a filled-in key would satisfy a
+`required` the instance never met.
 
 `from_openapi` adds the OpenAPI `nullable` keyword, covered in
 [OpenAPI](/guides/openapi/).

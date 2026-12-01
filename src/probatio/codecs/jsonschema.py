@@ -14,6 +14,7 @@ validator instead of looping.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime as dt
 import itertools
@@ -24,7 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
 from probatio._compile import recursion_guard
 from probatio.codecs._regex_safety import is_catastrophic
@@ -1939,13 +1940,17 @@ class _Decode:
 
     root: dict[str, Any]
     openapi: bool
-    # Keyed by the pointer *and* ``open_objects``: one target decodes differently
+    # Keyed by the pointer *and* both modes below: one target decodes differently
     # inside and outside a combinator, so a decode made for one must never be
     # handed to the other.
-    refs: dict[tuple[str, bool], _DeferredRef] = field(default_factory=dict)
+    refs: dict[tuple[str, bool, bool], _DeferredRef] = field(default_factory=dict)
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
     # ``oneOf`` or ``not`` subtree (see ``_from_open_node``).
     open_objects: bool = False
+    # Whether a property ``default`` is filled in. Not where the output feeds
+    # another check: inside a combinator, or a ``$ref`` beside other keywords (see
+    # ``_defaults_left_out``).
+    fill_defaults: bool = True
     # What is left of the work ``_branch_names`` may do in this decode, shared by
     # every closed object (see ``_BRANCH_NAME_BUDGET``).
     branch_budget: int = field(default_factory=lambda: _BRANCH_NAME_BUDGET)
@@ -2045,9 +2050,27 @@ def _from_open_node(node: Any, ctx: _Decode) -> Any:
     outer = ctx.open_objects
     ctx.open_objects = True
     try:
-        return _from_node(node, ctx)
+        with _defaults_left_out(ctx):
+            return _from_node(node, ctx)
     finally:
         ctx.open_objects = outer
+
+
+@contextlib.contextmanager
+def _defaults_left_out(ctx: _Decode) -> Generator[None]:
+    """Decode without filling in defaults, for a node whose output feeds a check.
+
+    ``All`` hands each facet's output to the next, so a filled-in ``default`` is
+    seen by every check after it, and one ``required`` there would be met by a key
+    the instance never had. Inside a combinator that is every branch; outside
+    one, a ``$ref`` beside other keywords (an implicit ``allOf``) runs first.
+    """
+    outer = ctx.fill_defaults
+    ctx.fill_defaults = False
+    try:
+        yield
+    finally:
+        ctx.fill_defaults = outer
 
 
 def _build_node(node: Any, ctx: _Decode) -> Any:
@@ -2091,9 +2114,12 @@ def _collect_facets(node: dict[str, Any], ctx: _Decode) -> list[Any]:
     present, including combinators, sibling types, and constraints. Dropping any
     of them would widen an untrusted schema.
     """
-    facets: list[Any] = []
+    # The reference is decoded last (see below), but checked first, so a broken
+    # one is still the problem reported, as it is for a reference on its own.
     if "$ref" in node:
-        facets.append(_from_ref(node["$ref"], ctx))
+        _ref_target(node["$ref"], ctx)
+
+    facets: list[Any] = []
     if "const" in node:
         facets.append(_from_const(node["const"]))
     if "enum" in node:
@@ -2110,6 +2136,17 @@ def _collect_facets(node: dict[str, Any], ctx: _Decode) -> list[Any]:
     typed = _typed_facet(node, ctx)
     if typed is not None:
         facets.append(typed)
+
+    # The reference runs first, so its output feeds every other facet. It is
+    # decoded last only to know whether there are any: with siblings, it must
+    # not fill in defaults they would see.
+    if "$ref" in node:
+        if facets:
+            with _defaults_left_out(ctx):
+                reference = _from_ref(node["$ref"], ctx)
+        else:
+            reference = _from_ref(node["$ref"], ctx)
+        facets.insert(0, reference)
 
     return facets
 
@@ -2519,21 +2556,27 @@ def _from_ref(ref: str, ctx: _Decode) -> Any:
     reference resolves to the same deferred validator and ties the knot on the
     referenced node rather than the document root.
     """
-    if not isinstance(ref, str):
-        message = f"JSON Schema '$ref' must be a string, got {type(ref).__name__}"
-        raise SchemaError(message)
+    target = _ref_target(ref, ctx)
 
-    key = (ref, ctx.open_objects)
+    key = (ref, ctx.open_objects, ctx.fill_defaults)
     existing = ctx.refs.get(key)
     if existing is not None:
         return existing
 
     deferred = _DeferredRef()
     ctx.refs[key] = deferred
-    target = _resolve_pointer(ref, ctx.root)
     deferred.schema = Schema(_from_node(target, ctx))
 
     return deferred
+
+
+def _ref_target(ref: Any, ctx: _Decode) -> Any:
+    """Find the node a ``$ref`` points at, raising ``SchemaError`` when it cannot."""
+    if not isinstance(ref, str):
+        message = f"JSON Schema '$ref' must be a string, got {type(ref).__name__}"
+        raise SchemaError(message)
+
+    return _resolve_pointer(ref, ctx.root)
 
 
 def _resolve_pointer(ref: str, root: dict[str, Any]) -> Any:
@@ -3161,6 +3204,12 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
     pending: list[Any] = [
         branch for keyword in _BRANCH_KEYWORDS for branch in node.get(keyword, [])
     ]
+    # Without branches there is nothing to admit and nothing to spend. Asking the
+    # budget anyway would open every plain closed object once an earlier one used
+    # it up.
+    if not pending:
+        return frozenset()
+
     while pending:
         ctx.branch_budget -= 1
         if ctx.branch_budget < 0:
@@ -3224,17 +3273,16 @@ def _from_key(
     it. The engine validates a filled-in default like any other value, so one the
     schema rejects would turn an absent key into an invalid one.
 
-    Inside a combinator the default is dropped. There the output does not stay
-    output: ``allOf`` and ``oneOf`` hand one branch's result to the next, and a
-    combinator's result reaches its node's own ``required``. A filled-in default
-    would then satisfy a ``required`` the instance never met, and accept what the
-    document forbids.
+    Inside a combinator, and in a ``$ref`` beside other keywords, the default is
+    dropped (see ``_defaults_left_out``). There the output does not stay output:
+    it feeds the next branch or facet, and a filled-in default would satisfy a
+    ``required`` the instance never met.
     """
     marker_cls = Required if required else Optional
     description = subschema.get("description") if isinstance(subschema, dict) else None
     if (
         not required
-        and not ctx.open_objects
+        and ctx.fill_defaults
         and isinstance(subschema, dict)
         and "default" in subschema
         and _cheap_to_check(subschema, ctx)
