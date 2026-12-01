@@ -134,6 +134,11 @@ branch. Those two spellings, `"3.0"` and `"3.1.0"`, are the only ones accepted
 (they match voluptuous-openapi's `OpenApiVersion` values); anything else, `"3.1"`
 included, raises `ValueError` rather than quietly rendering as one of them.
 
+OpenAPI 3.0 also requires `items` beside every `type: array`, so on 3.0 an array
+that says nothing of its items (an empty list, a `Length` branch, a `Unique`)
+carries `items: {}`, any item, which is what it already meant. 3.1 is JSON
+Schema, where an array without `items` takes any item, and leaves it out.
+
 The split reaches further than the keyword. A leading `EnsureList` offers the
 forms it wraps beside the list, and its null form follows the version: a branch
 on 3.1, the flag on 3.0. Where the scalar form would have to say "not null",
