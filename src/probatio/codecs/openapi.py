@@ -29,6 +29,7 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
+    TypeScoped,
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
@@ -440,10 +441,10 @@ def _ensure_default(value: dict[str, Any]) -> dict[str, Any]:
     ``type: string`` on every one of those, and each stamp rejects values the
     validator accepts: the ``1`` in ``In([1, "x"])``, the ``[1]`` a ``Length``
     takes, anything but a string for ``object``. A keyword decoded from a typeless
-    JSON Schema (see ``_TypeScoped``) passes every other type on purpose, and a
+    JSON Schema (see ``TypeScoped``) passes every other type on purpose, and a
     stamp would take that away.
     """
-    if "$ref" in value or isinstance(value, _TypeScoped):
+    if "$ref" in value or isinstance(value, TypeScoped):
         return value
     typed = any(key in value for key in ("type", "anyOf", "oneOf", "allOf", "not"))
     bounds = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
@@ -1399,16 +1400,6 @@ def _oa_prefix_items(
     return document
 
 
-class _TypeScoped(dict[str, Any]):
-    """Keywords decoded from a typeless JSON Schema, scoped to one type of value.
-
-    ``{"minimum": 1}`` constrains numbers and passes everything else, and so does
-    the validator ``from_json_schema`` builds for it. A type of its own, so
-    ``_ensure_default`` and the ``All`` merge can tell these bounds from those of
-    a ``Range``, which rejects anything but a number and earns its ``type``.
-    """
-
-
 def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     """Render a validator ``from_json_schema`` builds, or None if not one.
 
@@ -1422,7 +1413,7 @@ def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
         # wrapper compiles its contents under its own policy, so the enclosing
         # one stops here.
         contents = _oa_all_part(node.subschema, custom, version, extra=PREVENT_EXTRA)
-        return _TypeScoped(type_scoped(contents, node.base))
+        return type_scoped(contents, node.base)
 
     if isinstance(node, _JsonDateTime | _JsonTime):
         return {"type": "string", "format": node.__probatio_json_format__}
@@ -1580,8 +1571,8 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
     # Keywords scoped to one type stay out of the merge until it is done. The
     # merge types bare bounds as a number and spreads bare length bounds over
     # every sized type. Both would reject the values these keywords let pass.
-    scoped = [part for part in parts if isinstance(part, _TypeScoped)]
-    unscoped = [part for part in parts if not isinstance(part, _TypeScoped)]
+    scoped = [part for part in parts if isinstance(part, TypeScoped)]
+    unscoped = [part for part in parts if not isinstance(part, TypeScoped)]
     rendered = _oa_merge_parts(unscoped, version, leading=leading)
 
     # After a leading EnsureList the schema checks these on the wrapped list,
@@ -1655,7 +1646,7 @@ def _oa_merge_parts(
 
 
 def _with_type_scoped(
-    rendered: dict[str, Any], scoped: list[_TypeScoped]
+    rendered: dict[str, Any], scoped: list[TypeScoped]
 ) -> dict[str, Any]:
     """Add the type-scoped keywords of an All to the rest of it, once merged.
 
@@ -1667,14 +1658,14 @@ def _with_type_scoped(
     if not scoped:
         return rendered
 
-    merged = _TypeScoped(rendered)
+    merged = TypeScoped(rendered)
     for part in scoped:
         if any(
             not _json_equal(part[key], merged[key])
             for key in part.keys() & merged.keys()
         ):
             branches = [branch for branch in (rendered, *scoped) if branch]
-            return _TypeScoped({"allOf": branches})
+            return TypeScoped({"allOf": branches})
 
         merged.update(part)
 

@@ -521,3 +521,126 @@ def test_an_any_of_with_keywords_beside_it_is_not_flattened() -> None:
         schema(0)
     assert not _openapi_accepts(document, 0, "3.1.0")
     assert _openapi_accepts(document, 1, "3.1.0")
+
+
+@pytest.mark.parametrize("lead", [False, True], ids=["plain", "after_ensure_list"])
+@pytest.mark.parametrize(
+    ("decoded", "other", "accepted"),
+    [
+        pytest.param({"minLength": 2}, [int], [1], id="min_length_beside_a_list"),
+        pytest.param({"maxLength": 1}, [int], [1, 2], id="max_length_beside_a_list"),
+        pytest.param({"minLength": 2}, dict, {"a": 1}, id="min_length_beside_a_dict"),
+    ],
+)
+def test_a_decoded_length_is_not_moved_onto_another_type(
+    decoded: dict[str, Any], other: Any, accepted: Any, *, lead: bool
+) -> None:
+    """A typeless ``minLength`` counts characters, never items or properties.
+
+    After a leading ``EnsureList`` the forms it wraps cannot be told apart from a
+    string keyword beside the list, so the document opens there and strict mode
+    says so. Either way it never rejects what the schema accepts.
+    """
+    if lead and other is dict:
+        pytest.skip("EnsureList wraps into a list, which a dict part rejects")
+    parts = [EnsureList()] if lead else []
+    schema = Schema(All(*parts, from_json_schema(decoded), other))
+    document = to_json_schema(schema)
+
+    assert schema(accepted) == accepted
+    assert jsonschema.Draft202012Validator(document).is_valid(accepted)
+    if lead:
+        with pytest.raises(SchemaError, match="leading EnsureList"):
+            to_json_schema(schema, strict=True)
+    else:
+        assert to_json_schema(schema, strict=True) == document
+
+
+def test_a_length_moved_onto_the_array_survives_a_disagreeing_scoped_keyword() -> None:
+    """The fallback keeps the retargeted ``minItems: 2``, so ``[1]`` stays out."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(list, Length(min=2), from_json_schema({"minItems": 1})))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([1])
+    assert not jsonschema.Draft202012Validator(document).is_valid([1])
+    assert jsonschema.Draft202012Validator(document).is_valid([1, 2])
+
+
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        pytest.param({"minLength": 2, "minimum": 0}, id="scoped_only"),
+        pytest.param({"const": [1], "minLength": 2}, id="beside_a_const"),
+        pytest.param({"uniqueItems": True, "minLength": 2}, id="beside_unique_items"),
+    ],
+)
+def test_a_decoded_document_with_several_keywords_stays_scoped(
+    decoded: dict[str, Any],
+) -> None:
+    """What was scoped in its inner All stays scoped, so no outer All retargets it."""
+    schema = Schema(All(from_json_schema(decoded), [int]))
+    document = to_json_schema(schema, strict=True)
+
+    assert schema([1]) == [1]
+    assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+def test_a_length_around_a_nested_scoped_all_is_still_retargeted() -> None:
+    """The inner scoped ``minLength`` and the outer ``Length`` do not collide."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(All(from_json_schema({"minLength": 2}), list), Length(min=1)))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([])
+    assert not jsonschema.Draft202012Validator(document).is_valid([])
+    assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        pytest.param({"minLength": 2}, id="disagreeing_bound"),
+        pytest.param({"maxItems": 2, "minLength": 1}, id="equal_bound"),
+    ],
+)
+def test_a_length_beside_a_decoded_length_is_retargeted_by_the_outer_all(
+    decoded: dict[str, Any],
+) -> None:
+    """The ``Length`` bound stays reachable for an outer All that learns the type."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(All(from_json_schema(decoded), Length(min=1)), [int]))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([])
+    assert not jsonschema.Draft202012Validator(document).is_valid([])
+    assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "in_a_list_all"])
+def test_scoped_keywords_that_disagree_twice_keep_every_branch(*, typed: bool) -> None:
+    """The second conflict joins the ``allOf``, and the ``Length`` bound stays on top."""
+    from probatio import Length  # noqa: PLC0415
+
+    inner = All(Length(min=1), from_json_schema({"minLength": 2}))
+    middle = All(inner, from_json_schema({"minLength": 3}))
+    schema = Schema(All(middle, [int]) if typed else middle)
+    document = to_json_schema(schema, strict=True)
+    validator = jsonschema.Draft202012Validator(document)
+
+    # Untyped, strings only: a Length with no typed part renders string bounds
+    # alone, which lets other types through (a separate, older gap).
+    values = ([], [1], [1, 2]) if typed else ("a", "ab", "abc")
+    for value in values:
+        try:
+            schema(value)
+            accepted = True
+        except Invalid:
+            accepted = False
+        assert validator.is_valid(value) == accepted, value

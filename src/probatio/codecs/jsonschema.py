@@ -34,6 +34,7 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
+    TypeScoped,
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
@@ -1247,17 +1248,92 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     )
     if claimed is not None:
         parts.insert(0, claimed)
+
+    # Keywords scoped to one type join only after the length bounds are moved
+    # onto the array or object keyword: a decoded ``minLength`` counts string
+    # characters, and as ``minItems`` beside an array it would reject the short
+    # lists it lets through.
+    scoped, unscoped = _split_scoped(parts)
+    merged = _merge_parts(unscoped)
+    if merged is None:
+        conflicted = {"allOf": [part for part in parts if part]}
+        return _widen_for_ensure_list(conflicted, leading=leading)
+
+    # A scoped keyword that disagrees with the rest moves into an ``allOf`` of
+    # its own, and the rest stays on top: there an All around this one can still
+    # move a ``Length`` bound onto the type it learns, which inside an ``allOf``
+    # branch it never sees.
+    retargeted = _retarget_length(merged)
+    merged = _merge_parts([retargeted, *scoped])
+    if merged is None:
+        branches = [*retargeted.get("allOf", []), *scoped]
+        separated = {**retargeted, "allOf": branches}
+        return _widen_for_ensure_list(separated, leading=leading)
+
+    # A decoded document with several keywords is an All of its parts, and what
+    # was scoped in them stays scoped, so an All around it does not retarget a
+    # decoded ``minLength`` it merged.
+    if scoped and not leading:
+        if not unscoped:
+            return TypeScoped(merged)
+        scoped_keys = {key for part in scoped for key in part}
+        return _PartlyScoped(
+            merged,
+            ordinary=retargeted,
+            scoped=TypeScoped({key: merged[key] for key in scoped_keys}),
+        )
+
+    return _widen_for_ensure_list(merged, leading=leading)
+
+
+class _PartlyScoped(dict[str, Any]):
+    """A merged ``All`` that holds both type-scoped and ordinary keywords.
+
+    It renders as one schema, and remembers both sides it was merged from, so an
+    ``All`` around it can take it apart again: the ordinary keywords to merge and
+    retarget, the scoped ones to leave be. A keyword both sides assert with the
+    same value is on both, since each still means its own thing.
+    """
+
+    def __init__(
+        self, merged: dict[str, Any], *, ordinary: dict[str, Any], scoped: TypeScoped
+    ) -> None:
+        """Hold the merged schema and the two sides it was merged from."""
+        super().__init__(merged)
+        self.ordinary = ordinary
+        self.scoped = scoped
+
+
+def _split_scoped(
+    parts: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split rendered parts into the type-scoped keywords and the ordinary ones."""
+    scoped: list[dict[str, Any]] = []
+    unscoped: list[dict[str, Any]] = []
+    for part in parts:
+        if isinstance(part, TypeScoped):
+            scoped.append(part)
+        elif isinstance(part, _PartlyScoped):
+            scoped.append(part.scoped)
+            unscoped.append(part.ordinary)
+        else:
+            unscoped.append(part)
+
+    return scoped, unscoped
+
+
+def _merge_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Merge rendered parts into one schema, or None when two disagree on a key."""
     merged: dict[str, Any] = {}
     for part in parts:
         if any(
             not _json_equal(part[key], merged[key])
             for key in part.keys() & merged.keys()
         ):
-            conflicted = {"allOf": [part for part in parts if part]}
-            return _widen_for_ensure_list(conflicted, leading=leading)
+            return None
         merged.update(part)
 
-    return _widen_for_ensure_list(_retarget_length(merged), leading=leading)
+    return merged
 
 
 def _widen_for_ensure_list(merged: dict[str, Any], *, leading: bool) -> dict[str, Any]:
