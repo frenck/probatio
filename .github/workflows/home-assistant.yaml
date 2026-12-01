@@ -1,0 +1,115 @@
+---
+name: Home Assistant
+
+# yamllint disable-line rule:truthy
+on:
+  # Nightly, and on demand. Not on pull requests: the run takes most of an hour,
+  # and it answers "did HEAD break Home Assistant Core?", which is a question
+  # for main, not for every branch. It is not a required check.
+  schedule:
+    - cron: "30 2 * * *" # daily, 02:30 UTC
+  workflow_dispatch:
+
+# Cancel superseded runs for the same ref to save CI minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Run a validation-heavy slice of Home Assistant Core's own tests twice: once
+  # against the Probatio release Core pins, once against Probatio at HEAD. Only
+  # a test that breaks on HEAD and passes on the pinned release fails the job.
+  # See compat/home_assistant/README.md.
+  #
+  # The time budget, in minutes. Every long step has its own cap, and the caps
+  # add up to less than the job's, so a step that runs over is stopped while
+  # the job still has time to upload what it left behind:
+  #   install 30 + translations 10 + unit tests 10 + differential 95 = 145,
+  #   plus a few minutes for checkouts, uv and the upload, inside 160.
+  # The differential's own caps fit inside its 95: two slice runs of at most
+  # 40 each, two candidate reruns of at most 6 each, 92 in all.
+  differential:
+    name: Core differential
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: probatio
+          persist-credentials: false
+      # Core's dev branch, as it stands tonight. Its code runs in this job, which
+      # is why the job holds no secrets and only a read-only token.
+      - name: ⤵️ Check out Home Assistant Core
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: home-assistant/core
+          ref: dev
+          path: core
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 🏗 Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            core/requirements*.txt
+            core/homeassistant/package_constraints.txt
+      # The Python version Core itself develops on, from its .python-version.
+      # Core's own and test requirements first, then Core and its pytest plugin
+      # the way Core's CI installs them, then only the requirements of the
+      # integrations the slice tests (Core's own installer resolves their
+      # dependencies), not all of requirements_all.txt.
+      - name: 🏗 Install Home Assistant Core
+        working-directory: core
+        timeout-minutes: 30
+        run: |
+          uv venv .venv --python "$(cat .python-version)"
+          uv pip install --python .venv/bin/python \
+            -r requirements.txt -r requirements_test.txt
+          uv pip install --python .venv/bin/python \
+            -e . -e packages/pytest-homeassistant \
+            --config-settings editable_mode=compat
+          read -ra integrations <<< "$(.venv/bin/python \
+            ../probatio/compat/home_assistant/core_differential.py . \
+            --list-integrations)"
+          .venv/bin/python -m script.install_integration_requirements \
+            "${integrations[@]}"
+      # Core's tests check config flows and services against the English
+      # strings, which Core generates rather than commits.
+      - name: 🏗 Compile English translations
+        working-directory: core
+        timeout-minutes: 10
+        run: .venv/bin/python -m script.translations develop --all
+      # The code that reads and compares the outcomes gets checked before the
+      # hour of results it is about to read.
+      - name: 🏗 Install Probatio's test dependencies
+        working-directory: probatio
+        timeout-minutes: 5
+        run: uv sync --locked --group test
+      - name: 🧪 Test the differential's comparison
+        working-directory: probatio
+        timeout-minutes: 5
+        run: >
+          uv run --no-sync pytest compat/home_assistant/test_core_differential.py
+          -o addopts="" -p no:cacheprovider
+      - name: 🚀 Run the Core differential
+        working-directory: probatio
+        timeout-minutes: 95
+        run: >
+          ../core/.venv/bin/python compat/home_assistant/core_differential.py
+          ../core --workers 4 --run-timeout 2400 --rerun-timeout 360
+      # Always, so a differential that failed or ran out of time still leaves
+      # its logs and outcome files; they are written as the runs go.
+      - name: ⬆️ Upload the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: home-assistant-differential
+          path: |
+            probatio/compat/home_assistant/results/
+            !probatio/compat/home_assistant/results/pinned-probatio/
+          if-no-files-found: ignore

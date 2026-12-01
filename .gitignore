@@ -82,3 +82,7 @@ compat/voluptuous/tests.py
 # The official JSON-Schema-Test-Suite, checked out at a pinned commit for the
 # conformance lane (not vendored). See compat/json-schema-suite/README.md.
 compat/json-schema-suite/suite/
+
+# The Home Assistant Core differential's logs, failure lists and its copy of the
+# pinned release. See compat/home_assistant/README.md.
+compat/home_assistant/results/
