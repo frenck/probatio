@@ -3015,7 +3015,9 @@ def _from_object(node: dict[str, Any], ctx: _Decode) -> Any:
     min_props = _item_count(node, "minProperties")
     max_props = _item_count(node, "maxProperties")
     if min_props is not None or max_props is not None:
-        return All(base, Length(min=min_props, max=max_props))
+        # Counted first, on the instance itself: after the base, a filled-in
+        # default would count as a property the instance never had.
+        return All(Length(min=min_props, max=max_props), base)
 
     return base
 

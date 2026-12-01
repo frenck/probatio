@@ -3061,6 +3061,24 @@ def test_default_under_a_combinator_is_not_filled_in() -> None:
     assert schema({}) == {}
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"properties": {"a": {"default": 1}, "b": {}}, "minProperties": 2},
+        {"properties": {"a": {"default": 1}, "b": {}}, "maxProperties": 1},
+        {
+            "properties": {"a": {"default": 1}},
+            "allOf": [{"properties": {"b": {}}}],
+            "minProperties": 2,
+        },
+    ],
+    ids=["minProperties", "maxProperties", "minProperties beside allOf"],
+)
+def test_property_count_ignores_a_filled_in_default(document: dict[str, Any]) -> None:
+    """``minProperties`` and ``maxProperties`` count the instance, not its defaults."""
+    _agrees_with_reference(document, [{}, {"a": 1}, {"b": 1}, {"a": 1, "b": 1}])
+
+
 def test_default_behind_a_lone_reference_is_filled_in() -> None:
     """A ``$ref`` with no sibling keyword feeds no other check, so its default fills."""
     schema = from_json_schema({"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D"})
