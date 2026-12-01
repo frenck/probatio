@@ -385,13 +385,23 @@ def _with_array_items(node: Any) -> Any:
 
 
 # The keywords whose value is one subschema, and those whose value is a list of
-# them. With ``_NAME_MAPS`` these are every place a schema nests in another.
+# them, from the JSON Schema 2020-12 vocabulary that OpenAPI 3.1 takes in whole
+# (and ``additionalItems`` from before it). With ``_NAME_MAPS`` these are every
+# place a schema nests in another, including the ones only a custom serializer
+# answer would use.
 _SUBSCHEMA_KEYWORDS = (
     "items",
+    "additionalItems",
     "additionalProperties",
     "not",
     "contains",
     "propertyNames",
+    "if",
+    "then",
+    "else",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
 )
 _SUBSCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems")
 
@@ -401,7 +411,9 @@ _COMBINATORS = ("anyOf", "oneOf", "allOf")
 # Keywords whose value maps names to schemas (so a property named ``enum`` still
 # holds a schema). Any keyword outside these and the subschema keywords holds
 # data, which the passes over a finished document leave as written.
-_NAME_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
+_NAME_MAPS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"},
+)
 
 
 def _one_of_as_any_of(result: dict[str, Any]) -> dict[str, Any]:

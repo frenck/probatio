@@ -457,6 +457,50 @@ def test_metadata_a_serializer_adds_is_left_as_written(version: str) -> None:
     assert rendered["discriminator"] == metadata["discriminator"]
 
 
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "if",
+        "then",
+        "else",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+        "additionalItems",
+    ],
+)
+def test_a_serializer_subschema_under_any_keyword_admits_null(keyword: str) -> None:
+    """Every keyword that holds a subschema is walked, not just the ones we emit."""
+
+    def hook(node: object) -> object:
+        if node is int:
+            return {"type": "integer", keyword: {"type": "string", "nullable": True}}
+        return probatio.UNSUPPORTED
+
+    document = to_openapi(
+        Schema({"a": int}), custom_serializer=hook, openapi_version="3.1.0"
+    )
+
+    nested = document["properties"]["a"][keyword]
+    assert "nullable" not in nested
+    assert "null" in nested["type"]
+
+
+def test_a_dependent_schema_from_a_serializer_admits_null() -> None:
+    """``dependentSchemas`` maps names to schemas, like ``properties``."""
+
+    def hook(node: object) -> object:
+        if node is int:
+            return {"dependentSchemas": {"b": {"type": "string", "nullable": True}}}
+        return probatio.UNSUPPORTED
+
+    document = to_openapi(
+        Schema({"a": int}), custom_serializer=hook, openapi_version="3.1.0"
+    )
+
+    assert "null" in document["properties"]["a"]["dependentSchemas"]["b"]["type"]
+
+
 def test_items_are_not_added_to_data() -> None:
     """A default that looks like an array schema is data, and stays as written."""
     looks_like_a_schema = {"type": "array"}
