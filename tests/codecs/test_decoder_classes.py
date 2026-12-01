@@ -569,10 +569,75 @@ def test_a_length_moved_onto_the_array_survives_a_disagreeing_scoped_keyword() -
     assert jsonschema.Draft202012Validator(document).is_valid([1, 2])
 
 
-def test_a_decoded_document_with_several_keywords_stays_scoped() -> None:
-    """Its inner All of scoped parts is scoped too, so no outer All retargets it."""
-    schema = Schema(All(from_json_schema({"minLength": 2, "minimum": 0}), [int]))
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        pytest.param({"minLength": 2, "minimum": 0}, id="scoped_only"),
+        pytest.param({"const": [1], "minLength": 2}, id="beside_a_const"),
+        pytest.param({"uniqueItems": True, "minLength": 2}, id="beside_unique_items"),
+    ],
+)
+def test_a_decoded_document_with_several_keywords_stays_scoped(
+    decoded: dict[str, Any],
+) -> None:
+    """What was scoped in its inner All stays scoped, so no outer All retargets it."""
+    schema = Schema(All(from_json_schema(decoded), [int]))
     document = to_json_schema(schema, strict=True)
 
     assert schema([1]) == [1]
     assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+def test_a_length_around_a_nested_scoped_all_is_still_retargeted() -> None:
+    """The inner scoped ``minLength`` and the outer ``Length`` do not collide."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(All(from_json_schema({"minLength": 2}), list), Length(min=1)))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([])
+    assert not jsonschema.Draft202012Validator(document).is_valid([])
+    assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        pytest.param({"minLength": 2}, id="disagreeing_bound"),
+        pytest.param({"maxItems": 2, "minLength": 1}, id="equal_bound"),
+    ],
+)
+def test_a_length_beside_a_decoded_length_is_retargeted_by_the_outer_all(
+    decoded: dict[str, Any],
+) -> None:
+    """The ``Length`` bound stays reachable for an outer All that learns the type."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(All(from_json_schema(decoded), Length(min=1)), [int]))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([])
+    assert not jsonschema.Draft202012Validator(document).is_valid([])
+    assert jsonschema.Draft202012Validator(document).is_valid([1])
+
+
+def test_scoped_keywords_that_disagree_twice_keep_every_branch() -> None:
+    """With an ``allOf`` already on top, the disagreeing keywords become branches of it."""
+    from probatio import Length  # noqa: PLC0415
+
+    inner = All(Length(min=1), from_json_schema({"minLength": 2}))
+    schema = Schema(All(inner, from_json_schema({"minLength": 3})))
+    document = to_json_schema(schema, strict=True)
+    validator = jsonschema.Draft202012Validator(document)
+
+    # Strings only: a Length with no typed part renders string bounds alone,
+    # which lets other types through (a separate, older gap).
+    for value in ("a", "ab", "abc"):
+        try:
+            schema(value)
+            accepted = True
+        except Invalid:
+            accepted = False
+        assert validator.is_valid(value) == accepted, value
