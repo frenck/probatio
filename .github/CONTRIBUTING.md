@@ -59,6 +59,22 @@ request:
 uv run --no-sync just examples
 ```
 
+## Adding a validator, or changing a codec
+
+Every public validator is rendered through `to_json_schema`, `to_openapi` and
+`to_field_list` by the codec completeness test, which pins how each rendering
+compares to what the schema accepts. A new validator fails that test until it
+has a row in `tests/codecs/codec_rows.py`. After an intended change to how
+something renders, regenerate the pinned classes and review the diff:
+
+```shell
+uv run --no-sync just codec-matrix
+```
+
+A document that rejects a value the schema accepts needs a named reason in
+`tests/codecs/codec_expectations.json`, from the closed set in
+`tests/codecs/test_codec_completeness.py`. If none fits, the encoder has a bug.
+
 ## Pull request process
 
 1. Search our repository for open or closed [pull requests][prs] that relate

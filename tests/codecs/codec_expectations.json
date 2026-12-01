@@ -1,0 +1,2775 @@
+{
+  "ALLOW_EXTRA :: Schema({'a': int}, extra=ALLOW_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "ASCII :: ASCII()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Abs :: Abs()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Alias :: {Alias('new', 'old'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Alias :: {Alias('new', 'old', accept_canonical=False): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Alias :: {Alias('new', 'old', required=True): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All()": {
+    "field_list": "empty",
+    "json_schema": "open=exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(Any(int,str), Any(str,None))  (conflict)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(Coerce(int), Range(min=1, max=65535))": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(EnsureList(), [int])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All([int], Length(min=1))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(int, Range(min=0, max=10))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(str, Length(min=1, max=3))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All :: All(str, Lower, Length(max=5))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "All:Maybe-range :: Maybe(All(int, Range(min=0)))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "AllOrNone :: All(AllOrNone('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Alpha :: Alpha()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Alphanumeric :: Alphanumeric()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "And :: And(int, Range(min=0))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any :: Any('a', 'b', 'c')": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any :: Any()": {
+    "field_list": "empty",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any :: Any(int, None)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any :: Any(int, str)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any :: Any({'a': int}, {'b': str})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Any:enum-merge :: Any(In(['a']), In(['b']), None)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "AsDate :: AsDate()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "AsDatetime :: AsDatetime()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "AsTime :: AsTime()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "AsTimedelta :: AsTimedelta()": {
+    "field_list": "empty",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "AsTimezone :: AsTimezone()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "AtLeastOne :: All(AtLeastOne('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "AtMostOne :: All(AtMostOne('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Base64 :: Base64()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Boolean :: Boolean()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Byte :: Byte()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "ByteLength :: ByteLength(min=1, max=3)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Capitalize :: Capitalize": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Check :: Check(lambda v: bool(v), 'bad')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Clamp :: All(int, Clamp(0, 10))": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Clamp :: Clamp(0, 10)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Coerce :: Coerce(Color)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Coerce :: Coerce(bool)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Coerce :: Coerce(float)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Coerce :: Coerce(int)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Coerce :: Coerce(lambda v: v)": {
+    "field_list": "empty",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Coerce :: Coerce(str)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "CollapseWhitespace :: CollapseWhitespace()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Contains :: Contains(1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "CreditCard :: CreditCard()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "DataURI :: DataURI()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "DataclassSchema :: DataclassSchema(Account)  (Annotated, Key(secret))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "DataclassSchema :: DataclassSchema(Line)  (nested)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "DataclassSchema :: DataclassSchema(Point)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Date :: Date()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Datetime :: Datetime('%d/%m/%Y')": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Datetime :: Datetime()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Dedupe :: Dedupe()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "DefaultTo :: DefaultTo(5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Divide :: Divide(2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Duration :: Duration()": {
+    "field_list": "empty",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "E164 :: E164()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Email :: Email  (uncalled)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "uncalled-factory",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Email :: Email()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "EmptyToNone :: EmptyToNone()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "EndsWith :: EndsWith('a')": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "EnsureList :: EnsureList()": {
+    "field_list": "empty",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Equal :: Equal(5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Equal :: Equal(None)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Equal :: Equal([1, 2])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Equal:dict :: Equal({'a': 1})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "ExactSequence :: ExactSequence([])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "ExactSequence :: ExactSequence([int, str])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "ExactlyOne :: All(ExactlyOne('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Exclusive :: {Exclusive('a','g'): int, Exclusive('b','g'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Exclusive:required :: {Exclusive('a','g', required=True): int, Exclusive('b','g'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Extra :: {'a': int, Extra: int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Extra :: {'a': int, Extra: object}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "First :: First()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Forbidden :: Schema({Forbidden('a'): object}, extra=ALLOW_EXTRA)": {
+    "field_list": "empty",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Forbidden :: {Forbidden('a'): object, 'b': int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Forbidden :: {Forbidden(str): object}": {
+    "field_list": "empty",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Fqdn :: Fqdn()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "FqdnUrl :: FqdnUrl  (uncalled)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "uncalled-factory",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "FqdnUrl :: FqdnUrl()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "FromEpoch :: FromEpoch()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "FromJSONString :: FromJSONString()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "FromPercentage :: FromPercentage()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "second-spelling",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "second-spelling",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "second-spelling",
+    "openapi_3.1_strict": "ok"
+  },
+  "Hex :: Hex()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "HexColor :: HexColor()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "HexInt :: HexInt()": {
+    "field_list": "empty",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Hostname :: Hostname()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "IBAN :: IBAN()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "IPAddress :: IPAddress()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "IPNetwork :: IPNetwork()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "IPv4Address :: IPv4Address()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "IPv6Address :: IPv6Address()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "parses",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "parses",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "parses",
+    "openapi_3.1_strict": "ok"
+  },
+  "Immutable :: Immutable('a')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "In :: In(Color)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "In :: In(['A', 'b'], fold_case=True)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "In :: In(['a', 'b'])": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "In :: In([1, 'x', None])": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "In :: In([b'raw'])": {
+    "field_list": "rendered",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "In :: In({'a': 'Label A'})": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "In:space :: In(['a b'], space='_')": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "In:unhashable-members :: In([[1, 2], [3]])": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Inclusive :: {Inclusive('a','g', default=1): int, Inclusive('b','g'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Inclusive :: {Inclusive('lat','g'): float, Inclusive('lon','g'): float}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "IsBlockDevice :: IsBlockDevice()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsDir :: IsDir()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsFalse :: IsFalse()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsFifo :: IsFifo()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsFile :: IsFile()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsRegex :: IsRegex()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "IsSocket :: IsSocket()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsSymlink :: IsSymlink()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "IsTrue :: IsTrue()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "JSONString :: JSONString()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "JSONString :: JSONString({'a': int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Join :: Join(',')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Key :: DataclassSchema(Account)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Last :: Last()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Latitude :: Latitude()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Length :: Length()": {
+    "field_list": "empty",
+    "json_schema": "open=exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Length :: Length(min=1, max=3)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Length:on-dict :: All(dict, Length(min=1))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Length:on-list :: All(list, Length(max=2))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Literal :: Literal('x')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Literal :: Literal(None)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Longitude :: Longitude()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Lower :: Lower": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "MacAddress :: MacAddress()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Map :: Map({'on': True, 'off': False})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Marker :: {Marker('a'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match('(?P<n>a)')  (python-only)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match('^a+$')": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match('a')": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match('a|b')": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match(b'a')  (bytes)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match :: Match(re.compile('a', re.I))  (flags)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:dollar :: Match('^a$')  ($ matches before trailing newline)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:flags :: Match(re.compile('^a$', re.M))": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:flags :: Match(re.compile('^a.b$', re.S))": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Maybe :: Maybe(In(['a','b']))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Maybe :: Maybe(int)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Modulo :: Modulo(5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Msg :: Msg(int, 'bad')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "MultipleOf :: MultipleOf(3)": {
+    "field_list": "empty",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Multiply :: Multiply(2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Negative :: Negative()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "NoWhitespace :: NoWhitespace()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "NonEmpty :: All([int], NonEmpty())": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "NonEmpty :: All(str, NonEmpty())": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "NonEmpty :: NonEmpty()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "NonNegative :: NonNegative()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "NormalizeMacAddress :: NormalizeMacAddress()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "NotIn :: NotIn(['a', 'b'])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Number :: Number(precision=4, scale=2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Object :: Object({'a': int}, cls=Thing)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Offset :: Offset(2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Optional :: {Optional('a'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Or :: Or(int, str)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "PASSTHROUGH :: Map({'on': True}, default=PASSTHROUGH)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "PREVENT_EXTRA :: Schema({'a': int}, extra=PREVENT_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "PathExists :: PathExists()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Percentage :: Percentage()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "second-spelling",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "second-spelling",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "second-spelling",
+    "openapi_3.1_strict": "ok"
+  },
+  "Port :: Port()": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "converts",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "converts",
+    "openapi_3.1_strict": "ok"
+  },
+  "Positive :: Positive()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "PrintableASCII :: PrintableASCII()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "REMOVE_EXTRA :: Schema({'a': int}, extra=REMOVE_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range :: Range(min=0, max=10)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range :: Range(min=0, max=10, min_included=False, max_included=False)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range :: Range(min=0.5)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Range:non-numeric :: Range(min='a', max='f')": {
+    "field_list": "rendered",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Remap :: Remap(0, 1, 0, 100)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Remove :: {Remove('a'): int, 'b': int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Remove :: {Remove(str): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "RemovePrefix :: RemovePrefix('prefix-')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "RemoveSuffix :: RemoveSuffix('-suffix')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Replace :: Replace('a', 'b')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Required :: {Required('a'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "RequiredIf :: All(RequiredIf({'a': 1}, 'b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "RequiredWith :: All(RequiredWith('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "RequiredWithout :: All(RequiredWithout('a','b'), {Optional('a'): int, Optional('b'): int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Round :: Round(1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "RoundDown :: RoundDown()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "RoundUp :: RoundUp()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Scale :: Scale(2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Schema :: Schema(Schema(int))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Secret :: {Secret('password'): str}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Secret :: {Secret(Required('password')): str}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Self :: {'a': Schema({Optional('n'): [Self]})}  (Self in nested Schema)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Self :: {'value': int, Optional('children'): [Self]}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Self:top-level-seq :: {'tree': [Self]}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Set :: Set()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "SetTo :: SetTo(5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Slug :: Slug()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "SmallFloat :: SmallFloat()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Snap :: Snap(0.5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "SomeOf :: SomeOf([int, Range(min=0)], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "SomeOf :: SomeOf([int, Range(min=0)], min_valid=2, max_valid=2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "SomeOf :: SomeOf([int, str, None], min_valid=1, max_valid=2)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "SomeOf :: SomeOf([int, str], min_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Sort :: Sort()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Sorted :: Sorted()": {
+    "field_list": "empty",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Split :: Split(',')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "StartsWith :: StartsWith('a')": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Strip :: Strip": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Switch :: Switch(int, str)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "TaggedUnion :: TaggedUnion('type', {'a': {'type':'a','x':int}, 'b': {'type':'b','y':str}})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Time :: Time()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "TimeZone :: TimeZone()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "TimeZoneInfo :: TimeZoneInfo()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Title :: Title": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Truncate :: Truncate(5)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "TypedDictSchema :: TypedDictSchema(Movie)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "ULID :: ULID()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "UUID :: UUID()": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "UUID :: UUID(version=4)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Union :: Union(int, str)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Union :: Union({'type':'a','x':int}, {'type':'b','y':str}, discriminant=...)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "Unique :: All([int], Unique())": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Unique :: Unique()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER+wider",
+    "json_schema_reason": "declared-type",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0_reason": "declared-type",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1_reason": "declared-type",
+    "openapi_3.1_strict": "ok"
+  },
+  "Unordered :: Unordered([int, str])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Upper :: Upper": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Url :: Url  (uncalled)": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "uncalled-factory",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Url :: Url()": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Without :: Without(1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "WriteOnce :: WriteOnce('a')": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "callable:lambda :: lambda": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "callable:str.strip :: str.strip": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "callable:typed :: fn(value: int)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "parameter-hint",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "parameter-hint",
+    "openapi_3.1_strict": "ok"
+  },
+  "callable:union-hint :: fn(value: int|str)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "parameter-hint",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "parameter-hint",
+    "openapi_3.1_strict": "ok"
+  },
+  "callable:untyped :: fn(value)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "create_dataclass_schema :: create_dataclass_schema(Point)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "create_typeddict_schema :: create_typeddict_schema(Movie)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "custom:__probatio_json_format__ :: validator with __probatio_json_format__='email'": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "default:non-json :: {Optional('a', default=b'x'): object}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "default:non-json :: {Optional('a', default=datetime(2024,1,1)): object}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "default:non-json :: {Optional('a', default=list): [int]}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "enum:Enum :: Color": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "enum:IntEnum :: Level": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "enum:StrEnum :: Mode": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "extra :: {'a': int, extra: object}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "literal:bool :: True": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "json-equality",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "json-equality",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "json-equality",
+    "openapi_3.1_strict": "ok"
+  },
+  "literal:float :: 1.5": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "literal:int :: 5": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "literal:str :: 'on'": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:ALLOW_EXTRA :: Schema({'a': int}, extra=ALLOW_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Any-key :: {Required(Any('a','b')): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Optional :: {Optional('a'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Optional(Any-key) :: {Optional(Any('a','b')): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Optional+default :: {Optional('a', default=1): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:PREVENT_EXTRA :: Schema({'a': int}, extra=PREVENT_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:REMOVE_EXTRA :: Schema({'a': int}, extra=REMOVE_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Remove+closed :: {Remove('a'): object}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Required :: {Required('a'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Required(str) :: {Required(str): int}": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "map:Required+default :: {Required('a', default=1): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:Secret+default+description :: {Secret(Optional('t', default='x', description='d')): str}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:bare-keys :: {'a': int, 'b': str}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:description :: {Required('a', description='d'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:empty :: {}": {
+    "field_list": "empty",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:nested :: {'a': {'b': int}}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:nested+required=True :: Schema({'a': {'b': int}}, required=True)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:nested-Schema-extra :: {'a': Schema({'b': int}, extra=ALLOW_EXTRA)}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:non-str-literal-key :: {1: str}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:required=True :: Schema({'a': int}, required=True)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{Coerce(int): str} :: {Coerce(int): str}": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{In: int} :: {In(['a','b']): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{Match: int} :: {Match('^x'): int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{int: str} :: {int: str}": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{str: int} :: {str: int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "map:{str: int}+named :: {'a': str, str: int}": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "message :: @message('bad') fn": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "seq:(int,) :: (int,)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:(int,str) :: (int, str)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:[] :: []": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:[int,str] :: [int, str]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:[int] :: [int]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:[literal] :: ['a', 'b']": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:[{..}] :: [{'a': int}]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:frozenset :: frozenset({int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:nested :: [[int]]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "seq:{int} :: {int}": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "truth :: truth(lambda v: bool(v))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "type:None :: None": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:NoneType :: type(None)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:bool :: bool": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:bytes :: bytes": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "type:custom-class :: Thing": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "open",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "open",
+    "openapi_3.1_strict": "refuses"
+  },
+  "type:dict :: dict": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:dict[str,int] :: dict[str, int]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "declared-type",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "declared-type",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "declared-type",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:float :: float": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:int :: int": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:list :: list": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:list[int] :: list[int]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "declared-type",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "declared-type",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "declared-type",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:object :: object": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open=exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "open=exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "open=exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:set :: set": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:str :: str": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "type:tuple :: tuple": {
+    "field_list": "raises:ValueError",
+    "json_schema": "open",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
+  }
+}
