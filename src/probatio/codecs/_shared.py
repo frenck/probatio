@@ -1385,6 +1385,102 @@ def widenings() -> int:
     return _WIDENINGS.get()
 
 
+# The validators ``from_json_schema`` builds come back out of both encoders. The
+# rules below are the parts that do not depend on the encoder: what the decoded
+# keyword means, and when re-emitting it would narrow. Each encoder hands in how
+# it renders a child and how it reports a widening.
+
+# The JSON type each Python type a decoded keyword is scoped to stands for. The
+# numeric keywords are scoped to ``(int, float)``, which JSON calls a number.
+_JSON_TYPE_OF_SCOPE: dict[Any, str] = {
+    str: "string",
+    list: "array",
+    dict: "object",
+    (int, float): "number",
+}
+
+# Keywords that hold at the top of a schema whatever the type of the value, so
+# they cannot travel as keywords scoped to one type.
+_UNSCOPED_KEYWORDS = frozenset(
+    {"allOf", "anyOf", "oneOf", "not", "enum", "const", "$ref", "nullable"},
+)
+
+
+def type_scoped(
+    rendered: dict[str, Any], scope: type | tuple[type, ...]
+) -> dict[str, Any]:
+    """Render the contents of a decoded type-scoped keyword for every type of value.
+
+    A JSON Schema keyword like ``pattern`` or ``minimum`` constrains only values of
+    its own type, and every other value passes it: ``{"pattern": "x"}`` accepts the
+    number 123. The decoder keeps that as a wrapper around the contents, which
+    render with the ``type`` they apply to. Dropping that ``type`` gives back the
+    keyword as it was written. Keeping it would narrow: ``{"type": "string",
+    "pattern": "x"}`` rejects 123.
+
+    That only works while every keyword left is scoped by type itself. A
+    combinator, an ``enum`` or a ``not`` holds for any value, so then the
+    rendering stays whole and every other type is let past explicitly.
+    """
+    json_type = _JSON_TYPE_OF_SCOPE[scope]
+    if rendered.get("type", json_type) == json_type and not (
+        rendered.keys() & _UNSCOPED_KEYWORDS
+    ):
+        return {key: value for key, value in rendered.items() if key != "type"}
+
+    return {"anyOf": [{"not": {"type": json_type}}, rendered]}
+
+
+def negation(
+    render: Callable[[], dict[str, Any]],
+    *,
+    widen: Callable[[str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Render a decoded ``not`` around the subschema ``render`` returns.
+
+    A subschema rendered wider than its validator makes the negation narrower
+    (``{"not": {}}`` rejects everything), so then the whole negation opens
+    instead. Strict mode already refused the inner widening.
+    """
+    before = widenings()
+    negated = render()
+    if widenings() != before:
+        return widen("a not whose subschema renders wider than its validator")
+
+    return {"not": negated}
+
+
+def contains_count(
+    minimum: int,
+    maximum: int | None,
+    render_item: Callable[[], dict[str, Any]],
+    *,
+    widen: Callable[[str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Render a decoded counted ``contains`` with its count bounds.
+
+    ``minContains`` is emitted only when it differs from the spec default of 1,
+    and ``maxContains`` only when a bound was set, so a plain ``contains`` round
+    trips as a plain ``contains``.
+
+    An item subschema rendered wider than its validator matches more items, which
+    a ``minContains`` only makes easier but a ``maxContains`` turns into rejecting
+    an array the validator accepts. So ``maxContains`` is then left out: a widening
+    on top, which strict mode refuses (as it already did the inner one).
+    """
+    before = widenings()
+    result: dict[str, Any] = {"contains": render_item()}
+    if minimum != 1:
+        result["minContains"] = minimum
+    if maximum is not None:
+        if widenings() != before:
+            widen("a maxContains over an item subschema that renders wider")
+        else:
+            result["maxContains"] = maximum
+
+    return result
+
+
 @dataclass
 class _SelfFrame:
     """One scope a ``Self`` can be bound to, and the definition it was given.

@@ -341,6 +341,20 @@ def test_merging_enums_with_unhashable_members_does_not_leak() -> None:
     assert to_openapi(schema) == {"enum": [[1, 2], [3, 4]]}
 
 
+def test_merging_enums_a_custom_serializer_fills_with_sets_does_not_leak() -> None:
+    """Enum members with no hashable JSON key still dedup, by comparing them."""
+
+    def serializer(node: object) -> object:
+        """Render each In as an enum of sets, which have no hashable key."""
+        if isinstance(node, probatio.In):
+            return {"enum": [set(member) for member in node.container]}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.Any(probatio.In(["a"]), probatio.In(["b", "a"])))
+
+    assert to_openapi(schema, custom_serializer=serializer) == {"enum": [{"a"}, {"b"}]}
+
+
 def test_merging_hashable_enums_dedups() -> None:
     """Merged hashable enum branches drop duplicates, matching the oracle's set merge."""
     schema = Schema(probatio.Any(probatio.In(["a", "b"]), probatio.In(["b", "c"])))

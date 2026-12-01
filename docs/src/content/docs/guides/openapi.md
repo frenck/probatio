@@ -77,6 +77,26 @@ schema({"name": "Ada", "age": None})  # {'name': 'Ada', 'age': None}
 schema({"name": "Ada", "age": 37})  # {'name': 'Ada', 'age': 37}
 ```
 
+A document read back with `from_json_schema` or `from_openapi` goes out again
+through `to_openapi` with its keywords, as it does through `to_json_schema`. A
+keyword without a `type` keeps constraining only its own type, so the `pattern`
+below still lets a number through. OpenAPI 3.0 has no `const`, so there it is a
+one-member `enum`:
+
+```python
+from probatio import from_json_schema, to_openapi
+
+schema = from_json_schema({"pattern": "^[a-z]+$", "not": {"const": 0}})
+to_openapi(schema, openapi_version="3.1.0")
+# {'not': {'const': 0}, 'pattern': '^[a-z]+$'}
+to_openapi(schema)
+# {'not': {'type': 'integer', 'enum': [0]}, 'pattern': '^[a-z]+$'}
+```
+
+3.0 has no `contains` either, nor its `minContains` and `maxContains`, so a decoded
+`contains` is dropped there the way a `Contains` is (see
+[strict mode](#strict-mode)).
+
 ## The nullable keyword
 
 `nullable` is the visible difference from JSON Schema. A value that also accepts

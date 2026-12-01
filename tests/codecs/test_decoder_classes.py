@@ -1,0 +1,419 @@
+"""Every validator ``from_json_schema`` builds, back out through every encoder.
+
+The decoder reads some keywords into validators of its own (``_JsonEnum``,
+``_WhenType``, ``_ContainsCount``, and so on), since no public validator has
+their JSON semantics. A document read back in has to go out again with those
+keywords, through ``to_json_schema`` and through ``to_openapi`` on both
+versions. Each case here decodes one document and pins its rendering per
+encoder, and the completeness test fails for a decoder class no case covers.
+"""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass, field
+from typing import Any
+
+import jsonschema
+import pytest
+
+import probatio.codecs.jsonschema as decoder_module
+from probatio import In, Invalid, Schema, SchemaError, from_json_schema
+from probatio.codecs.jsonschema import (
+    _ContainsCount,
+    _DeferredRef,
+    _JsonConst,
+    _Not,
+    _WhenType,
+    to_json_schema,
+)
+from probatio.codecs.openapi import to_openapi
+
+# Probe values every case is checked against: one of each JSON type, the
+# booleans and integral floats Python and JSON disagree on, and arrays with
+# repeated or mixed items.
+_BATTERY: list[Any] = [
+    None,
+    True,
+    False,
+    0,
+    1,
+    3,
+    1.0,
+    2.5,
+    "",
+    "a",
+    "ab",
+    [],
+    [1],
+    [1, 1],
+    [1, "a"],
+    [1, 2],
+    {},
+    {"a": 1},
+]
+
+
+@dataclass
+class Case:
+    """One decoded document and what each encoder renders it as."""
+
+    document: dict[str, Any]
+    covers: type
+    json_schema: dict[str, Any]
+    openapi_30: dict[str, Any]
+    openapi_31: dict[str, Any]
+    # OpenAPI 3.0 has no keyword for this one, so its rendering is wider than
+    # the schema and strict mode refuses it.
+    lossy_30: bool = False
+    probes: list[Any] = field(default_factory=list)
+
+
+_CASES: dict[str, Case] = {
+    "date-time": Case(
+        {"type": "string", "format": "date-time"},
+        decoder_module._JsonDateTime,
+        {"type": "string", "format": "date-time"},
+        {"type": "string", "format": "date-time"},
+        {"type": "string", "format": "date-time"},
+        probes=["2024-01-01T00:00:00Z", "2024-01-01"],
+    ),
+    "time": Case(
+        {"type": "string", "format": "time"},
+        decoder_module._JsonTime,
+        {"type": "string", "format": "time"},
+        {"type": "string", "format": "time"},
+        {"type": "string", "format": "time"},
+        probes=["14:30:00Z", "14:30"],
+    ),
+    "integer": Case(
+        {"type": "integer"},
+        decoder_module._JsonNumberType,
+        {"type": "integer"},
+        {"type": "integer"},
+        {"type": "integer"},
+    ),
+    "const": Case(
+        {"const": 3},
+        _JsonConst,
+        {"const": 3},
+        {"type": "integer", "enum": [3]},
+        {"const": 3},
+    ),
+    "enum": Case(
+        {"enum": [1, True, "a"]},
+        decoder_module._JsonEnum,
+        {"enum": [1, True, "a"]},
+        {"enum": [1, True, "a"]},
+        {"enum": [1, True, "a"]},
+    ),
+    "enum with null": Case(
+        {"enum": [1, None]},
+        decoder_module._JsonEnum,
+        {"enum": [1, None]},
+        {"type": "integer", "enum": [1, None], "nullable": True},
+        {"type": ["integer", "null"], "enum": [1, None]},
+    ),
+    "not": Case(
+        {"not": {"type": "string"}},
+        _Not,
+        {"not": {"type": "string"}},
+        {"not": {"type": "string"}},
+        {"not": {"type": "string"}},
+    ),
+    "pattern": Case(
+        {"type": "string", "pattern": "a"},
+        decoder_module._JsonPattern,
+        {"type": "string", "pattern": "a"},
+        {"type": "string", "pattern": "a"},
+        {"type": "string", "pattern": "a"},
+        probes=["ba", "b"],
+    ),
+    "uniqueItems": Case(
+        {"uniqueItems": True},
+        decoder_module._JsonUnique,
+        {"uniqueItems": True},
+        {"uniqueItems": True},
+        {"uniqueItems": True},
+        probes=[[1, True], [[1], [1]]],
+    ),
+    "prefixItems": Case(
+        {"type": "array", "prefixItems": [{"type": "integer"}], "items": False},
+        decoder_module._JsonPrefixItems,
+        {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
+        {"type": "array", "maxItems": 1},
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}],
+            "items": False,
+            "maxItems": 1,
+        },
+        lossy_30=True,
+    ),
+    "typeless minLength": Case(
+        {"minLength": 2},
+        _WhenType,
+        {"minLength": 2},
+        {"minLength": 2},
+        {"minLength": 2},
+    ),
+    "typeless pattern": Case(
+        {"pattern": "a"},
+        _WhenType,
+        {"pattern": "a"},
+        {"pattern": "a"},
+        {"pattern": "a"},
+    ),
+    "typeless minimum in items": Case(
+        {"type": "array", "items": {"minimum": 1}},
+        _WhenType,
+        {"type": "array", "items": {"minimum": 1}},
+        {"type": "array", "items": {"minimum": 1}},
+        {"type": "array", "items": {"minimum": 1}},
+        probes=[[0], ["a", 2]],
+    ),
+    "typeless keywords of two types": Case(
+        {"minimum": 1, "maxLength": 2},
+        _WhenType,
+        {"minimum": 1, "maxLength": 2},
+        {"minimum": 1, "maxLength": 2},
+        {"minimum": 1, "maxLength": 2},
+        probes=["abc", 0, [1, 2, 3]],
+    ),
+    "minContains": Case(
+        {"type": "array", "contains": {"type": "integer"}, "minContains": 2},
+        _ContainsCount,
+        {
+            "contains": {"type": "integer"},
+            "minContains": 2,
+            "type": "array",
+            "items": {},
+        },
+        {"type": "array", "items": {}},
+        {
+            "contains": {"type": "integer"},
+            "minContains": 2,
+            "type": "array",
+            "items": {},
+        },
+        lossy_30=True,
+    ),
+    "maxContains": Case(
+        {"type": "array", "contains": {"type": "integer"}, "maxContains": 1},
+        _ContainsCount,
+        {
+            "contains": {"type": "integer"},
+            "maxContains": 1,
+            "type": "array",
+            "items": {},
+        },
+        {"type": "array", "items": {}},
+        {
+            "contains": {"type": "integer"},
+            "maxContains": 1,
+            "type": "array",
+            "items": {},
+        },
+        lossy_30=True,
+    ),
+}
+
+# A decoder class no case covers, and why. Keep this short: a new decoder class
+# belongs in ``_CASES``.
+_NOT_COVERED = {
+    # A recursive ``$ref`` renders open in every encoder until references are
+    # re-emitted as ``$ref`` (plan item 6.2).
+    _DeferredRef,
+}
+
+
+def _decoder_classes() -> set[type]:
+    """Every validator class the decoder module defines: those with a ``__call__``."""
+    return {
+        member
+        for member in vars(decoder_module).values()
+        if inspect.isclass(member)
+        and member.__module__ == decoder_module.__name__
+        and "__call__" in vars(member)
+    }
+
+
+def _classes_in(node: Any) -> set[type]:
+    """Collect the classes of every node in a decoded schema, walking its children."""
+    found = {type(node)}
+    children: list[Any] = []
+    if isinstance(node, Schema):
+        children.append(node.schema)
+    elif isinstance(node, list | tuple):
+        children.extend(node)
+    elif isinstance(node, dict):
+        children.extend(node.values())
+    for attribute in ("validators", "subschema", "item"):
+        child = getattr(node, attribute, None)
+        if isinstance(child, list | tuple):
+            children.extend(child)
+        elif child is not None:
+            children.append(child)
+
+    for child in children:
+        found |= _classes_in(child)
+
+    return found
+
+
+def _accepts(schema: Schema, value: Any) -> bool:
+    """Whether the schema accepts the value."""
+    try:
+        schema(value)
+    except Invalid:
+        return False
+
+    return True
+
+
+def _document_accepts(document: dict[str, Any], value: Any) -> bool:
+    """Whether a Draft 2020-12 validator, formats asserted, accepts the value."""
+    validator = jsonschema.Draft202012Validator(
+        document, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+    )
+    return validator.is_valid(value)
+
+
+def test_every_decoder_class_has_a_case() -> None:
+    """Each validator class the decoder builds is covered by a case, or listed out."""
+    covered = {case.covers for case in _CASES.values()}
+
+    assert _decoder_classes() - _NOT_COVERED == covered
+
+
+@pytest.mark.parametrize("name", _CASES)
+def test_the_case_decodes_to_its_class(name: str) -> None:
+    """The document of a case really decodes to the class it claims to cover."""
+    case = _CASES[name]
+
+    assert case.covers in _classes_in(from_json_schema(case.document))
+
+
+@pytest.mark.parametrize("name", _CASES)
+def test_to_json_schema_renders_the_keyword(name: str) -> None:
+    """``to_json_schema`` re-emits the decoded keyword, exactly and under strict."""
+    case = _CASES[name]
+    schema = from_json_schema(case.document)
+
+    assert to_json_schema(schema) == case.json_schema
+    assert to_json_schema(schema, strict=True) == case.json_schema
+
+
+@pytest.mark.parametrize("name", _CASES)
+def test_to_openapi_31_renders_the_keyword(name: str) -> None:
+    """``to_openapi`` on 3.1 re-emits the decoded keyword, exactly and under strict."""
+    case = _CASES[name]
+    schema = from_json_schema(case.document)
+
+    assert to_openapi(schema, openapi_version="3.1.0") == case.openapi_31
+    strict = to_openapi(schema, openapi_version="3.1.0", strict=True)
+    assert strict == case.openapi_31
+
+
+@pytest.mark.parametrize("name", _CASES)
+def test_to_openapi_30_renders_the_keyword(name: str) -> None:
+    """``to_openapi`` on 3.0 re-emits the keyword, or reports what 3.0 cannot carry."""
+    case = _CASES[name]
+    schema = from_json_schema(case.document)
+
+    assert to_openapi(schema, openapi_version="3.0") == case.openapi_30
+    if case.lossy_30:
+        with pytest.raises(SchemaError, match=r"OpenAPI 3\.0"):
+            to_openapi(schema, openapi_version="3.0", strict=True)
+    else:
+        strict = to_openapi(schema, openapi_version="3.0", strict=True)
+        assert strict == case.openapi_30
+
+
+@pytest.mark.parametrize("name", _CASES)
+def test_the_documents_accept_what_the_schema_accepts(name: str) -> None:
+    """The JSON Schema and OpenAPI 3.1 documents agree with the schema on every probe."""
+    case = _CASES[name]
+    schema = from_json_schema(case.document)
+
+    for document in (case.json_schema, case.openapi_31):
+        for value in [*_BATTERY, *case.probes]:
+            assert _document_accepts(document, value) == _accepts(schema, value), value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_not_over_a_wider_subschema_opens(version: str) -> None:
+    """A negation of a widened subschema would narrow, so it opens instead."""
+    schema = Schema(_Not(frozenset[int]))
+
+    assert to_openapi(schema, openapi_version=version) == {}
+    # Strict refuses the inner widening before the negation gets to open.
+    with pytest.raises(SchemaError, match="frozenset"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_a_not_over_null_opens_on_openapi_30() -> None:
+    """3.0 spells null as a nullable object, so negating it would reject objects."""
+    schema = from_json_schema({"not": {"type": "null"}})
+
+    assert to_openapi(schema, openapi_version="3.0") == {}
+    assert to_openapi(schema, openapi_version="3.1.0") == {"not": {"type": "null"}}
+
+
+def test_a_max_contains_over_a_wider_item_is_left_out() -> None:
+    """A wider item schema matches more items, so ``maxContains`` is dropped."""
+    schema = Schema(_ContainsCount(frozenset[int], 1, 1))
+
+    assert to_openapi(schema, openapi_version="3.1.0") == {"contains": {}}
+    with pytest.raises(SchemaError, match="frozenset"):
+        to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+
+def test_a_const_with_no_json_form_opens_on_openapi_31() -> None:
+    """A const value no JSON document can hold renders open, and strict refuses it."""
+    schema = Schema(_JsonConst(float("inf")))
+
+    assert to_openapi(schema, openapi_version="3.1.0") == {}
+    with pytest.raises(SchemaError, match="const value with no OpenAPI form"):
+        to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+
+def test_typeless_keywords_that_disagree_keep_their_own_branches() -> None:
+    """Two type-scoped parts with the same keyword stay apart under ``allOf``."""
+    document = {"allOf": [{"minLength": 2}, {"minLength": 3}]}
+    schema = from_json_schema(document)
+
+    for version in ("3.0", "3.1.0"):
+        assert to_openapi(schema, openapi_version=version, strict=True) == document
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_scoped_contents_that_hold_for_every_type_let_other_types_past(
+    version: str,
+) -> None:
+    """An enum under a type scope cannot lose its type, so other types pass explicitly."""
+    schema = Schema(_WhenType(str, In(["a"])))
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert document == {
+        "anyOf": [{"not": {"type": "string"}}, {"type": "string", "enum": ["a"]}]
+    }
+    for value in (1, "a", "b", None):
+        assert _document_accepts(document, value) == _accepts(schema, value)
+
+
+def test_to_json_schema_lets_other_types_past_scoped_contents_too() -> None:
+    """``to_json_schema`` shares the rule: an untyped ``enum`` would reject a number."""
+    schema = Schema(_WhenType(str, In(["a"])))
+    document = to_json_schema(schema, strict=True)
+
+    assert document == {"anyOf": [{"not": {"type": "string"}}, {"enum": ["a"]}]}
+    for value in (1, "a", "b", None):
+        assert _document_accepts(document, value) == _accepts(schema, value)
+
+
+def test_json_unequal_enum_branches_both_stay() -> None:
+    """``1`` and ``true`` are two JSON values, so merging the branches keeps both."""
+    schema = from_json_schema({"anyOf": [{"enum": [1, "a"]}, {"enum": [True, "a"]}]})
+
+    assert to_openapi(schema, strict=True) == {"enum": [1, "a", True]}
