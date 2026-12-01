@@ -3362,7 +3362,21 @@ def test_unique_without_items_accepts_what_the_schema_rejects() -> None:
     assert _document_accepts(schema, [1, True])
 
 
-@pytest.mark.parametrize("item", [str, int, float, bool])
+def test_unique_over_float_items_is_reported() -> None:
+    """``[float]`` turns integers into floats, and past 2**53 two become one."""
+    schema = Schema(All([float], Unique()))
+    distinct_in_json = [2**53, 2**53 + 1]
+
+    assert not _accepts(schema, distinct_in_json)
+    assert jsonschema.Draft202012Validator(to_json_schema(schema)).is_valid(
+        distinct_in_json
+    )
+    for encode in (to_json_schema, to_openapi):
+        with pytest.raises(SchemaError):
+            encode(schema, strict=True)
+
+
+@pytest.mark.parametrize("item", [str, int, bool])
 def test_unique_over_items_of_one_scalar_type_is_exact(item: type) -> None:
     """Items of one scalar JSON type never mix a boolean with a number."""
     document = to_json_schema(Schema(All([item], Unique())), strict=True)

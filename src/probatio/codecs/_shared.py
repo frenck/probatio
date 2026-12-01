@@ -1875,9 +1875,10 @@ UNIQUE_REASON = (
 
 # The item types a Python ``set`` tells apart the way ``uniqueItems`` does: a
 # number never meets a boolean among them, none is unhashable, and none turns
-# an item into a different value (``float`` turns ``2`` into ``2.0``, which JSON
-# counts as the same number).
-_SET_ALIKE_ITEM_TYPES = (str, int, float, bool, type(None))
+# an item into a different value. ``float`` is not one: it turns an integer into
+# a float, and past 2**53 two integers JSON tells apart become one float, which
+# ``Unique`` then counts twice.
+_SET_ALIKE_ITEM_TYPES = (str, int, bool, type(None))
 
 
 @dataclass

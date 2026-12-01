@@ -2991,7 +2991,7 @@ def test_a_nested_all_a_custom_serializer_claims_stays_in_place() -> None:
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
-@pytest.mark.parametrize("item", [str, int, float, bool])
+@pytest.mark.parametrize("item", [str, int, bool])
 def test_unique_over_items_of_one_scalar_type_is_exact(
     item: type, version: str
 ) -> None:

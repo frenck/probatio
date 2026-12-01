@@ -161,10 +161,11 @@ reported). An exactly-one `SomeOf` over such a branch renders `anyOf`, since
 `oneOf` would count one match where Python counts two, and reports it. `Unique()`
 counts `1` and `true` as one item and refuses an array of lists, which
 `uniqueItems` does not, so it is reported unless the parts before it in its `All`
-check the items as one plain type (`str`, `int`, `float`, `bool` or `None`) and
-change nothing, as in `All([str], Unique())`. `All([Lower], Unique())` is
-reported: its items render as strings, but `"A"` and `"a"` are lowercased into
-duplicates first.
+check the items as one plain type (`str`, `int`, `bool` or `None`) and change
+nothing, as in `All([str], Unique())`. `All([Lower], Unique())` is reported: its
+items render as strings, but `"A"` and `"a"` are lowercased into duplicates
+first. So is `[float]`, which turns integers into floats, and past 2\*\*53 two
+integers JSON tells apart become one.
 
 ```python
 from probatio import All, NotIn, Schema, Unique, to_json_schema
