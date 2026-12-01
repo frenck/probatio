@@ -2671,9 +2671,13 @@ def _from_type_list(node: dict[str, Any], types: list[Any], ctx: _Decode) -> Any
             )
             raise SchemaError(message)
 
+    # Each entry decodes the whole node again, properties and all, so a repeated
+    # one would multiply the work by the length of the list. JSON Schema requires
+    # the entries to be unique, and a repeat adds nothing to the accept set, so
+    # each type decodes once, in the order it first appears.
     validators = [
         None if name == "null" else _from_typed({**node, "type": name}, ctx)
-        for name in types
+        for name in dict.fromkeys(types)
     ]
     return AnyValidator(*validators)
 
@@ -3242,13 +3246,16 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
         pending.extend(branches)
         return True
 
-    seed = [branch for keyword in _BRANCH_KEYWORDS for branch in node.get(keyword, [])]
+    def queue_branches_of(schema: dict[str, Any]) -> bool:
+        """Queue the ``allOf``, ``anyOf`` and ``oneOf`` branches of one schema."""
+        return all(queue(schema.get(keyword, [])) for keyword in _BRANCH_KEYWORDS)
+
     # Without branches there is nothing to admit and nothing to spend. Asking the
     # budget anyway would open every plain closed object once an earlier one used
     # it up.
-    if not seed:
+    if not any(node.get(keyword) for keyword in _BRANCH_KEYWORDS):
         return frozenset()
-    if not queue(seed):
+    if not queue_branches_of(node):
         return None
 
     while pending:
@@ -3286,9 +3293,8 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
             if not queue([_ref_target(ref, ctx)]):
                 return None
 
-        for keyword in _BRANCH_KEYWORDS:
-            if not queue(branch.get(keyword, [])):
-                return None
+        if not queue_branches_of(branch):
+            return None
 
     return frozenset(names)
 

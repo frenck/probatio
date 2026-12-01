@@ -3108,6 +3108,28 @@ def test_branch_budget_runs_out_on_a_queued_reference(
     assert not _accepts(schema, {"b": "x"})
 
 
+def test_repeated_type_entries_decode_the_node_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``type`` list repeating ``object`` decodes the object once, not per entry."""
+    decoded: list[str] = []
+    from_typed = jsonschema_codec._from_typed
+
+    def counting(node: dict[str, Any], ctx: Any) -> Any:
+        decoded.append(node["type"])
+        return from_typed(node, ctx)
+
+    monkeypatch.setattr(jsonschema_codec, "_from_typed", counting)
+    schema = from_json_schema(
+        {"type": ["object", "object", "null", "object"], "properties": {"a": _INTEGER}},
+    )
+
+    assert decoded.count("object") == 1
+    assert schema({"a": 1}) == {"a": 1}
+    assert schema(None) is None
+    assert not _accepts(schema, {"a": "x"})
+
+
 def test_spent_branch_budget_leaves_objects_without_combinators_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
