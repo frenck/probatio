@@ -81,8 +81,8 @@ The outcomes do not come from pytest's terminal output. `differential_report.py`
 is a small pytest plugin, loaded with `-p differential_report` from this
 directory (nothing is installed), that writes every test's exact node id, phase
 and outcome (passed, failed, error, skipped, xfailed, xpassed) as JSON lines,
-plus every module that failed to collect, plus a closing line with pytest's exit
-status. A test's outcome is its worst phase: a call that passed with a teardown
+plus every module that failed to collect or was skipped whole, plus a closing
+line with pytest's exit status. A test's outcome is its worst phase: a call that passed with a teardown
 that errored is an error.
 
 How a test that broke on HEAD (failed, errored, or its module failed to collect)
@@ -194,8 +194,9 @@ is one the whole slice ran without (Core renamed or dropped it). Stale entries
 get their own section too, and under GitHub Actions a warning each on the run
 page, so a green run still shows them. They do not fail the run. A listed test
 that still breaks on HEAD without being a confirmed new failure, or was
-skipped, or (with `--only`) was not run, is left alone: none of those says the
-difference is gone.
+skipped, or sits in a module that failed to collect or was skipped whole, or
+(with `--only`) was not run, is left alone: none of those says the difference
+is gone.
 
 The list is meant to be short-lived. Clear the entries when Core bumps its
 Probatio pin: by then Core's tests match the new behavior, and every entry

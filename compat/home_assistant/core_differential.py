@@ -173,6 +173,11 @@ class Side:
     probatio_path: Path
 
 
+def _is_within(node: str, collector: str) -> bool:
+    """Whether the node is the collector itself or sits under it."""
+    return node == collector or node.startswith((f"{collector}::", f"{collector}/"))
+
+
 @dataclass(frozen=True)
 class RunResult:
     """The outcomes one pytest run reported.
@@ -184,6 +189,7 @@ class RunResult:
     exit_status: int | None
     outcomes: dict[str, str] = field(default_factory=dict)
     collection_errors: frozenset[str] = frozenset()
+    collection_skips: frozenset[str] = frozenset()
 
     @property
     def completed(self) -> bool:
@@ -225,11 +231,18 @@ class RunResult:
         return "passed" in children and not BROKEN.intersection(children)
 
     def reported(self, node: str) -> bool:
-        """Whether this run has an outcome for the node, or for a test under it."""
+        """Whether this run said anything about the node.
+
+        It did when it has an outcome for the node or a test under it, or when
+        the node or a collector above it failed to collect or was skipped
+        whole: the tests under such a collector never ran, but they are not
+        gone either.
+        """
+        collectors = self.collection_errors | self.collection_skips
         return (
             node in self.outcomes
-            or node in self.collection_errors
             or bool(self._child_outcomes(node))
+            or any(_is_within(node, collector) for collector in collectors)
         )
 
     def _child_outcomes(self, node: str) -> list[str]:
@@ -248,6 +261,8 @@ class RunResult:
         counts = Counter(self.outcomes.values())
         if self.collection_errors:
             counts["collection errors"] = len(self.collection_errors)
+        if self.collection_skips:
+            counts["skipped modules"] = len(self.collection_skips)
         parts = [f"{count} {outcome}" for outcome, count in sorted(counts.items())]
         return f"{', '.join(parts) or 'no tests ran'} (exit {self.exit_status})"
 
@@ -289,6 +304,7 @@ def parse_report(text: str) -> RunResult:
     """
     outcomes: dict[str, str] = {}
     collection_errors: set[str] = set()
+    collection_skips: set[str] = set()
     exit_status: int | None = None
 
     for line in text.splitlines():
@@ -303,14 +319,22 @@ def parse_report(text: str) -> RunResult:
 
         node, outcome = entry["nodeid"], entry["outcome"]
         if entry["phase"] == "collect":
-            collection_errors.add(node)
+            if outcome == "skipped":
+                collection_skips.add(node)
+            else:
+                collection_errors.add(node)
             continue
 
         known = outcomes.get(node)
         if known is None or _OUTCOME_RANK.index(outcome) < _OUTCOME_RANK.index(known):
             outcomes[node] = outcome
 
-    return RunResult(exit_status, outcomes, frozenset(collection_errors))
+    return RunResult(
+        exit_status,
+        outcomes,
+        frozenset(collection_errors),
+        frozenset(collection_skips),
+    )
 
 
 def compare(pinned: RunResult, head: RunResult) -> Comparison:

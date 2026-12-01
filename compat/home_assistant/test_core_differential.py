@@ -241,6 +241,21 @@ def test_hold_against_known_leaves_entries_without_evidence() -> None:
     assert listing.stale == []
 
 
+def test_hold_against_known_entries_under_a_collector_that_did_not_run() -> None:
+    """A listed test whose module failed to collect, or was skipped, is not gone."""
+    known = {"bad.py::a": "reason", "skip.py::b": "reason", "t.py::gone": "reason"}
+    head = RunResult(
+        1,
+        {"t.py::other": "passed"},
+        frozenset({"bad.py"}),
+        frozenset({"skip.py"}),
+    )
+
+    listing = hold_against_known([], known, head, whole_slice=True)
+
+    assert listing.stale == ["t.py::gone"]
+
+
 def test_hold_against_known_part_of_the_slice() -> None:
     """With ``--only``, only entries that pass on HEAD can be stale."""
     known = {
@@ -618,6 +633,7 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
             pass
         """,
         test_unimportable="import not_a_module_anywhere\n",
+        test_skipped_whole="import pytest\npytest.skip(allow_module_level=True)\n",
     )
     report = pytester.path / "report.jsonl"
     pytester.syspathinsert(Path(core_differential.__file__).parent)
@@ -631,6 +647,8 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
 
     assert result.exit_status == 1
     assert result.collection_errors == {"test_unimportable.py"}
+    assert result.collection_skips == {"test_skipped_whole.py"}
+    assert "1 skipped modules" in result.summary()
     assert result.outcomes == {
         "test_sample.py::test_pass": "passed",
         "test_sample.py::test_fail": "failed",
