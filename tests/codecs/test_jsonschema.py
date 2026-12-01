@@ -912,9 +912,17 @@ def test_non_string_literal_key_is_skipped() -> None:
     assert result["properties"] == {"a": {"type": "integer"}}
 
 
-def test_key_union_with_a_converting_branch_is_dropped() -> None:
+@pytest.mark.parametrize(
+    "key",
+    [
+        Any(Coerce(int), Match(r"^x")),
+        All(str, Any(Coerce(int), Match(r"^x"))),
+    ],
+    ids=["alone", "merged beside type string"],
+)
+def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
     """A union branch no name satisfies may still take names by converting them."""
-    schema = Schema({Any(Coerce(int), Match(r"^x")): int})
+    schema = Schema({key: int})
 
     assert "propertyNames" not in to_json_schema(schema)
     with pytest.raises(SchemaError, match="cannot match a property name"):

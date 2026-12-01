@@ -2088,10 +2088,20 @@ def test_a_key_validator_is_reported_as_dropped_on_3_0() -> None:
         to_openapi(schema, strict=True)
 
 
+_CONVERTING_UNION = probatio.Any(probatio.Coerce(int), probatio.Match(r"^x"))
+
+
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
-def test_a_key_union_with_a_converting_branch_is_dropped(version: str) -> None:
+@pytest.mark.parametrize(
+    "key",
+    [_CONVERTING_UNION, probatio.All(str, _CONVERTING_UNION)],
+    ids=["alone", "merged beside type string"],
+)
+def test_a_key_union_with_a_converting_branch_is_dropped(
+    key: object, version: str
+) -> None:
     """A union branch no name satisfies may still take names by converting them."""
-    schema = Schema({probatio.Any(probatio.Coerce(int), probatio.Match(r"^x")): int})
+    schema = Schema({key: int})
 
     document = to_openapi(schema, openapi_version=version)
 

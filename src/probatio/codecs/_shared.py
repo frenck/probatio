@@ -1149,6 +1149,11 @@ def _combined_key_schema(
 def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     """Whether a rendered key schema can match a string, the only kind of key.
 
+    Every part of the schema has to hold for a property name, not just the first
+    one read: a merged ``All`` puts ``type: string`` beside an ``anyOf``, and the
+    branches are what decide. A schema that accepts every string (``{}`` or
+    ``{"type": "string"}``) matches, as a branch too.
+
     A combinator is read through, and every branch has to be a property name.
     ``allOf`` holds every branch at once, so one string branch beside
     ``{"type": "integer"}`` describes a key nothing can be, and emitting it would
@@ -1160,25 +1165,38 @@ def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     Anything else this cannot read reports False and drops the keyword, which
     widens. Widening is the direction the encoder is allowed to be wrong in.
     """
-    if key_schema.get("type") == "string":
+    if key_schema in _ANY_KEY:
         return True
+
+    understood = False
+    if "type" in key_schema:
+        if key_schema["type"] != "string":
+            return False
+        understood = True
     if "enum" in key_schema:
-        return all(isinstance(member, str) for member in key_schema["enum"])
+        if not all(isinstance(member, str) for member in key_schema["enum"]):
+            return False
+        understood = True
     if "const" in key_schema:
-        return isinstance(key_schema["const"], str)
+        if not isinstance(key_schema["const"], str):
+            return False
+        understood = True
 
     # A merged ``All`` renders as ``allOf``, which is how a decoded pattern comes
     # back around on a second trip; without this the constraint would be dropped
     # there and the round trip would quietly widen.
     for combinator in ("allOf", "anyOf", "oneOf"):
         branches = key_schema.get(combinator)
-        if isinstance(branches, list) and branches:
-            return all(
-                isinstance(branch, dict) and _matches_a_property_name(branch)
-                for branch in branches
-            )
+        if not isinstance(branches, list) or not branches:
+            continue
+        if not all(
+            isinstance(branch, dict) and _matches_a_property_name(branch)
+            for branch in branches
+        ):
+            return False
+        understood = True
 
-    return False
+    return understood
 
 
 def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
