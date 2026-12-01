@@ -2861,6 +2861,9 @@ def test_match_keeps_a_pattern_with_only_the_default_unicode_flag() -> None:
         pytest.param(Match("(?P<n>a)"), id="python_only"),
         pytest.param(Match(b"a"), id="bytes"),
         pytest.param(Match(r"\\*+"), id="possessive_after_a_literal_backslash"),
+        pytest.param(Match("^[])]a|b"), id="class_opening_with_a_bracket"),
+        pytest.param(Match("[^]a]"), id="negated_class_opening_with_a_bracket"),
+        pytest.param(Match(r"\\[]a]"), id="class_after_a_literal_backslash"),
     ],
 )
 def test_match_dropping_its_pattern_is_refused_in_strict(match: Match) -> None:
@@ -2879,6 +2882,7 @@ def test_match_dropping_its_pattern_is_refused_in_strict(match: Match) -> None:
         pytest.param("^(a|b)", "^(a|b)", id="alternation_in_a_group"),
         pytest.param("^[|]b", "^[|]b", id="bar_in_a_class"),
         pytest.param(r"^a\|b", r"^a\|b", id="escaped_bar"),
+        pytest.param("^[a]|b", "^(?:^[a]|b)", id="bar_after_a_class"),
     ],
 )
 def test_match_anchors_every_top_level_alternative(source: str, expected: str) -> None:
@@ -2890,6 +2894,15 @@ def test_match_anchors_every_top_level_alternative(source: str, expected: str) -
     with pytest.raises(Invalid):
         schema("xb")
     assert not _document_accepts(schema, "xb")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [pytest.param(r"\[]", id="escaped_bracket"), pytest.param("[a]", id="class")],
+)
+def test_match_keeps_a_bracket_that_opens_no_empty_class(source: str) -> None:
+    """Only a class that opens with ``]`` reads differently in ECMA-262."""
+    assert "pattern" in to_json_schema(Schema(Match(source)), strict=True)
 
 
 def test_match_with_flags_as_a_mapping_key_adds_no_key_constraint() -> None:

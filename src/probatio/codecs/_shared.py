@@ -1726,7 +1726,10 @@ _PYTHON_ONLY_REGEX = re.compile(
     # possessive quantifier (*+ ++ ?+ }+): the quantifier after an even run of
     # backslashes, so ``\\*+`` (a literal backslash) counts and ``\*+`` does not
     r"|(?<!\\)(?:\\\\)*[*+?}]\+"
-    r"|\\[AZ]",  # \A / \Z anchors, which ECMA-262 spells ^ / $
+    r"|\\[AZ]"  # \A / \Z anchors, which ECMA-262 spells ^ / $
+    # a class that opens with ``]``: a literal in Python, while ECMA-262 reads
+    # ``[]`` as a class that matches nothing and ``[^]`` as one that matches all
+    r"|(?<!\\)(?:\\\\)*\[\^?\]",
 )
 
 
@@ -1759,25 +1762,35 @@ def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
 
 
 def _alternates_at_top_level(source: str) -> bool:
-    """Whether a pattern has a ``|`` outside every group and character class."""
+    """Whether a pattern has a ``|`` outside every group and character class.
+
+    Reads classes the way Python does: a ``]`` right after the opening ``[`` or
+    ``[^`` is a literal, not the end. Misreading one would hide a ``|`` and drop
+    the wrapper the caller needs. ``Match`` only holds a pattern Python compiled,
+    so the groups always balance.
+    """
     depth = 0
     in_class = False
-    escaped = False
-    for character in source:
-        if escaped:
-            escaped = False
-        elif character == "\\":
-            escaped = True
+    index = 0
+    while index < len(source):
+        character = source[index]
+        if character == "\\":
+            index += 1
         elif in_class:
             in_class = character != "]"
         elif character == "[":
             in_class = True
+            # A ``]`` first in the class, after an optional ``^``, is a literal.
+            index += 1 if source[index + 1 : index + 2] == "^" else 0
+            index += 1 if source[index + 1 : index + 2] == "]" else 0
         elif character == "(":
             depth += 1
         elif character == ")":
             depth -= 1
         elif character == "|" and depth == 0:
             return True
+
+        index += 1
 
     return False
 

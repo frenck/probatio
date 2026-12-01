@@ -2246,6 +2246,7 @@ def test_match_pattern_is_anchored_at_the_start(
     [
         pytest.param("(?P<n>a)", id="named_group"),
         pytest.param(r"\\*+", id="possessive_after_a_literal_backslash"),
+        pytest.param("^[])]a|b", id="class_opening_with_a_bracket"),
     ],
 )
 def test_match_with_python_only_syntax_drops_its_pattern(source: str) -> None:
