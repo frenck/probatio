@@ -3223,11 +3223,18 @@ def _from_key(
     unchanged, so there it is applied, provided the property's own schema accepts
     it. The engine validates a filled-in default like any other value, so one the
     schema rejects would turn an absent key into an invalid one.
+
+    Inside a combinator the default is dropped. There the output does not stay
+    output: ``allOf`` and ``oneOf`` hand one branch's result to the next, and a
+    combinator's result reaches its node's own ``required``. A filled-in default
+    would then satisfy a ``required`` the instance never met, and accept what the
+    document forbids.
     """
     marker_cls = Required if required else Optional
     description = subschema.get("description") if isinstance(subschema, dict) else None
     if (
         not required
+        and not ctx.open_objects
         and isinstance(subschema, dict)
         and "default" in subschema
         and _cheap_to_check(subschema, ctx)

@@ -2994,6 +2994,39 @@ def test_closed_base_reads_open_once_the_branch_budget_runs_out(
     assert not _accepts(schema, {"c": "x"})
 
 
+_DEFAULTED_A: dict[str, Any] = {"properties": {"a": {**_INTEGER, "default": 1}}}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [_DEFAULTED_A, {"required": ["a"]}]},
+        {"oneOf": [_DEFAULTED_A, {"properties": {"a": {"type": "string"}}}]},
+        {"required": ["a"], "anyOf": [_DEFAULTED_A]},
+        {
+            "properties": {"x": {"allOf": [_DEFAULTED_A, {"required": ["a"]}]}},
+            "additionalProperties": True,
+        },
+    ],
+    ids=["allOf", "oneOf", "anyOf into the node's required", "nested allOf"],
+)
+def test_default_under_a_combinator_never_satisfies_another_check(
+    document: dict[str, Any],
+) -> None:
+    """A branch's ``default`` is not filled in, so it cannot meet a ``required`` elsewhere."""
+    _agrees_with_reference(
+        document,
+        [{}, {"b": 1}, {"a": 1}, {"a": "x"}, {"x": {}}, {"x": {"a": 1}}],
+    )
+
+
+def test_default_under_a_combinator_is_not_filled_in() -> None:
+    """The default only fills the output outside a combinator; inside one it is left out."""
+    schema = from_json_schema({"anyOf": [_DEFAULTED_A]})
+
+    assert schema({}) == {}
+
+
 def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:
     """One ``$defs`` target reads closed beside a property and open under ``not``."""
     schema = from_json_schema(
