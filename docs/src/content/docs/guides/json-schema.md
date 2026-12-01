@@ -295,6 +295,35 @@ common in machine-generated schemas such as MCP tool definitions.
 `oneOf` decodes with its exact semantics (a value must match exactly one branch,
 so one matching two or more is rejected), unlike the looser `anyOf`.
 
+A declared `properties` set without `additionalProperties` decodes as a closed
+object: an undeclared key is rejected. That is stricter than JSON Schema, where
+an object stays open unless `additionalProperties` says otherwise, and it is on
+purpose: a typo in a key fails loudly instead of being ignored. It only holds
+where it is a narrowing, though. Anywhere inside `allOf`, `anyOf`, `oneOf` or
+`not`, nested properties, items and `$ref` targets included, objects decode open
+as the spec says. Closed under `not`, an object would turn the negation into a
+widening; closed under `allOf`, two branches would reject each other's names. An
+explicit `additionalProperties` (`false`, `true` or a schema) keeps its meaning
+everywhere. A closed object beside an `allOf`, `anyOf` or `oneOf` also admits
+every name those branches declare, and reads open when a branch admits names it
+does not list (`additionalProperties: true` or a schema, or `propertyNames`):
+
+```python
+from probatio import from_json_schema
+
+schema = from_json_schema(
+    {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "allOf": [{"properties": {"port": {"type": "integer"}}}],
+    },
+)
+schema({"name": "web", "port": 8080})  # {'name': 'web', 'port': 8080}
+```
+
+The same document rejects `{"name": "web", "colour": "red"}`: `colour` is
+declared nowhere, so the strict default still applies to it.
+
 A `Self` means "the nearest schema of its own around me". At the top level that is
 the whole document, `{"$ref": "#"}`. It can also be bound to something nested: a
 nested `Schema`, a `Maybe`, a `Msg`, or one position of an `ExactSequence` (`Any`,

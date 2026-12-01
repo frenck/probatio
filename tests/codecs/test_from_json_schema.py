@@ -2776,3 +2776,231 @@ def test_a_document_with_a_recursive_definition_is_decoded() -> None:
 
     assert _accepts(decoded, {"schema": {"a": "str", "b": {"c": {"d": "str"}}}})
     assert not _accepts(decoded, {"schema": {"a": {"b": {"c": "nope"}}}})
+
+
+_INTEGER = {"type": "integer"}
+
+# Documents whose objects sit under a combinator, where JSON Schema leaves them
+# open. Each decodes to exactly what the reference validator accepts.
+_OPEN_UNDER_A_COMBINATOR = {
+    "not over a property set": {
+        "type": "object",
+        "not": {"properties": {"a": _INTEGER}},
+    },
+    "oneOf whose branches both match": {
+        "type": "object",
+        "oneOf": [{"properties": {"a": _INTEGER}}, {"properties": {"b": _INTEGER}}],
+    },
+    "allOf of property sets": {
+        "allOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": _INTEGER}, "required": ["b"]},
+        ],
+    },
+    "anyOf complex": {
+        "anyOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": {"type": "string"}}, "required": ["b"]},
+        ],
+    },
+    "object nested inside a not branch": {
+        "type": "object",
+        "not": {"properties": {"n": {"type": "object", "properties": {"x": _INTEGER}}}},
+    },
+    "explicit additionalProperties under allOf": {
+        "allOf": [{"properties": {"a": _INTEGER}, "additionalProperties": False}],
+    },
+    "explicit additionalProperties under not": {
+        "not": {"properties": {"a": _INTEGER}, "additionalProperties": False},
+    },
+    "items written as an anyOf": {
+        "type": "array",
+        "items": {"anyOf": [{"properties": {"a": _INTEGER}}, {"type": "null"}]},
+    },
+    "contains capped by maxContains": {
+        "type": "array",
+        "contains": {"properties": {"a": _INTEGER}},
+        "maxContains": 1,
+    },
+}
+
+_OBJECT_INSTANCES: list[Any] = [
+    {},
+    {"a": 1},
+    {"b": 1},
+    {"b": "x"},
+    {"a": "x"},
+    {"a": 1, "b": 1},
+    {"a": 1, "b": "x"},
+    {"a": 1, "c": 1},
+    {"n": {"x": 1}},
+    {"n": {"y": 1}},
+    {"n": {"x": "s"}},
+    [],
+    [None],
+    [{"a": 1}],
+    [{"a": 1, "z": 1}],
+    [{"a": 1}, {"b": 1}],
+    [{"a": 1}, {"a": 2}],
+    [{"a": "x"}, {"a": "y"}],
+]
+
+
+@pytest.mark.parametrize(
+    "document",
+    _OPEN_UNDER_A_COMBINATOR.values(),
+    ids=list(_OPEN_UNDER_A_COMBINATOR),
+)
+def test_objects_under_a_combinator_decode_open(document: dict[str, Any]) -> None:
+    """An object inside a combinator subtree accepts exactly what the reference does."""
+    _agrees_with_reference(document, _OBJECT_INSTANCES)
+
+
+def test_not_over_a_property_set_rejects_an_undeclared_key() -> None:
+    """``not`` over an open property set rejects ``{"b": 1}``, the former widening."""
+    schema = from_json_schema(
+        {"type": "object", "not": {"properties": {"a": _INTEGER}}},
+    )
+
+    assert not _accepts(schema, {"b": 1})
+    assert schema({"a": "x"}) == {"a": "x"}
+
+
+def test_oneof_rejects_a_value_both_open_branches_accept() -> None:
+    """``{"a": 1}`` matches both open ``oneOf`` branches, so it is rejected."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "oneOf": [
+                {"properties": {"a": _INTEGER}},
+                {"properties": {"b": _INTEGER}},
+            ],
+        },
+    )
+
+    assert not _accepts(schema, {"a": 1})
+    assert schema({"a": 1, "b": "x"}) == {"a": 1, "b": "x"}
+
+
+def test_top_level_property_set_stays_closed() -> None:
+    """Outside any combinator a declared property set still rejects an undeclared key."""
+    schema = from_json_schema(
+        {"properties": {"a": _INTEGER, "n": {"properties": {"x": _INTEGER}}}},
+    )
+
+    assert schema({"a": 1, "n": {"x": 1}}) == {"a": 1, "n": {"x": 1}}
+    assert not _accepts(schema, {"b": 1})
+    assert not _accepts(schema, {"n": {"y": 1}})
+
+
+def test_closed_base_admits_the_names_its_branches_declare() -> None:
+    """A base beside ``allOf`` admits the branch's names and stays closed to the rest."""
+    schema = from_json_schema(
+        {
+            "properties": {"bar": _INTEGER},
+            "required": ["bar"],
+            "allOf": [{"properties": {"foo": {"type": "string"}}, "required": ["foo"]}],
+        },
+    )
+
+    assert schema({"foo": "x", "bar": 2}) == {"foo": "x", "bar": 2}
+    assert not _accepts(schema, {"foo": 1, "bar": 2})
+    assert not _accepts(schema, {"foo": "x", "bar": 2, "baz": 3})
+
+
+def test_closed_base_follows_nested_branches_and_references() -> None:
+    """Names reached through nested combinators, ``required`` and ``$ref`` are admitted."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                {"oneOf": [{"$ref": "#/$defs/A"}, {"required": ["c"]}]},
+                {"$ref": "#/$defs/A"},
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert schema({"b": 2, "c": 3}) == {"b": 2, "c": 3}
+    assert not _accepts(schema, {"a": 1, "d": 4})
+
+
+def test_closed_base_does_not_admit_names_from_a_not_sibling() -> None:
+    """A name only a ``not`` sibling declares stays undeclared on the closed base."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "not": {"properties": {"c": {"type": "string"}}, "required": ["c"]},
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        {"additionalProperties": True},
+        {"additionalProperties": _INTEGER},
+        {"propertyNames": {"maxLength": 3}},
+    ],
+    ids=["additionalProperties true", "additionalProperties schema", "propertyNames"],
+)
+def test_closed_base_opens_when_a_branch_admits_unlisted_names(
+    branch: dict[str, Any],
+) -> None:
+    """A branch that admits names it does not list leaves the base open, like the spec."""
+    document = {"properties": {"b": _INTEGER}, "allOf": [branch]}
+    _agrees_with_reference(document, [{"b": 1}, {"b": "x"}, {"c": 1}, {"long": 1}])
+
+
+def test_closed_base_ignores_object_keywords_a_branch_does_not_apply() -> None:
+    """A boolean branch, or one whose ``type`` skips object keywords, admits no names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [True, {"type": "string", "properties": 5, "required": 5}],
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:
+    """One ``$defs`` target reads closed beside a property and open under ``not``."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {
+                "r": {"$ref": "#/$defs/A"},
+                "s": {"not": {"$ref": "#/$defs/A"}},
+            },
+        },
+    )
+
+    assert schema({"r": {"a": 1}, "s": {"a": "x"}}) == {
+        "r": {"a": 1},
+        "s": {"a": "x"},
+    }
+    assert not _accepts(schema, {"r": {"a": 1, "q": 1}})
+    assert not _accepts(schema, {"s": {"q": 1}})
+
+
+def test_recursive_reference_through_a_combinator_reads_open_below_it() -> None:
+    """A ``$ref "#"`` under ``anyOf`` decodes the root again, open, and still recurses."""
+    schema = from_json_schema(
+        {
+            "properties": {
+                "a": _INTEGER,
+                "n": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+            },
+        },
+    )
+
+    nested = {"a": 1, "n": {"a": 2, "q": 1, "n": {"a": 3, "n": None}}}
+    assert schema(nested) == nested
+    assert not _accepts(schema, {"a": 1, "q": 1})
+    assert not _accepts(schema, {"a": 1, "n": {"a": "x"}})
