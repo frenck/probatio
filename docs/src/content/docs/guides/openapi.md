@@ -40,8 +40,10 @@ A value that accepts anything (`object`, a callable without a type hint) renders
 the empty schema `{}`, in every position, the same as `to_json_schema`.
 voluptuous-openapi renders `object` as a JSON object and gives any other untyped
 property `type: string`; both reject values the validator accepts, so `to_openapi`
-does neither. A bare bound (`Range`) is still typed `number`, as voluptuous-openapi
-does. An enum is typed only when every member shares one scalar type. A mixed enum
+does neither. A bound with no type beside it (`Range`, `Clamp`, `MultipleOf`) is
+typed `number` wherever it renders, as voluptuous-openapi does inside a property;
+beside a type, as in `All(int, Range(min=1))`, it takes that type. An enum is
+typed only when every member shares one scalar type. A mixed enum
 stays untyped, since a `string` stamp would reject the `1` in `In([1, "x"])`, and
 so does one with a list or dict member, like `In([[1, 2], [3]])`. An `In` with
 `fold_case` or `space` renders as a plain string (or open, with a non-string

@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextvars
 import datetime as dt
 import itertools
-import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -34,6 +33,8 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
+    RawLength,
+    RawNumber,
     TypeScoped,
     abandoned_group_names,
     claimed_canonical_name,
@@ -56,6 +57,7 @@ from probatio.codecs._shared import (
     inclusive_constraints,
     is_one_of,
     key_presence_constraint,
+    length_bounds,
     let_removed_properties_pass_on,
     literal_any_names,
     literal_key_names,
@@ -70,9 +72,11 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
-    referenced_definition,
     render_self,
+    retarget_length,
+    settle_bounds,
     some_of_after_dropped_keys,
+    standalone,
     type_scoped,
     widenings,
 )
@@ -343,9 +347,11 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
     if isinstance(node, _WhenType) and overridden_base(node) is None:
         # The wrapper carries "applies only to this JSON type", which is what a
         # JSON Schema keyword already means, so it re-emits as its contents with
-        # the type dropped (see ``type_scoped``). The wrapper compiles its
-        # contents under its own policy, so the enclosing one stops here.
-        return type_scoped(_child(node.subschema), node.base)
+        # the type dropped (see ``type_scoped``). A ``Length`` goes in bare, as an
+        # ``All`` part does: the wrapper already names the one type it applies
+        # to. The wrapper compiles its contents under its own policy, so the
+        # enclosing one stops here.
+        return type_scoped(_all_part(node.subschema, extra=PREVENT_EXTRA), node.base)
 
     custom = _options().custom
     if custom is not None:
@@ -1243,7 +1249,7 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     parts = pipeline_parts(
         members,
         _options().custom,
-        render=partial(_branch, extra=extra),
+        render=partial(_all_part, extra=extra),
         widen=_open,
     )
     if claimed is not None:
@@ -1256,14 +1262,15 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     scoped, unscoped = _split_scoped(parts)
     merged = _merge_parts(unscoped)
     if merged is None:
-        conflicted = {"allOf": [part for part in parts if part]}
+        # With no merge there is no sibling to type a bare part, so each takes
+        # the form it has on its own.
+        conflicted = {"allOf": [standalone(part) for part in parts if part]}
         return _widen_for_ensure_list(conflicted, leading=leading)
 
     # A scoped keyword that disagrees with the rest moves into an ``allOf`` of
     # its own, and the rest stays on top: there an All around this one can still
-    # move a ``Length`` bound onto the type it learns, which inside an ``allOf``
-    # branch it never sees.
-    retargeted = _retarget_length(merged)
+    # see the type it carries.
+    retargeted = settle_bounds(retarget_length(merged))
     merged = _merge_parts([retargeted, *scoped])
     if merged is None:
         branches = [*retargeted.get("allOf", []), *scoped]
@@ -1336,6 +1343,37 @@ def _merge_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
     return merged
 
 
+def _all_part(node: Any, *, extra: int) -> dict[str, Any]:
+    """Render one part of an All for the merge.
+
+    A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
+    may supply the type, and ``settle_bounds`` types whatever it leaves. A
+    ``custom_serializer`` still gets the first say, as in ``_convert``. A subclass
+    with its own ``__call__`` never gets here: ``pipeline_parts`` widens it.
+    """
+    if not isinstance(node, Length | Range | Clamp | MultipleOf):
+        return _branch(node, extra=extra)
+
+    custom = _options().custom
+    override = custom(node) if custom is not None else UNSUPPORTED
+    if override is not UNSUPPORTED:
+        return cast("dict[str, Any]", override)
+
+    return cast("dict[str, Any]", _bare_bounds(node))
+
+
+def _bare_bounds(node: Any) -> RawLength | RawNumber | None:
+    """Render the keywords of a bounds validator with no type, or None if not one."""
+    if isinstance(node, Range | Clamp):
+        return RawNumber(_convert_range(node))
+    if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor})
+    if isinstance(node, Length):
+        return length_bounds(node)
+
+    return None
+
+
 def _widen_for_ensure_list(merged: dict[str, Any], *, leading: bool) -> dict[str, Any]:
     """Offer the forms a leading ``EnsureList`` wraps, beside the list itself.
 
@@ -1362,40 +1400,6 @@ def _widen_for_ensure_list(merged: dict[str, Any], *, leading: bool) -> dict[str
     if accepts_null:
         branches = [*branches, {"type": "null"}]
     return {"anyOf": [*branches, merged]} if branches else merged
-
-
-# JSON Schema spells "length" three ways depending on the type: minLength for a
-# string, minItems for an array, minProperties for an object. A Length validator
-# always renders the string form, so an All that pins an array or object length
-# has to move the bounds onto the matching keyword.
-_LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
-    "array": ("minItems", "maxItems"),
-    "object": ("minProperties", "maxProperties"),
-}
-
-
-def _retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
-    """Move a merged Length's string-length keys onto the array/object keyword.
-
-    The type decides which keyword. A part that is a reference to a hoisted
-    definition carries none of its own, so the definition is asked; the bounds
-    stay beside the reference, where they apply to this use alone.
-    """
-    typed = merged if "type" in merged else referenced_definition(merged) or merged
-    keys = _LENGTH_KEYS_BY_TYPE.get(typed.get("type", ""))
-    if keys is None:
-        return merged
-
-    min_key, max_key = keys
-    # A bound the merge already carries (an ``ExactSequence`` pins both) stands
-    # beside the one from the ``Length``: the larger minimum and the smaller
-    # maximum hold.
-    if "minLength" in merged:
-        merged[min_key] = max(merged.pop("minLength"), merged.get(min_key, 0))
-    if "maxLength" in merged:
-        merged[max_key] = min(merged.pop("maxLength"), merged.get(max_key, math.inf))
-
-    return merged
 
 
 def _enum(container: Any) -> dict[str, Any]:
@@ -1497,11 +1501,9 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if equality is not None:
         return equality
 
-    if isinstance(node, Range | Clamp):
-        return _convert_range(node)
-
-    if isinstance(node, Length):
-        return _convert_length(node)
+    bare = _bare_bounds(node)
+    if bare is not None:
+        return standalone(bare)
 
     if isinstance(node, Match | _JsonPattern):
         return _convert_match(node)
@@ -1593,9 +1595,6 @@ def _convert_typed(node: Any) -> dict[str, Any] | None:
     if isinstance(node, Percentage | FromPercentage):
         return {"type": "number", "minimum": _PERCENT_MIN, "maximum": _PERCENT_MAX}
 
-    if isinstance(node, MultipleOf):
-        return {"multipleOf": node.factor}
-
     if isinstance(node, Base64):
         return {"type": "string", "contentEncoding": "base64"}
 
@@ -1667,17 +1666,6 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
 
     if lost:
         _imprecise(f"a bound with no JSON number form in {node!r}")
-
-    return result
-
-
-def _convert_length(node: Length) -> dict[str, Any]:
-    """Render a Length as JSON Schema string-length bounds."""
-    result: dict[str, Any] = {}
-    if node.min is not None:
-        result["minLength"] = node.min
-    if node.max is not None:
-        result["maxLength"] = node.max
 
     return result
 

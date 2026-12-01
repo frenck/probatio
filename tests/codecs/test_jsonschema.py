@@ -168,14 +168,19 @@ def test_unordered_containers_emit_a_stable_order() -> None:
     }
     # A set of element schemas renders a stable anyOf regardless of iteration order.
     assert to_json_schema(Schema({Range(min=1), Range(min=2)}))["items"] == {
-        "anyOf": [{"minimum": 1}, {"minimum": 2}],
+        "anyOf": [{"type": "number", "minimum": 1}, {"type": "number", "minimum": 2}],
     }
 
 
 def test_range_bounds() -> None:
-    """Range exports minimum/maximum, with exclusive variants."""
-    assert to_json_schema(Schema(Range(min=0, max=10))) == {"minimum": 0, "maximum": 10}
+    """Range exports a number with minimum/maximum, with exclusive variants."""
+    assert to_json_schema(Schema(Range(min=0, max=10))) == {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 10,
+    }
     assert to_json_schema(Schema(Range(min=0, min_included=False))) == {
+        "type": "number",
         "exclusiveMinimum": 0,
     }
 
@@ -190,15 +195,19 @@ def test_clamp_renders_its_range_like_openapi() -> None:
     ):
         document = to_json_schema(schema, strict=True)
         assert document == to_openapi(schema)
-    assert to_json_schema(Schema(Clamp(min=0, max=10))) == {"minimum": 0, "maximum": 10}
+    assert to_json_schema(Schema(Clamp(min=0, max=10))) == {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 10,
+    }
 
 
 @pytest.mark.parametrize(
     ("validator", "bounds"),
     [
-        (Clamp(min=True), {"minimum": 1}),
-        (Clamp(max=False), {"maximum": 0}),
-        (Range(min=True, max=5), {"minimum": 1, "maximum": 5}),
+        (Clamp(min=True), {"type": "number", "minimum": 1}),
+        (Clamp(max=False), {"type": "number", "maximum": 0}),
+        (Range(min=True, max=5), {"type": "number", "minimum": 1, "maximum": 5}),
     ],
     ids=["clamp-min", "clamp-max", "range-min"],
 )
@@ -227,7 +236,7 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
     for encode in (to_json_schema, to_openapi):
         with pytest.raises(SchemaError, match="no JSON number form"):
             encode(Schema(validator), strict=True)
-    expected = {"maximum": 5} if isinstance(validator, Range) else {}
+    expected = {"type": "number", "maximum": 5} if isinstance(validator, Range) else {}
     assert to_json_schema(Schema(validator)) == expected
     assert to_openapi(Schema(validator)) == expected
 
@@ -235,10 +244,10 @@ def test_a_bound_with_no_numeric_form_is_refused_under_strict(
 @pytest.mark.parametrize(
     ("validator", "bounds"),
     [
-        (Clamp(min=0, max=math.inf), {"minimum": 0}),
-        (Range(min=-math.inf, max=5), {"maximum": 5}),
-        (Range(min=0, max=Decimal("Infinity")), {"minimum": 0}),
-        (Range(min=Decimal("-Infinity"), max=3), {"maximum": 3}),
+        (Clamp(min=0, max=math.inf), {"type": "number", "minimum": 0}),
+        (Range(min=-math.inf, max=5), {"type": "number", "maximum": 5}),
+        (Range(min=0, max=Decimal("Infinity")), {"type": "number", "minimum": 0}),
+        (Range(min=Decimal("-Infinity"), max=3), {"type": "number", "maximum": 3}),
     ],
     ids=[
         "clamp-max-inf",
@@ -400,10 +409,13 @@ def test_a_declared_container_type_renders_as_declared(
 
 
 def test_length_bounds() -> None:
-    """Length exports minLength/maxLength."""
+    """Length exports its bounds on one typed branch per sized type."""
     assert to_json_schema(Schema(Length(min=1, max=3))) == {
-        "minLength": 1,
-        "maxLength": 3,
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 3},
+            {"type": "array", "minItems": 1, "maxItems": 3},
+            {"type": "object", "minProperties": 1, "maxProperties": 3},
+        ],
     }
 
 
@@ -570,12 +582,19 @@ def test_url_uses_uri_format() -> None:
 
 def test_one_sided_bounds() -> None:
     """Range and Length export only the bound that is set."""
-    assert to_json_schema(Schema(Range(max=10))) == {"maximum": 10}
+    assert to_json_schema(Schema(Range(max=10))) == {"type": "number", "maximum": 10}
     assert to_json_schema(Schema(Range(max=5, max_included=False))) == {
+        "type": "number",
         "exclusiveMaximum": 5,
     }
-    assert to_json_schema(Schema(Length(min=1))) == {"minLength": 1}
-    assert to_json_schema(Schema(Length(max=3))) == {"maxLength": 3}
+    assert to_json_schema(Schema(Length(min=1)))["anyOf"][0] == {
+        "type": "string",
+        "minLength": 1,
+    }
+    assert to_json_schema(Schema(Length(max=3)))["anyOf"][1] == {
+        "type": "array",
+        "maxItems": 3,
+    }
 
 
 def test_remove_key_stays_an_accepted_property() -> None:
@@ -734,7 +753,7 @@ def test_as_datetime_round_trips_to_a_string_validator() -> None:
         (Time(), {"type": "string", "format": "time"}),
         (Port(), {"type": "integer", "minimum": 1, "maximum": 65535}),
         (Percentage(), {"type": "number", "minimum": 0, "maximum": 100}),
-        (MultipleOf(5), {"multipleOf": 5}),
+        (MultipleOf(5), {"type": "number", "multipleOf": 5}),
         (FromEpoch(), {"type": "number"}),
     ],
 )
@@ -2345,7 +2364,7 @@ def test_some_of_all_becomes_all_of() -> None:
 
     schema = SomeOf([int, Range(min=0)], min_valid=2, max_valid=2)
     assert to_json_schema(Schema(schema)) == {
-        "allOf": [{"type": "integer"}, {"minimum": 0}],
+        "allOf": [{"type": "integer"}, {"type": "number", "minimum": 0}],
     }
 
 
@@ -3808,12 +3827,30 @@ def test_a_length_beside_a_reference_lands_on_the_keyword_of_its_type(
         jsonschema.validate({"a": empty}, document)
 
 
-def test_a_length_beside_a_reference_to_the_root_keeps_its_string_keyword() -> None:
-    """The root is not a finished definition, so its type cannot be asked."""
+def test_a_length_beside_a_reference_to_the_root_keeps_its_typed_branches() -> None:
+    """The root is not a finished definition, so its type cannot be asked.
+
+    The bounds keep one typed branch per sized type, and the reference intersects
+    them, so the empty object the root would be is still turned away.
+    """
     schema = Schema({Optional("n"): All(Self, Length(min=1))})
     document = to_json_schema(schema)
 
-    assert document["properties"]["n"] == {"$ref": "#", "minLength": 1}
+    assert document["properties"]["n"] == {
+        "allOf": [
+            {"$ref": "#"},
+            {
+                "anyOf": [
+                    {"type": "string", "minLength": 1},
+                    {"type": "array", "minItems": 1},
+                    {"type": "object", "minProperties": 1},
+                ]
+            },
+        ]
+    }
+    with pytest.raises(Invalid):
+        schema({"n": {}})
+    assert not jsonschema.Draft202012Validator(document).is_valid({"n": {}})
 
 
 @pytest.mark.parametrize(
