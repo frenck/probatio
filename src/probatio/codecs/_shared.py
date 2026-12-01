@@ -1711,6 +1711,49 @@ def regex_flags_change_meaning(pattern: re.Pattern[Any]) -> bool:
     )
 
 
+# Regex syntax that Python's ``re`` accepts but ECMA-262, the dialect of a JSON
+# Schema and OpenAPI ``pattern``, does not. A ``pattern`` using one of these would
+# be rejected, or silently behave differently, in a consumer that is not Python.
+# The detection is conservative: a false negative (a Python-only construct not
+# listed) emits an invalid pattern, so err toward listing; a false positive only
+# drops a valid pattern, the safe direction.
+_PYTHON_ONLY_REGEX = re.compile(
+    r"\(\?P[<=]"  # named group (?P<n>...) or backreference (?P=n)
+    r"|\(\?\#"  # inline comment (?#...)
+    r"|\(\?\("  # conditional (?(id)yes|no)
+    r"|\(\?>"  # atomic group (?>...)
+    rf"|{INLINE_REGEX_FLAGS}"  # inline flags (?i), scoped (?im:...) or (?-i:...)
+    r"|(?<!\\)[*+?}]\+"  # possessive quantifier (*+ ++ ?+ }+), not an escape
+    r"|\\[AZ]",  # \A / \Z anchors, which ECMA-262 spells ^ / $
+)
+
+
+def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
+    """Spell a compiled Python pattern as an ECMA-262 ``pattern``, None if it has none.
+
+    A ``bytes`` pattern has no form (JSON strings are text), and neither has one
+    that uses Python-only syntax or flags that change what it matches.
+
+    ``Match`` validates with ``re.match``, anchored at the start, where a
+    ``pattern`` searches anywhere in the string. With ``anchor`` the source is
+    wrapped as ``^(?:...)`` (grouped, so a top-level alternation stays under the
+    anchor) unless it already starts with ``^``, so the document does not accept a
+    value with a matching suffix that ``Match`` rejects.
+    """
+    source = pattern.pattern
+    if (
+        not isinstance(source, str)
+        or _PYTHON_ONLY_REGEX.search(source)
+        or regex_flags_change_meaning(pattern)
+    ):
+        return None
+
+    if not anchor or source.startswith("^"):
+        return source
+
+    return f"^(?:{source})"
+
+
 def ordered_values(values: Any) -> list[Any]:
     """List a container's values, sorting a set so the emitted schema is stable.
 

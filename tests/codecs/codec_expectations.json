@@ -1246,11 +1246,11 @@
   "Match :: Match('(?P<n>a)')  (python-only)": {
     "field_list": "rendered",
     "json_schema": "wider",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Match :: Match('^a+$')": {
     "field_list": "rendered",
@@ -1265,37 +1265,37 @@
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Match :: Match('a|b')": {
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Match :: Match(b'a')  (bytes)": {
     "field_list": "raises:ValueError",
     "json_schema": "wider",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Match :: Match(re.compile('a', re.I))  (flags)": {
     "field_list": "rendered",
     "json_schema": "wider",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Match:dollar :: Match('^a$')  ($ matches before trailing newline)": {
     "field_list": "rendered",
@@ -1309,20 +1309,20 @@
   "Match:flags :: Match(re.compile('^a$', re.M))": {
     "field_list": "rendered",
     "json_schema": "wider",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Match:flags :: Match(re.compile('^a.b$', re.S))": {
     "field_list": "rendered",
     "json_schema": "wider",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Maybe :: Maybe(In(['a','b']))": {
     "field_list": "rendered",

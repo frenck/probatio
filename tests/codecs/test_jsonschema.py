@@ -2854,11 +2854,21 @@ def test_match_keeps_a_pattern_with_only_the_default_unicode_flag() -> None:
     }
 
 
-def test_match_drops_a_flagged_pattern_without_refusing_strict() -> None:
-    """Dropping a pattern is silent in strict mode, like any Python-only pattern."""
-    assert to_json_schema(
-        Schema(Match(re.compile("a", re.IGNORECASE))), strict=True
-    ) == {"type": "string"}
+@pytest.mark.parametrize(
+    "match",
+    [
+        pytest.param(Match(re.compile("a", re.IGNORECASE)), id="flags"),
+        pytest.param(Match("(?P<n>a)"), id="python_only"),
+        pytest.param(Match(b"a"), id="bytes"),
+    ],
+)
+def test_match_dropping_its_pattern_is_refused_in_strict(match: Match) -> None:
+    """A dropped pattern leaves a wider document, which strict refuses."""
+    schema = Schema(match)
+
+    assert to_json_schema(schema) == {"type": "string"}
+    with pytest.raises(SchemaError, match="pattern"):
+        to_json_schema(schema, strict=True)
 
 
 def test_match_with_flags_as_a_mapping_key_adds_no_key_constraint() -> None:

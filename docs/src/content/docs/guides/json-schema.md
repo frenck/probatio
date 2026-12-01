@@ -115,6 +115,13 @@ encoder knows a part changes the value in a way the later parts depend on (a
 mapping that drops unknown keys, a subclass with its own `__call__`), it leaves
 those later parts out and reports that as a widening.
 
+A `Match` pattern goes into the document as written, and a consumer reads it as
+ECMA-262, the regex dialect of JSON Schema and OpenAPI. The two dialects differ
+at the edges: Python's `$` also matches before a final line break, and its `\d`
+and `\w` take any Unicode digit or letter where ECMA's take ASCII. So
+`Match(r"^\d+$")` accepts `"12\n"` and `"١٢"`, and the document does not.
+Neither is a value a producer means to send.
+
 ## Widening the encoder, and overriding it
 
 Those three kinds aside, `to_json_schema` is built not to reject what the schema
@@ -190,7 +197,7 @@ its document is a plain empty array, which decodes to a list schema with a
 | `Equal` / `Literal`           | `const` (`type: null` for a `None` target)                                                                                           |
 | `NotIn`                       | `not` over an `enum`                                                                                                                 |
 | `In` (`fold_case`, `space`)   | `type: string` when every member is a string, else open; `strict=True` refuses                                                       |
-| `Match` with flags            | a plain string when a flag like `re.IGNORECASE` changes what it matches                                                              |
+| `Match` with flags            | a plain string when a flag like `re.IGNORECASE` or Python-only syntax changes what it matches; `strict=True` refuses                 |
 | `Email` / `Email()`           | `format: email`                                                                                                                      |
 | `Url` / `Url()` / `FqdnUrl()` | `format: uri`                                                                                                                        |
 | `Datetime` / `Date` / `Time`  | `format: date-time` / `date` / `time` (a custom `strptime` format has no JSON Schema equivalent, so it exports as a plain string)    |

@@ -2193,9 +2193,8 @@ def test_match_drops_a_pattern_whose_flags_change_what_it_matches(
 
     assert schema(accepted) == accepted
     assert to_openapi(schema, openapi_version=version) == {"type": "string"}
-    assert to_openapi(schema, openapi_version=version, strict=True) == {
-        "type": "string"
-    }
+    with pytest.raises(probatio.SchemaError, match="pattern"):
+        to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize(
@@ -2210,10 +2209,41 @@ def test_match_keeps_a_pattern_whose_flags_change_nothing(
     pattern: re.Pattern[str],
 ) -> None:
     """A flagless pattern, or one only the default UNICODE flag marks, is kept."""
-    assert to_openapi(Schema(probatio.Match(pattern))) == {
+    assert to_openapi(Schema(probatio.Match(pattern)), strict=True) == {
         "type": "string",
-        "pattern": pattern.pattern,
+        "pattern": f"^(?:{pattern.pattern})",
     }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("source", "expected", "suffixed"),
+    [
+        pytest.param("a", "^(?:a)", "ba", id="plain"),
+        pytest.param("a|b", "^(?:a|b)", "xb", id="alternation"),
+        pytest.param("^a", "^a", "ba", id="already_anchored"),
+    ],
+)
+def test_match_pattern_is_anchored_at_the_start(
+    source: str, expected: str, suffixed: str, version: str
+) -> None:
+    """``Match`` anchors at the start and ``pattern`` searches, so the anchor is written."""
+    schema = Schema(probatio.Match(source))
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert document == {"type": "string", "pattern": expected}
+    with pytest.raises(probatio.Invalid):
+        schema(suffixed)
+    assert not jsonschema.Draft202012Validator(document).is_valid(suffixed)
+
+
+def test_match_with_python_only_syntax_drops_its_pattern() -> None:
+    """A named group has no ECMA-262 spelling, so it never reaches the document."""
+    schema = Schema(probatio.Match("(?P<n>a)"))
+
+    assert to_openapi(schema) == {"type": "string"}
+    with pytest.raises(probatio.SchemaError, match="pattern"):
+        to_openapi(schema, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
