@@ -59,6 +59,7 @@ from probatio.validators import (
     IPv4Address,
     IPv6Address,
     IsRegex,
+    Length,
     MacAddress,
     Maybe,
     Msg,
@@ -1439,6 +1440,160 @@ def type_scoped(rendered: dict[str, Any], scope: type | tuple[type, ...]) -> Typ
         )
 
     return TypeScoped({"anyOf": [{"not": {"type": json_type}}, rendered]})
+
+
+# A ``Length``, ``Range``, ``Clamp`` and ``MultipleOf`` reject every value they
+# cannot measure, so their keywords need a type beside them. Alone they bring
+# their own. In an ``All`` a sibling may know better (``All(int, Range(...))`` is
+# an integer, ``All(list, Length(...))`` counts items), so there they go in bare,
+# and the merge settles their type once it knows the rest.
+
+# JSON Schema spells "length" once per sized type: ``minLength`` for a string,
+# ``minItems`` for an array, ``minProperties`` for an object. A ``Length`` goes
+# in as the string form, and the type the merge learns decides where it lands.
+LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
+    "array": ("minItems", "maxItems"),
+    "object": ("minProperties", "maxProperties"),
+}
+
+
+class RawLength(dict[str, Any]):
+    """The bounds of a ``Length`` as one part of an ``All``, still untyped.
+
+    A type of its own so the merge can tell them from a ``custom_serializer``
+    answer of the same shape, which is the caller's and stays as it is.
+    """
+
+
+class RawNumber(dict[str, Any]):
+    """The bounds of a ``Range``, ``Clamp`` or ``MultipleOf`` in an ``All``, untyped.
+
+    A type of its own for the same reason as ``RawLength``.
+    """
+
+
+def length_bounds(node: Length) -> RawLength:
+    """Render a ``Length`` as bare string-length bounds."""
+    bounds = RawLength()
+    if node.min is not None:
+        bounds["minLength"] = node.min
+    if node.max is not None:
+        bounds["maxLength"] = node.max
+
+    return bounds
+
+
+def standalone(part: dict[str, Any]) -> dict[str, Any]:
+    """Render a bare ``All`` part as it stands when nothing beside it types it.
+
+    No bounds at all means the validator never measures the value and passes
+    every one, so that is the empty schema. Any other part is already whole.
+    """
+    if not isinstance(part, RawLength | RawNumber) or not part:
+        return part
+    if isinstance(part, RawNumber):
+        return {"type": "number", **part}
+
+    return length_branches(part)
+
+
+def length_branches(bounds: dict[str, Any]) -> dict[str, Any]:
+    """Spread string-length bounds over one typed branch per sized JSON type.
+
+    ``Length`` counts strings, arrays and objects alike and rejects anything with
+    no length. ``minLength`` is ignored on anything but a string, so one untyped
+    keyword would leave the other two types unconstrained and let numbers pass.
+    Each sized type gets its own typed branch, with the bounds on that type's
+    keyword; a value with no length matches none of them, which is what the
+    validator does with it.
+    """
+    branches: list[dict[str, Any]] = [{"type": "string", **bounds}]
+    for json_type, (min_key, max_key) in LENGTH_KEYS_BY_TYPE.items():
+        branch: dict[str, Any] = {"type": json_type}
+        if "minLength" in bounds:
+            branch[min_key] = bounds["minLength"]
+        if "maxLength" in bounds:
+            branch[max_key] = bounds["maxLength"]
+        branches.append(branch)
+
+    return {"anyOf": branches}
+
+
+def _retarget_length(merged: dict[str, Any], raw_lengths: set[str]) -> dict[str, Any]:
+    """Move a merged Length's string-length keys onto the array/object keyword.
+
+    The type decides which keyword. A part that is a reference to a hoisted
+    definition carries none of its own, so the definition is asked; the bounds
+    stay beside the reference, where they apply to this use alone. Only keys a
+    ``RawLength`` part brought move: a ``custom_serializer`` answer means what
+    it says.
+    """
+    typed = merged if "type" in merged else referenced_definition(merged) or merged
+    keys = LENGTH_KEYS_BY_TYPE.get(typed.get("type", ""))
+    if keys is None:
+        return merged
+
+    min_key, max_key = keys
+    # A bound the merge already carries (an ``ExactSequence`` pins both) stands
+    # beside the one from the ``Length``: the larger minimum and the smaller
+    # maximum hold.
+    if "minLength" in merged and "minLength" in raw_lengths:
+        merged[min_key] = max(merged.pop("minLength"), merged.get(min_key, 0))
+    if "maxLength" in merged and "maxLength" in raw_lengths:
+        merged[max_key] = min(merged.pop("maxLength"), merged.get(max_key, math.inf))
+
+    return merged
+
+
+def settle_bounds(
+    merged: dict[str, Any], parts: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
+    """Type the bounds a merged ``All`` still carries bare.
+
+    Pass the parts the merge was made from. Only bounds a ``RawNumber`` or
+    ``RawLength`` part brought are touched: the same keyword from a
+    ``custom_serializer`` answer is the caller's, and may mean to let other
+    types through.
+
+    Length bounds beside an array or object type move onto its keyword. Number
+    bounds with no ``type`` beside them make the schema a number. That holds
+    beside a union too: ``type`` and ``anyOf`` intersect, and the validator
+    rejects every non-number the union would let past. Beside a type that is
+    not a number they keep a typed branch of their own. Length bounds left on
+    anything but a string (no type at all, a union, a type with no length)
+    would constrain strings only, so they keep their own typed branches and the
+    rest of the merge intersects them.
+    """
+    parts = list(parts)
+    raw_numbers = {key for part in parts if isinstance(part, RawNumber) for key in part}
+    raw_lengths = {key for part in parts if isinstance(part, RawLength) for key in part}
+    merged = _retarget_length(merged, raw_lengths)
+
+    numbers = merged.keys() & raw_numbers
+    if numbers and "type" not in merged:
+        merged = {"type": "number", **merged}
+    elif numbers and merged["type"] not in ("number", "integer"):
+        # Beside another type (``All(str, Range(...))``) the bounds would only
+        # apply to numbers, which that type never is, and let every value of it
+        # through. Their own typed branch says what the validator does: nothing
+        # passes both.
+        number_bounds = {key: merged.pop(key) for key in sorted(numbers)}
+        merged = {"allOf": [merged, {"type": "number", **number_bounds}]}
+
+    typed = merged if "type" in merged else referenced_definition(merged) or merged
+    if typed.get("type") == "string":
+        return merged
+
+    bounds: dict[str, Any] = {
+        key: merged.pop(key)
+        for key in ("minLength", "maxLength")
+        if key in merged and key in raw_lengths
+    }
+    if not bounds:
+        return merged
+
+    branches = length_branches(bounds)
+    return {"allOf": [merged, branches]} if merged else branches
 
 
 def negation(

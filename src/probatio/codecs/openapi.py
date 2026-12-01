@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import contextvars
 import itertools
-import math
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -29,6 +28,8 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
+    RawLength,
+    RawNumber,
     TypeScoped,
     abandoned_group_names,
     claimed_canonical_name,
@@ -51,6 +52,7 @@ from probatio.codecs._shared import (
     inclusive_constraints,
     is_one_of,
     key_presence_constraint,
+    length_bounds,
     let_removed_properties_pass_on,
     literal_any_names,
     literal_key_names,
@@ -68,7 +70,9 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     self_is_document_root,
+    settle_bounds,
     some_of_after_dropped_keys,
+    standalone,
     type_scoped,
     widenings,
 )
@@ -427,32 +431,6 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
             result["type"] = [node_type, "null"]
 
 
-def _ensure_default(value: dict[str, Any]) -> dict[str, Any]:
-    """Type a schema that carries only numeric bounds as a number.
-
-    A ``Range`` renders as bare ``minimum``/``maximum`` bounds, and those compare
-    numbers, so the schema is typed ``number`` the way voluptuous-openapi does it.
-    Nothing else earns a type. An enum already pins its values, whatever their
-    types (a mixed one is left untyped on purpose, see ``_oa_enum``). A bare
-    ``Length`` counts strings, arrays and objects alike. A ``$ref`` (a recursive
-    ``Self``) is complete on its own. The empty schema is what ``object``, an
-    un-hinted callable and a widened construct render as, and it accepts every
-    value, which is exactly what those validate. voluptuous-openapi stamps
-    ``type: string`` on every one of those, and each stamp rejects values the
-    validator accepts: the ``1`` in ``In([1, "x"])``, the ``[1]`` a ``Length``
-    takes, anything but a string for ``object``. A keyword decoded from a typeless
-    JSON Schema (see ``TypeScoped``) passes every other type on purpose, and a
-    stamp would take that away.
-    """
-    if "$ref" in value or isinstance(value, TypeScoped):
-        return value
-    typed = any(key in value for key in ("type", "anyOf", "oneOf", "allOf", "not"))
-    bounds = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
-    if not typed and any(key in value for key in bounds):
-        value["type"] = "number"
-    return value
-
-
 def _oa(
     node: Any,
     custom: Any,
@@ -683,10 +661,6 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         pval = _oa(
             value, custom, version, required_default=required_default, extra=extra
         )
-        # Infer the type from the value schema alone, before the marker's
-        # description and default land on it. Those are annotations, not
-        # constraints, and must not turn an open value into a string.
-        pval = _ensure_default(pval)
         if facets.description:
             pval["description"] = facets.description
         # User code, possibly one-shot or stateful: ask it once, read it twice.
@@ -1142,9 +1116,7 @@ def _oa_sequence(
     position). An empty sequence accepts only the empty array.
     """
     items = [
-        _ensure_default(
-            _oa(item, custom, version, required_default=required_default, extra=extra)
-        )
+        _oa(item, custom, version, required_default=required_default, extra=extra)
         for item in _ordered(node)
     ]
     if len(items) == 1:
@@ -1222,7 +1194,7 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
         else:
             return _open(f"the callable {node!r} (its only hint is None or a TypeVar)")
 
-    return _ensure_default(_oa(hint, custom, version))
+    return _oa(hint, custom, version)
 
 
 def _oa_combinator(
@@ -1236,10 +1208,9 @@ def _oa_combinator(
     """
     if isinstance(node, All):
         return _oa_all(node, custom, version, extra=extra)
-    if isinstance(node, Clamp | Range):
-        return _oa_range(node, version)
-    if isinstance(node, Length):
-        return _oa_length_alone(node)
+    bare = _oa_bare_bounds(node, version)
+    if bare is not None:
+        return standalone(bare)
 
     # Date and Time subclass Datetime, so they must be matched before it. The As*
     # parsers are not subclasses, but describe the same string on the wire.
@@ -1347,7 +1318,7 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
         if version == _V3_1:
             return {
                 "type": "array",
-                "contains": _ensure_default(_oa(node.item, custom, version)),
+                "contains": _oa(node.item, custom, version),
             }
         _open("a Contains on OpenAPI 3.0, which has no contains keyword")
         return {"type": "array"}
@@ -1360,9 +1331,7 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
             return {"type": "array", "items": False, "minItems": 0, "maxItems": 0}
         if version == _V3_1:
             with nested_self_scope(node):
-                prefix = [
-                    _ensure_default(_oa(v, custom, version)) for v in node.validators
-                ]
+                prefix = [_oa(v, custom, version) for v in node.validators]
             return {"type": "array", "prefixItems": prefix, "items": False}
         # The per-position types need prefixItems, but the length the sequence
         # pins is plain minItems/maxItems, so that much survives.
@@ -1387,7 +1356,7 @@ def _oa_prefix_items(
     document: dict[str, Any] = {"type": "array"}
     if version == _V3_1:
         with nested_self_scope(node):
-            prefix = [_ensure_default(_oa(v, custom, version)) for v in node.validators]
+            prefix = [_oa(v, custom, version) for v in node.validators]
         if prefix:
             document["prefixItems"] = prefix
         document["items"] = False
@@ -1484,7 +1453,7 @@ def _oa_contains_count(
     return contains_count(
         node.minimum,
         node.maximum,
-        lambda: _ensure_default(_oa(node.item, custom, version)),
+        lambda: _oa(node.item, custom, version),
         widen=_open,
     )
 
@@ -1505,8 +1474,6 @@ def _oa_typed(node: Any) -> dict[str, Any] | None:
             "minimum": _OA_PERCENT_MIN,
             "maximum": _OA_PERCENT_MAX,
         }
-    if isinstance(node, MultipleOf):
-        return {"type": "number", "multipleOf": node.factor}
     if isinstance(node, Base64):
         return {"type": "string", "contentEncoding": "base64"}
 
@@ -1522,14 +1489,6 @@ def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
     return any(
         type(other) is type(part) and _json_equal(other, part) for other in parts
     )
-
-
-class _RawLength(dict[str, Any]):
-    """The string-length bounds a ``Length`` renders as one part of an ``All``.
-
-    A type of its own so the merge can tell them from a ``custom_serializer``
-    override of the same shape, which is the caller's answer and stays as it is.
-    """
 
 
 def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[str, Any]:
@@ -1619,30 +1578,13 @@ def _oa_merge_parts(
         fallback = True
 
     if fallback:
-        # A ``Length`` part is raw string-length bounds, waiting for a sibling to
-        # type them. With no merge there is no sibling, so it takes the form it
-        # has on its own: one typed branch per sized type.
-        all_of = [
-            _oa_length_branches(part) if isinstance(part, _RawLength) else part
-            for part in all_of
-        ]
+        # A bare part waits for a sibling to type it. With no merge there is no
+        # sibling, so it takes the form it has on its own.
+        all_of = [standalone(part) for part in all_of]
         return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
-    merged = _retarget_length(merged)
 
-    # Length bounds no sized type owns after the retarget: the merge has no type
-    # at all (``All(Length(min=1))``), a union, or a type with no length
-    # (``All(int, Length(min=1))``, which nothing satisfies). Merged raw they would
-    # constrain strings only, so they keep their own typed branches and the rest
-    # of the merge intersects them.
-    bounds: dict[str, Any] = {
-        key: merged.pop(key) for key in ("minLength", "maxLength") if key in merged
-    }
-    if bounds and merged.get("type") != "string":
-        typed = _oa_length_branches(bounds)
-        sized = {"allOf": [_ensure_default(merged), typed]} if merged else typed
-        return _widen_for_ensure_list(sized, version, leading=leading)
-    merged.update(bounds)
-    return _ensure_default(_widen_for_ensure_list(merged, version, leading=leading))
+    settled = settle_bounds(merged, all_of)
+    return _widen_for_ensure_list(settled, version, leading=leading)
 
 
 def _with_type_scoped(
@@ -1718,30 +1660,6 @@ def _widen_for_ensure_list(
     return rendered
 
 
-# A ``Length`` always renders the string-length keys, so an All that pins an
-# array or object length has to move the bounds onto the type's own keyword.
-_LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
-    "array": ("minItems", "maxItems"),
-    "object": ("minProperties", "maxProperties"),
-}
-
-
-def _retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
-    """Move a merged Length's string-length keys onto the array/object keyword."""
-    keys = _LENGTH_KEYS_BY_TYPE.get(merged.get("type", ""))
-    if keys is None:
-        return merged
-    min_key, max_key = keys
-    # A bound the merge already carries (an ``ExactSequence`` pins both) stands
-    # beside the one from the ``Length``: the larger minimum and the smaller
-    # maximum hold.
-    if "minLength" in merged:
-        merged[min_key] = max(merged.pop("minLength"), merged.get(min_key, 0))
-    if "maxLength" in merged:
-        merged[max_key] = min(merged.pop("maxLength"), merged.get(max_key, math.inf))
-    return merged
-
-
 def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     """Render a Range or Clamp as OpenAPI numeric bounds (Clamp is inclusive).
 
@@ -1793,62 +1711,31 @@ def _oa_all_part(
 ) -> dict[str, Any]:
     """Render one part of an All for the merge.
 
-    A ``Length`` goes in as raw string-length bounds: a sibling supplies the type
-    they apply to, and ``_retarget_length`` moves them onto that type's keyword.
-    On its own a ``Length`` renders one branch per sized type, which has no place
-    in a merge. A ``custom_serializer`` still gets the first say, as in ``_oa``.
-    A subclass with its own ``__call__`` never gets here: ``pipeline_parts``
-    widens it.
+    A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
+    may supply the type, and ``settle_bounds`` types whatever it leaves. A
+    ``custom_serializer`` still gets the first say, as in ``_oa``. A subclass with
+    its own ``__call__`` never gets here: ``pipeline_parts`` widens it.
     """
-    if isinstance(validator, Length):
-        override = custom(validator) if custom is not None else UNSUPPORTED
-        if override is UNSUPPORTED:
-            return _RawLength(_oa_length(validator))
+    if not isinstance(validator, Length | Range | Clamp | MultipleOf):
+        return _oa(validator, custom, version, extra=extra)
+
+    override = custom(validator) if custom is not None else UNSUPPORTED
+    if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
-    return _oa(validator, custom, version, extra=extra)
+
+    return cast("dict[str, Any]", _oa_bare_bounds(validator, version))
 
 
-def _oa_length(node: Length) -> dict[str, Any]:
-    """Render a Length as OpenAPI string-length bounds."""
-    result: dict[str, Any] = {}
-    if node.min is not None:
-        result["minLength"] = node.min
-    if node.max is not None:
-        result["maxLength"] = node.max
-    return result
+def _oa_bare_bounds(node: Any, version: str) -> RawLength | RawNumber | None:
+    """Render the keywords of a bounds validator with no type, or None if not one."""
+    if isinstance(node, Clamp | Range):
+        return RawNumber(_oa_range(node, version))
+    if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor})
+    if isinstance(node, Length):
+        return length_bounds(node)
 
-
-def _oa_length_alone(node: Length) -> dict[str, Any]:
-    """Render a Length that no sibling types: one branch per sized JSON type.
-
-    With no bounds at all ``Length`` never measures the value and passes every
-    one, numbers included, so that is the empty schema.
-    """
-    bounds = _oa_length(node)
-    if not bounds:
-        return {}
-    return _oa_length_branches(bounds)
-
-
-def _oa_length_branches(bounds: dict[str, Any]) -> dict[str, Any]:
-    """Spread string-length bounds over one typed branch per sized JSON type.
-
-    ``Length`` counts strings, arrays and objects alike and rejects anything with
-    no length. OpenAPI has a length keyword per type (``minLength`` is ignored on
-    anything but a string), so one untyped keyword would leave the other two
-    types unconstrained. Each sized type gets its own typed branch, with the
-    bounds on that type's keyword; a value with no length matches none of them,
-    which is what the validator does with it.
-    """
-    branches: list[dict[str, Any]] = [{"type": "string", **bounds}]
-    for json_type, (min_key, max_key) in _LENGTH_KEYS_BY_TYPE.items():
-        branch: dict[str, Any] = {"type": json_type}
-        if "minLength" in bounds:
-            branch[min_key] = bounds["minLength"]
-        if "maxLength" in bounds:
-            branch[max_key] = bounds["maxLength"]
-        branches.append(branch)
-    return {"anyOf": branches}
+    return None
 
 
 def _oa_in(node: In) -> dict[str, Any]:
@@ -2136,7 +2023,7 @@ def _oa_type(node: Any, version: str) -> dict[str, Any] | None:
         if node is dict:
             return dict(_OPEN_OBJECT)
         if node in (list, set, tuple):
-            return {"type": "array", "items": _ensure_default({})}
+            return {"type": "array", "items": {}}
         if issubclass(node, Enum):
             return _oa_enum([item.value for item in node])
         if node is _NONE_TYPE:

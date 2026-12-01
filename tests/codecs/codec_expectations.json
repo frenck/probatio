@@ -314,11 +314,11 @@
   },
   "Byte :: Byte()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "ByteLength :: ByteLength(min=1, max=3)": {
@@ -363,13 +363,13 @@
   },
   "Clamp :: Clamp(0, 10)": {
     "field_list": "rendered",
-    "json_schema": "NARROWER+wider",
+    "json_schema": "NARROWER",
     "json_schema_reason": "converts",
     "json_schema_strict": "ok",
-    "openapi_3.0": "NARROWER+wider",
+    "openapi_3.0": "NARROWER",
     "openapi_3.0_reason": "converts",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "NARROWER+wider",
+    "openapi_3.1": "NARROWER",
     "openapi_3.1_reason": "converts",
     "openapi_3.1_strict": "ok"
   },
@@ -1136,11 +1136,11 @@
   },
   "Latitude :: Latitude()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Length :: Length()": {
@@ -1154,7 +1154,7 @@
   },
   "Length :: Length(min=1, max=3)": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
@@ -1199,11 +1199,11 @@
   },
   "Longitude :: Longitude()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Lower :: Lower": {
@@ -1371,7 +1371,7 @@
   },
   "MultipleOf :: MultipleOf(3)": {
     "field_list": "empty",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
@@ -1389,11 +1389,11 @@
   },
   "Negative :: Negative()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "NoWhitespace :: NoWhitespace()": {
@@ -1425,7 +1425,7 @@
   },
   "NonEmpty :: NonEmpty()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "open",
     "openapi_3.0_strict": "refuses",
@@ -1434,11 +1434,11 @@
   },
   "NonNegative :: NonNegative()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "NormalizeMacAddress :: NormalizeMacAddress()": {
@@ -1557,11 +1557,11 @@
   },
   "Positive :: Positive()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "PrintableASCII :: PrintableASCII()": {
@@ -1584,29 +1584,29 @@
   },
   "Range :: Range(min=0, max=10)": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Range :: Range(min=0, max=10, min_included=False, max_included=False)": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Range :: Range(min=0.5)": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Range:non-numeric :: Range(min='a', max='f')": {
@@ -1827,11 +1827,11 @@
   },
   "SmallFloat :: SmallFloat()": {
     "field_list": "rendered",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Snap :: Snap(0.5)": {
@@ -1845,11 +1845,11 @@
   },
   "SomeOf :: SomeOf([int, Range(min=0)], min_valid=1, max_valid=1)": {
     "field_list": "raises:ValueError",
-    "json_schema": "wider",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "SomeOf :: SomeOf([int, Range(min=0)], min_valid=2, max_valid=2)": {

@@ -115,6 +115,30 @@ encoder knows a part changes the value in a way the later parts depend on (a
 mapping that drops unknown keys, a subclass with its own `__call__`), it leaves
 those later parts out and reports that as a widening.
 
+`Range`, `Clamp`, `MultipleOf` and `Length` reject a value they cannot measure,
+so their keywords travel with a type. On its own a `Range` is a `number`. A
+bounded `Length` on its own is one branch per sized type (`string`, `array`,
+`object`), with the bounds on that type's keyword: `Length` takes all three, and
+`minLength` alone constrains only strings and lets `5` through. In an `All`
+whose parts merge into one schema, a number bound takes the `type` a sibling
+gives, and a `Length` takes a sibling's `string`, `array` or `object`; beside
+any other type the length keeps its branches. Parts that conflict stay apart
+under `allOf`, each typed on its own. An unbounded `Range()` or `Length()`
+checks nothing and renders as `{}`.
+
+```python
+from probatio import All, Length, Range, Schema, to_json_schema
+
+to_json_schema(Schema(Range(min=1)))
+# {'type': 'number', 'minimum': 1}
+to_json_schema(Schema(All(int, Range(min=1))))
+# {'type': 'integer', 'minimum': 1}
+to_json_schema(Schema(Length(min=1)))
+# {'anyOf': [{'type': 'string', 'minLength': 1}, {'type': 'array', 'minItems': 1}, {'type': 'object', 'minProperties': 1}]}
+to_json_schema(Schema(All(list, Length(min=1))))
+# {'type': 'array', 'minItems': 1}
+```
+
 A `Match` pattern goes into the document as written, and a consumer reads it as
 ECMA-262, the regex dialect of JSON Schema and OpenAPI. The two dialects differ
 at the edges: Python's `$` also matches before a final line break, and its `\d`
@@ -205,7 +229,7 @@ its document is a plain empty array, which decodes to a list schema with a
 | `UUID`                        | `format: uuid`                                                                                                                       |
 | `Hostname` / `Fqdn`           | `format: hostname`                                                                                                                   |
 | `Port`                        | a bounded integer                                                                                                                    |
-| `MultipleOf`                  | `multipleOf`                                                                                                                         |
+| `MultipleOf`                  | a `number` with `multipleOf`                                                                                                         |
 | `Secret` key                  | its property with `writeOnly: true`                                                                                                  |
 | `Base64`                      | `contentEncoding: base64`                                                                                                            |
 | `Inclusive` group             | `dependentRequired` (all-or-none); the symmetric map decodes back to an `Inclusive` group                                            |

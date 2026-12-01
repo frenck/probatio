@@ -166,7 +166,9 @@ def build(lib: Any) -> dict[str, Any]:
 # rest passes. An ``All`` whose ``Length`` has no sized sibling keeps the
 # length's typed branches and intersects the rest with them
 # (``All(Range(min=1), Length(min=2))`` satisfies nothing, and the document says
-# so); the oracle merges the bounds raw, which constrains strings only. A tuple of
+# so); the oracle merges the bounds raw, which constrains strings only. An ``All``
+# of two ``Range`` that conflict keeps each typed ``number`` in its ``allOf``
+# branch; the oracle leaves them bare, which lets a string through. A tuple of
 # mixed types (``tuple[int, str]``) declares no single item type and renders a plain
 # array; the oracle renders an array of its first type, rejecting the declared
 # ``str``. They are asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
@@ -182,6 +184,7 @@ _DIVERGING = frozenset(
         "bare_list",
         "match",
         "all_conflict",
+        "all_fallback",
         "generic_tuple",
     },
 )
@@ -681,7 +684,10 @@ def test_msg_renders_its_wrapped_validator() -> None:
     """Msg only swaps the error message, so it renders as the wrapped validator."""
     from probatio import Msg, Range  # noqa: PLC0415
 
-    assert to_openapi(Schema(Msg(Range(min=1), "too small"))) == {"minimum": 1}
+    assert to_openapi(Schema(Msg(Range(min=1), "too small"))) == {
+        "type": "number",
+        "minimum": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1899,6 +1905,20 @@ def test_length_bounds_without_a_sized_sibling_keep_their_branches() -> None:
         with pytest.raises(probatio.Invalid):
             schema(value)
         assert not validator.is_valid(value), value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_conflicting_ranges_keep_their_number_type_under_all_of(version: str) -> None:
+    """Each bound in an ``allOf`` fallback stays typed, so a string is turned away."""
+    schema = Schema(probatio.All(probatio.Range(min=1), probatio.Range(min=2)))
+    result = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert result == {
+        "allOf": [{"type": "number", "minimum": 1}, {"type": "number", "minimum": 2}],
+    }
+    with pytest.raises(probatio.Invalid):
+        schema("a")
+    assert not jsonschema.Draft202012Validator(result).is_valid("a")
 
 
 def test_custom_serializer_still_overrides_a_length_inside_an_all() -> None:
