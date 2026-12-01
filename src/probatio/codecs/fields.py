@@ -329,8 +329,11 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
         )
         return {"type": "select", "options": options}
 
+    # A wrapper whose member has no field form has none either: the None goes
+    # up to whoever asked, which raises at the top or opens an ``Any`` field.
     if isinstance(node, Maybe):
-        return _allow_none(_serialize_value(node.validator, custom))
+        inner = _value_field(node.validator, custom)
+        return None if inner is None else _allow_none(inner)
 
     if isinstance(node, AnyValidator):
         # ``Maybe(X)`` compiles to ``Any(None, X)``: a two-member Any with one None
@@ -339,7 +342,8 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
         # ``Any(X, None)`` is the same nullable shape, so handle either position.
         non_none = [member for member in node.validators if member is not None]
         if len(node.validators) == 2 and len(non_none) == 1:
-            return _allow_none(_serialize_value(non_none[0], custom))
+            inner = _value_field(non_none[0], custom)
+            return None if inner is None else _allow_none(inner)
         field = _serialize_alternatives(non_none, custom)
         # A None member still admits null; the open field already does.
         if field and len(non_none) < len(node.validators):
@@ -348,10 +352,13 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
 
     if isinstance(node, All):
         merged: dict[str, Any] = {}
-        for member, rendered in _all_members(node, custom):
+        for member, claimed in _all_members(node, custom):
+            rendered = claimed if claimed is not None else _value_field(member, custom)
+            if rendered is None:
+                return None
             _merge_field(
                 merged,
-                rendered if rendered is not None else _serialize_value(member, custom),
+                rendered,
                 # Clamp bends a value into range instead of rejecting it, so the
                 # bounds it emits describe what comes out, not what may be sent.
                 replace=isinstance(member, Clamp),

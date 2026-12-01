@@ -760,6 +760,10 @@ def test_any_keeps_the_null_a_nested_alternative_admits() -> None:
 def test_any_with_an_alternative_that_has_no_field_form_is_open() -> None:
     """An alternative with no field form may take any value, so the field is open."""
     assert to_field_list(Schema(ProbAny(int, {"k": int}))) == {}
+    # Wrapped, the gap still reaches the Any.
+    assert to_field_list(Schema(ProbAny(int, All({"k": int})))) == {}
+    assert to_field_list(Schema(ProbAny(int, ProbAny(None, {"k": int})))) == {}
+    assert to_field_list(Schema(ProbAny(int, probatio.Maybe({"k": int})))) == {}
     assert to_field_list(Schema({"v": ProbAny({"k": int}, str)})) == [
         {"name": "v", "required": False}
     ]
@@ -777,3 +781,17 @@ def test_any_still_surfaces_an_error_from_a_custom_serializer() -> None:
 
     with pytest.raises(ValueError, match="no strings here"):
         to_field_list(Schema(ProbAny(int, str)), custom_serializer=serializer)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        pytest.param(lambda: All({"k": int}), id="all"),
+        pytest.param(lambda: probatio.Maybe({"k": int}), id="maybe"),
+        pytest.param(lambda: ProbAny(None, {"k": int}), id="nullable_any"),
+    ],
+)
+def test_a_wrapped_node_with_no_field_form_still_raises_on_its_own(node: Any) -> None:
+    """Outside an Any, a wrapper around a node with no form raises as before."""
+    with pytest.raises(ValueError, match="unable to serialize"):
+        to_field_list(Schema(node()))
