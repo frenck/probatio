@@ -388,9 +388,66 @@ def test_multi_item_array() -> None:
     }
 
 
+def _arrays_without_items(node: object) -> list[object]:
+    """Collect every schema typed ``array`` that has no ``items``."""
+    found: list[object] = []
+    if isinstance(node, dict):
+        if node.get("type") == "array" and "items" not in node:
+            found.append(node)
+        for key, value in node.items():
+            if key not in ("enum", "const", "default", "example"):
+                found += _arrays_without_items(value)
+    elif isinstance(node, list):
+        for item in node:
+            found += _arrays_without_items(item)
+    return found
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param([], id="empty-list"),
+        pytest.param(probatio.Length(min=1), id="length-branch"),
+        pytest.param(probatio.ExactSequence([int]), id="exact-sequence"),
+        pytest.param(probatio.Contains(1), id="contains"),
+        pytest.param(probatio.Unique(), id="unique"),
+        pytest.param(probatio.Maybe([]), id="nullable-empty-list"),
+        pytest.param(probatio.Any([], str), id="any-branch"),
+        pytest.param({"k": [], "n": probatio.Length(max=2)}, id="property"),
+        pytest.param(
+            probatio.All(
+                [str], probatio.All(probatio.Unique()), probatio.Length(min=1)
+            ),
+            id="nested-all",
+        ),
+    ],
+)
+def test_every_array_on_3_0_carries_items(validator: object) -> None:
+    """OpenAPI 3.0 requires ``items`` beside ``type: array``."""
+    assert _arrays_without_items(to_openapi(Schema(validator))) == []
+
+
+def test_items_are_only_added_on_3_0() -> None:
+    """3.1 is JSON Schema, where an array without ``items`` takes any item."""
+    assert to_openapi(Schema([]), openapi_version="3.1.0") == {
+        "type": "array",
+        "maxItems": 0,
+    }
+
+
+def test_items_are_not_added_to_data() -> None:
+    """A default that looks like an array schema is data, and stays as written."""
+    looks_like_a_schema = {"type": "array"}
+    schema = Schema({probatio.Optional("a", default=looks_like_a_schema): dict})
+
+    document = to_openapi(schema)
+
+    assert document["properties"]["a"]["default"] == {"type": "array"}
+
+
 def test_empty_array_accepts_only_empty() -> None:
     """An empty list schema accepts only the empty array, not any array."""
-    assert to_openapi(Schema([])) == {"type": "array", "maxItems": 0}
+    assert to_openapi(Schema([])) == {"type": "array", "items": {}, "maxItems": 0}
 
 
 def test_default_version_is_3_0() -> None:
@@ -786,7 +843,7 @@ def test_contains_uses_the_keyword_only_on_3_1() -> None:
         "type": "array",
         "contains": {"type": "integer"},
     }
-    assert to_openapi(schema, openapi_version="3.0") == {"type": "array"}
+    assert to_openapi(schema, openapi_version="3.0") == {"type": "array", "items": {}}
 
 
 def test_exact_sequence_uses_prefix_items_only_on_3_1() -> None:
@@ -803,6 +860,7 @@ def test_exact_sequence_uses_prefix_items_only_on_3_1() -> None:
         "type": "array",
         "minItems": 2,
         "maxItems": 2,
+        "items": {},
     }
 
 
@@ -816,6 +874,7 @@ def test_an_empty_exact_sequence_loses_nothing_on_3_0() -> None:
         "type": "array",
         "minItems": 0,
         "maxItems": 0,
+        "items": {},
     }
 
 
@@ -1220,7 +1279,7 @@ def test_a_scalar_branch_3_0_cannot_narrow_is_offered_anyway() -> None:
 
     rendered = to_openapi(schema, openapi_version="3.0", custom_serializer=hook)
     assert rendered["anyOf"][0] == {
-        "allOf": [{"nullable": True}, {"not": {"type": "array"}}],
+        "allOf": [{"nullable": True}, {"not": {"type": "array", "items": {}}}],
     }
     with pytest.raises(SchemaError, match="wider than the schema"):
         to_openapi(schema, strict=True, openapi_version="3.0", custom_serializer=hook)
@@ -1888,7 +1947,7 @@ def test_a_bare_length_renders_a_branch_per_sized_type() -> None:
     assert result["properties"]["a"] == {
         "anyOf": [
             {"type": "string", "minLength": 1, "maxLength": 2},
-            {"type": "array", "minItems": 1, "maxItems": 2},
+            {"type": "array", "minItems": 1, "maxItems": 2, "items": {}},
             {"type": "object", "minProperties": 1, "maxProperties": 2},
         ],
     }
@@ -1905,7 +1964,7 @@ def test_a_bare_length_renders_a_branch_per_sized_type() -> None:
     # A single bound lands alone on each branch.
     assert to_openapi(Schema(probatio.Length(max=2)))["anyOf"] == [
         {"type": "string", "maxLength": 2},
-        {"type": "array", "maxItems": 2},
+        {"type": "array", "maxItems": 2, "items": {}},
         {"type": "object", "maxProperties": 2},
     ]
 
@@ -1925,7 +1984,7 @@ def test_length_bounds_without_a_sized_sibling_keep_their_branches() -> None:
     sized = {
         "anyOf": [
             {"type": "string", "minLength": 1},
-            {"type": "array", "minItems": 1},
+            {"type": "array", "minItems": 1, "items": {}},
             {"type": "object", "minProperties": 1},
         ],
     }
@@ -1952,7 +2011,7 @@ def test_length_bounds_without_a_sized_sibling_keep_their_branches() -> None:
             {
                 "anyOf": [
                     {"type": "string", "minLength": 2},
-                    {"type": "array", "minItems": 2},
+                    {"type": "array", "minItems": 2, "items": {}},
                     {"type": "object", "minProperties": 2},
                 ],
             },
@@ -3474,7 +3533,11 @@ def test_a_length_under_all_of_is_typed_per_sized_type(version: str) -> None:
     schema = Schema(probatio.All([int], probatio.Length(max=1), probatio.Length(max=3)))
     document = to_openapi(schema, openapi_version=version)
 
-    assert {"type": "array", "maxItems": 1} in document["allOf"][1]["anyOf"]
+    # OpenAPI 3.0 wants ``items`` beside every ``type: array``.
+    array_branch = {"type": "array", "maxItems": 1}
+    if version == "3.0":
+        array_branch["items"] = {}
+    assert array_branch in document["allOf"][1]["anyOf"]
     for value in ([], [1], [1, 2], [1, 2, 3, 4], "ab"):
         assert _validates(document, version, value) is _accepts(schema, value), value
 

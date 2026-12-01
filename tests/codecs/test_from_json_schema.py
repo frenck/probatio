@@ -2504,6 +2504,7 @@ def test_prefix_validator_in_openapi_30_keeps_the_length_and_reports_the_loss() 
         "type": "array",
         "minItems": 1,
         "maxItems": 3,
+        "items": {},
     }
     with pytest.raises(SchemaError, match="prefixItems"):
         to_openapi(original, openapi_version="3.0", strict=True)
@@ -2515,6 +2516,7 @@ def test_prefix_validator_in_openapi_30_keeps_the_length_and_reports_the_loss() 
         "type": "array",
         "minItems": 1,
         "maxItems": 0,
+        "items": {},
     }
 
 
@@ -2525,6 +2527,7 @@ def test_prefix_validator_without_a_minimum_leaves_min_items_out_of_openapi() ->
     assert to_openapi(original, openapi_version="3.0") == {
         "type": "array",
         "maxItems": 2,
+        "items": {},
     }
     assert to_openapi(original, openapi_version="3.1.0") == {
         "type": "array",

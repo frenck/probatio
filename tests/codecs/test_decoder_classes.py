@@ -150,7 +150,7 @@ _CASES: dict[str, Case] = {
         {"type": "array", "prefixItems": [{"type": "integer"}], "items": False},
         decoder_module._JsonPrefixItems,
         {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
-        {"type": "array", "maxItems": 1},
+        {"type": "array", "maxItems": 1, "items": {}},
         {
             "type": "array",
             "prefixItems": [{"type": "integer"}],
