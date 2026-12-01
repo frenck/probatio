@@ -1033,6 +1033,44 @@ def demands_presence(marker: Any, *, required_default: bool) -> bool:
     return required_default
 
 
+# The equality of the builtins that never compare equal to a ``str``, and the
+# identity equality of ``object`` that a plain ``Enum`` member keeps.
+_NAMELESS_EQUALITY = frozenset(
+    {
+        object.__eq__,
+        type(None).__eq__,
+        int.__eq__,
+        float.__eq__,
+        complex.__eq__,
+        bytes.__eq__,
+        tuple.__eq__,
+        frozenset.__eq__,
+    },
+)
+
+
+def is_shape_key(key: Any) -> bool:
+    """Whether a mapping key matches property names by shape rather than by name.
+
+    A type or a callable checks each name. So does, for an encoder, a literal
+    that is not a ``str`` but may still equal one: ``UserString("a")`` hashes and
+    compares like ``"a"``, so the engine's literal lookup finds it under that
+    name. Which names such a key equals is its own ``__eq__``'s answer, user code
+    the encoder does not run, so it is read as a key that may take any name, the
+    side that never narrows. Only a literal whose class keeps the equality of a
+    builtin that never equals a ``str`` (an ``int``, ``None``, a tuple, a plain
+    ``Enum`` member) is known to match no name at all.
+    """
+    if isinstance(key, str):
+        return False
+
+    return (
+        isinstance(key, type)
+        or callable(key)
+        or type(key).__eq__ not in _NAMELESS_EQUALITY
+    )
+
+
 def covers_every_property_name(key: Any) -> bool:
     """Whether a mapping's variable key matches every property name it can carry.
 
@@ -1062,6 +1100,165 @@ def covers_every_property_name(key: Any) -> bool:
         key = key.validator if type(key) is Msg else key.schema
 
     return key is Extra or key is str or key is object
+
+
+def report_unpaired_values(
+    values: list[Any],
+    *,
+    widen: Callable[[str], dict[str, Any]],
+) -> None:
+    """Report variable-key value schemas that merge without their keys.
+
+    Several variable keys render one ``additionalProperties``, the union of
+    their value schemas, and the union forgets which value goes with which key.
+    The engine hands each name to the first key that matches it, in its own
+    order, and that key's value schema alone decides: a failing value is not
+    retried against the next key. So ``{Match("^a"): int, Match("^b"): str}``
+    rejects ``{"a": "v"}``, and so does ``{str: object, Match("^a"): int}``,
+    where ``Match`` is tried first. The union takes both. That is a widening,
+    reported through ``widen``, the encoder's own report.
+
+    Only identical value schemas leave nothing to pair, whatever the keys.
+    """
+    if len(values) < 2 or all(value == values[0] for value in values):
+        return
+
+    widen("variable keys whose value schemas hold for different names")
+
+
+def property_names_for(
+    key_names: list[Any],
+    constraining_keys: list[Any],
+    *,
+    render: Callable[[Any], dict[str, Any]],
+    every_name_reaches_them: bool,
+    widen: Callable[[str], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the ``propertyNames`` a mapping's variable keys add up to, or None.
+
+    ``key_names`` are the variable keys themselves and ``constraining_keys`` the
+    ones still standing that do not cover every name, which ``render`` turns into
+    key schemas in the encoder's own spelling. The raw keys answer "does this
+    cover every property name": an unrepresentable callable renders ``{}``
+    exactly as ``object`` does, and the two want opposite answers.
+
+    The keys are rendered only after that answer. A key with no exact form
+    reports itself when rendered, and beside a universal key its constraint is
+    moot, so rendering it first would make strict mode refuse a mapping that
+    renders exactly.
+
+    ``propertyNames`` constrains *every* property name, so it can only be
+    emitted where every name really is constrained, which
+    ``every_name_reaches_them`` says. A declared property is matched ahead of the
+    variable keys and never sees them, and an open mapping lets an unmatched key
+    through with any value at all. Emitting it in either case would reject input
+    the mapping accepts, so it is dropped there and the drop reported through
+    ``widen``, the encoder's own report of a widening.
+
+    Shared by both encoders, so a key schema one of them keeps is never one the
+    other drops without saying so.
+    """
+    # One universal key means every name is already matched, so there is nothing
+    # a key schema could add and nothing to report dropping.
+    if any(map(covers_every_property_name, key_names)):
+        return None
+
+    key_schemas = [render(key) for key in constraining_keys]
+    combined = _combined_key_schema(key_schemas, widen=widen)
+    if combined is not None and not every_name_reaches_them:
+        # Its open-schema return is not wanted here, only the strict refusal.
+        widen("a key validator that does not constrain every property name")
+        return None
+
+    return combined
+
+
+# Key schemas that constrain nothing. Every JSON object key is a string, so
+# ``{"type": "string"}`` accepts them all, exactly like the empty schema.
+_ANY_KEY: tuple[dict[str, Any], ...] = ({}, {"type": "string"})
+
+
+def _combined_key_schema(
+    key_schemas: list[dict[str, Any]], *, widen: Callable[[str], dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Combine the variable-key validators into one key schema, or None.
+
+    None means "no constraint to emit". That covers a mapping with no variable
+    key, one whose key accepts everything (so the union does too), and one whose
+    key does not match strings, since a JSON property name always is one: a
+    coercing key like ``Coerce(int)`` renders as ``{"type": "integer"}``, which
+    no property name can satisfy, so emitting it would reject every object the
+    schema accepts. The union has to cover every key, so one unrepresentable
+    branch drops the whole keyword rather than over-constraining the rest.
+
+    Several restrictive keys ({In([...]): str, Match(...): int}) become an
+    ``anyOf``, since the engine accepts a key that matches any one of them.
+    That ``anyOf`` is the engine's own union, so it is built here, never read
+    back through ``_matches_a_property_name``.
+    """
+    if not key_schemas or any(key in _ANY_KEY for key in key_schemas):
+        return None
+    if not all(map(_matches_a_property_name, key_schemas)):
+        # A real key constraint with no form here, so it is dropped. That
+        # widens, which is what strict mode exists to refuse.
+        widen("a key validator that cannot match a property name")
+        return None
+    if len(key_schemas) == 1:
+        return key_schemas[0]
+    return {"anyOf": key_schemas}
+
+
+def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
+    """Whether a rendered key schema can match a string, the only kind of key.
+
+    Every part of the schema has to hold for a property name, not just the first
+    one read: a merged ``All`` puts ``type: string`` beside an ``anyOf``, and the
+    branches are what decide. A schema that accepts every string (``{}`` or
+    ``{"type": "string"}``) matches, as a branch too.
+
+    A combinator is read through, and every branch has to be a property name.
+    ``allOf`` holds every branch at once, so one string branch beside
+    ``{"type": "integer"}`` describes a key nothing can be, and emitting it would
+    reject every object the mapping accepts. A union needs every branch too: a
+    branch no property name can satisfy may still stand for names the key accepts
+    by converting them (``Any(Coerce(int), Match(...))`` takes ``"1"``), and the
+    union would reject those.
+
+    Anything else this cannot read reports False and drops the keyword, which
+    widens. Widening is the direction the encoder is allowed to be wrong in.
+    """
+    if key_schema in _ANY_KEY:
+        return True
+
+    understood = False
+    if "type" in key_schema:
+        if key_schema["type"] != "string":
+            return False
+        understood = True
+    if "enum" in key_schema:
+        if not all(isinstance(member, str) for member in key_schema["enum"]):
+            return False
+        understood = True
+    if "const" in key_schema:
+        if not isinstance(key_schema["const"], str):
+            return False
+        understood = True
+
+    # A merged ``All`` renders as ``allOf``, which is how a decoded pattern comes
+    # back around on a second trip; without this the constraint would be dropped
+    # there and the round trip would quietly widen.
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = key_schema.get(combinator)
+        if not isinstance(branches, list) or not branches:
+            continue
+        if not all(
+            isinstance(branch, dict) and _matches_a_property_name(branch)
+            for branch in branches
+        ):
+            return False
+        understood = True
+
+    return understood
 
 
 def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder

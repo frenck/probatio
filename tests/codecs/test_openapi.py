@@ -11,6 +11,7 @@ against the ``openapi-schema-validator`` reference implementation.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import json
 import os
@@ -1419,7 +1420,12 @@ def test_a_removed_key_beside_a_key_that_cannot_take_it_reports_the_widening() -
 
     removing = {Remove("old"): int, int: object, str: float}
     assert to_openapi(Schema(removing))["properties"] == {"old": {}}
-    with pytest.raises(SchemaError, match="a variable key that may not take it"):
+    # The open value also merges without its key (``{"x": "s"}`` passes the
+    # document, not the mapping), so either report may come first.
+    with pytest.raises(
+        SchemaError,
+        match=r"a variable key that may not take it|hold for different names",
+    ):
         to_openapi(Schema(removing), strict=True)
 
     exactly_one = Schema(SomeOf([removing, {"old": str}], min_valid=1, max_valid=1))
@@ -2057,6 +2063,240 @@ def test_open_mapping_with_a_universal_key_keeps_its_value_schema() -> None:
 
     encoded = to_openapi(Schema({str: int}, extra=ALLOW_EXTRA))
     assert encoded["additionalProperties"] == {"type": "integer"}
+
+
+def test_a_key_validator_becomes_property_names_on_3_1() -> None:
+    """OpenAPI 3.1 is JSON Schema, so a key constraint renders as propertyNames."""
+    schema = Schema({probatio.Match(r"^a"): int})
+
+    document = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    assert document == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+        "propertyNames": {"type": "string", "pattern": "^a"},
+    }
+    assert document["propertyNames"] == probatio.to_json_schema(schema)["propertyNames"]
+    assert _validates(document, "3.1.0", {"ab": 1})
+    assert not _validates(document, "3.1.0", {"b": 1})
+
+
+def test_a_key_validator_is_reported_as_dropped_on_3_0() -> None:
+    """OpenAPI 3.0 has no propertyNames, so the key constraint is a widening."""
+    schema = Schema({probatio.Match(r"^a"): int})
+
+    document = to_openapi(schema)
+
+    assert document == {"type": "object", "additionalProperties": {"type": "integer"}}
+    assert _validates(document, "3.0", {"b": 1})
+    assert not _accepts(schema, {"b": 1})
+    with pytest.raises(probatio.SchemaError, match="no propertyNames keyword"):
+        to_openapi(schema, strict=True)
+
+
+_CONVERTING_UNION = probatio.Any(probatio.Coerce(int), probatio.Match(r"^x"))
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "key",
+    [_CONVERTING_UNION, probatio.All(str, _CONVERTING_UNION)],
+    ids=["alone", "merged beside type string"],
+)
+def test_a_key_union_with_a_converting_branch_is_dropped(
+    key: object, version: str
+) -> None:
+    """A union branch no name satisfies may still take names by converting them."""
+    schema = Schema({key: int})
+
+    document = to_openapi(schema, openapi_version=version)
+
+    assert "propertyNames" not in document
+    assert _accepts(schema, {"1": 1})
+    assert _validates(document, version, {"1": 1})
+    with pytest.raises(probatio.SchemaError, match="cannot match a property name"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("mapping", "paired"),
+    [
+        ({probatio.Match(r"^a"): int, probatio.Match(r"^b"): str}, False),
+        ({str: object, probatio.Match(r"^a"): int}, False),
+        ({probatio.Match(r"^a"): object, str: int}, False),
+        ({str: int, probatio.Extra: str}, False),
+        ({str: int, probatio.Match(r"^a"): int}, True),
+    ],
+    ids=[
+        "two partial keys",
+        "a universal key takes any value",
+        "a partial key takes any value",
+        "every key universal",
+        "one value schema",
+    ],
+)
+def test_merged_value_schemas_report_lost_pairing(
+    mapping: dict[Any, Any],
+    paired: bool,  # noqa: FBT001
+    version: str,
+) -> None:
+    """One ``additionalProperties`` forgets which value goes with which key."""
+    schema = Schema(mapping)
+
+    if paired:
+        to_openapi(schema, openapi_version=version, strict=True)
+    else:
+        with pytest.raises(probatio.SchemaError, match="hold for different names"):
+            to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_lost_pairing_keeps_an_exactly_one_from_narrowing(version: str) -> None:
+    """A branch that merges unpaired values is wider, so strict refuses the ``oneOf``."""
+    schema = Schema(
+        probatio.SomeOf(
+            [{str: int, probatio.In(["A"], fold_case=True): str}, {str: str}],
+            min_valid=1,
+            max_valid=1,
+        ),
+    )
+
+    assert _accepts(schema, {"x": "s"})
+    with pytest.raises(probatio.SchemaError, match="hold for different names"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def _identity(value: object) -> object:
+    """Return the value unchanged: a key callable with no rendering."""
+    return value
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {str: int, probatio.In(["A"], fold_case=True): int},
+        {probatio.Forbidden(str): object, _identity: int},
+    ],
+    ids=["beside a universal key", "behind a forbidden universal key"],
+)
+def test_a_moot_key_is_never_rendered(mapping: dict[Any, Any], version: str) -> None:
+    """A key whose constraint cannot matter is not rendered, so strict does not refuse."""
+    document = to_openapi(Schema(mapping), openapi_version=version, strict=True)
+
+    assert "propertyNames" not in document
+
+
+class _PlainEnum(Enum):
+    """An enum whose members keep ``object``'s identity equality."""
+
+    MEMBER = 1
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("key", [1, None, 1.5, True, (1,), _PlainEnum.MEMBER], ids=repr)
+def test_a_non_string_literal_key_adds_nothing(key: object, version: str) -> None:
+    """A literal no property name can equal is skipped, as ``to_json_schema`` does."""
+    schema = Schema({"a": int, key: str})
+
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert document == {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    assert not _validates(document, version, {"a": 1, "x": "y"})
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_literal_key_that_may_equal_a_name_never_narrows(version: str) -> None:
+    """``UserString("a")`` matches the name ``a``, so the object stays open to it."""
+    schema = Schema({collections.UserString("a"): int})
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, {"a": 1})
+    assert _validates(document, version, {"a": 1})
+    with pytest.raises(probatio.SchemaError, match="cannot represent"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_required_non_string_literal_key_is_reported(version: str) -> None:
+    """A required literal no property name can equal rejects every object."""
+    with pytest.raises(probatio.SchemaError, match="no property name can be"):
+        to_openapi(
+            Schema({probatio.Required(1): str}), openapi_version=version, strict=True
+        )
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_key_no_property_name_can_match_is_reported(version: str) -> None:
+    """An int key renders no key schema a JSON name can meet, so strict refuses."""
+    schema = Schema({int: int})
+
+    assert to_openapi(schema, openapi_version=version) == {
+        "type": "object",
+        "additionalProperties": {"type": "integer"},
+    }
+    with pytest.raises(probatio.SchemaError, match="cannot match a property name"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("key", [str, probatio.Extra, object], ids=repr)
+def test_a_universal_key_constrains_no_name(key: object, version: str) -> None:
+    """A key that matches every name has nothing to drop, on either version."""
+    document = to_openapi(Schema({key: int}), openapi_version=version, strict=True)
+
+    assert "propertyNames" not in document
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        Schema({"z": str, probatio.Match(r"^a"): int}),
+        Schema({probatio.Match(r"^a"): int}, extra=probatio.ALLOW_EXTRA),
+    ],
+    ids=["beside a declared property", "on an open mapping"],
+)
+def test_a_key_validator_not_every_name_reaches_is_reported(
+    schema: Schema, version: str
+) -> None:
+    """propertyNames would reject a name the mapping accepts, so it is dropped."""
+    document = to_openapi(schema, openapi_version=version)
+
+    assert "propertyNames" not in document
+    with pytest.raises(probatio.SchemaError, match="cannot represent"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_two_key_validators_combine_into_any_of_on_3_1() -> None:
+    """The engine takes a name either key matches, so the key schemas unite."""
+    # One value schema for both, so merging the values loses no pairing.
+    schema = Schema({probatio.Match(r"^a"): int, probatio.In(["x", "y"]): int})
+
+    document = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    assert document["propertyNames"] == {
+        "anyOf": [
+            {"type": "string", "pattern": "^a"},
+            {"type": "string", "enum": ["x", "y"]},
+        ]
+    }
+
+
+def test_property_names_round_trip_through_from_openapi() -> None:
+    """A 3.1 propertyNames decodes back into the key constraint it came from."""
+    schema = Schema({probatio.Match(r"^a"): int})
+
+    decoded = probatio.from_openapi(to_openapi(schema, openapi_version="3.1.0"))
+
+    assert decoded({"ab": 1}) == {"ab": 1}
+    with pytest.raises(probatio.Invalid):
+        decoded({"b": 1})
 
 
 def _openapi_document_accepts(schema: Schema, value: Any, version: str) -> bool:

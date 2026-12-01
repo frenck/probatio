@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import enum
 import itertools
@@ -910,6 +911,111 @@ def test_non_string_literal_key_is_skipped() -> None:
     """A non-string literal key never matches a JSON key, so it is not emitted."""
     result = to_json_schema(Schema({"a": int, 1: str}))
     assert result["properties"] == {"a": {"type": "integer"}}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        Any(Coerce(int), Match(r"^x")),
+        All(str, Any(Coerce(int), Match(r"^x"))),
+    ],
+    ids=["alone", "merged beside type string"],
+)
+def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
+    """A union branch no name satisfies may still take names by converting them."""
+    schema = Schema({key: int})
+
+    assert "propertyNames" not in to_json_schema(schema)
+    with pytest.raises(SchemaError, match="cannot match a property name"):
+        to_json_schema(schema, strict=True)
+
+
+def test_first_matching_key_alone_decides_the_value() -> None:
+    """A failing value is not retried against the next key that matches the name."""
+    assert not _accepts_value(Schema({str: int, Extra: str}), {"a": "s"})
+    assert not _accepts_value(Schema({str: object, Match(r"^a"): int}), {"a": "v"})
+
+
+def _accepts_value(schema: Schema, data: dict[str, object]) -> bool:
+    """Whether the schema validates the data."""
+    try:
+        schema(data)
+    except Invalid:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("mapping", "paired"),
+    [
+        ({Match(r"^a"): int, Match(r"^b"): str}, False),
+        ({str: object, Match(r"^a"): int}, False),
+        ({Match(r"^a"): object, str: int}, False),
+        ({str: int, Extra: str}, False),
+        ({str: int, Match(r"^a"): int}, True),
+    ],
+    ids=[
+        "two partial keys",
+        "a universal key takes any value",
+        "a partial key takes any value",
+        "every key universal",
+        "one value schema",
+    ],
+)
+def test_merged_value_schemas_report_lost_pairing(
+    mapping: dict[typing.Any, typing.Any],
+    paired: bool,  # noqa: FBT001
+) -> None:
+    """One ``additionalProperties`` forgets which value goes with which key."""
+    schema = Schema(mapping)
+
+    if paired:
+        to_json_schema(schema, strict=True)
+    else:
+        with pytest.raises(SchemaError, match="hold for different names"):
+            to_json_schema(schema, strict=True)
+
+
+def _identity(value: object) -> object:
+    """Return the value unchanged: a key callable with no rendering."""
+    return value
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {str: int, In(["A"], fold_case=True): int},
+        {Forbidden(str): object, _identity: int},
+    ],
+    ids=["beside a universal key", "behind a forbidden universal key"],
+)
+def test_moot_key_is_never_rendered(mapping: dict[typing.Any, typing.Any]) -> None:
+    """A key whose constraint cannot matter is not rendered, so strict does not refuse."""
+    assert "propertyNames" not in to_json_schema(Schema(mapping), strict=True)
+
+
+def test_literal_key_that_may_equal_a_name_never_narrows() -> None:
+    """``UserString("a")`` matches the name ``a``, so the object stays open to it."""
+    schema = Schema({collections.UserString("a"): int})
+    document = to_json_schema(schema)
+
+    assert schema({"a": 1}) == {"a": 1}
+    assert jsonschema.Draft202012Validator(document).is_valid({"a": 1})
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(schema, strict=True)
+
+
+def test_required_non_string_literal_key_is_reported() -> None:
+    """A required non-string key rejects every JSON object, which strict refuses."""
+    schema = Schema({Required(1): str})
+
+    assert to_json_schema(schema) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    with pytest.raises(SchemaError, match="no property name can be"):
+        to_json_schema(schema, strict=True)
 
 
 def test_empty_description_is_emitted() -> None:
@@ -2153,7 +2259,9 @@ def test_a_removed_key_a_remove_of_names_also_lists_is_open() -> None:
 
 def test_a_removed_key_beside_a_key_that_cannot_take_it_reports_the_widening() -> None:
     """The union with a key that never matches the name is wider than the mapping."""
-    removing = {Remove("old"): int, int: str, str: float}
+    # One value schema for both kept keys, so the union loses no pairing and
+    # the removed key is what strict mode weighs.
+    removing = {Remove("old"): int, int: float, str: float}
     assert Schema(removing)({"old": 1.5}) == {"old": 1.5}
 
     document = to_json_schema(Schema(removing))
