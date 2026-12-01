@@ -41,10 +41,14 @@ with the suite's own `isCompatible` rules. Each test lands in one bucket:
 
 ### Format
 
-A test case tagged `format-assertion` is skipped. `from_json_schema` treats
-`format` as an annotation, never as an assertion. That is the required default
-for 2019-09 and 2020-12, and draft 7 leaves format assertion optional. Test
-cases tagged `format-annotation` run like any other.
+A test case tagged `format-assertion` is skipped. Every one of them is a bare
+`{"format": ...}` with no `type`, and `from_json_schema` reads a typeless
+`format` as an annotation. That is the required default for 2019-09 and
+2020-12, and draft 7 leaves format assertion optional. Beside `type: string`
+the decoder does assert the formats it recognizes (like `date-time`, `email`,
+`uuid`), but the suite's required tests never put a format there, so this lane
+does not cover that. The decoder's own tests do. Test cases tagged
+`format-annotation` run like any other.
 
 ### External schemas
 

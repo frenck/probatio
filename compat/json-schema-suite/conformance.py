@@ -15,9 +15,11 @@ validates its instance with the result. Every test lands in one bucket:
   ``RecursionError``.
 
 Only the required tests run: ``validation/tests/*.json``, not ``optional/`` or
-``proposals/``. A test case tagged ``format-assertion`` is skipped: the decoder
-treats ``format`` as an annotation, which 2019-09 and 2020-12 require by default
-and draft 7 allows. ``format-annotation`` cases run like any other.
+``proposals/``. A test case tagged ``format-assertion`` is skipped: each is a
+typeless ``{"format": ...}``, which the decoder reads as an annotation, the
+default 2019-09 and 2020-12 require and draft 7 allows. (Beside ``type: string``
+it asserts the formats it recognizes; the required tests never put one there.)
+``format-annotation`` cases run like any other.
 
 The verdicts are pinned in ``expectations.json`` (see ``test_json_schema_suite.py``).
 Regenerate them after an intended decoder change with
