@@ -1558,7 +1558,8 @@ def settle_bounds(
     Length bounds beside an array or object type move onto its keyword. Number
     bounds with no ``type`` beside them make the schema a number. That holds
     beside a union too: ``type`` and ``anyOf`` intersect, and the validator
-    rejects every non-number the union would let past. Length bounds left on
+    rejects every non-number the union would let past. Beside a type that is
+    not a number they keep a typed branch of their own. Length bounds left on
     anything but a string (no type at all, a union, a type with no length)
     would constrain strings only, so they keep their own typed branches and the
     rest of the merge intersects them.
@@ -1568,8 +1569,16 @@ def settle_bounds(
     raw_lengths = {key for part in parts if isinstance(part, RawLength) for key in part}
     merged = _retarget_length(merged, raw_lengths)
 
-    if merged.keys() & raw_numbers and "type" not in merged:
+    numbers = merged.keys() & raw_numbers
+    if numbers and "type" not in merged:
         merged = {"type": "number", **merged}
+    elif numbers and merged["type"] not in ("number", "integer"):
+        # Beside another type (``All(str, Range(...))``) the bounds would only
+        # apply to numbers, which that type never is, and let every value of it
+        # through. Their own typed branch says what the validator does: nothing
+        # passes both.
+        number_bounds = {key: merged.pop(key) for key in sorted(numbers)}
+        merged = {"allOf": [merged, {"type": "number", **number_bounds}]}
 
     typed = merged if "type" in merged else referenced_definition(merged) or merged
     if typed.get("type") == "string":

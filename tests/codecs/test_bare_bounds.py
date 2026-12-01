@@ -229,3 +229,25 @@ def test_a_custom_length_beside_an_object_is_not_retargeted(encoder: str) -> Non
 
     assert "minProperties" not in document
     assert jsonschema.Draft202012Validator(document).is_valid({})
+
+
+@pytest.mark.parametrize("bound", ["MultipleOf", "Range"])
+@pytest.mark.parametrize("encoder", ["json_schema", "openapi"])
+def test_a_number_bound_beside_another_type_keeps_its_own_branch(
+    bound: str, encoder: str
+) -> None:
+    """Beside ``str`` the bound is a typed branch, so no string passes, as in the schema."""
+    from probatio import MultipleOf, SomeOf  # noqa: PLC0415
+
+    node = MultipleOf(2) if bound == "MultipleOf" else Range(min=1)
+    encode = to_json_schema if encoder == "json_schema" else to_openapi
+
+    alone = Schema(All(str, node))
+    with pytest.raises(Invalid):
+        alone("a")
+    assert not jsonschema.Draft202012Validator(encode(alone, strict=True)).is_valid("a")
+
+    # Under exactly-one, a branch that let ``"a"`` through would reject it.
+    one_of = Schema(SomeOf([All(str, node), str], min_valid=1, max_valid=1))
+    assert one_of("a") == "a"
+    assert jsonschema.Draft202012Validator(encode(one_of, strict=True)).is_valid("a")
