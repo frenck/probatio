@@ -12,6 +12,7 @@ from typing import Any
 import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema as jsonschema_codec
 from probatio import (
     Invalid,
     Maybe,
@@ -2967,6 +2968,30 @@ def test_closed_base_ignores_object_keywords_a_branch_does_not_apply() -> None:
 
     assert schema({"b": 1}) == {"b": 1}
     assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    ("budget", "closed"),
+    [(0, False), (2, False), (3, True)],
+    ids=["out while walking", "out on the names", "enough"],
+)
+def test_closed_base_reads_open_once_the_branch_budget_runs_out(
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+    closed: bool,  # noqa: FBT001
+) -> None:
+    """Past the branch-name budget a base reads open, the spec's reading, never wider."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", budget)
+    document = {
+        "properties": {"b": _INTEGER},
+        "allOf": [{"properties": {"c": _INTEGER, "d": _INTEGER}}],
+    }
+    schema = from_json_schema(document)
+
+    # One branch walked plus two names admitted: three units of budget.
+    assert _accepts(schema, {"b": 1, "c": 2, "d": 3})
+    assert _accepts(schema, {"e": 1}) is not closed
+    assert not _accepts(schema, {"c": "x"})
 
 
 def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:

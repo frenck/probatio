@@ -1924,6 +1924,15 @@ class _DeferredRef:
             return self.schema(data)
 
 
+# How many branches and names ``_branch_names`` may visit in one decode, across
+# every closed object in it. Each closed object walks its own branch closure, so
+# an untrusted document that shares one large ``allOf`` between thousands of
+# objects would cost the product of the two. Real documents use a tiny fraction
+# of this. Once it runs out, a closed object beside a combinator reads open:
+# that is what the spec says anyway, so it costs strictness, never correctness.
+_BRANCH_NAME_BUDGET = 100_000
+
+
 @dataclass
 class _Decode:
     """The context threaded through a decode: the root, mode, and ref cache."""
@@ -1937,6 +1946,9 @@ class _Decode:
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
     # ``oneOf`` or ``not`` subtree (see ``_from_open_node``).
     open_objects: bool = False
+    # What is left of the work ``_branch_names`` may do in this decode, shared by
+    # every closed object (see ``_BRANCH_NAME_BUDGET``).
+    branch_budget: int = field(default_factory=lambda: _BRANCH_NAME_BUDGET)
     # Current nesting depth, guarded so a deeply nested untrusted schema raises a
     # clean SchemaError instead of exhausting the Python stack with RecursionError.
     depth: int = 0
@@ -3138,7 +3150,8 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
     or a schema, or a ``propertyNames`` pattern. That is a branch saying extra
     names are expected, so the base reads open. The base is open in the spec, so
     that is never wider than the document; closing it would reject exactly the
-    names the branch was written for.
+    names the branch was written for. None also means the decode ran out of
+    ``_BRANCH_NAME_BUDGET``; open is the spec's reading, so that is safe too.
 
     Every branch and reference reached here was decoded before the base (the
     combinator facets come first), so each is already known to be well formed.
@@ -3149,6 +3162,10 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
         branch for keyword in _BRANCH_KEYWORDS for branch in node.get(keyword, [])
     ]
     while pending:
+        ctx.branch_budget -= 1
+        if ctx.branch_budget < 0:
+            return None
+
         branch = pending.pop()
         if not isinstance(branch, dict):
             continue
@@ -3175,6 +3192,12 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
 
         for keyword in _BRANCH_KEYWORDS:
             pending.extend(branch.get(keyword, []))
+
+    # Every admitted name becomes a mapping key, so the names are charged too:
+    # the decoded schema itself would otherwise grow with the same product.
+    ctx.branch_budget -= len(names)
+    if ctx.branch_budget < 0:
+        return None
 
     return frozenset(names)
 
