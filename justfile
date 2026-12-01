@@ -140,16 +140,17 @@ ha-proof:
 # Run a validation-heavy slice of Home Assistant Core's tests against the probatio
 # Core pins and against this checkout's src; fails only on new failures. Pass the
 # Core checkout (with its .venv set up) or set HOME_ASSISTANT_CORE. Extra args
-# pass through, like `--only tests/helpers/test_selector.py`.
+# pass through, like `--only tests/helpers/test_selector.py`. The arguments reach
+# the script as "$@", one by one, so a path with a space in it stays one argument.
+[positional-arguments]
 home-assistant-differential core=env("HOME_ASSISTANT_CORE", "") *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -z {{ quote(core) }} ]; then
+    if [ -z "${1:-}" ]; then
       echo "Pass a Home Assistant 'core' checkout, or set HOME_ASSISTANT_CORE." >&2
       exit 1
     fi
-    uv run --no-sync python compat/home_assistant/core_differential.py \
-      {{ quote(core) }} {{ args }}
+    uv run --no-sync python compat/home_assistant/core_differential.py "$@"
 
 # Run voluptuous's own 0.16.0 test suite against probatio (the drop-in proof).
 # The upstream file is fetched at a pinned commit and checksum, not vendored; the

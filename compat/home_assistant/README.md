@@ -71,19 +71,44 @@ Core virtualenv:
 2. against Probatio from this repository's `src`.
 
 Neither run changes what the Core virtualenv has installed. The pinned release
-is installed with `uv pip install --target` into `results/pinned-probatio/`, and
-each run puts its own Probatio first on `PYTHONPATH`. Before the tests start,
-each side checks that `import probatio` resolves where it should, so the two
-runs cannot quietly test the same code.
+is installed with `uv pip install --target` into
+`results/pinned-probatio/<version>/` (and reused from there next time), and each
+run puts its own Probatio first on `PYTHONPATH`. Before the tests start, each
+side checks that `import probatio` resolves where it should, so the two runs
+cannot quietly test the same code.
 
-A test that fails or errors on HEAD while it passes on the pinned release is a
-candidate. Candidates are run again, alone, on both sides. One that fails again
-on HEAD and passes again on the pinned release is a new failure. One that does
-not reproduce is listed, not counted: Core has its share of flaky and
-order-dependent tests, and they should not turn this red.
+The outcomes do not come from pytest's terminal output. `differential_report.py`
+is a small pytest plugin, loaded with `-p differential_report` from this
+directory (nothing is installed), that writes every test's exact node id, phase
+and outcome (passed, failed, error, skipped, xfailed, xpassed) as JSON lines,
+plus every module that failed to collect, plus a closing line with pytest's exit
+status. A test's outcome is its worst phase: a call that passed with a teardown
+that errored is an error.
 
-Tests that fail on both sides are ignored. They point at Core (or at the venv),
-not at Probatio.
+How a test that broke on HEAD (failed, errored, or its module failed to collect)
+is judged:
+
+- **Broken on both sides:** ignored. It points at Core (or at the venv), not at
+  Probatio.
+- **Passed on the pinned side:** a candidate. Candidates are run again, alone,
+  one process per side.
+  - Broken again on HEAD and passed again on the pinned side: a **new failure**.
+  - Not broken again on HEAD, or broken on the pinned side this time: **not
+    reproduced**. Listed, not counted: Core has its share of flaky and
+    order-dependent tests, and they should not turn this red.
+  - Broken again on HEAD, but without a pass on the pinned side: inconclusive.
+- **No pass on the pinned side** (skipped, xfailed, xpassed, or not there at
+  all): **inconclusive**. There is no passing baseline to regress from, so it is
+  listed and not counted.
+
+For a module that failed to collect on HEAD, the baseline is the same module on
+the pinned side: it collected, at least one of its tests passed, and none broke.
+
+Two exceptions to the rerun. With more than 100 candidates the rerun is skipped
+and every candidate counts as a new failure (exit 1): a break that size is not
+flakiness, and rerunning it alone would take longer than the slice. And a rerun
+that does not complete (a timeout, a crash, an interrupted session) settles
+nothing: the run exits 2, with the rerun logs kept.
 
 The slice lives in `TEST_SLICE` at the top of the script: the helpers that build
 and run schemas, the config loader, and the integrations that lean hardest on
@@ -103,24 +128,37 @@ Or set `HOME_ASSISTANT_CORE` and leave the argument out. Extra arguments pass
 through to the script: `--only tests/helpers/test_selector.py` runs one path
 instead of the whole slice, `--workers` sets the pytest-xdist worker count
 (default 3), `--pinned 0.12.0` compares with another release, and
-`--probatio-src` tests another source tree. The full slice takes about 15 to 20
-minutes per side on four cores.
+`--probatio-src` tests another source tree, and `--run-timeout` and
+`--rerun-timeout` cap each run in seconds (defaults 3600 and 900). The full
+slice takes about 15 to 20 minutes per side on four cores.
 
 ### Reading the result
 
-Everything lands in `results/` next to the script (git-ignored):
+Everything lands in `results/` next to the script (git-ignored, or wherever
+`--output` points). Each invocation first removes the reports and logs an
+earlier one left there, so nothing stale sits beside a run that stopped early.
+Only the pinned install is kept. Clearing one directory, rather than writing a
+new one per run, keeps the place to look (and the CI artifact path) fixed.
 
-| File                           | What it holds                                           |
-| ------------------------------ | ------------------------------------------------------- |
-| `summary.md`                   | Both pytest summary lines and every list below          |
-| `pinned.failed`, `head.failed` | Every failed or errored test per side, `OUTCOME node`   |
-| `new-failures.txt`             | The new failures, one node id per line                  |
-| `pinned.log`, `head.log`       | The full pytest output per side                         |
-| `*.rerun.log`                  | The output of the candidate reruns, when there were any |
+| File                           | What it holds                                                |
+| ------------------------------ | ------------------------------------------------------------ |
+| `summary.md`                   | The outcome counts per side and every list described above   |
+| `pinned.failed`, `head.failed` | Every broken test or module per side, `OUTCOME node`         |
+| `new-failures.txt`             | The new failures, one node id per line                       |
+| `pinned.log`, `head.log`       | The full pytest output per side, written as the run goes     |
+| `pinned.jsonl`, `head.jsonl`   | The plugin's outcome lines per side, written as the run goes |
+| `*.rerun.log`, `*.rerun.jsonl` | The same for the candidate reruns, when there were any       |
 
-The exit status is 0 without new failures, 1 with them, and 2 when a run could
-not complete (an interrupted session, an internal error, or the one-hour run
-timeout), because then the lists cannot be compared.
+The exit status:
+
+- **0:** no new failures. Inconclusive and not-reproduced tests do not change
+  that.
+- **1:** at least one new failure, or more than 100 candidates.
+- **2:** the comparison means nothing. Setup failed (no exact `probatio==` pin
+  in Core, the pinned install failed, a side imports Probatio from the wrong
+  place), or a slice run or a rerun did not complete (an interrupted session,
+  an internal error, a timeout), or a slice run had no test that actually ran,
+  like when every module fails to collect. The reason goes to stderr.
 
 A new failure is a lead, not a verdict. Reproduce it in the Core checkout with
 `PYTHONPATH=/path/to/probatio/src .venv/bin/python -m pytest <node id>`, and
@@ -135,7 +173,9 @@ demand, against Core's `dev` branch. It installs Core with its own and its test
 requirements, then only the requirements of the integrations in the slice
 (through Core's `script.install_integration_requirements`), not all of
 `requirements_all.txt`. The results are uploaded as an artifact, and the summary
-shows up on the run page.
+shows up on the run page. Every long step has its own time limit inside the
+job's, and the upload runs regardless, so a run that ran out of time still
+leaves its logs. The numbers are in a comment at the top of the job.
 
 It is not a required check, and it does not run on pull requests. It depends on
 whatever Core's `dev` branch looks like tonight, so a red run is a reason to look,

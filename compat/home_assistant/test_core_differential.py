@@ -1,73 +1,151 @@
-"""Check the parsing and pin resolution of the Home Assistant Core differential.
+"""Check the reading, comparing and exit statuses of the Core differential.
 
 The differential itself needs a Core checkout and most of an hour, so it runs
-nightly, not here. What can go wrong without one is the reading of pytest's
-output and of Core's pin: a parser that misses a failure line makes every
-comparison come out clean. These tests hold that part down.
+nightly, not here. What can go wrong without one is the reading of the
+plugin's report, the comparison of the two sides, and the exit status: a
+mistake there makes every comparison come out clean, or every flake red.
+These tests hold that part down, with a stand-in for the pytest runs.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from pathlib import Path
+from typing import Any
 
+import core_differential
 import pytest
 from core_differential import (
+    EXIT_CLEAN,
+    EXIT_INCOMPLETE,
+    EXIT_NEW_FAILURES,
     RunResult,
-    format_report,
-    parse_failures,
-    parse_summary,
+    Side,
+    compare,
+    parse_report,
     resolve_pinned_version,
+    settle,
     slice_integrations,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
+pytest_plugins = ["pytester"]
 
-_PYTEST_OUTPUT = """\
-........................................................................ [ 50%]
-.........F..........E................................................... [100%]
-=========================== short test summary info ============================
-FAILED tests/helpers/test_config_validation.py::test_string - AssertionError: assert 'a' == 'b'
-FAILED tests/components/knx/test_init.py::test_setup[with - dash]
-FAILED tests/components/knx/test_light.py::test_light[a - b] - AssertionError: [x]
-ERROR tests/components/mcp/test_init.py::test_setup - RuntimeError: boom
-ERROR tests/components/zwave_js/test_light.py - ModuleNotFoundError: No module named 'zwave_js_server'
-ERROR tests/helpers/test_config_validation.py::test_string - teardown failed
-2 failed, 140 passed, 8 xfailed, 3 errors in 9.58s
-"""
+_BRACKET_NODE = "tests/helpers/test_x.py::test_value[a] - b]"
 
 
-def test_parse_failures_reads_every_failed_and_errored_node() -> None:
-    """Every FAILED and ERROR line becomes an entry keyed by its node id."""
-    failures = parse_failures(_PYTEST_OUTPUT)
-
-    assert failures == {
-        "tests/helpers/test_config_validation.py::test_string": "FAILED, ERROR",
-        "tests/components/knx/test_init.py::test_setup[with - dash]": "FAILED",
-        "tests/components/knx/test_light.py::test_light[a - b]": "FAILED",
-        "tests/components/mcp/test_init.py::test_setup": "ERROR",
-        "tests/components/zwave_js/test_light.py": "ERROR",
-    }
+def _report(*entries: dict[str, Any], exit_status: int | None = 1) -> str:
+    """Build the plugin's JSON lines, closing line included unless None."""
+    lines = [json.dumps(entry) for entry in entries]
+    if exit_status is not None:
+        lines.append(json.dumps({"session": True, "exitstatus": exit_status}))
+    return "\n".join(lines) + "\n"
 
 
-def test_parse_failures_ignores_progress_and_summary() -> None:
-    """Output without a short summary yields no failures."""
-    assert parse_failures("....\n3 passed in 0.10s\n") == {}
+def _test(node: str, outcome: str, phase: str = "call") -> dict[str, Any]:
+    """One test phase line, as the plugin writes it."""
+    return {"nodeid": node, "phase": phase, "outcome": outcome}
+
+
+def _result(exit_status: int | None = 1, **outcomes: str) -> RunResult:
+    """A run result with test outcomes keyed by short node names."""
+    return RunResult(exit_status, {f"t.py::{name}": o for name, o in outcomes.items()})
+
+
+def test_parse_report_keeps_exact_node_ids() -> None:
+    """A node id holding brackets, a " - " and a "]" comes through whole."""
+    result = parse_report(_report(_test(_BRACKET_NODE, "failed")))
+
+    assert result.outcomes == {_BRACKET_NODE: "failed"}
+    assert result.broken(_BRACKET_NODE)
+
+
+def test_parse_report_takes_the_worst_phase() -> None:
+    """A call that passed with a teardown that errored is an error."""
+    result = parse_report(
+        _report(_test("t.py::a", "passed"), _test("t.py::a", "error", "teardown"))
+    )
+
+    assert result.outcomes == {"t.py::a": "error"}
+
+
+def test_parse_report_records_collection_errors() -> None:
+    """A module that failed to collect is broken, but is not a test that ran."""
+    result = parse_report(
+        _report({"nodeid": "tests/m.py", "phase": "collect", "outcome": "error"})
+    )
+
+    assert result.broken("tests/m.py")
+    assert result.completed
+    assert not result.ran_tests
+
+
+def test_parse_report_without_closing_line() -> None:
+    """A run killed before the closing line, cut mid-line, is not completed."""
+    text = _report(_test("t.py::a", "passed"), exit_status=None) + '{"nodeid": "t.p'
+    result = parse_report(text)
+
+    assert result.outcomes == {"t.py::a": "passed"}
+    assert not result.completed
 
 
 @pytest.mark.parametrize(
-    ("output", "expected"),
+    ("result", "completed", "ran_tests"),
     [
-        (_PYTEST_OUTPUT, "2 failed, 140 passed, 8 xfailed, 3 errors in 9.58s"),
-        ("== 3 passed in 0.10s ==\n", "3 passed in 0.10s"),
-        ("1 passed in 919.58s (0:15:19)\n", "1 passed in 919.58s (0:15:19)"),
-        ("no tests ran in 0.01s\n", "no tests ran in 0.01s"),
-        ("Interrupted: 1 error during collection\n", ""),
+        (_result(0, a="passed"), True, True),
+        (_result(1, a="failed"), True, True),
+        (_result(1), True, False),
+        (_result(0, a="skipped"), True, False),
+        (_result(2, a="passed"), False, True),
+        (_result(None, a="passed"), False, True),
     ],
 )
-def test_parse_summary(output: str, expected: str) -> None:
-    """The closing summary line is found, with or without the = padding."""
-    assert parse_summary(output) == expected
+def test_run_result_completion(
+    result: RunResult,
+    completed: bool,  # noqa: FBT001
+    ran_tests: bool,  # noqa: FBT001
+) -> None:
+    """Only exit 0 or 1 completes; only a non-skipped test counts as ran."""
+    assert result.completed is completed
+    assert result.ran_tests is ran_tests
+
+
+def test_compare_needs_a_passing_baseline() -> None:
+    """A HEAD break is a candidate only when the pinned side passed it."""
+    pinned = _result(
+        a="passed", b="failed", c="skipped", d="xfailed", f="failed", h="failed"
+    )
+    head = _result(
+        a="failed", b="failed", c="failed", d="error", e="failed", h="passed"
+    )
+
+    comparison = compare(pinned, head)
+
+    assert comparison.candidates == ["t.py::a"]
+    assert comparison.inconclusive == ["t.py::c", "t.py::d", "t.py::e"]
+    assert comparison.fixed == ["t.py::h"]
+
+
+def test_compare_collection_error_against_a_collected_module() -> None:
+    """A module that fails to import on HEAD regresses from one that passed."""
+    pinned = RunResult(0, {"tests/m.py::test_a": "passed"})
+    head = RunResult(1, {}, frozenset({"tests/m.py"}))
+
+    assert compare(pinned, head).candidates == ["tests/m.py"]
+
+
+def test_settle_sorts_the_rerun() -> None:
+    """Rerun: new, not reproduced, or inconclusive without a pinned pass."""
+    candidates = ["t.py::new", "t.py::flaky", "t.py::both", "t.py::skipped"]
+    head_rerun = _result(new="failed", flaky="passed", both="failed", skipped="failed")
+    pinned_rerun = _result(
+        new="passed", flaky="passed", both="failed", skipped="skipped"
+    )
+
+    verdict = settle(pinned_rerun, head_rerun, candidates)
+
+    assert verdict.new == ["t.py::new"]
+    assert verdict.not_reproduced == ["t.py::flaky", "t.py::both"]
+    assert verdict.inconclusive == ["t.py::skipped"]
 
 
 def test_resolve_pinned_version_prefers_the_constraints(tmp_path: Path) -> None:
@@ -92,34 +170,6 @@ def test_resolve_pinned_version_falls_back_to_pyproject(tmp_path: Path) -> None:
     assert resolve_pinned_version(tmp_path) == "0.12.0"
 
 
-def test_resolve_pinned_version_without_a_pin(tmp_path: Path) -> None:
-    """A checkout that does not pin Probatio stops the run."""
-    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["probatio"]\n')
-
-    with pytest.raises(SystemExit, match="No `probatio==` pin"):
-        resolve_pinned_version(tmp_path)
-
-
-def test_format_report_lists_every_section() -> None:
-    """The report carries both summaries and every list, counted."""
-    report = format_report(
-        pinned_version="0.13.0",
-        results={
-            "pinned (0.13.0)": RunResult(0, {}, "10 passed in 1.00s"),
-            "HEAD": RunResult(1, {"tests/a.py::test_b": "FAILED"}, "1 failed"),
-        },
-        new=["tests/a.py::test_b"],
-        unconfirmed=[],
-        fixed=[],
-        skipped=["tests/components/gone"],
-    )
-
-    assert "| HEAD | 1 failed | 1 |" in report
-    assert "## New failures (break on HEAD, pass on the pinned release): 1" in report
-    assert "- `tests/a.py::test_b`" in report
-    assert "## Slice paths missing from this Core checkout: 1" in report
-
-
 def test_slice_integrations_keeps_only_component_directories() -> None:
     """Helper test files are left out; each component directory names one."""
     paths = [
@@ -132,16 +182,211 @@ def test_slice_integrations_keeps_only_component_directories() -> None:
     assert slice_integrations(paths) == ["knx", "mcp_server"]
 
 
-@pytest.mark.parametrize(
-    ("result", "completed"),
-    [
-        (RunResult(0, {}, "3 passed in 0.10s"), True),
-        (RunResult(1, {"tests/a.py::test_b": "FAILED"}, "1 failed in 0.10s"), True),
-        (RunResult(1, {}, ""), False),
-        (RunResult(2, {}, "1 error in 0.10s"), False),
-        (RunResult(None, {}, "timed out"), False),
-    ],
-)
-def test_run_result_completed(result: RunResult, completed: bool) -> None:  # noqa: FBT001
-    """Only a pytest exit of 0 or 1 that printed its summary counts as finished."""
-    assert result.completed is completed
+class _StubRunner:
+    """Stands in for the pytest runs, answering from a table by label."""
+
+    def __init__(self, results: dict[str, RunResult]) -> None:
+        self.results = results
+
+    def run(
+        self, side: Side, targets: list[str], label: str, *, rerun: bool = False
+    ) -> RunResult:
+        """Return the prepared result for this run's label."""
+        del side, targets, rerun
+        return self.results[label]
+
+
+def _main_with(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    results: dict[str, RunResult],
+) -> tuple[int, str]:
+    """Run main against a stand-in runner, with setup reduced to nothing."""
+    core = tmp_path / "core"
+    (core / "tests").mkdir(parents=True)
+    monkeypatch.setattr(core_differential, "install_pinned", lambda *_: None)
+    monkeypatch.setattr(core_differential, "check_import", lambda *_: None)
+    monkeypatch.setattr(core_differential, "Runner", lambda **_: _StubRunner(results))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    status = core_differential.main(
+        [
+            str(core),
+            "--pinned",
+            "0.13.0",
+            "--output",
+            str(tmp_path / "out"),
+            "--only",
+            "tests",
+        ]
+    )
+    return status, capsys.readouterr().err
+
+
+def test_main_reports_a_confirmed_new_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Broken on HEAD twice, passing on the pinned side twice: exit 1."""
+    status, _ = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {
+            "pinned": _result(a="passed"),
+            "head": _result(a="failed"),
+            "head.rerun": _result(a="failed"),
+            "pinned.rerun": _result(a="passed"),
+        },
+    )
+
+    assert status == EXIT_NEW_FAILURES
+    assert (tmp_path / "out" / "new-failures.txt").read_text() == "t.py::a\n"
+
+
+def test_main_does_not_fail_on_a_skipped_baseline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A HEAD break whose pinned run skipped it is inconclusive: exit 0."""
+    status, _ = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {
+            "pinned": _result(a="skipped", b="passed"),
+            "head": _result(a="failed", b="passed"),
+        },
+    )
+
+    assert status == EXIT_CLEAN
+    summary = (tmp_path / "out" / "summary.md").read_text()
+    assert "## Inconclusive, no passing pinned baseline (not counted): 1" in summary
+
+
+def test_main_incomplete_rerun_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rerun that does not complete makes the comparison mean nothing."""
+    status, error = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {
+            "pinned": _result(a="passed"),
+            "head": _result(a="failed"),
+            "head.rerun": _result(None, a="failed"),
+            "pinned.rerun": _result(a="passed"),
+        },
+    )
+
+    assert status == EXIT_INCOMPLETE
+    assert "head.rerun did not complete" in error
+
+
+def test_main_no_tests_ran_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only collection errors, the same on both sides, is not a clean run."""
+    collection_only = RunResult(1, {}, frozenset({"tests/m.py"}))
+    status, error = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {"pinned": collection_only, "head": collection_only},
+    )
+
+    assert status == EXIT_INCOMPLETE
+    assert "no test ran" in error
+
+
+def test_main_clears_an_earlier_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reports from an earlier run do not survive a run that stops early."""
+    output = tmp_path / "out"
+    (output / "pinned-probatio").mkdir(parents=True)
+    for stale in ("summary.md", "new-failures.txt", "head.log", "head.jsonl"):
+        (output / stale).write_text("stale\n")
+
+    status, _ = _main_with(
+        monkeypatch, tmp_path, capsys, {"pinned": _result(None), "head": _result(None)}
+    )
+
+    assert status == EXIT_INCOMPLETE
+    assert sorted(path.name for path in output.iterdir()) == ["pinned-probatio"]
+
+
+def test_main_setup_failure_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Core checkout without an exact pin stops with exit 2, on stderr."""
+    core = tmp_path / "core"
+    (core / "tests").mkdir(parents=True)
+    (core / "pyproject.toml").write_text('[project]\ndependencies = ["probatio"]\n')
+
+    status = core_differential.main(
+        [str(core), "--output", str(tmp_path / "out"), "--only", "tests"]
+    )
+
+    assert status == EXIT_INCOMPLETE
+    assert "No exact `probatio==` pin" in capsys.readouterr().err
+
+
+def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
+    """The plugin writes exact node ids, outcomes, and the closing line."""
+    pytester.makepyfile(
+        test_sample="""
+        import pytest
+
+        def test_pass():
+            pass
+
+        def test_fail():
+            assert False
+
+        @pytest.mark.parametrize("value", ["a] - b"])
+        def test_value(value):
+            assert False
+
+        @pytest.mark.skip
+        def test_skip():
+            pass
+
+        @pytest.mark.xfail
+        def test_xfail():
+            assert False
+
+        @pytest.mark.xfail
+        def test_xpass():
+            pass
+
+        @pytest.fixture
+        def broken():
+            raise RuntimeError
+
+        def test_error(broken):
+            pass
+        """,
+        test_unimportable="import not_a_module_anywhere\n",
+    )
+    report = pytester.path / "report.jsonl"
+    pytester.syspathinsert(Path(core_differential.__file__).parent)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(core_differential.REPORT_VARIABLE, str(report))
+        pytester.runpytest_inprocess(
+            "-p", core_differential.REPORT_PLUGIN, "--continue-on-collection-errors"
+        )
+
+    result = parse_report(report.read_text())
+
+    assert result.exit_status == 1
+    assert result.collection_errors == {"test_unimportable.py"}
+    assert result.outcomes == {
+        "test_sample.py::test_pass": "passed",
+        "test_sample.py::test_fail": "failed",
+        "test_sample.py::test_value[a] - b]": "failed",
+        "test_sample.py::test_skip": "skipped",
+        "test_sample.py::test_xfail": "xfailed",
+        "test_sample.py::test_xpass": "xpassed",
+        "test_sample.py::test_error": "error",
+    }
