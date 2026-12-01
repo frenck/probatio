@@ -3238,6 +3238,55 @@ def test_exactly_one_over_branches_without_a_twin_stays_one_of() -> None:
     }
 
 
+class _Switch(enum.Enum):
+    """A plain enum whose member value Python equates with ``True``."""
+
+    ON = 1
+
+
+class _LooseText(str):
+    """A string that also equals ``True``."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return other is True or str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.parametrize(
+    "container",
+    [
+        pytest.param(_Switch, id="enum-class-by-value"),
+        pytest.param([_LooseText("a")], id="str-with-own-equality"),
+    ],
+)
+def test_exactly_one_over_an_in_that_may_take_true_is_any_of(container: object) -> None:
+    """``True in _Switch`` holds by value, and a string may equal ``True``: no ``oneOf``."""
+    schema = Schema(SomeOf([In(container), bool], min_valid=1, max_valid=1))
+
+    with pytest.raises(Invalid):
+        schema(True)
+    for encode in (to_json_schema, to_openapi):
+        assert "oneOf" not in encode(schema)
+        with pytest.raises(SchemaError):
+            encode(schema, strict=True)
+
+
+def test_exactly_one_over_a_str_enum_stays_one_of() -> None:
+    """A ``StrEnum`` compares like its plain text, so ``oneOf`` stays exact."""
+
+    class Mode(enum.StrEnum):
+        """A string enum."""
+
+        AUTO = "auto"
+
+    schema = Schema(SomeOf([In(Mode), bool], min_valid=1, max_valid=1))
+
+    assert "oneOf" in to_json_schema(schema, strict=True)
+
+
 def test_exactly_one_over_a_number_with_its_own_equality_is_any_of() -> None:
     """A number class with its own ``__eq__`` may equal anything, so ``oneOf`` goes."""
 

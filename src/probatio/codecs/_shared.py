@@ -1644,6 +1644,19 @@ def inexact_renderings() -> tuple[int, int]:
     return _WIDENINGS.get(), _CROSS_TYPE_NARROWINGS.get()
 
 
+def compared_members(container: Any, members: list[Any]) -> list[Any]:
+    """Return what ``In`` compares a value with, for each of its members.
+
+    An ``Enum`` class tests a value against its members' values as well
+    (``True in Switch`` holds for ``ON = 1``), so there the values are what can
+    meet a twin. Any other container compares the members themselves.
+    """
+    if isinstance(container, type) and issubclass(container, Enum):
+        return [member.value for member in members]
+
+    return members
+
+
 def has_cross_type_twin(member: Any) -> bool:
     """Whether a JSON value of another type equals ``member`` in Python.
 
@@ -1677,10 +1690,14 @@ def _scalar_twin(member: Any) -> Any:
     A boolean's twin is its number, and a number equal to 1 or 0 has ``true`` or
     ``false``. The number is compared as its builtin value, so a class that
     changes ``__bool__`` or ``__hash__`` (but not equality) still gets the right
-    twin. ``_ANY_TWIN`` when the class compares its own way.
+    twin. ``_ANY_TWIN`` when the class compares its own way, a string subclass
+    included: it renders as its plain text, but may equal ``True`` all the same.
     """
     if isinstance(member, bool):
         return ("number", int(member))
+
+    if isinstance(member, str):
+        return _ANY_TWIN if type(member).__eq__ is not str.__eq__ else None
 
     number = _builtin_number(member)
     if number is _OWN_EQUALITY:

@@ -42,6 +42,7 @@ from probatio.codecs._shared import (
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
+    compared_members,
     compares_numbers,
     conditional_required_constraint,
     contains_count,
@@ -1404,7 +1405,7 @@ def _convert_in(node: In) -> dict[str, Any]:
     """
     members = _ordered(node.container)
     if not membership_normalizes_strings(node, members):
-        note_cross_type_narrowing(members)
+        note_cross_type_narrowing(compared_members(node.container, members))
         return _enum(members)
 
     _open("an In that normalizes the case or spacing of its string members")

@@ -36,6 +36,7 @@ from probatio.codecs._shared import (
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
+    compared_members,
     compares_numbers,
     conditional_required_constraint,
     constraint_names,
@@ -1895,7 +1896,7 @@ def _oa_in(node: In, version: str) -> dict[str, Any]:
         return cast("dict[str, Any]", _oa_nothing(version))
 
     if not membership_normalizes_strings(node, members):
-        note_cross_type_narrowing(members)
+        note_cross_type_narrowing(compared_members(node.container, members))
         return _integer_stamp_noted(_oa_enum(members), version)
 
     _open("an In that normalizes the case or spacing of its string members")
