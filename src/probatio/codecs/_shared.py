@@ -1711,6 +1711,90 @@ def regex_flags_change_meaning(pattern: re.Pattern[Any]) -> bool:
     )
 
 
+# Regex syntax that Python's ``re`` accepts but ECMA-262, the dialect of a JSON
+# Schema and OpenAPI ``pattern``, does not. A ``pattern`` using one of these would
+# be rejected, or silently behave differently, in a consumer that is not Python.
+# The detection is conservative: a false negative (a Python-only construct not
+# listed) emits an invalid pattern, so err toward listing; a false positive only
+# drops a valid pattern, the safe direction.
+_PYTHON_ONLY_REGEX = re.compile(
+    r"\(\?P[<=]"  # named group (?P<n>...) or backreference (?P=n)
+    r"|\(\?\#"  # inline comment (?#...)
+    r"|\(\?\("  # conditional (?(id)yes|no)
+    r"|\(\?>"  # atomic group (?>...)
+    rf"|{INLINE_REGEX_FLAGS}"  # inline flags (?i), scoped (?im:...) or (?-i:...)
+    # possessive quantifier (*+ ++ ?+ }+): the quantifier after an even run of
+    # backslashes, so ``\\*+`` (a literal backslash) counts and ``\*+`` does not
+    r"|(?<!\\)(?:\\\\)*[*+?}]\+"
+    r"|\\[AZ]"  # \A / \Z anchors, which ECMA-262 spells ^ / $
+    # a class that opens with ``]``: a literal in Python, while ECMA-262 reads
+    # ``[]`` as a class that matches nothing and ``[^]`` as one that matches all
+    r"|(?<!\\)(?:\\\\)*\[\^?\]",
+)
+
+
+def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
+    """Spell a compiled Python pattern as an ECMA-262 ``pattern``, None if it has none.
+
+    A ``bytes`` pattern has no form (JSON strings are text), and neither has one
+    that uses Python-only syntax or flags that change what it matches.
+
+    ``Match`` validates with ``re.match``, anchored at the start, where a
+    ``pattern`` searches anywhere in the string. With ``anchor`` the source is
+    wrapped as ``^(?:...)`` (grouped, so a top-level alternation stays under the
+    anchor) unless it already starts with ``^``, so the document does not accept a
+    value with a matching suffix that ``Match`` rejects.
+    """
+    source = pattern.pattern
+    if (
+        not isinstance(source, str)
+        or _PYTHON_ONLY_REGEX.search(source)
+        or regex_flags_change_meaning(pattern)
+    ):
+        return None
+
+    # A leading ``^`` anchors only its own alternative: ``^a|b`` still finds the
+    # ``b`` anywhere, so only a source without a top-level ``|`` can go as it is.
+    if not anchor or (source.startswith("^") and not _alternates_at_top_level(source)):
+        return source
+
+    return f"^(?:{source})"
+
+
+def _alternates_at_top_level(source: str) -> bool:
+    """Whether a pattern has a ``|`` outside every group and character class.
+
+    Reads classes the way Python does: a ``]`` right after the opening ``[`` or
+    ``[^`` is a literal, not the end. Misreading one would hide a ``|`` and drop
+    the wrapper the caller needs. ``Match`` only holds a pattern Python compiled,
+    so the groups always balance.
+    """
+    depth = 0
+    in_class = False
+    index = 0
+    while index < len(source):
+        character = source[index]
+        if character == "\\":
+            index += 1
+        elif in_class:
+            in_class = character != "]"
+        elif character == "[":
+            in_class = True
+            # A ``]`` first in the class, after an optional ``^``, is a literal.
+            index += 1 if source[index + 1 : index + 2] == "^" else 0
+            index += 1 if source[index + 1 : index + 2] == "]" else 0
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "|" and depth == 0:
+            return True
+
+        index += 1
+
+    return False
+
+
 def ordered_values(values: Any) -> list[Any]:
     """List a container's values, sorting a set so the emitted schema is stable.
 

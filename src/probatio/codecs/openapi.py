@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextvars
 import itertools
 import math
-import re
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -27,7 +26,6 @@ from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hin
 
 from probatio.codecs._shared import (
     FORMAT_BY_TYPE,
-    INLINE_REGEX_FLAGS,
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
@@ -40,6 +38,7 @@ from probatio.codecs._shared import (
     covers_every_property_name,
     custom_field,
     demands_presence,
+    ecma_pattern,
     either,
     encoding_root,
     ensure_list_branches,
@@ -65,7 +64,6 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
-    regex_flags_change_meaning,
     self_is_document_root,
     some_of_after_dropped_keys,
     widenings,
@@ -145,8 +143,6 @@ _V3_1 = "3.1.0"
 # render a document that is neither 3.0 nor 3.1: ``"3.1"`` is the natural way to
 # get that wrong, hence the explicit hint in the error.
 _VERSIONS = (_V3_0, _V3_1)
-
-_INLINE_REGEX_FLAGS = re.compile(INLINE_REGEX_FLAGS)
 
 _OPENAPI_TYPES: dict[type, str] = {
     bool: "boolean",
@@ -1225,21 +1221,17 @@ def _oa_combinator(
         # search too, so it goes back out exactly as it came in.
         return {"pattern": node.pattern.pattern}
     if isinstance(node, Match):
-        source = node.pattern.pattern
-        # A bytes pattern has no OpenAPI form (schema strings are text), so it
-        # renders as a plain string rather than crashing on the missing ``.pattern``.
-        # A pattern whose flags change what it matches, set on the compiled pattern
-        # or by a group in the source, has no plain ``pattern`` spelling either.
-        if (
-            isinstance(source, bytes)
-            or regex_flags_change_meaning(node.pattern)
-            or _INLINE_REGEX_FLAGS.search(source)
-        ):
-            note_widening()
+        # The same ECMA-262 dialect as JSON Schema, and an unanchored search too,
+        # so the start anchor ``Match`` implies has to be written out. ``Match``
+        # rejects anything but a string, and ``pattern`` on its own constrains only
+        # strings, so the type has to travel with it.
+        source = ecma_pattern(node.pattern, anchor=True)
+        if source is None:
+            _imprecise(f"the pattern of {node!r}")
             return {"type": "string"}
-        # ``Match`` rejects anything but a string, and ``pattern`` on its own
-        # constrains only strings, so the type has to travel with it.
+
         return {"type": "string", "pattern": source}
+
     if isinstance(node, Equal | Literal):
         return _oa_enum([node.target if isinstance(node, Equal) else node.lit])
     if isinstance(node, In):

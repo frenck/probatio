@@ -31,7 +31,6 @@ from probatio._compile import recursion_guard
 from probatio.codecs._regex_safety import is_catastrophic
 from probatio.codecs._shared import (
     FORMAT_BY_TYPE,
-    INLINE_REGEX_FLAGS,
     STRING_TYPES,
     UNSUPPORTED,
     ExclusiveGroup,
@@ -43,6 +42,7 @@ from probatio.codecs._shared import (
     covers_every_property_name,
     custom_field,
     demands_presence,
+    ecma_pattern,
     either,
     encoding_root,
     ensure_list_branches,
@@ -68,7 +68,6 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     referenced_definition,
-    regex_flags_change_meaning,
     render_self,
     some_of_after_dropped_keys,
     widenings,
@@ -1578,60 +1577,24 @@ def _convert_named(node: Any) -> dict[str, Any] | None:
     return None
 
 
-# Regex syntax that Python's ``re`` accepts but JSON Schema's ECMA-262 dialect does
-# not. A ``pattern`` using one of these would be rejected, or silently behave
-# differently, in an external (non-Python) validator. The detection is conservative:
-# a false negative (a Python-only construct not listed) emits an invalid pattern, so
-# err toward listing; a false positive only drops a valid pattern, the safe direction.
-_PYTHON_ONLY_REGEX = re.compile(
-    r"\(\?P[<=]"  # named group (?P<n>...) or backreference (?P=n)
-    r"|\(\?\#"  # inline comment (?#...)
-    r"|\(\?\("  # conditional (?(id)yes|no)
-    r"|\(\?>"  # atomic group (?>...)
-    rf"|{INLINE_REGEX_FLAGS}"  # inline flags (?i), scoped (?im:...) or (?-i:...)
-    r"|(?<!\\)[*+?}]\+"  # possessive quantifier (*+ ++ ?+ }+), not an escape
-    r"|\\[AZ]",  # \A / \Z anchors, which ECMA-262 spells ^ / $
-)
-
-
 def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
     """Render a Match as a string, with a JSON Schema ``pattern`` when ECMA-safe.
 
     JSON Schema patterns are ECMA-262 regular expressions, while ``Match`` holds a
-    Python ``re`` pattern. A pattern that uses Python-only syntax is dropped, leaving
-    a plain ``{"type": "string"}``, so the emitted schema stays valid for an external
-    validator rather than carrying a pattern that validator would reject.
+    Python ``re`` pattern (see ``ecma_pattern``). One with no ECMA spelling, like a
+    Python-only construct, a ``bytes`` pattern or ``re.IGNORECASE``, is dropped,
+    leaving a plain ``{"type": "string"}``: a valid document, but wider than the
+    schema, which strict mode refuses.
 
-    ``Match`` validates with ``re.match`` (anchored at the start), while a JSON
-    Schema ``pattern`` is an unanchored ``re.search``. Wrapping an unanchored
-    source as ``^(?:...)`` preserves the start anchoring, so the emitted schema
-    does not accept a value with a matching suffix that ``Match`` rejects. A
-    ``_JsonPattern`` came *from* a JSON Schema ``pattern`` and already searches,
-    so it needs no wrapper and keeps its meaning across a round trip.
-
-    A ``bytes`` pattern has no JSON Schema (JSON strings are text), so it renders
-    as a plain string rather than crashing on the ``str``/``bytes`` mismatch. A
-    pattern whose flags change what it matches (``re.IGNORECASE`` and the like)
-    has no ECMA-262 spelling either, and is dropped the same way.
+    A ``_JsonPattern`` came *from* a JSON Schema ``pattern`` and already searches,
+    so it gets no start anchor and keeps its meaning across a round trip.
     """
-    source = node.pattern.pattern
-    if (
-        isinstance(source, bytes)
-        or _PYTHON_ONLY_REGEX.search(source)
-        or regex_flags_change_meaning(node.pattern)
-    ):
-        note_widening()
+    source = ecma_pattern(node.pattern, anchor=not isinstance(node, _JsonPattern))
+    if source is None:
+        _imprecise(f"the pattern of {node!r}")
         return {"type": "string"}
 
-    # A decoded ``pattern`` already carries the spec's search semantics, so it
-    # goes back out exactly as it came in.
-    if isinstance(node, _JsonPattern):
-        return {"type": "string", "pattern": source}
-
-    # A source already anchored at the start needs no wrapper; otherwise wrap it
-    # (grouped, so a top-level alternation stays under the anchor).
-    anchored = source if source.startswith("^") else f"^(?:{source})"
-    return {"type": "string", "pattern": anchored}
+    return {"type": "string", "pattern": source}
 
 
 def _convert_range(node: Range | Clamp) -> dict[str, Any]:

@@ -46,8 +46,10 @@ stays untyped, since a `string` stamp would reject the `1` in `In([1, "x"])`, an
 so does one with a list or dict member, like `In([[1, 2], [3]])`. An `In` with
 `fold_case` or `space` renders as a plain string (or open, with a non-string
 member), because an enum cannot list the spellings it normalizes; `strict=True`
-refuses that. A `Match` whose flags change what it matches, like `re.IGNORECASE`,
-renders as a plain string without its `pattern`. A bounded `Length` on its own
+refuses that. A `Match` pattern is anchored at the start, since `Match` is and
+an OpenAPI `pattern` is not. One whose flags change what it matches, like
+`re.IGNORECASE`, renders as a plain string without its `pattern`, which
+`strict=True` refuses as well. A bounded `Length` on its own
 renders one branch per sized type (`string`, `array`, `object`) with the bounds on
 that type's keyword, because
 `Length` accepts all three and `minLength` alone constrains only strings. Beside a
