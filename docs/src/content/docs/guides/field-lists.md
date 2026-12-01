@@ -73,9 +73,10 @@ mean the same thing, so both serialize.
 An `Any` of other alternatives is the next. A field has one type, so an `Any` can
 only become one when its alternatives all render the same field, or are all
 choices from a list (constants and `In`), which together make one `select`. Any
-other mix, `Any(int, str)` say, makes the oracle raise and take down the form;
-Probatio renders the open field, which accepts any value, rather than picking
-one alternative and turning the others away:
+other mix, `Any(int, str)` say, or an alternative with no field form at all,
+makes the oracle raise and take down the form; Probatio renders the open field,
+which accepts any value, rather than picking one alternative and turning the
+others away. A `None` alternative, or a nested `Maybe`, still admits null:
 
 ```python
 from probatio import Any, In, Schema, to_field_list

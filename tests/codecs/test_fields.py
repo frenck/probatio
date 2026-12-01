@@ -755,3 +755,25 @@ def test_any_keeps_the_null_a_nested_alternative_admits() -> None:
         "allow_none": True,
     }
     assert to_field_list(Schema(ProbAny(probatio.Maybe(int), str))) == {}
+
+
+def test_any_with_an_alternative_that_has_no_field_form_is_open() -> None:
+    """An alternative with no field form may take any value, so the field is open."""
+    assert to_field_list(Schema(ProbAny(int, {"k": int}))) == {}
+    assert to_field_list(Schema({"v": ProbAny({"k": int}, str)})) == [
+        {"name": "v", "required": False}
+    ]
+
+
+def test_any_still_surfaces_an_error_from_a_custom_serializer() -> None:
+    """Only the codec's own gap opens the field; a hook's error reaches the caller."""
+
+    def serializer(node: object) -> object:
+        """Fail loudly on ``str``, defer on everything else."""
+        if node is str:
+            message = "no strings here"
+            raise ValueError(message)
+        return UNSUPPORTED
+
+    with pytest.raises(ValueError, match="no strings here"):
+        to_field_list(Schema(ProbAny(int, str)), custom_serializer=serializer)

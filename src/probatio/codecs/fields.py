@@ -272,7 +272,17 @@ def _serialize_field(
 
 
 def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
-    """Render a single value schema as a value dict."""
+    """Render a single value schema as a value dict, or raise if it has none."""
+    field = _value_field(node, custom)
+    if field is None:
+        message = f"unable to serialize schema: {node!r}"
+        raise ValueError(message)
+
+    return field
+
+
+def _value_field(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0911
+    """Render a single value schema as a value dict, or None if it has no form."""
     if custom is not None:
         result = custom(node)
         if result is not UNSUPPORTED:
@@ -302,8 +312,8 @@ def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
         # is an ``int`` subclass, so it is covered. ``None`` is not a constant
         # there, so it falls through to the error, matching the oracle.
         return {"type": "constant", "value": node}
-    message = f"unable to serialize schema: {node!r}"
-    raise ValueError(message)
+
+    return None
 
 
 def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0911
@@ -435,14 +445,20 @@ def _serialize_alternatives(members: list[Any], custom: Any) -> dict[str, Any]:
 
     A field has one type, so it can only stand for an ``Any`` whose members all
     render the same field, or all offer choices from a list, which together are
-    one select. Members that differ otherwise (``Any(int, str)``) leave nothing
-    true to say but "any value", the open field. voluptuous-serialize raises
-    there instead, which takes down the whole form.
+    one select. Members that differ otherwise (``Any(int, str)``), or a member
+    with no field form at all, leave nothing true to say but "any value", the
+    open field. voluptuous-serialize raises there instead, which takes down the
+    whole form.
     """
     # A member that admits null (a nested ``Maybe``) says so with ``allow_none``.
     # That is about null, not about the field, so it is set aside while the
     # fields are compared and carried over to whatever they become.
-    rendered = [_serialize_value(member, custom) for member in members]
+    fields = [_value_field(member, custom) for member in members]
+    rendered = [field for field in fields if field is not None]
+    if len(rendered) < len(fields):
+        # A member with no field form may take any value, so the union may too.
+        return {}
+
     nullable = any(field.get("allow_none") for field in rendered)
     rendered = [
         {key: value for key, value in field.items() if key != "allow_none"}

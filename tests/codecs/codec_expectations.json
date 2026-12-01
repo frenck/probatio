@@ -210,7 +210,7 @@
     "openapi_3.1_strict": "ok"
   },
   "Any :: Any({'a': int}, {'b': str})": {
-    "field_list": "raises:ValueError",
+    "field_list": "empty",
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",
