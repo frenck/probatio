@@ -471,3 +471,31 @@ def _still_running(pid: int, *, within: float = 5.0) -> bool:
             return False
         time.sleep(0.05)
     return True
+
+
+def test_runner_runs_the_whole_slice_whatever_pytest_addopts_says(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An inherited ``-x`` cannot cut the slice short: ``--maxfail=0`` comes last."""
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-x")
+    seen = tmp_path / "arguments"
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > {seen}\n'
+        'printf \'%s\\n\' \'{"session": true, "exitstatus": 0, "counts": {}}\' '
+        '> "$PROBATIO_DIFFERENTIAL_REPORT"\n'
+    )
+    fake_python.chmod(0o755)
+    runner = Runner(
+        python=fake_python,
+        core=tmp_path,
+        output=tmp_path,
+        workers=0,
+        test_timeout=60,
+        run_timeout=60,
+        rerun_timeout=60,
+    )
+
+    runner.run(Side("head", tmp_path), ["t.py"], "head")
+
+    assert "--maxfail=0" in seen.read_text().splitlines()

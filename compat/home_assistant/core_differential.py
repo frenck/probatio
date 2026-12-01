@@ -485,6 +485,11 @@ class Runner:
             "--no-header",
             "-rfE",
             "--continue-on-collection-errors",
+            # Run the whole slice whatever PYTEST_ADDOPTS says: an inherited
+            # -x would stop at the first failure and still exit 1, and when
+            # that failure breaks both sides the comparison would read clean
+            # without ever reaching the rest. Command-line options win.
+            "--maxfail=0",
             f"--timeout={self.test_timeout}",
             f"--numprocesses={workers}",
         ]
