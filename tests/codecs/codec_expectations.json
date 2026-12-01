@@ -201,7 +201,7 @@
     "openapi_3.1_strict": "ok"
   },
   "Any :: Any(int, str)": {
-    "field_list": "rendered",
+    "field_list": "empty",
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",
@@ -1496,7 +1496,7 @@
     "openapi_3.1_strict": "ok"
   },
   "Or :: Or(int, str)": {
-    "field_list": "rendered",
+    "field_list": "empty",
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",

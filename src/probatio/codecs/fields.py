@@ -24,7 +24,9 @@ from probatio.codecs._shared import UNSUPPORTED, custom_field
 from probatio.codecs.jsonschema import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
+    Exclusive,
     Forbidden,
+    Inclusive,
     Optional,
     Required,
     Undefined,
@@ -211,28 +213,39 @@ def to_field_list(schema: Any, *, custom_serializer: Any = None) -> _Serialized:
     is called first for each node and may return a dict to override the default,
     or ``UNSUPPORTED`` to defer.
     """
+    required = False
     if isinstance(schema, Schema):
+        # ``Schema(..., required=True)`` makes every bare key required, so the
+        # field list has to say so too.
+        required = schema.required
         # A dataclass schema wraps its mapping in the construction step; the fields
         # being described live in the mapping.
         schema = (constructed_mapping(schema) or schema).schema
-    return _serialize_node(schema, custom_serializer)
+    return _serialize_node(schema, custom_serializer, required=required)
 
 
-def _serialize_node(node: Any, custom: Any) -> _Serialized:
+def _serialize_node(node: Any, custom: Any, *, required: bool) -> _Serialized:
     """Render a mapping as a field list, or any other node as a value dict."""
     if isinstance(node, dict):
         # A Forbidden key is a prohibition, not an input field, so it is left out
         # of the field list a frontend would render.
         return [
-            _serialize_field(key, value, custom)
+            _serialize_field(key, value, custom, required=required)
             for key, value in node.items()
             if not isinstance(key, Forbidden)
         ]
     return _serialize_value(node, custom)
 
 
-def _serialize_field(key: Any, value: Any, custom: Any) -> dict[str, Any]:
-    """Render one mapping key/value as a field dict."""
+def _serialize_field(
+    key: Any, value: Any, custom: Any, *, required: bool
+) -> dict[str, Any]:
+    """Render one mapping key/value as a field dict.
+
+    A bare key takes the schema's ``required`` setting. ``Inclusive`` and
+    ``Exclusive`` carry their own flag in place of ``optional``, as
+    voluptuous-serialize marks them.
+    """
     facets = resolve_key(key)
     marker = facets.marker
 
@@ -240,8 +253,12 @@ def _serialize_field(key: Any, value: Any, custom: Any) -> dict[str, Any]:
     field["name"] = facets.key
     if facets.description is not None:
         field["description"] = facets.description
-    field["required"] = isinstance(marker, Required)
-    if isinstance(marker, Optional):
+    field["required"] = isinstance(marker, Required) or (marker is None and required)
+    if isinstance(marker, Inclusive):
+        field["inclusive"] = True
+    elif isinstance(marker, Exclusive):
+        field["exclusive"] = True
+    elif isinstance(marker, Optional):
         field["optional"] = True
     if isinstance(marker, Optional | Required) and not isinstance(
         marker.default,
@@ -313,11 +330,11 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
         non_none = [member for member in node.validators if member is not None]
         if len(node.validators) == 2 and len(non_none) == 1:
             return _allow_none(_serialize_value(non_none[0], custom))
-        for validator in node.validators:
-            converted = _serialize_value(validator, custom)
-            if converted:
-                return converted
-        return {}
+        field = _serialize_alternatives(non_none, custom)
+        # A None member still admits null; the open field already does.
+        if field and len(non_none) < len(node.validators):
+            return _allow_none(field)
+        return field
 
     if isinstance(node, All):
         merged: dict[str, Any] = {}
@@ -411,6 +428,42 @@ def _narrow(key: str, current: Any, value: Any) -> Any:
         return _SERIALIZE_BOUNDS[key](current, value)
     except Exception:  # noqa: BLE001
         return value
+
+
+def _serialize_alternatives(members: list[Any], custom: Any) -> dict[str, Any]:
+    """Render the members of an ``Any``: their one field, or an open one.
+
+    A field has one type, so it can only stand for an ``Any`` whose members all
+    render the same field, or all offer choices from a list, which together are
+    one select. Members that differ otherwise (``Any(int, str)``) leave nothing
+    true to say but "any value", the open field. voluptuous-serialize raises
+    there instead, which takes down the whole form.
+    """
+    rendered = [_serialize_value(member, custom) for member in members]
+    if rendered and all(field == rendered[0] for field in rendered):
+        return rendered[0]
+
+    # Constants and selects are all choices from a list, so together they are
+    # one select over every option (``Any("a", "b")``, ``Any(In(...), In(...))``).
+    if rendered and all(
+        field.get("type") in ("constant", "select") for field in rendered
+    ):
+        # One entry per value, under the first label it was given.
+        options: list[Any] = []
+        for field in rendered:
+            choices = (
+                [(field["value"], field["value"])]
+                if field["type"] == "constant"
+                else field["options"]
+            )
+            options.extend(
+                (value, label)
+                for value, label in choices
+                if all(value != seen for seen, _label in options)
+            )
+        return {"type": "select", "options": options}
+
+    return {}
 
 
 def _serialize_typed(node: Any) -> dict[str, Any] | None:
