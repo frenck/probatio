@@ -222,7 +222,19 @@ def _run_case(file: str, case: dict[str, Any], result: DialectResult) -> list[st
 
 
 def run_suite(tests_dir: Path = TESTS_DIR) -> dict[str, DialectResult]:
-    """Run every dialect, keyed by dialect name."""
+    """Run every dialect, keyed by dialect name.
+
+    A missing or empty checkout is refused: run on nothing, every count would
+    be zero, and ``--update`` would write that over the pinned expectations,
+    reasons and all.
+    """
+    if not any(tests_dir.glob("*.json")):
+        message = (
+            f"no suite test files in {tests_dir}; fetch the suite first "
+            "(uv run --no-sync python compat/json-schema-suite/fetch_suite.py)"
+        )
+        raise FileNotFoundError(message)
+
     return {name: run_dialect(tests_dir, release) for name, release in DIALECTS.items()}
 
 
