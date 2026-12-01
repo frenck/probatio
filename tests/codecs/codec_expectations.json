@@ -2464,9 +2464,9 @@
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "map:required=True :: Schema({'a': int}, required=True)": {
@@ -2483,17 +2483,17 @@
     "json_schema": "wider",
     "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "map:{In: int} :: {In(['a','b']): int}": {
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "map:{Match: int} :: {Match('^x'): int}": {
@@ -2501,8 +2501,8 @@
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "map:{int: str} :: {int: str}": {
@@ -2510,9 +2510,9 @@
     "json_schema": "wider",
     "json_schema_strict": "refuses",
     "openapi_3.0": "wider",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "wider",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "map:{str: int} :: {str: int}": {
     "field_list": "rendered",

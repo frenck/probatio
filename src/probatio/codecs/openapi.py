@@ -69,6 +69,7 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
+    property_names_for,
     self_is_document_root,
     settle_bounds,
     some_of_after_dropped_keys,
@@ -583,6 +584,33 @@ def _record_variable_key(
     variable_values.append(pval)
 
 
+def _oa_property_names(
+    key_names: list[Any],
+    key_schemas: list[dict[str, Any]],
+    version: str,
+    *,
+    every_name_reaches_them: bool,
+) -> dict[str, Any] | None:
+    """Return the ``propertyNames`` the variable keys add up to, or None.
+
+    The rule is ``to_json_schema``'s, since OpenAPI 3.1 is JSON Schema. OpenAPI
+    3.0 has no ``propertyNames`` keyword, so a key constraint the rule would emit
+    is dropped there instead, and the drop reported: the document accepts names
+    the mapping rejects.
+    """
+    property_names = property_names_for(
+        key_names,
+        key_schemas,
+        every_name_reaches_them=every_name_reaches_them,
+        widen=_open,
+    )
+    if property_names is None or version == _V3_1:
+        return property_names
+
+    _open("a key validator on OpenAPI 3.0, which has no propertyNames keyword")
+    return None
+
+
 def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policies
     node: dict[Any, Any],
     custom: Any,
@@ -605,6 +633,9 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # key must not undo what a universal one established.
     variable_keys: list[Any] = []
     variable_values: list[dict[str, Any]] = []
+    # ...and the renderings of the keys that do not cover every name, which
+    # become ``propertyNames``.
+    key_schemas: list[dict[str, Any]] = []
     # The variable keys that keep what they match. A ``Remove`` is left out: it
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
@@ -738,10 +769,23 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 # A dict of its own, so the property can be told from one a later
                 # key writes, whatever a custom serializer hands back.
                 properties[pkey] = removed[pkey] = pval.copy()
+        elif not (isinstance(pkey, type) or callable(pkey)):
+            # A non-string literal key (``1``, ``None``) never matches a property
+            # name, which is always a string, so it adds nothing to the document.
+            # Treating it as a shape key would hand its value schema to every
+            # undeclared name. A required one rejects every object, though, and
+            # the document cannot say that.
+            if demands:
+                _open("a required key no property name can be")
         else:
             _record_variable_key(
                 pkey, pval, variable_keys, variable_values, demands=demands
             )
+            if not covers_every_property_name(pkey):
+                # A universal key is left unrendered. It constrains nothing, and
+                # ``Extra`` has no leaf form, so rendering it would report a
+                # widening that is not happening.
+                key_schemas.append(_oa(pkey, custom, version))
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):
                     removing_keys.append(pkey)
@@ -751,10 +795,13 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
 
     if forbids_every_other_name(node, closed=closed, widen=_open):
         # Only the ``Remove`` keys tried before it still let a name through; every
-        # other variable key is never reached.
+        # other variable key is never reached. No key schema is left for
+        # ``propertyNames``: a ``Remove`` that matches every name has none, and one
+        # that does not was just reported as a widening.
         variable_keys = removing_keys
         variable_values = removing_values
         keeping_keys = []
+        key_schemas = []
         additional = either(removing_values) if removing_values else dict(_NOTHING)
     else:
         additional = _absorb_extra(
@@ -769,10 +816,20 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
         widen=_open,
     )
 
+    # A declared property is matched ahead of the variable keys and never sees
+    # them, and an open mapping lets an unmatched key through with any value.
+    property_names = _oa_property_names(
+        variable_keys,
+        key_schemas,
+        version,
+        every_name_reaches_them=closed and not properties,
+    )
+
     dependent_required, group_constraints = _group_constraints(
         inclusive, exclusive, version
     )
     constraints = _ObjectConstraints(
+        property_names=property_names,
         required_any=constraint_groups,
         dependent_required=dependent_required,
         all_of=group_constraints,
@@ -823,12 +880,14 @@ def _oa_nothing(version: str) -> Any:
 class _ObjectConstraints:
     """The object-level constraints collected while walking a mapping's keys.
 
+    ``property_names`` is the 3.1 key schema every property name must match.
     ``required_any`` is the list of at-least-one name groups (a required ``Any``
     key), combined into one ``anyOf``. ``dependent_required`` is the merged 3.1
     all-or-none map. ``all_of`` holds the remaining group constraints (3.0
     all-or-none and every ``Exclusive`` group).
     """
 
+    property_names: dict[str, Any] | None = None
     required_any: list[list[str]] = field(default_factory=list)
     dependent_required: dict[str, list[str]] = field(default_factory=dict)
     all_of: list[dict[str, Any]] = field(default_factory=list)
@@ -1085,6 +1144,8 @@ def _assemble_object(
         # A closed mapping rejects undeclared keys; an open (REMOVE_EXTRA) one is
         # left without the keyword, accepting extra keys the way it strips them.
         result["additionalProperties"] = False
+    if constraints.property_names is not None:
+        result["propertyNames"] = constraints.property_names
     if constraints.required_any:
         result["anyOf"] = [
             {"required": list(combination)}

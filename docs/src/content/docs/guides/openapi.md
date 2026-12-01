@@ -253,6 +253,20 @@ rather than handing back the looser array without a word. An empty
 `prefixItems` cannot be empty), so on both versions the length keywords say all
 of it.
 
+A mapping key that matches by shape goes the same way. On 3.1 it renders as
+`propertyNames`, under the rules `to_json_schema` follows: only where every
+name reaches the key, so not beside a declared property and not on an open
+mapping. OpenAPI 3.0 has no `propertyNames`, so there the key constraint is
+dropped and `strict=True` reports it. A key that takes every name, such as
+`str` or `Extra`, constrains nothing and passes on both versions.
+
+```python
+from probatio import Match, Schema, to_openapi
+
+to_openapi(Schema({Match(r"^x-"): str}), openapi_version="3.1.0")
+# {'type': 'object', 'additionalProperties': {'type': 'string'}, 'propertyNames': {'type': 'string', 'pattern': '^x-'}}
+```
+
 ## Customizing the output
 
 `to_openapi` takes a `custom_serializer` hook, the same one `to_field_list` uses, to

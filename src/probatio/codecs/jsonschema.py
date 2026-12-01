@@ -73,6 +73,7 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
+    property_names_for,
     render_self,
     settle_bounds,
     some_of_after_dropped_keys,
@@ -613,6 +614,10 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             # strings), so emitting ``properties[name]`` would render an entry
             # ``json.dumps`` coerces to a string the schema does not actually
             # match. Skip it deliberately rather than emit a misleading property.
+            # A required one rejects every object, though, and the document
+            # cannot say that.
+            if demands_presence(marker, required_default=required_default):
+                _open("a required key no property name can be")
             continue
 
         if isinstance(marker, Remove):
@@ -673,23 +678,14 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
         "properties": properties,
         "additionalProperties": additional,
     }
-    # ``propertyNames`` constrains *every* property name, so it can only be
-    # emitted where every name really is constrained. A declared property is
-    # matched ahead of the variable keys and never sees them, and an open mapping
-    # lets an unmatched key through with any value at all. Emitting it in either
-    # case would reject input the mapping accepts.
-    # One universal key means every name is already matched, so there is nothing
-    # a key schema could add and nothing to report dropping.
-    property_names = (
-        None
-        if any(map(covers_every_property_name, variable_key_names))
-        else _property_names(variable_keys)
+    # A declared property is matched ahead of the variable keys and never sees
+    # them, and an open mapping lets an unmatched key through with any value.
+    property_names = property_names_for(
+        variable_key_names,
+        variable_keys,
+        every_name_reaches_them=not (properties or allow_extra),
+        widen=_open,
     )
-    if property_names is not None and (properties or allow_extra):
-        # Dropping it widens, so strict mode refuses: ``_open`` raises there. Its
-        # open-schema return is not wanted here, only that refusal.
-        _open("a key validator that does not constrain every property name")
-        property_names = None
     if property_names is not None:
         result["propertyNames"] = property_names
     if required:
@@ -855,7 +851,7 @@ def _additional_properties(
         covers_every_property_name(key) for key, _ in keeping_keys
     ):
         # The value schemas go with the key constraint, and strict mode refuses a
-        # silent drop. ``_property_names`` reports the *key* side; this is the
+        # silent drop. ``property_names_for`` reports the *key* side; this is the
         # value side, and only when there is something to lose. An accept-anything
         # value renders ``{}``, which ``additionalProperties: true`` already says,
         # and so does a mapping whose only variable keys are ``Remove`` keys.
@@ -885,77 +881,6 @@ def _record_variable_key(
     names.append(name)
     if not covers_every_property_name(name):
         keys.append(_child(name))
-
-
-# Key schemas that constrain nothing. Every JSON object key is a string, so
-# ``{"type": "string"}`` accepts them all, exactly like the empty schema.
-_ANY_KEY: tuple[dict[str, Any], ...] = ({}, {"type": "string"})
-
-
-def _property_names(variable_keys: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Combine the variable-key validators into one ``propertyNames``, or None.
-
-    None means "no constraint to emit". That covers a mapping with no variable
-    key, one whose key accepts everything (so the union does too), and one whose
-    key does not match strings, since a JSON property name always is one: a
-    coercing key like ``Coerce(int)`` renders as ``{"type": "integer"}``, which
-    no property name can satisfy, so emitting it would reject every object the
-    schema accepts. The union has to cover every key, so one unrepresentable
-    branch drops the whole keyword rather than over-constraining the rest.
-
-    Several restrictive keys ({In([...]): str, Match(...): int}) become an
-    ``anyOf``, since the engine accepts a key that matches any one of them.
-    """
-    if not variable_keys or any(key in _ANY_KEY for key in variable_keys):
-        return None
-    if not all(map(_matches_a_property_name, variable_keys)):
-        # A real key constraint with no JSON Schema form here, so it is dropped.
-        # That widens, which is what strict mode exists to refuse.
-        _open("a key validator that cannot match a property name")
-        return None
-    if len(variable_keys) == 1:
-        return variable_keys[0]
-    return {"anyOf": variable_keys}
-
-
-def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
-    """Whether a rendered key schema can match a string, the only kind of key.
-
-    A combinator is read through, with the quantifier its own semantics demand.
-    ``allOf`` holds every branch at once, so a property name has to satisfy all of
-    them; one string branch beside ``{"type": "integer"}`` describes a key nothing
-    can be, and emitting it would reject every object the mapping accepts. A union
-    only needs one branch to work out.
-
-    Anything else this cannot read reports False and drops the keyword, which
-    widens. Widening is the direction the encoder is allowed to be wrong in.
-    """
-    if key_schema.get("type") == "string":
-        return True
-    if "enum" in key_schema:
-        return all(isinstance(member, str) for member in key_schema["enum"])
-    if "const" in key_schema:
-        return isinstance(key_schema["const"], str)
-
-    # A merged ``All`` renders as ``allOf``, which is how a decoded pattern comes
-    # back around on a second trip; without this the constraint would be dropped
-    # there and the round trip would quietly widen.
-    branches = key_schema.get("allOf")
-    if isinstance(branches, list) and branches:
-        return all(
-            isinstance(branch, dict) and _matches_a_property_name(branch)
-            for branch in branches
-        )
-
-    for combinator in ("anyOf", "oneOf"):
-        union = key_schema.get(combinator)
-        if isinstance(union, list) and any(
-            isinstance(branch, dict) and _matches_a_property_name(branch)
-            for branch in union
-        ):
-            return True
-
-    return False
 
 
 def _decorate_property(

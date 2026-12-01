@@ -912,6 +912,19 @@ def test_non_string_literal_key_is_skipped() -> None:
     assert result["properties"] == {"a": {"type": "integer"}}
 
 
+def test_required_non_string_literal_key_is_reported() -> None:
+    """A required non-string key rejects every JSON object, which strict refuses."""
+    schema = Schema({Required(1): str})
+
+    assert to_json_schema(schema) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    with pytest.raises(SchemaError, match="no property name can be"):
+        to_json_schema(schema, strict=True)
+
+
 def test_empty_description_is_emitted() -> None:
     """An empty-string description is a real description, not dropped as falsy."""
     result = to_json_schema(Schema({Optional("a", description=""): int}))
