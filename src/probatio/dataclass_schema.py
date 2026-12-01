@@ -904,9 +904,9 @@ def _install_fused_interpreted(schema: Schema) -> None:
     directly. A ``Self``-using inner keeps the tower: its resolution runs through
     the inner ``Schema.__call__``'s active-root bookkeeping.
 
-    The fused engine lands wherever the interpreted validator lives: in
-    ``_interpreted`` when the schema armed for lazy compilation (it then also
-    becomes the generated code's bail-out fallback), else in ``_compiled``.
+    The fused engine lands wherever the interpreted validator lives (see
+    ``Schema._replace_interpreted``); on a schema armed for lazy compilation it
+    then also becomes the generated code's bail-out fallback.
     """
     # Force a lazily-deferred wrapper to build first, so its arming and engine are
     # in place before the fused engine replaces the interpreted one.
@@ -915,10 +915,7 @@ def _install_fused_interpreted(schema: Schema) -> None:
     if inner._uses_self:  # noqa: SLF001
         return
     fused = _fuse_validate_and_construct(inner._compiled, constructor)  # noqa: SLF001
-    if "_interpreted" in schema.__dict__:
-        schema._interpreted = fused  # noqa: SLF001
-    else:
-        schema._compiled = fused  # noqa: SLF001
+    schema._replace_interpreted(fused)  # noqa: SLF001
 
 
 # Distinguishes "the fast constructor has not been built yet" from "built, and the

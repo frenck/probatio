@@ -53,6 +53,77 @@ from probatio.markers import (
     Self,
 )
 
+# How a Schema's validator moves: the ``_compiled`` state machine
+#
+# ``Schema.__call__`` runs whatever ``_compiled`` holds. What it holds only ever
+# moves forward, through these states:
+#
+#                           __init__
+#                LAZY policy   |   anything else
+#              +---------------+---------------+
+#              v                               |
+#          DEFERRED                            |
+#     _compiled = _not_built                   |
+#              | first __call__, or            |
+#              | _ensure_built() (*)           |
+#              v                               v
+#          BUILT: _build() puts the interpreted engine in _compiled,
+#                 then _arm_compile() asks: compile it? (flag or policy says
+#                 so, and the shape is a mapping or sequence with no Self)
+#                       no |                        | yes
+#                          v                        v
+#                    INTERPRETED                  ARMED
+#               _compiled = engine        _interpreted = engine
+#                          ^              _compiled = _bootstrap
+#                          |                        |
+#                          | policy turned OFF      | first call: _bootstrap,
+#                          | since arming           | under _BOOTSTRAP_LOCK
+#                          +------------------------+
+#                                 flag or ON |      | AUTO
+#                                            v      v
+#                                 COMPILED  <------ COUNTING
+#                  _compiled = generated   call N   _compiled = _auto_counter
+#                  (or the engine, when the         (N = _AUTO_COMPILE_THRESHOLD)
+#                   shape does not generate)
+#
+#   (*) ``_ensure_built`` runs wherever the compiled form is read directly: a
+#       nested schema compiled into a parent, ``compile()``, a dataclass or
+#       TypedDict schema binding its recursive reference.
+#
+# ``compile()`` jumps from DEFERRED, INTERPRETED or ARMED straight to COMPILED.
+# From COUNTING a plain ``Schema`` stays put: the counter is not an engine the
+# generator reads, so it keeps counting and compiles at call N as usual. A
+# ``DataclassSchema`` (which overrides ``_compilable`` and ``_compile_from`` to
+# generate from its inner mapping) does compile there, with the counter as its
+# bail-out fallback, until call N replaces it once more.
+#
+# Who moves it: only ``Schema`` writes this state. ``__init__``, ``_build`` and
+# ``_arm_compile`` set it up; ``_install_validator`` makes every move after that;
+# ``_replace_interpreted`` is the one entry point for another module (the dataclass
+# schema swapping in its fused validate-and-construct engine while it is built).
+# Everyone else only reads: ``_interpreted_validator()`` while compiling a parent,
+# and ``_compiled`` itself on the validation path, which stays a plain attribute
+# read because it is the hot path (a method call there costs a frame per nested
+# value, and recursive ``Self`` validation budgets its stack in frames).
+#
+# Invariants:
+#
+# - ``_interpreted`` is in the instance dict exactly while the schema is ARMED.
+#   ``_install_validator`` stores the new validator before it drops
+#   ``_interpreted``, so a lock-free reader that finds ``_interpreted`` gone also
+#   finds ``_compiled`` final.
+# - ``_built`` flips from False to True once (under ``_BUILD_LOCK`` when deferred),
+#   and ``_uses_self`` is final from then on. The interpreted engine is final once
+#   the schema is handed to its caller (the dataclass fuse happens before that).
+# - A combinator or recursive reference may capture ``_compiled`` while it is
+#   still ``_bootstrap`` or the counter. Both delegate forever, so a stale capture
+#   is slower by one call, never wrong.
+# - Threads: the build and the ARMED resolution are each serialized by their lock.
+#   The AUTO counter is not, on purpose (see ``_auto_counter``): two threads can
+#   both reach N and compile twice, to the same result. ``compile()`` takes no
+#   lock, so call it before sharing a schema across threads, not while it races
+#   its own first validation.
+
 # ``_COMPILING_ROOT``/``_COMPILING_FOR_COMBINATOR`` (compile time) and
 # ``_ACTIVE_ROOT`` (validation time) live in ``_compile`` alongside the walk that
 # reads them; ``Schema`` imports them to set the root it is building or validating.
@@ -67,10 +138,10 @@ _VALIDATION_CONTEXT: ContextVar[Any] = ContextVar(
     default=None,
 )
 
-# True while an internal builder (a combinator branch through ``compile_schema``, a
-# dataclass/TypedDict inner) constructs a ``Schema`` whose compiled form it reads
-# immediately. Such a schema must build eagerly even under the LAZY policy, so the
-# deferral applies only to a top-level user schema.
+# True while ``compile_schema`` builds a combinator branch, whose compiled form it
+# reads immediately. Such a schema must build eagerly even under the LAZY policy.
+# (The dataclass and TypedDict builders do not set it: they force their schemas to
+# build with ``_ensure_built`` instead.)
 _INTERNAL_BUILD: ContextVar[bool] = ContextVar(
     "probatio_internal_build",
     default=False,
@@ -243,10 +314,14 @@ class Schema:
     call it with a value to validate that value.
     """
 
-    # The active validator: the compiled engine, the compile bootstrap, or, under
-    # the LAZY policy before first use, the ``_lazy_build`` stub (all callables of a
-    # value). Declared so every assignment site checks against the one type.
+    # The active validator, one per state of the machine drawn at the top of this
+    # module: ``_not_built``, the interpreted engine, ``_bootstrap``, the AUTO
+    # counter, or the generated validator (all callables of a value). Declared so
+    # every assignment site checks against the one type.
     _compiled: CompiledSchema
+    # The interpreted engine, parked here only while the schema is ARMED; absent
+    # from the instance dict in every other state, which is how ARMED is told apart.
+    _interpreted: CompiledSchema
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Warn when the subclass overrides a voluptuous compile hook Probatio never calls.
@@ -310,9 +385,11 @@ class Schema:
         # service, trigger, or websocket schema registered at startup) never pays to
         # build and never holds its validator tree. The default stays EAGER, so the
         # drop-in promise holds: a malformed schema still raises where it is defined.
-        # Only a plain top-level schema defers; a combinator branch, a dataclass or
-        # TypedDict inner (``_INTERNAL_BUILD``), a subclass, or an explicit
-        # ``compile=`` request builds now, since their compiled form is read at once.
+        # Only a plain top-level schema defers; a combinator branch
+        # (``_INTERNAL_BUILD``), a subclass, or an explicit ``compile=`` request
+        # builds now, since their compiled form is read at once. The plain schemas
+        # the dataclass and TypedDict builders make may defer, and are forced to
+        # build by the builder before it reads them.
         if (
             type(self) is Schema
             and compile is None
@@ -444,15 +521,46 @@ class Schema:
         self._compile_requested = True
         # A lazily-deferred schema must build before it can be compiled from.
         self._ensure_built()
-        # Resolve now. A schema armed for lazy compilation keeps the interpreted
-        # validator in ``_interpreted``; otherwise ``_compiled`` is still it. The
-        # swap lands before ``_interpreted`` is dropped: a combinator holding the
-        # armed bootstrap reads "``_interpreted`` gone" as "``_compiled`` is
-        # final", so the reverse order would hand it the bootstrap itself.
-        interpreted = self.__dict__.get("_interpreted", self._compiled)
-        self._compiled = self._compile_from(interpreted)
-        self.__dict__.pop("_interpreted", None)
+
+        self._install_validator(self._compile_from(self._interpreted_validator()))
         return self
+
+    def _interpreted_validator(self) -> CompiledSchema:
+        """Return the interpreted engine, wherever the current state keeps it.
+
+        An ARMED schema parks it in ``_interpreted`` (``_compiled`` is the
+        bootstrap); a BUILT or INTERPRETED one runs it as ``_compiled``. Past
+        ARMED this is whatever ``_compiled`` holds, the counter or the generated
+        validator, which every caller already treats as "not an engine to build
+        from". Read at compile time only, never per validation.
+        """
+        validator: CompiledSchema = self.__dict__.get("_interpreted", self._compiled)
+        return validator
+
+    def _replace_interpreted(self, engine: CompiledSchema) -> None:
+        """Swap in ``engine`` as the interpreted engine, wherever it is kept.
+
+        The one write another module makes: the dataclass schema replaces its
+        ``All`` tower with a fused validate-and-construct engine. Only valid
+        while the schema is still being built (BUILT, INTERPRETED, or ARMED,
+        before any call): an ARMED schema then generates from, and bails to,
+        the new engine.
+        """
+        if "_interpreted" in self.__dict__:
+            self._interpreted = engine
+        else:
+            self._compiled = engine
+
+    def _install_validator(self, validator: CompiledSchema) -> None:
+        """Make ``validator`` the active one, leaving ARMED (or COUNTING) for good.
+
+        The order is the invariant: ``_compiled`` is stored *before*
+        ``_interpreted`` is dropped. A combinator holding the armed bootstrap
+        reads "``_interpreted`` gone" as "``_compiled`` is final", so the
+        reverse order would hand it the bootstrap itself.
+        """
+        self._compiled = validator
+        self.__dict__.pop("_interpreted", None)
 
     def _arm_compile(self) -> None:
         """Set up first-use compilation when this schema is eligible.
@@ -468,7 +576,7 @@ class Schema:
             # arming it would only add a bootstrap a combinator could capture.
             return
 
-        self._interpreted: CompiledSchema = self._compiled
+        self._interpreted = self._compiled
         self._compiled = self._bootstrap
 
     def _compilable(self) -> bool:
@@ -496,6 +604,8 @@ class Schema:
         gone, and delegates. The lock covers only the swap, not the validation
         call after it.
         """
+        # A direct dict check, not an accessor: a combinator that captured this
+        # bootstrap calls it on every validation for as long as it lives.
         if "_interpreted" not in self.__dict__:
             return self._compiled(data)
 
@@ -507,14 +617,11 @@ class Schema:
             if interpreted is not None:  # pragma: no branch
                 flag = self._compile_requested
                 if flag is None and get_compile_policy() is CompilePolicy.AUTO:
-                    self._compiled = self._auto_counter(interpreted)
+                    self._install_validator(self._auto_counter(interpreted))
                 elif self._should_compile():
-                    self._compiled = self._compile_from(interpreted)
+                    self._install_validator(self._compile_from(interpreted))
                 else:
-                    self._compiled = interpreted
-                # Deleted only after the swap above, so the lock-free check can
-                # never observe the transition half-done.
-                del self.__dict__["_interpreted"]
+                    self._install_validator(interpreted)
 
         return self._compiled(data)
 
@@ -552,7 +659,8 @@ class Schema:
                     # Assigned only once the generation is done. Code generation
                     # is not quick, and a caller that arrives while it runs keeps
                     # validating interpreted.
-                    current = self._compiled = self._compile_from(interpreted)
+                    current = self._compile_from(interpreted)
+                    self._install_validator(current)
 
             return current(data)
 
