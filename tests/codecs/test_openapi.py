@@ -62,6 +62,12 @@ _ORACLE_VERSION = {"3.0": OpenApiVersion.V3, "3.1.0": OpenApiVersion.V3_1}
 _REFERENCE_VALIDATOR = {"3.0": OAS30Validator, "3.1.0": OAS31Validator}
 
 
+class _Switch(Enum):
+    """An enum whose value Python equates with ``True``."""
+
+    ON = 1
+
+
 class Color(Enum):
     """A string-valued enum, exercised by both libraries identically."""
 
@@ -2547,11 +2553,7 @@ def test_in_reads_an_iterator_container_once(version: str) -> None:
     ("container", "expected"),
     [
         pytest.param([(1, 2)], {}, id="tuple_only"),
-        pytest.param(
-            [1, (1, 2)],
-            {"not": {"type": "integer", "enum": [1]}},
-            id="tuple_beside_int",
-        ),
+        pytest.param([2, (1, 2)], {"not": {"enum": [2]}}, id="tuple_beside_int"),
     ],
 )
 def test_not_in_leaves_out_a_member_no_json_value_equals(
@@ -2568,6 +2570,225 @@ def test_strict_refuses_a_not_in_member_no_json_value_equals() -> None:
     """Leaving a member out of the ``not`` widens, which strict mode reports."""
     with pytest.raises(probatio.SchemaError, match="NotIn member"):
         to_openapi(Schema(probatio.NotIn([(1, 2)])), strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("container", "expected", "rejected"),
+    [
+        pytest.param([1], [1, True], [1, 1.0, True], id="one"),
+        pytest.param([0.0], [0.0, False], [0, 0.0, False], id="zero_float"),
+        pytest.param([True], [True, 1], [True, 1, 1.0], id="true"),
+        pytest.param([False], [False, 0], [False, 0, 0.0], id="false"),
+        pytest.param([2], [2], [2, 2.0], id="no_twin"),
+    ],
+)
+def test_not_in_excludes_what_python_equates_across_types(
+    container: list[Any], expected: list[Any], rejected: list[Any], version: str
+) -> None:
+    """``NotIn([1])`` rejects ``True`` and ``1.0``, and so does the document.
+
+    The enum stands under the ``not`` without a type: on 3.0 ``type: integer``
+    leaves ``1.0`` out of the excluded set.
+    """
+    schema = Schema(probatio.NotIn(container))
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert document == {"not": {"enum": expected}}
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+    for value in rejected:
+        assert not _accepts(schema, value)
+        assert not _validates(document, version, value)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_not_in_reports_a_container_member_it_cannot_expand(version: str) -> None:
+    """``NotIn([[1]])`` also rejects ``[True]``, which the document lets through."""
+    schema = Schema(probatio.NotIn([[1]]))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert not _accepts(schema, [True])
+    assert _validates(document, version, [True])
+    with pytest.raises(probatio.SchemaError, match="NotIn member holding a value"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_not_in_with_no_members_accepts_everything(version: str) -> None:
+    """Nothing to exclude is the empty schema, never an empty enum."""
+    assert to_openapi(Schema(probatio.NotIn([])), openapi_version=version) == {}
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        pytest.param("3.0", {"not": {}}, id="3.0"),
+        pytest.param("3.1.0", {"enum": []}, id="3.1"),
+    ],
+)
+def test_in_with_no_members_accepts_nothing(
+    version: str, expected: dict[str, Any]
+) -> None:
+    """3.0 wants a non-empty enum, so an empty ``In`` takes its spelling of nothing."""
+    document = to_openapi(Schema(probatio.In([])), openapi_version=version)
+
+    assert document == expected
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+    assert not _validates(document, version, "a")
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_in_keeps_its_enum_where_python_equates_across_types(version: str) -> None:
+    """``In([1])`` takes ``True`` too, a narrowing the document is allowed."""
+    document = to_openapi(
+        Schema(probatio.In([1])), openapi_version=version, strict=True
+    )
+
+    assert document == {"type": "integer", "enum": [1]}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "other", "value"),
+    [
+        pytest.param(probatio.In([1]), bool, True, id="in"),
+        pytest.param(probatio.Equal(True), int, 1, id="equal"),
+        pytest.param(1, bool, True, id="literal_value"),
+        pytest.param(probatio.In([[1]]), list, [True], id="container"),
+    ],
+)
+def test_exactly_one_over_a_branch_equal_across_types_is_any_of(
+    validator: Any, other: type, value: Any, version: str
+) -> None:
+    """A value both branches take in Python matches one in JSON, so no ``oneOf``."""
+    schema = Schema(probatio.SomeOf([validator, other], min_valid=1, max_valid=1))
+    document = to_openapi(schema, openapi_version=version)
+
+    # Both branches take the value, so the schema rejects it. A ``oneOf`` would
+    # see one match and accept it, silently.
+    assert not _accepts(schema, value)
+    assert "oneOf" not in document
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param(probatio.In([2]), id="in"),
+        pytest.param(probatio.Equal(2), id="equal"),
+        pytest.param(2, id="literal_value"),
+        pytest.param(probatio.from_json_schema({"const": 2}), id="decoded_const"),
+    ],
+)
+def test_exactly_one_over_an_integer_enum_is_any_of_on_3_0(validator: Any) -> None:
+    """3.0's ``integer`` turns ``2.0`` away, so only the float branch would match."""
+    schema = Schema(probatio.SomeOf([validator, float], min_valid=1, max_valid=1))
+    document = to_openapi(schema)
+
+    # ``2 == 2.0``, so both branches take it and the schema rejects it.
+    assert not _accepts(schema, 2.0)
+    assert "oneOf" not in document
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, strict=True)
+
+
+def test_exactly_one_over_an_integer_enum_stays_one_of_on_3_1() -> None:
+    """3.1's ``integer`` takes ``2.0``, so the ``oneOf`` counts both matches."""
+    schema = Schema(
+        probatio.SomeOf([probatio.In([2]), float], min_valid=1, max_valid=1)
+    )
+    document = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    assert list(document) == ["oneOf"]
+    assert not _validates(document, "3.1.0", 2.0)
+
+
+def test_a_decoded_not_over_an_integer_const_opens_on_3_0() -> None:
+    """``not: {type: integer, enum: [0]}`` would let ``0.0`` through on 3.0."""
+    schema = probatio.from_json_schema({"not": {"const": 0}})
+
+    assert not _accepts(schema, 0.0)
+    assert to_openapi(schema) == {}
+    with pytest.raises(probatio.SchemaError, match="not whose subschema"):
+        to_openapi(schema, strict=True)
+
+
+def test_a_decoded_not_over_an_integer_const_stays_on_3_1() -> None:
+    """3.1 keeps the ``const``, which excludes ``0.0`` as well."""
+    schema = probatio.from_json_schema({"not": {"const": 0}})
+    document = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    assert document == {"not": {"const": 0}}
+    assert not _validates(document, "3.1.0", 0.0)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param(probatio.Literal(0), id="literal"),
+        pytest.param(_Switch, id="enum_type"),
+    ],
+)
+def test_every_equality_rendering_keeps_an_exactly_one_out(validator: Any) -> None:
+    """Each validator that compares with ``==`` turns an exactly-one into ``anyOf``."""
+    schema = Schema(probatio.SomeOf([validator, bool], min_valid=1, max_valid=1))
+
+    assert "oneOf" not in to_openapi(schema)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_unique_without_items_is_reported(version: str) -> None:
+    """``Unique`` counts ``1`` and ``true`` as one item, which ``uniqueItems`` does not."""
+    schema = Schema(probatio.Unique())
+    document = to_openapi(schema, openapi_version=version)
+
+    assert not _accepts(schema, [1, True])
+    assert _validates(document, version, [1, True])
+    with pytest.raises(probatio.SchemaError, match="item comparison of a Unique"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            probatio.All(probatio.Unique(), probatio.Length(min=1)), id="no_items"
+        ),
+        pytest.param(
+            probatio.All([probatio.Any(int, bool)], probatio.Unique()), id="mixed"
+        ),
+        pytest.param(
+            probatio.All(
+                probatio.Unique(), probatio.Any(int, str), probatio.Any(str, bool)
+            ),
+            id="conflict",
+        ),
+    ],
+)
+def test_unique_in_an_all_over_items_that_may_mix_is_reported(
+    schema: Any, version: str
+) -> None:
+    """Only items of one scalar type rule out what a Python set sees differently."""
+    with pytest.raises(probatio.SchemaError, match="item comparison of a Unique"):
+        to_openapi(Schema(schema), openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("item", [str, int, float, bool])
+def test_unique_over_items_of_one_scalar_type_is_exact(
+    item: type, version: str
+) -> None:
+    """Items of one scalar JSON type never mix a boolean with a number."""
+    document = to_openapi(
+        Schema(probatio.All([item], probatio.Unique())),
+        openapi_version=version,
+        strict=True,
+    )
+
+    assert document["uniqueItems"] is True
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

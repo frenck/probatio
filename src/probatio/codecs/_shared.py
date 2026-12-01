@@ -1584,6 +1584,78 @@ def widenings() -> int:
     return _WIDENINGS.get()
 
 
+# How many equality renderings so far turned away a JSON value of another type
+# that their validator accepts (``enum: [1]`` and ``true``). Kept apart from the
+# widenings: strict mode reads those, and this narrowing is a named one it lets be.
+_CROSS_TYPE_NARROWINGS: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "_CROSS_TYPE_NARROWINGS", default=0
+)
+
+
+def note_cross_type_narrowing(members: Iterable[Any]) -> None:
+    """Record an equality rendering whose members Python equates across JSON types.
+
+    ``In([1])`` accepts ``True``, since ``True == 1``, and its ``enum: [1]`` does
+    not. On its own that is a narrowing the document is allowed (the value to
+    send is ``1``). Under a construct that flips polarity it is not: a ``not``
+    then lets ``true`` through, and a ``oneOf`` counts one match where the
+    validator saw two. Such a construct compares ``inexact_renderings`` before
+    and after its children, the way it would for a widening.
+
+    Only recorded when a member actually has such a twin, so an ``In`` of strings
+    leaves a ``oneOf`` around it exact.
+    """
+    if any(has_cross_type_twin(member) for member in members):
+        count_cross_type_narrowing()
+
+
+def count_cross_type_narrowing() -> None:
+    """Record one cross-type narrowing outright, whatever the members are.
+
+    For a rendering whose narrowing comes from its own form rather than from a
+    member: an OpenAPI 3.0 ``type: integer`` beside an enum turns away ``2.0``,
+    which ``In([2])`` takes, for every integral member alike.
+    """
+    _CROSS_TYPE_NARROWINGS.set(_CROSS_TYPE_NARROWINGS.get() + 1)
+
+
+def inexact_renderings() -> tuple[int, int]:
+    """Return the widenings and cross-type narrowings so far, to compare across a render.
+
+    For the constructs a narrowing turns into a widening: a ``not``, an exactly-one
+    ``oneOf``, a ``maxContains``. Anything else reads ``widenings`` alone.
+    """
+    return _WIDENINGS.get(), _CROSS_TYPE_NARROWINGS.get()
+
+
+def has_cross_type_twin(member: Any) -> bool:
+    """Whether a JSON value of another type equals ``member`` in Python.
+
+    ``True == 1 == 1.0`` and ``False == 0 == 0.0``, where JSON keeps booleans and
+    numbers apart. So a boolean has a twin, a number has one when it equals 0 or
+    1, and a list or a dict has one when anything inside does. A number whose
+    class brings its own equality could equal anything, so it counts as having
+    one. Anything else (a string, null, a tuple no JSON value equals) has none.
+    """
+    if isinstance(member, bool):
+        return True
+
+    if isinstance(member, int | float):
+        builtin = int if isinstance(member, int) else float
+        if type(member).__eq__ is not builtin.__eq__:
+            return True
+
+        return member in (0, 1)
+
+    if type(member) is list:
+        return any(has_cross_type_twin(item) for item in member)
+
+    if type(member) is dict:
+        return any(has_cross_type_twin(value) for value in member.values())
+
+    return False
+
+
 # The validators ``from_json_schema`` builds come back out of both encoders. The
 # rules below are the parts that do not depend on the encoder: what the decoded
 # keyword means, and when re-emitting it would narrow. Each encoder hands in how
@@ -1681,6 +1753,51 @@ class RawNumber(dict[str, Any]):
         self.compares = compares or bool(bounds)
 
 
+class UniqueItems(dict[str, Any]):
+    """The rendering of a ``Unique`` as one part of an ``All``, judged once merged.
+
+    Whether ``uniqueItems`` says what ``Unique`` does depends on the items, and
+    only the ``All`` knows those (see ``unique_widens``). A type of its own so the
+    ``All`` can find it among its parts.
+    """
+
+
+# Why a ``uniqueItems`` can be wider than the ``Unique`` it renders.
+UNIQUE_REASON = (
+    "the item comparison of a Unique, which counts 1 and true as one item and "
+    "refuses an array of lists or objects"
+)
+
+# The JSON types whose values a Python ``set`` tells apart the way ``uniqueItems``
+# does. A number and a boolean never meet in one of them, and none is unhashable.
+_SET_ALIKE_TYPES = frozenset({"string", "number", "integer", "boolean", "null"})
+
+
+def unique_widens(parts: list[dict[str, Any]]) -> bool:
+    """Whether a ``Unique`` among the rendered parts of an ``All`` renders wider.
+
+    ``Unique`` puts the items in a ``set``. There ``1`` and ``True`` are one item
+    where JSON sees two, and a list or a dict cannot go in at all where JSON
+    compares them, so ``uniqueItems`` accepts arrays ``Unique`` rejects. Unless a
+    part keeps every item to one scalar JSON type: then neither can happen.
+    """
+    if not any(isinstance(part, UniqueItems) for part in parts):
+        return False
+
+    return not any(_items_set_alike(part.get("items")) for part in parts)
+
+
+def _items_set_alike(items: Any) -> bool:
+    """Whether an ``items`` schema keeps every item to one scalar JSON type."""
+    if not isinstance(items, dict):
+        return False
+
+    # A list of types (``["string", "null"]`` on 3.1) may mix them, so only a
+    # single one counts.
+    item_type = items.get("type")
+    return isinstance(item_type, str) and item_type in _SET_ALIKE_TYPES
+
+
 def compares_numbers(low: Any, high: Any) -> bool:
     """Whether a range with these bounds compares the value with a number.
 
@@ -1708,10 +1825,13 @@ def standalone(part: dict[str, Any]) -> dict[str, Any]:
 
     A validator that never measures the value passes every one, so that is the
     empty schema: a ``Length`` with no bounds, a ``Range`` that compares nothing.
-    Any other part is already whole.
+    A ``Unique`` was judged by the ``All`` already and hands back its plain
+    keywords. Any other part is already whole.
     """
     if isinstance(part, RawNumber):
         return {"type": "number", **part} if part.compares else {}
+    if isinstance(part, UniqueItems):
+        return dict(part)
     if not isinstance(part, RawLength) or not part:
         return part
 
@@ -1831,12 +1951,15 @@ def negation(
 
     A subschema rendered wider than its validator makes the negation narrower
     (``{"not": {}}`` rejects everything), so then the whole negation opens
-    instead. Strict mode already refused the inner widening.
+    instead. Strict mode already refused the inner widening. A subschema that
+    turns away a value of another type its validator equals (``enum: [1]`` and
+    ``true``) would make the negation let that value through, so it opens too,
+    and that one strict mode refuses here.
     """
-    before = widenings()
+    before = inexact_renderings()
     negated = render()
-    if widenings() != before:
-        return widen("a not whose subschema renders wider than its validator")
+    if inexact_renderings() != before:
+        return widen("a not whose subschema does not render exactly")
 
     return {"not": negated}
 
@@ -1857,15 +1980,18 @@ def contains_count(
     An item subschema rendered wider than its validator matches more items, which
     a ``minContains`` only makes easier but a ``maxContains`` turns into rejecting
     an array the validator accepts. So ``maxContains`` is then left out: a widening
-    on top, which strict mode refuses (as it already did the inner one).
+    on top, which strict mode refuses (as it already did the inner one). An item
+    subschema that matches fewer items, by turning away a value of another type
+    its validator equals, would let a ``maxContains`` pass one too many, so it is
+    left out then as well.
     """
-    before = widenings()
+    before = inexact_renderings()
     result: dict[str, Any] = {"contains": render_item()}
     if minimum != 1:
         result["minContains"] = minimum
     if maximum is not None:
-        if widenings() != before:
-            widen("a maxContains over an item subschema that renders wider")
+        if inexact_renderings() != before:
+            widen("a maxContains over an item subschema that does not render exactly")
         else:
             result["maxContains"] = maximum
 
@@ -1896,13 +2022,14 @@ class _EncodingState:
     the stack is empty. The remaining fields serve the ``$defs`` rendering: the
     hoisted ``definitions`` by name, what a ``Schema`` instance was given
     (``by_schema``, keyed on identity so one instance is one definition: its name,
-    and whether rendering it widened), and how many names were handed out.
+    whether rendering it widened, and whether it narrowed across types), and how
+    many names were handed out.
     """
 
     root_wrappers: frozenset[int] = frozenset()
     frames: list[_SelfFrame] = field(default_factory=list)
     definitions: dict[str, dict[str, Any]] = field(default_factory=dict)
-    by_schema: dict[int, tuple[str, bool]] = field(default_factory=dict)
+    by_schema: dict[int, tuple[str, bool, bool]] = field(default_factory=dict)
     issued: int = 0
 
 
@@ -1947,9 +2074,11 @@ def encoding_root(schema: Any) -> Generator[_EncodingState]:
     state = _EncodingState(root_wrappers(schema))
     token = _SELF_SCOPE.set(state)
     widened = _WIDENINGS.set(_WIDENINGS.get())
+    narrowed = _CROSS_TYPE_NARROWINGS.set(_CROSS_TYPE_NARROWINGS.get())
     try:
         yield state
     finally:
+        _CROSS_TYPE_NARROWINGS.reset(narrowed)
         _WIDENINGS.reset(widened)
         _SELF_SCOPE.reset(token)
 
@@ -2060,15 +2189,19 @@ def hoisted_scope(
         return render()
 
     if isinstance(node, Schema) and id(node) in state.by_schema:
-        name, widened = state.by_schema[id(node)]
+        name, widened, narrowed = state.by_schema[id(node)]
         # The definition is not rendered again, so what its rendering reported
-        # is: a construct around this use has to learn that it widened.
+        # is: a construct around this use has to learn that it widened, or that
+        # it narrowed across types.
         if widened:
             note_widening()
+        if narrowed:
+            count_cross_type_narrowing()
 
         return definition_reference(name)
 
     before = widenings()
+    narrowings_before = _CROSS_TYPE_NARROWINGS.get()
     frame = _SelfFrame()
     state.frames.append(frame)
     try:
@@ -2087,7 +2220,8 @@ def hoisted_scope(
 
     state.definitions[frame.name] = body
     if isinstance(node, Schema):
-        state.by_schema[id(node)] = (frame.name, widened)
+        narrowed = _CROSS_TYPE_NARROWINGS.get() != narrowings_before
+        state.by_schema[id(node)] = (frame.name, widened, narrowed)
 
     return definition_reference(frame.name)
 
@@ -2124,6 +2258,50 @@ def members_a_json_value_can_equal(members: list[Any]) -> list[Any]:
     safe direction, where keeping it rejects a value that is valid.
     """
     return [member for member in members if _compares_like_its_json_form(member)]
+
+
+def with_cross_type_twins(members: list[Any]) -> tuple[list[Any], bool]:
+    """Add the JSON values of another type that Python equates with the members.
+
+    For the members a ``NotIn`` excludes, each already one a JSON value can equal
+    (see ``members_a_json_value_can_equal``). ``NotIn([1])`` rejects ``True``
+    too, and the document has to exclude ``true`` alongside ``1`` to say so: a
+    ``1`` or a ``1.0`` brings ``true``, a ``0`` brings ``false``, and the other
+    way round a boolean brings its number. JSON compares numbers by value, so
+    ``1`` excludes ``1.0`` as well.
+
+    A list or a dict with a twin inside has too many to list (every mix of
+    ``1`` and ``true`` in every place), so it stays as it is. The second value
+    says whether every member was covered, which the caller reports otherwise.
+    """
+    listed = {_scalar_key(member) for member in members if _is_scalar(member)}
+    expanded: list[Any] = []
+    complete = True
+    for member in members:
+        expanded.append(member)
+        if not has_cross_type_twin(member):
+            continue
+
+        if not _is_scalar(member):
+            complete = False
+            continue
+
+        twin = int(member) if isinstance(member, bool) else bool(member)
+        if _scalar_key(twin) not in listed:
+            listed.add(_scalar_key(twin))
+            expanded.append(twin)
+
+    return expanded, complete
+
+
+def _is_scalar(member: Any) -> bool:
+    """Whether a member is a JSON scalar: a string, a number, a boolean or null."""
+    return member is None or isinstance(member, str | int | float)
+
+
+def _scalar_key(member: Any) -> tuple[bool, Any]:
+    """Key a JSON scalar by JSON equality: a boolean never matches a number."""
+    return isinstance(member, bool), member
 
 
 def _compares_like_its_json_form(member: Any) -> bool:

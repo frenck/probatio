@@ -153,7 +153,26 @@ accepts. Where it cannot express a construct exactly it widens (an open `{}`, or
 a looser keyword), so the emitted schema stays a superset of what Probatio
 validates. One more place where the two part ways is equality: Python counts
 `True` equal to `1`, so `Equal(1)` and `In([1, 2])` accept `True`, and JSON Schema
-does not let `true` match `1`. Two options tune the widening:
+does not let `true` match `1`. The document asks for the `1`, which is what to
+send. Where that narrowing would turn into a widening, the encoder covers it.
+`NotIn([1])` rejects `true` too, so its `not` lists `true` beside `1` (a list or
+an object member holding a boolean, `0` or `1` cannot list every mix, and is
+reported). An exactly-one `SomeOf` over such a branch renders `anyOf`, since
+`oneOf` would count one match where Python counts two, and reports it. `Unique()`
+counts `1` and `true` as one item and refuses an array of lists, which
+`uniqueItems` does not, so it is reported unless its `All` keeps the items to one
+scalar type, as in `All([str], Unique())`.
+
+```python
+from probatio import All, NotIn, Schema, Unique, to_json_schema
+
+to_json_schema(Schema(NotIn([1])))
+# {'not': {'enum': [1, True]}}
+to_json_schema(Schema(All([str], Unique())), strict=True)
+# {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True}
+```
+
+Two options tune the widening:
 
 - `strict=True` raises `SchemaError` for a construct with no JSON Schema form (an
   unknown validator, a `Coerce` with a non-type target, an `enum` member with no
@@ -216,10 +235,10 @@ its document is a plain empty array, which decodes to a list schema with a
 | Probatio construct            | JSON Schema output                                                                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `ExactSequence`               | `prefixItems` (with `items: false`, matching `minItems`/`maxItems`); an empty one leaves `prefixItems` out, since it cannot be empty |
-| `Unique`                      | `uniqueItems`                                                                                                                        |
+| `Unique`                      | `uniqueItems`; reported unless an `All` keeps the items to one scalar type                                                           |
 | `Contains`                    | `contains`                                                                                                                           |
 | `Equal` / `Literal`           | `const` (`type: null` for a `None` target)                                                                                           |
-| `NotIn`                       | `not` over an `enum`                                                                                                                 |
+| `NotIn`                       | `not` over an `enum`, with `true` beside a `1` and `false` beside a `0`, and the other way round                                     |
 | `In` (`fold_case`, `space`)   | `type: string` when every member is a string, else open; `strict=True` refuses                                                       |
 | `Match` with flags            | a plain string when a flag like `re.IGNORECASE` or Python-only syntax changes what it matches; `strict=True` refuses                 |
 | `Email` / `Email()`           | `format: email`                                                                                                                      |

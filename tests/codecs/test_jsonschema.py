@@ -92,7 +92,13 @@ from probatio import (
     Url,
 )
 from probatio.codecs._shared import overridden_base
-from probatio.codecs.jsonschema import _WhenType, from_json_schema, to_json_schema
+from probatio.codecs.jsonschema import (
+    _ContainsCount,
+    _Not,
+    _WhenType,
+    from_json_schema,
+    to_json_schema,
+)
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
 
@@ -164,8 +170,8 @@ def test_in_becomes_enum() -> None:
 def test_unordered_containers_emit_a_stable_order() -> None:
     """A set has no order, so its emitted enum/items are sorted for deterministic output."""
     assert to_json_schema(Schema(In({"c", "a", "b"}))) == {"enum": ["a", "b", "c"]}
-    assert to_json_schema(Schema(NotIn(frozenset({3, 1, 2})))) == {
-        "not": {"enum": [1, 2, 3]},
+    assert to_json_schema(Schema(NotIn(frozenset({4, 2, 3})))) == {
+        "not": {"enum": [2, 3, 4]},
     }
     # A set of element schemas renders a stable anyOf regardless of iteration order.
     assert to_json_schema(Schema({Range(min=1), Range(min=2)}))["items"] == {
@@ -436,7 +442,10 @@ def test_a_non_finite_default_is_left_out() -> None:
             },
         ),
         (dict[str, typing.Any], {"type": "object"}),
-        (Unique(), {"type": "array", "uniqueItems": True}),
+        (
+            All([str], Unique()),
+            {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+        ),
     ],
     ids=[
         "list",
@@ -449,7 +458,7 @@ def test_a_non_finite_default_is_left_out() -> None:
         "list-of-ellipsis",
         "dict",
         "dict-any",
-        "unique",
+        "unique-strings",
     ],
 )
 def test_a_declared_container_type_renders_as_declared(
@@ -904,7 +913,7 @@ def test_a_null_round_trip_is_a_structural_fixpoint() -> None:
 
 def test_not_in_encodes_to_not_enum() -> None:
     """NotIn encodes to a JSON Schema not over an enum."""
-    assert to_json_schema(Schema(NotIn([1, 2]))) == {"not": {"enum": [1, 2]}}
+    assert to_json_schema(Schema(NotIn([2, 3]))) == {"not": {"enum": [2, 3]}}
 
 
 def test_nested_required_default_propagates() -> None:
@@ -3112,7 +3121,7 @@ def test_in_reads_an_iterator_container_once() -> None:
     ("container", "expected"),
     [
         pytest.param([(1, 2)], {}, id="tuple_only"),
-        pytest.param([1, (1, 2)], {"not": {"enum": [1]}}, id="tuple_beside_int"),
+        pytest.param([2, (1, 2)], {"not": {"enum": [2]}}, id="tuple_beside_int"),
         pytest.param([dt.date(2020, 1, 1)], {}, id="date"),
         pytest.param([[(1, 2)]], {}, id="tuple_nested_in_list"),
     ],
@@ -3128,6 +3137,187 @@ def test_not_in_leaves_out_a_member_no_json_value_equals(
     rendered = json.loads(json.dumps(container[-1], default=str))
     assert Schema(NotIn(container))(rendered) == rendered
     jsonschema.validate(rendered, document)
+
+
+class _Level(enum.Enum):
+    """An enum whose value Python equates with ``True``."""
+
+    ON = 1
+
+
+@pytest.mark.parametrize(
+    ("container", "expected", "rejected"),
+    [
+        pytest.param([1], [1, True], [1, 1.0, True], id="one"),
+        pytest.param([0.0], [0.0, False], [0, 0.0, False], id="zero_float"),
+        pytest.param([True], [True, 1], [True, 1, 1.0], id="true"),
+        pytest.param([False], [False, 0], [False, 0, 0.0], id="false"),
+        pytest.param([1, True], [1, True], [1, True], id="both_listed"),
+        pytest.param([2, "a"], [2, "a"], [2, "a"], id="no_twin"),
+    ],
+)
+def test_not_in_excludes_what_python_equates_across_types(
+    container: list[object], expected: list[object], rejected: list[object]
+) -> None:
+    """``NotIn([1])`` rejects ``True``, so the document excludes ``true`` as well."""
+    schema = Schema(NotIn(container))
+    document = to_json_schema(schema, strict=True)
+
+    assert document == {"not": {"enum": expected}}
+    for value in rejected:
+        with pytest.raises(Invalid):
+            schema(value)
+        assert not jsonschema.Draft202012Validator(document).is_valid(value)
+
+
+def test_not_in_reports_a_container_member_it_cannot_expand() -> None:
+    """``NotIn([[1]])`` also rejects ``[True]``, which the document lets through."""
+    schema = Schema(NotIn([[1]]))
+    document = to_json_schema(schema)
+
+    assert document == {"not": {"enum": [[1]]}}
+    with pytest.raises(Invalid):
+        schema([True])
+    assert jsonschema.Draft202012Validator(document).is_valid([True])
+    with pytest.raises(SchemaError, match="NotIn member holding a value Python"):
+        to_json_schema(schema, strict=True)
+
+
+def test_in_keeps_its_enum_where_python_equates_across_types() -> None:
+    """``In([1])`` takes ``True`` too, a narrowing the document is allowed."""
+    assert to_json_schema(Schema(In([1])), strict=True) == {"enum": [1]}
+
+
+@pytest.mark.parametrize(
+    ("validator", "other", "value"),
+    [
+        pytest.param(In([1]), bool, True, id="in"),
+        pytest.param(Equal(True), int, 1, id="equal"),
+        pytest.param(1, bool, True, id="literal_value"),
+        pytest.param(In([[1]]), list, [True], id="container"),
+    ],
+)
+def test_exactly_one_over_a_branch_equal_across_types_is_any_of(
+    validator: object, other: type, value: object
+) -> None:
+    """A value both branches take in Python matches one in JSON, so no ``oneOf``."""
+    schema = Schema(SomeOf([validator, other], min_valid=1, max_valid=1))
+    document = to_json_schema(schema)
+
+    # Both branches take the value, so the schema rejects it. A ``oneOf`` would
+    # see one match and accept it, silently.
+    with pytest.raises(Invalid):
+        schema(value)
+    assert "oneOf" not in document
+    jsonschema.Draft202012Validator.check_schema(document)
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param(Literal(0), id="literal"),
+        pytest.param(_Level, id="enum_type"),
+        pytest.param(Equal([0]), id="nested"),
+    ],
+)
+def test_every_equality_rendering_keeps_an_exactly_one_out(validator: object) -> None:
+    """Each validator that compares with ``==`` turns an exactly-one into ``anyOf``."""
+    schema = Schema(SomeOf([validator, bool], min_valid=1, max_valid=1))
+
+    assert "oneOf" not in to_json_schema(schema)
+
+
+def test_exactly_one_over_branches_without_a_twin_stays_one_of() -> None:
+    """Strings equal no value of another type, so ``oneOf`` stays exact."""
+    schema = Schema(SomeOf([In(["a"]), bool], min_valid=1, max_valid=1))
+
+    assert to_json_schema(schema, strict=True) == {
+        "oneOf": [{"enum": ["a"]}, {"type": "boolean"}]
+    }
+
+
+def test_exactly_one_over_a_number_with_its_own_equality_is_any_of() -> None:
+    """A number class with its own ``__eq__`` may equal anything, so ``oneOf`` goes."""
+
+    class Loose(int):
+        """An int that equals every other value."""
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = int.__hash__
+
+    schema = Schema(SomeOf([In([Loose(5)]), str], min_valid=1, max_valid=1))
+
+    assert "anyOf" in to_json_schema(schema)
+
+
+def test_a_reused_schema_reports_its_cross_type_narrowing_again() -> None:
+    """A second use of a hoisted schema still keeps a ``oneOf`` around it out."""
+    element = Schema({Optional("n"): [Self], Optional("v"): In([1])})
+    schema = Schema({"a": element, "k": SomeOf([element, {"v": bool}], 1, 1)})
+    document = to_json_schema(schema)
+
+    value = {"v": True}
+    with pytest.raises(Invalid):
+        schema({"k": value})
+    assert "oneOf" not in document["properties"]["k"]
+
+
+def test_a_not_over_an_equality_across_types_opens() -> None:
+    """A decoded ``not`` around ``In([1])`` would let ``true`` through, so it opens."""
+    schema = Schema(_Not(In([1])))
+
+    assert to_json_schema(schema) == {}
+    with pytest.raises(SchemaError, match="not whose subschema"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_max_contains_over_an_equality_across_types_is_left_out() -> None:
+    """A counted ``contains`` of ``In([1])`` counts ``true`` too, so no maximum."""
+    schema = Schema(_ContainsCount(In([1]), 1, 1))
+
+    assert to_json_schema(schema) == {"contains": {"enum": [1]}}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(Unique(), id="bare"),
+        pytest.param(All(Unique(), Length(min=1)), id="no_items"),
+        pytest.param(All([Any(int, bool)], Unique()), id="mixed_items"),
+        pytest.param(All([list], Unique()), id="array_items"),
+        pytest.param(All(Unique(), Any(int, str), Any(str, bool)), id="conflict"),
+    ],
+)
+def test_unique_over_items_python_compares_differently_is_reported(
+    schema: object,
+) -> None:
+    """``Unique`` counts ``1`` and ``true`` as one item, which ``uniqueItems`` does not."""
+    document = to_json_schema(Schema(schema))
+
+    assert "uniqueItems" in json.dumps(document)
+    with pytest.raises(SchemaError, match="item comparison of a Unique"):
+        to_json_schema(Schema(schema), strict=True)
+
+
+def test_unique_without_items_accepts_what_the_schema_rejects() -> None:
+    """``[1, true]`` is two items in JSON and one in a Python set."""
+    schema = Schema(Unique())
+
+    with pytest.raises(Invalid):
+        schema([1, True])
+    assert _document_accepts(schema, [1, True])
+
+
+@pytest.mark.parametrize("item", [str, int, float, bool])
+def test_unique_over_items_of_one_scalar_type_is_exact(item: type) -> None:
+    """Items of one scalar JSON type never mix a boolean with a number."""
+    document = to_json_schema(Schema(All([item], Unique())), strict=True)
+
+    assert document["uniqueItems"] is True
 
 
 def test_strict_refuses_a_not_in_member_no_json_value_equals() -> None:
