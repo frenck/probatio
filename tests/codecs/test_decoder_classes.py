@@ -554,3 +554,25 @@ def test_a_decoded_length_is_not_moved_onto_another_type(
             to_json_schema(schema, strict=True)
     else:
         assert to_json_schema(schema, strict=True) == document
+
+
+def test_a_length_moved_onto_the_array_survives_a_disagreeing_scoped_keyword() -> None:
+    """The fallback keeps the retargeted ``minItems: 2``, so ``[1]`` stays out."""
+    from probatio import Length  # noqa: PLC0415
+
+    schema = Schema(All(list, Length(min=2), from_json_schema({"minItems": 1})))
+    document = to_json_schema(schema, strict=True)
+
+    with pytest.raises(Invalid):
+        schema([1])
+    assert not jsonschema.Draft202012Validator(document).is_valid([1])
+    assert jsonschema.Draft202012Validator(document).is_valid([1, 2])
+
+
+def test_a_decoded_document_with_several_keywords_stays_scoped() -> None:
+    """Its inner All of scoped parts is scoped too, so no outer All retargets it."""
+    schema = Schema(All(from_json_schema({"minLength": 2, "minimum": 0}), [int]))
+    document = to_json_schema(schema, strict=True)
+
+    assert schema([1]) == [1]
+    assert jsonschema.Draft202012Validator(document).is_valid([1])

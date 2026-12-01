@@ -1256,11 +1256,22 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     scoped = [part for part in parts if isinstance(part, TypeScoped)]
     unscoped = [part for part in parts if not isinstance(part, TypeScoped)]
     merged = _merge_parts(unscoped)
-    if merged is not None:
-        merged = _merge_parts([_retarget_length(merged), *scoped])
     if merged is None:
         conflicted = {"allOf": [part for part in parts if part]}
         return _widen_for_ensure_list(conflicted, leading=leading)
+
+    # The retargeted rest stays one branch when a scoped keyword disagrees with
+    # it, so the moved bounds are not lost to the fallback.
+    retargeted = _retarget_length(merged)
+    merged = _merge_parts([retargeted, *scoped])
+    if merged is None:
+        branches = [branch for branch in (retargeted, *scoped) if branch]
+        return _widen_for_ensure_list({"allOf": branches}, leading=leading)
+
+    # A decoded document with several keywords is an All of scoped parts, and
+    # it stays scoped, so an All around it does not retarget its ``minLength``.
+    if scoped and not unscoped and not leading:
+        return TypeScoped(merged)
 
     return _widen_for_ensure_list(merged, leading=leading)
 
