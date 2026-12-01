@@ -38,6 +38,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tomllib
@@ -489,19 +490,26 @@ class Runner:
         ]
         _say(f"Running {len(targets)} target(s) against the {side.name} side.")
 
-        with (self.output / f"{label}.log").open("w") as log:
+        # pytest starts in a session of its own, so a timeout ends its whole
+        # process group: killing only pytest would leave its xdist workers
+        # running against the Core checkout, under the reruns that follow.
+        with (
+            (self.output / f"{label}.log").open("w") as log,
+            subprocess.Popen(  # noqa: S603
+                command,
+                cwd=self.core,
+                env=side_environment(side, report),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            ) as process,
+        ):
             try:
-                process = subprocess.run(  # noqa: S603
-                    command,
-                    cwd=self.core,
-                    env=side_environment(side, report),
-                    check=False,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    timeout=timeout,
-                )
+                process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 _say(f"The {label} run hit its {timeout}s limit.")
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
                 return RunResult(exit_status=None)
 
         if not report.is_file():

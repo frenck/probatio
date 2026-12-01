@@ -10,6 +10,8 @@ These tests hold that part down, with a stand-in for the pytest runs.
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -435,3 +437,37 @@ def test_runner_requires_the_process_to_end_as_it_reported(
 
     assert result.completed is completed
     assert result.passed("t.py::a")
+
+
+def test_runner_ends_the_whole_process_group_on_a_timeout(tmp_path: Path) -> None:
+    """A run that hits its limit leaves no worker process behind."""
+    pid_file = tmp_path / "worker.pid"
+    fake_python = tmp_path / "python"
+    fake_python.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {pid_file}\nwait\n")
+    fake_python.chmod(0o755)
+    runner = Runner(
+        python=fake_python,
+        core=tmp_path,
+        output=tmp_path,
+        workers=0,
+        test_timeout=60,
+        run_timeout=2,
+        rerun_timeout=2,
+    )
+
+    result = runner.run(Side("head", tmp_path), ["t.py"], "head")
+
+    assert not result.completed
+    assert not _still_running(int(pid_file.read_text()))
+
+
+def _still_running(pid: int, *, within: float = 5.0) -> bool:
+    """Whether the process outlives a few seconds' grace (init reaps it then)."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.05)
+    return True
