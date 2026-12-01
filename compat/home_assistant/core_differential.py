@@ -42,7 +42,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -116,10 +116,22 @@ BROKEN = frozenset({"failed", "error"})
 # When phases of one test disagree, the worst outcome is the test's outcome.
 _OUTCOME_RANK = ("failed", "error", "xpassed", "passed", "xfailed", "skipped")
 
-# What a run writes in the output directory; cleared before each invocation so
-# nothing from an earlier run sits beside the new results. The pinned install
-# is not on this list: it is reused.
-_RUN_FILES = ("*.log", "*.jsonl", "*.failed", "summary.md", "new-failures.txt")
+# The pytest runs a comparison makes, each writing ``<label>.log`` and
+# ``<label>.jsonl``.
+_RUN_LABELS = ("pinned", "head", "pinned.rerun", "head.rerun")
+
+# Every file a comparison writes in the output directory, by exact name; cleared
+# before each invocation so nothing from an earlier run sits beside the new
+# results. Exact names, not patterns: ``--output`` may point at a directory
+# other tools write to as well, and their files are not ours to remove. The
+# pinned install is not on this list either: it is reused.
+_RUN_FILES = (
+    *(f"{label}.{suffix}" for label in _RUN_LABELS for suffix in ("log", "jsonl")),
+    "pinned.failed",
+    "head.failed",
+    "summary.md",
+    "new-failures.txt",
+)
 
 
 class SetupError(Exception):
@@ -479,7 +491,7 @@ class Runner:
 
         with (self.output / f"{label}.log").open("w") as log:
             try:
-                subprocess.run(  # noqa: S603
+                process = subprocess.run(  # noqa: S603
                     command,
                     cwd=self.core,
                     env=side_environment(side, report),
@@ -494,7 +506,20 @@ class Runner:
 
         if not report.is_file():
             return RunResult(exit_status=None)
-        return parse_report(report.read_text())
+
+        # The closing line is written while pytest is still shutting down, so
+        # a process that dies after it (an exit status of 3 from a plugin's
+        # teardown, say) still left a report that looks finished. Only a
+        # process that ended the way its own report says counts as completed.
+        result = parse_report(report.read_text())
+        if process.returncode != result.exit_status:
+            _say(
+                f"The {label} run exited {process.returncode} after reporting "
+                f"{result.exit_status}; treating it as not completed."
+            )
+            return replace(result, exit_status=None)
+
+        return result
 
 
 def run_differential(
@@ -535,9 +560,8 @@ def run_differential(
 
 def clear_run_files(output: Path) -> None:
     """Remove the reports and logs an earlier run left in the output directory."""
-    for pattern in _RUN_FILES:
-        for path in output.glob(pattern):
-            path.unlink()
+    for name in _RUN_FILES:
+        (output / name).unlink(missing_ok=True)
 
 
 def write_failures(path: Path, result: RunResult) -> None:

@@ -19,6 +19,7 @@ from core_differential import (
     EXIT_CLEAN,
     EXIT_INCOMPLETE,
     EXIT_NEW_FAILURES,
+    Runner,
     RunResult,
     Side,
     compare,
@@ -302,18 +303,25 @@ def test_main_no_tests_ran_exits_2(
 def test_main_clears_an_earlier_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Reports from an earlier run do not survive a run that stops early."""
+    """Reports from an earlier run go; another tool's files in the directory stay."""
     output = tmp_path / "out"
     (output / "pinned-probatio").mkdir(parents=True)
     for stale in ("summary.md", "new-failures.txt", "head.log", "head.jsonl"):
         (output / stale).write_text("stale\n")
+    for foreign in ("build.log", "events.jsonl", "other.failed"):
+        (output / foreign).write_text("not ours\n")
 
     status, _ = _main_with(
         monkeypatch, tmp_path, capsys, {"pinned": _result(None), "head": _result(None)}
     )
 
     assert status == EXIT_INCOMPLETE
-    assert sorted(path.name for path in output.iterdir()) == ["pinned-probatio"]
+    assert sorted(path.name for path in output.iterdir()) == [
+        "build.log",
+        "events.jsonl",
+        "other.failed",
+        "pinned-probatio",
+    ]
 
 
 def test_main_setup_failure_exits_2(
@@ -390,3 +398,40 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
         "test_sample.py::test_xpass": "xpassed",
         "test_sample.py::test_error": "error",
     }
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "completed"),
+    [(0, True), (3, False)],
+    ids=["exits-as-reported", "dies-after-reporting"],
+)
+def test_runner_requires_the_process_to_end_as_it_reported(
+    tmp_path: Path,
+    exit_code: int,
+    completed: bool,  # noqa: FBT001
+) -> None:
+    """A report that closes cleanly does not count when the process then dies."""
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' \'{"nodeid": "t.py::a", "phase": "call", '
+        '"outcome": "passed"}\' '
+        '\'{"session": true, "exitstatus": 0, "counts": {}}\' '
+        '> "$PROBATIO_DIFFERENTIAL_REPORT"\n'
+        f"exit {exit_code}\n"
+    )
+    fake_python.chmod(0o755)
+    runner = Runner(
+        python=fake_python,
+        core=tmp_path,
+        output=tmp_path,
+        workers=0,
+        test_timeout=60,
+        run_timeout=60,
+        rerun_timeout=60,
+    )
+
+    result = runner.run(Side("head", tmp_path), ["t.py"], "head")
+
+    assert result.completed is completed
+    assert result.passed("t.py::a")
