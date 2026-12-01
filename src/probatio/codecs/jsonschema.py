@@ -1266,10 +1266,8 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     retargeted = _retarget_length(merged)
     merged = _merge_parts([retargeted, *scoped])
     if merged is None:
-        if "allOf" in retargeted:
-            branches = [branch for branch in (retargeted, *scoped) if branch]
-            return _widen_for_ensure_list({"allOf": branches}, leading=leading)
-        separated = {**retargeted, "allOf": scoped}
+        branches = [*retargeted.get("allOf", []), *scoped]
+        separated = {**retargeted, "allOf": branches}
         return _widen_for_ensure_list(separated, leading=leading)
 
     # A decoded document with several keywords is an All of its parts, and what

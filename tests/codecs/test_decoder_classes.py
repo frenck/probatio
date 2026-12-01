@@ -623,18 +623,21 @@ def test_a_length_beside_a_decoded_length_is_retargeted_by_the_outer_all(
     assert jsonschema.Draft202012Validator(document).is_valid([1])
 
 
-def test_scoped_keywords_that_disagree_twice_keep_every_branch() -> None:
-    """With an ``allOf`` already on top, the disagreeing keywords become branches of it."""
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "in_a_list_all"])
+def test_scoped_keywords_that_disagree_twice_keep_every_branch(*, typed: bool) -> None:
+    """The second conflict joins the ``allOf``, and the ``Length`` bound stays on top."""
     from probatio import Length  # noqa: PLC0415
 
     inner = All(Length(min=1), from_json_schema({"minLength": 2}))
-    schema = Schema(All(inner, from_json_schema({"minLength": 3})))
+    middle = All(inner, from_json_schema({"minLength": 3}))
+    schema = Schema(All(middle, [int]) if typed else middle)
     document = to_json_schema(schema, strict=True)
     validator = jsonschema.Draft202012Validator(document)
 
-    # Strings only: a Length with no typed part renders string bounds alone,
-    # which lets other types through (a separate, older gap).
-    for value in ("a", "ab", "abc"):
+    # Untyped, strings only: a Length with no typed part renders string bounds
+    # alone, which lets other types through (a separate, older gap).
+    values = ([], [1], [1, 2]) if typed else ("a", "ab", "abc")
+    for value in values:
         try:
             schema(value)
             accepted = True
