@@ -989,6 +989,9 @@ BATTERY: list[object] = [
     "",
     " ",
     "a",
+    # ``$`` in a Python pattern also matches before a final newline, so the
+    # ``Match:dollar`` row needs a value that ends in one.
+    "a\n",
     "b",
     "c",
     "A",
