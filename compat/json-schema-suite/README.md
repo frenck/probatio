@@ -98,15 +98,17 @@ At the pinned commit:
 
 | Dialect | pass | wrong-reject | refused | wrong-accept | crash | skipped (format-assertion) |
 | ------- | ---: | -----------: | ------: | -----------: | ----: | -------------------------: |
-| draft 7 |  708 |            7 |     257 |            0 |     0 |                        683 |
-| 2019-09 |  792 |            7 |     493 |            0 |     0 |                        751 |
-| 2020-12 |  809 |            7 |     503 |            0 |     0 |                        763 |
+| draft 7 |  711 |            4 |     257 |            0 |     0 |                        683 |
+| 2019-09 |  795 |            4 |     493 |            0 |     0 |                        751 |
+| 2020-12 |  812 |            4 |     503 |            0 |     0 |                        763 |
 
-Six of the seven wrong-rejects per dialect share one cause: the decoder reads a
-declared `properties` set as a closed object, Probatio's strict default, where
-JSON Schema leaves an object open unless `additionalProperties` says otherwise.
-The seventh is, under draft 7, a `$ref` with sibling keywords (draft 7 ignores
-the siblings, the decoder applies them), and under 2019-09 and 2020-12, a remote
+Three of the four wrong-rejects per dialect share one cause: outside any
+combinator, the decoder reads a declared `properties` set as a closed object,
+Probatio's strict default, where JSON Schema leaves an object open unless
+`additionalProperties` says otherwise. Inside `allOf`, `anyOf`, `oneOf` and
+`not` objects read open, as the spec says, so the combinator cases pass. The
+fourth is, under draft 7, a `$ref` with sibling keywords (draft 7 ignores the
+siblings, the decoder applies them), and under 2019-09 and 2020-12, a remote
 metaschema that turns validation off.
 
 The refusals by reason:

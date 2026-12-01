@@ -2,7 +2,7 @@
   "commit": "e2a68a15cd490750fd6b95e604e4054d7d978d1f",
   "dialects": {
     "draft2019-09": {
-      "pass": 792,
+      "pass": 795,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
@@ -89,19 +89,6 @@
             "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
           }
         },
-        "allOf": {
-          "allOf": {
-            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          },
-          "allOf with base schema": {
-            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          }
-        },
-        "anyOf": {
-          "anyOf complex types": {
-            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
-          }
-        },
         "not": {
           "forbidden property": {
             "property absent": "declared properties decode closed (strict default), so an undeclared property is rejected"
@@ -120,7 +107,7 @@
       }
     },
     "draft2020-12": {
-      "pass": 809,
+      "pass": 812,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
@@ -209,19 +196,6 @@
             "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
           }
         },
-        "allOf": {
-          "allOf": {
-            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          },
-          "allOf with base schema": {
-            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          }
-        },
-        "anyOf": {
-          "anyOf complex types": {
-            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
-          }
-        },
         "not": {
           "forbidden property": {
             "property absent": "declared properties decode closed (strict default), so an undeclared property is rejected"
@@ -240,7 +214,7 @@
       }
     },
     "draft7": {
-      "pass": 708,
+      "pass": 711,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 8
@@ -313,19 +287,6 @@
         "additionalProperties": {
           "additionalProperties are allowed by default": {
             "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
-          }
-        },
-        "allOf": {
-          "allOf": {
-            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          },
-          "allOf with base schema": {
-            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
-          }
-        },
-        "anyOf": {
-          "anyOf complex types": {
-            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
           }
         },
         "not": {

@@ -12,6 +12,7 @@ from typing import Any
 import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema as jsonschema_codec
 from probatio import (
     Invalid,
     Maybe,
@@ -2776,3 +2777,538 @@ def test_a_document_with_a_recursive_definition_is_decoded() -> None:
 
     assert _accepts(decoded, {"schema": {"a": "str", "b": {"c": {"d": "str"}}}})
     assert not _accepts(decoded, {"schema": {"a": {"b": {"c": "nope"}}}})
+
+
+_INTEGER = {"type": "integer"}
+
+# Documents whose objects sit under a combinator, where JSON Schema leaves them
+# open. Each decodes to exactly what the reference validator accepts.
+_OPEN_UNDER_A_COMBINATOR = {
+    "not over a property set": {
+        "type": "object",
+        "not": {"properties": {"a": _INTEGER}},
+    },
+    "oneOf whose branches both match": {
+        "type": "object",
+        "oneOf": [{"properties": {"a": _INTEGER}}, {"properties": {"b": _INTEGER}}],
+    },
+    "allOf of property sets": {
+        "allOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": _INTEGER}, "required": ["b"]},
+        ],
+    },
+    "anyOf complex": {
+        "anyOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": {"type": "string"}}, "required": ["b"]},
+        ],
+    },
+    "object nested inside a not branch": {
+        "type": "object",
+        "not": {"properties": {"n": {"type": "object", "properties": {"x": _INTEGER}}}},
+    },
+    "explicit additionalProperties under allOf": {
+        "allOf": [{"properties": {"a": _INTEGER}, "additionalProperties": False}],
+    },
+    "explicit additionalProperties under not": {
+        "not": {"properties": {"a": _INTEGER}, "additionalProperties": False},
+    },
+    "items written as an anyOf": {
+        "type": "array",
+        "items": {"anyOf": [{"properties": {"a": _INTEGER}}, {"type": "null"}]},
+    },
+    "contains capped by maxContains": {
+        "type": "array",
+        "contains": {"properties": {"a": _INTEGER}},
+        "maxContains": 1,
+    },
+}
+
+_OBJECT_INSTANCES: list[Any] = [
+    {},
+    {"a": 1},
+    {"b": 1},
+    {"b": "x"},
+    {"a": "x"},
+    {"a": 1, "b": 1},
+    {"a": 1, "b": "x"},
+    {"a": 1, "c": 1},
+    {"n": {"x": 1}},
+    {"n": {"y": 1}},
+    {"n": {"x": "s"}},
+    [],
+    [None],
+    [{"a": 1}],
+    [{"a": 1, "z": 1}],
+    [{"a": 1}, {"b": 1}],
+    [{"a": 1}, {"a": 2}],
+    [{"a": "x"}, {"a": "y"}],
+]
+
+
+@pytest.mark.parametrize(
+    "document",
+    _OPEN_UNDER_A_COMBINATOR.values(),
+    ids=list(_OPEN_UNDER_A_COMBINATOR),
+)
+def test_objects_under_a_combinator_decode_open(document: dict[str, Any]) -> None:
+    """An object inside a combinator subtree accepts exactly what the reference does."""
+    _agrees_with_reference(document, _OBJECT_INSTANCES)
+
+
+def test_not_over_a_property_set_rejects_an_undeclared_key() -> None:
+    """``not`` over an open property set rejects ``{"b": 1}``, the former widening."""
+    schema = from_json_schema(
+        {"type": "object", "not": {"properties": {"a": _INTEGER}}},
+    )
+
+    assert not _accepts(schema, {"b": 1})
+    assert schema({"a": "x"}) == {"a": "x"}
+
+
+def test_oneof_rejects_a_value_both_open_branches_accept() -> None:
+    """``{"a": 1}`` matches both open ``oneOf`` branches, so it is rejected."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "oneOf": [
+                {"properties": {"a": _INTEGER}},
+                {"properties": {"b": _INTEGER}},
+            ],
+        },
+    )
+
+    assert not _accepts(schema, {"a": 1})
+    assert schema({"a": 1, "b": "x"}) == {"a": 1, "b": "x"}
+
+
+def test_top_level_property_set_stays_closed() -> None:
+    """Outside any combinator a declared property set still rejects an undeclared key."""
+    schema = from_json_schema(
+        {"properties": {"a": _INTEGER, "n": {"properties": {"x": _INTEGER}}}},
+    )
+
+    assert schema({"a": 1, "n": {"x": 1}}) == {"a": 1, "n": {"x": 1}}
+    assert not _accepts(schema, {"b": 1})
+    assert not _accepts(schema, {"n": {"y": 1}})
+
+
+def test_closed_base_admits_the_names_its_branches_declare() -> None:
+    """A base beside ``allOf`` admits the branch's names and stays closed to the rest."""
+    schema = from_json_schema(
+        {
+            "properties": {"bar": _INTEGER},
+            "required": ["bar"],
+            "allOf": [{"properties": {"foo": {"type": "string"}}, "required": ["foo"]}],
+        },
+    )
+
+    assert schema({"foo": "x", "bar": 2}) == {"foo": "x", "bar": 2}
+    assert not _accepts(schema, {"foo": 1, "bar": 2})
+    assert not _accepts(schema, {"foo": "x", "bar": 2, "baz": 3})
+
+
+def test_closed_base_follows_nested_branches_and_references() -> None:
+    """Names reached through nested combinators, ``required`` and ``$ref`` are admitted."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                {"oneOf": [{"$ref": "#/$defs/A"}, {"required": ["c"]}]},
+                {"$ref": "#/$defs/A"},
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert schema({"b": 2, "c": 3}) == {"b": 2, "c": 3}
+    assert not _accepts(schema, {"a": 1, "d": 4})
+
+
+def test_closed_base_does_not_admit_names_from_a_not_sibling() -> None:
+    """A name only a ``not`` sibling declares stays undeclared on the closed base."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "not": {"properties": {"c": {"type": "string"}}, "required": ["c"]},
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        {"additionalProperties": True},
+        {"additionalProperties": _INTEGER},
+        {"propertyNames": {"maxLength": 3}},
+    ],
+    ids=["additionalProperties true", "additionalProperties schema", "propertyNames"],
+)
+def test_closed_base_opens_when_a_branch_admits_unlisted_names(
+    branch: dict[str, Any],
+) -> None:
+    """A branch that admits names it does not list leaves the base open, like the spec."""
+    document = {"properties": {"b": _INTEGER}, "allOf": [branch]}
+    _agrees_with_reference(document, [{"b": 1}, {"b": "x"}, {"c": 1}, {"long": 1}])
+
+
+def test_closed_base_stays_closed_beside_a_branch_that_filters_its_own_names() -> None:
+    """``propertyNames`` beside ``additionalProperties: false`` admits no new names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                True,
+                {
+                    "additionalProperties": False,
+                    "propertyNames": {"maxLength": 3},
+                    "properties": {"a": {}},
+                },
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert not _accepts(schema, {"extra": 1})
+
+
+def test_reference_beside_only_annotations_fills_its_defaults() -> None:
+    """A ``$ref`` next to ``title`` or ``description`` feeds no check, so defaults fill."""
+    schema = from_json_schema(
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "$ref": "#/$defs/D",
+            "title": "T",
+            "description": "d",
+        },
+    )
+
+    assert schema({}) == {"a": 1}
+
+
+def test_closed_base_ignores_object_keywords_a_branch_does_not_apply() -> None:
+    """A boolean branch, or one whose ``type`` skips object keywords, admits no names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [True, {"type": "string", "properties": 5, "required": 5}],
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    ("budget", "closed"),
+    [(0, False), (2, False), (3, True)],
+    ids=["out while walking", "out on the names", "enough"],
+)
+def test_closed_base_reads_open_once_the_branch_budget_runs_out(
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+    closed: bool,  # noqa: FBT001
+) -> None:
+    """Past the branch-name budget a base reads open, the spec's reading, never wider."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", budget)
+    document = {
+        "properties": {"b": _INTEGER},
+        "allOf": [{"properties": {"c": _INTEGER, "d": _INTEGER}}],
+    }
+    schema = from_json_schema(document)
+
+    # One branch walked plus two names admitted: three units of budget.
+    assert _accepts(schema, {"b": 1, "c": 2, "d": 3})
+    assert _accepts(schema, {"e": 1}) is not closed
+    assert not _accepts(schema, {"c": "x"})
+
+
+def test_branch_budget_charges_every_repeated_required_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``required`` list repeating one name costs one unit per entry, not one in all."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 5)
+    schema = from_json_schema(
+        {"properties": {"b": _INTEGER}, "allOf": [{"required": ["c"] * 5}]},
+    )
+
+    # One branch plus five entries is six units: over the budget, so it reads open.
+    assert _accepts(schema, {"c": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x", "c": 1})
+
+
+def test_branch_budget_charges_a_queued_branch_list_before_copying_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested branch list is paid for when queued, even if the walk stops early."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 4)
+    early_out = [True, True, True, {"additionalProperties": True}]
+    schema = from_json_schema(
+        {
+            "properties": {
+                "first": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"allOf": early_out}],
+                },
+                "second": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+            },
+        },
+    )
+
+    # The first object spent one unit on its branch and four on the queued list,
+    # so the budget is gone before the second object asks, and it reads open.
+    assert _accepts(schema, {"second": {"c": 1, "e": 1}})
+
+
+def test_each_reference_resolves_once_per_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pointer followed by many closed objects' walks is resolved a single time."""
+    resolved: list[str] = []
+    resolve = jsonschema_codec._resolve_pointer
+
+    def counting(ref: str, root: dict[str, Any]) -> Any:
+        resolved.append(ref)
+        return resolve(ref, root)
+
+    monkeypatch.setattr(jsonschema_codec, "_resolve_pointer", counting)
+    shared = {"properties": {"b": _INTEGER}, "allOf": [{"$ref": "#/$defs/base"}]}
+    from_json_schema(
+        {
+            "$defs": {"base": {"properties": {"c": _INTEGER}}},
+            "properties": {"x": shared, "y": dict(shared), "z": dict(shared)},
+        },
+    )
+
+    assert resolved == ["#/$defs/base"]
+
+
+def test_branch_budget_runs_out_on_a_queued_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Following a ``$ref`` costs a unit too; with none left the base reads open."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 1)
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "allOf": [{"$ref": "#/$defs/A"}],
+        },
+    )
+
+    assert _accepts(schema, {"b": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x"})
+
+
+def test_repeated_type_entries_decode_the_node_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``type`` list repeating ``object`` decodes the object once, not per entry."""
+    decoded: list[str] = []
+    from_typed = jsonschema_codec._from_typed
+
+    def counting(node: dict[str, Any], ctx: Any) -> Any:
+        decoded.append(node["type"])
+        return from_typed(node, ctx)
+
+    monkeypatch.setattr(jsonschema_codec, "_from_typed", counting)
+    schema = from_json_schema(
+        {"type": ["object", "object", "null", "object"], "properties": {"a": _INTEGER}},
+    )
+
+    assert decoded.count("object") == 1
+    assert schema({"a": 1}) == {"a": 1}
+    assert schema(None) is None
+    assert not _accepts(schema, {"a": "x"})
+
+
+def test_spent_branch_budget_leaves_objects_without_combinators_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the budget is gone, a closed object with no combinator still stays closed."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 0)
+    schema = from_json_schema(
+        {
+            "properties": {
+                "spent": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+                "plain": {"properties": {"b": _INTEGER}},
+            },
+        },
+    )
+
+    assert schema({"plain": {"b": 1}}) == {"plain": {"b": 1}}
+    assert not _accepts(schema, {"plain": {"e": 1}})
+
+
+_DEFAULTED_A: dict[str, Any] = {"properties": {"a": {**_INTEGER, "default": 1}}}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [_DEFAULTED_A, {"required": ["a"]}]},
+        {"oneOf": [_DEFAULTED_A, {"properties": {"a": {"type": "string"}}}]},
+        {"required": ["a"], "anyOf": [_DEFAULTED_A]},
+        {
+            "properties": {"x": {"allOf": [_DEFAULTED_A, {"required": ["a"]}]}},
+            "additionalProperties": True,
+        },
+        {"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D", "required": ["a"]},
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "properties": {"x": {"$ref": "#/$defs/D", "required": ["a"]}},
+            "additionalProperties": True,
+        },
+    ],
+    ids=[
+        "allOf",
+        "oneOf",
+        "anyOf into the node's required",
+        "nested allOf",
+        "$ref beside required",
+        "nested $ref beside required",
+    ],
+)
+def test_chained_default_never_satisfies_another_check(
+    document: dict[str, Any],
+) -> None:
+    """A default whose output feeds another check is left out, so it meets no ``required``."""
+    _agrees_with_reference(
+        document,
+        [{}, {"b": 1}, {"a": 1}, {"a": "x"}, {"x": {}}, {"x": {"a": 1}}],
+    )
+
+
+def test_default_under_a_combinator_is_not_filled_in() -> None:
+    """The default only fills the output outside a combinator; inside one it is left out."""
+    schema = from_json_schema({"anyOf": [_DEFAULTED_A]})
+
+    assert schema({}) == {}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"properties": {"a": {"default": 1}, "b": {}}, "minProperties": 2},
+        {"properties": {"a": {"default": 1}, "b": {}}, "maxProperties": 1},
+        {
+            "properties": {"a": {"default": 1}},
+            "allOf": [{"properties": {"b": {}}}],
+            "minProperties": 2,
+        },
+    ],
+    ids=["minProperties", "maxProperties", "minProperties beside allOf"],
+)
+def test_property_count_ignores_a_filled_in_default(document: dict[str, Any]) -> None:
+    """``minProperties`` and ``maxProperties`` count the instance, not its defaults."""
+    _agrees_with_reference(document, [{}, {"a": 1}, {"b": 1}, {"a": 1, "b": 1}])
+
+
+def test_default_behind_a_lone_reference_is_filled_in() -> None:
+    """A ``$ref`` with no sibling keyword feeds no other check, so its default fills."""
+    schema = from_json_schema({"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D"})
+
+    assert schema({}) == {"a": 1}
+
+
+_CLOSED_Y: dict[str, Any] = {
+    "type": "object",
+    "properties": {"y": {}},
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"anyOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"properties": {"x": _CLOSED_Y}, "additionalProperties": True},
+        {"allOf": [{"properties": {"x": {"properties": {"z": _CLOSED_Y}}}}]},
+        {
+            "allOf": [{"properties": {"x": {"$ref": "#/$defs/C"}}}],
+            "$defs": {"C": _CLOSED_Y},
+        },
+        {
+            "allOf": [
+                {
+                    "properties": {
+                        "x": {
+                            "properties": {"y": {}},
+                            "propertyNames": {"maxLength": 1},
+                        },
+                    },
+                },
+            ],
+        },
+    ],
+    ids=[
+        "allOf",
+        "anyOf",
+        "additionalProperties true parent",
+        "two levels down",
+        "through a reference",
+        "propertyNames",
+    ],
+)
+def test_closed_object_stays_closed_inside_an_open_parent(
+    document: dict[str, Any],
+) -> None:
+    """An open parent's ``extra`` never reaches a nested object that closes itself."""
+    _agrees_with_reference(
+        document,
+        [
+            {"x": {"y": 1}},
+            {"x": {"y": 1, "extra": 1}},
+            {"x": {"z": {"y": 1}}},
+            {"x": {"z": {"y": 1, "extra": 1}}},
+        ],
+    )
+
+
+def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:
+    """One ``$defs`` target reads closed beside a property and open under ``not``."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {
+                "r": {"$ref": "#/$defs/A"},
+                "s": {"not": {"$ref": "#/$defs/A"}},
+            },
+        },
+    )
+
+    assert schema({"r": {"a": 1}, "s": {"a": "x"}}) == {
+        "r": {"a": 1},
+        "s": {"a": "x"},
+    }
+    assert not _accepts(schema, {"r": {"a": 1, "q": 1}})
+    assert not _accepts(schema, {"s": {"q": 1}})
+
+
+def test_recursive_reference_through_a_combinator_reads_open_below_it() -> None:
+    """A ``$ref "#"`` under ``anyOf`` decodes the root again, open, and still recurses."""
+    schema = from_json_schema(
+        {
+            "properties": {
+                "a": _INTEGER,
+                "n": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+            },
+        },
+    )
+
+    nested = {"a": 1, "n": {"a": 2, "q": 1, "n": {"a": 3, "n": None}}}
+    assert schema(nested) == nested
+    assert not _accepts(schema, {"a": 1, "q": 1})
+    assert not _accepts(schema, {"a": 1, "n": {"a": "x"}})
