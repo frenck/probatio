@@ -684,6 +684,7 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("Match('(?P<n>a)')  (python-only)", lambda: Match("(?P<n>a)")),
         ("Match(b'a')  (bytes)", lambda: Match(b"a")),
         ("Match('a|b')", lambda: Match("a|b")),
+        ("Match('^a|b')  (anchor on one alternative)", lambda: Match("^a|b")),
     ],
     "Replace": [("Replace('a', 'b')", lambda: Replace("a", "b"))],
     "Lower": [("Lower", lambda: Lower)],

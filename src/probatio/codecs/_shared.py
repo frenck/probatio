@@ -1723,7 +1723,9 @@ _PYTHON_ONLY_REGEX = re.compile(
     r"|\(\?\("  # conditional (?(id)yes|no)
     r"|\(\?>"  # atomic group (?>...)
     rf"|{INLINE_REGEX_FLAGS}"  # inline flags (?i), scoped (?im:...) or (?-i:...)
-    r"|(?<!\\)[*+?}]\+"  # possessive quantifier (*+ ++ ?+ }+), not an escape
+    # possessive quantifier (*+ ++ ?+ }+): the quantifier after an even run of
+    # backslashes, so ``\\*+`` (a literal backslash) counts and ``\*+`` does not
+    r"|(?<!\\)(?:\\\\)*[*+?}]\+"
     r"|\\[AZ]",  # \A / \Z anchors, which ECMA-262 spells ^ / $
 )
 
@@ -1748,10 +1750,36 @@ def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
     ):
         return None
 
-    if not anchor or source.startswith("^"):
+    # A leading ``^`` anchors only its own alternative: ``^a|b`` still finds the
+    # ``b`` anywhere, so only a source without a top-level ``|`` can go as it is.
+    if not anchor or (source.startswith("^") and not _alternates_at_top_level(source)):
         return source
 
     return f"^(?:{source})"
+
+
+def _alternates_at_top_level(source: str) -> bool:
+    """Whether a pattern has a ``|`` outside every group and character class."""
+    depth = 0
+    in_class = False
+    escaped = False
+    for character in source:
+        if escaped:
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif in_class:
+            in_class = character != "]"
+        elif character == "[":
+            in_class = True
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "|" and depth == 0:
+            return True
+
+    return False
 
 
 def ordered_values(values: Any) -> list[Any]:

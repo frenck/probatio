@@ -2222,6 +2222,10 @@ def test_match_keeps_a_pattern_whose_flags_change_nothing(
         pytest.param("a", "^(?:a)", "ba", id="plain"),
         pytest.param("a|b", "^(?:a|b)", "xb", id="alternation"),
         pytest.param("^a", "^a", "ba", id="already_anchored"),
+        pytest.param("^a|b", "^(?:^a|b)", "xb", id="anchor_on_one_alternative"),
+        pytest.param("^(a|b)", "^(a|b)", "xb", id="alternation_in_a_group"),
+        pytest.param("^[|]b", "^[|]b", "x|b", id="bar_in_a_class"),
+        pytest.param(r"^a\|b", r"^a\|b", "xa|b", id="escaped_bar"),
     ],
 )
 def test_match_pattern_is_anchored_at_the_start(
@@ -2237,9 +2241,16 @@ def test_match_pattern_is_anchored_at_the_start(
     assert not jsonschema.Draft202012Validator(document).is_valid(suffixed)
 
 
-def test_match_with_python_only_syntax_drops_its_pattern() -> None:
-    """A named group has no ECMA-262 spelling, so it never reaches the document."""
-    schema = Schema(probatio.Match("(?P<n>a)"))
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("(?P<n>a)", id="named_group"),
+        pytest.param(r"\\*+", id="possessive_after_a_literal_backslash"),
+    ],
+)
+def test_match_with_python_only_syntax_drops_its_pattern(source: str) -> None:
+    """Python-only syntax has no ECMA-262 spelling, so it never reaches the document."""
+    schema = Schema(probatio.Match(source))
 
     assert to_openapi(schema) == {"type": "string"}
     with pytest.raises(probatio.SchemaError, match="pattern"):

@@ -1261,6 +1261,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "Match :: Match('^a|b')  (anchor on one alternative)": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "Match :: Match('a')": {
     "field_list": "rendered",
     "json_schema": "exact",

@@ -2860,6 +2860,7 @@ def test_match_keeps_a_pattern_with_only_the_default_unicode_flag() -> None:
         pytest.param(Match(re.compile("a", re.IGNORECASE)), id="flags"),
         pytest.param(Match("(?P<n>a)"), id="python_only"),
         pytest.param(Match(b"a"), id="bytes"),
+        pytest.param(Match(r"\\*+"), id="possessive_after_a_literal_backslash"),
     ],
 )
 def test_match_dropping_its_pattern_is_refused_in_strict(match: Match) -> None:
@@ -2869,6 +2870,26 @@ def test_match_dropping_its_pattern_is_refused_in_strict(match: Match) -> None:
     assert to_json_schema(schema) == {"type": "string"}
     with pytest.raises(SchemaError, match="pattern"):
         to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param("^a|b", "^(?:^a|b)", id="anchor_on_one_alternative"),
+        pytest.param("^(a|b)", "^(a|b)", id="alternation_in_a_group"),
+        pytest.param("^[|]b", "^[|]b", id="bar_in_a_class"),
+        pytest.param(r"^a\|b", r"^a\|b", id="escaped_bar"),
+    ],
+)
+def test_match_anchors_every_top_level_alternative(source: str, expected: str) -> None:
+    """A leading ``^`` anchors one alternative, so a top-level ``|`` gets the wrapper."""
+    schema = Schema(Match(source))
+    document = to_json_schema(schema, strict=True)
+
+    assert document == {"type": "string", "pattern": expected}
+    with pytest.raises(Invalid):
+        schema("xb")
+    assert not _document_accepts(schema, "xb")
 
 
 def test_match_with_flags_as_a_mapping_key_adds_no_key_constraint() -> None:
