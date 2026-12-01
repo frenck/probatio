@@ -8,7 +8,7 @@
 # Blank lines and lines starting with `#` are comments.
 #
 # Clear the entries when Core bumps its Probatio pin: by then Core's tests
-# match the new behavior, and the run reports an entry that no longer fails
+# match the new behavior, and the run reports an entry that passes on HEAD
 # as stale.
 
 tests/components/config/test_llm.py::test_parameters_openapi  # to_openapi now gives an EnsureList anyOf branch `not: {type: array, items: {}}`; Core's snapshot pins the older output.

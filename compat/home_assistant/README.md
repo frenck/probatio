@@ -189,12 +189,13 @@ and a node listed twice is a mistake: either one stops the run with exit 2
 before anything runs. `--known-differences PATH` reads another file.
 
 A new failure that is listed moves to its own section of the summary, with its
-reason, and does not count. A listed test that is _not_ among the new failures
-is stale: it no longer breaks on HEAD (or no longer reproduces), or Core renamed
-or dropped it. Stale entries get their own section too, and under GitHub
-Actions a warning each on the run page, so a green run still shows them. They
-do not fail the run. With `--only`, an entry for a test outside the paths that
-ran is left alone: there is nothing to say about a test that did not run.
+reason, and does not count. A listed test that passes on HEAD is stale, and so
+is one the whole slice ran without (Core renamed or dropped it). Stale entries
+get their own section too, and under GitHub Actions a warning each on the run
+page, so a green run still shows them. They do not fail the run. A listed test
+that still breaks on HEAD without being a confirmed new failure, or was
+skipped, or (with `--only`) was not run, is left alone: none of those says the
+difference is gone.
 
 The list is meant to be short-lived. Clear the entries when Core bumps its
 Probatio pin: by then Core's tests match the new behavior, and every entry

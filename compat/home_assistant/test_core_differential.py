@@ -203,6 +203,15 @@ def test_load_known_differences_missing_file(tmp_path: Path) -> None:
         load_known_differences(tmp_path / "missing.txt")
 
 
+def test_load_known_differences_undecodable_file(tmp_path: Path) -> None:
+    """A list that is not valid UTF-8 is a setup error, not a crash."""
+    path = tmp_path / "known.txt"
+    path.write_bytes(b"t.py::a  # caf\xe9\n")
+
+    with pytest.raises(SetupError, match="Cannot read the known differences"):
+        load_known_differences(path)
+
+
 def test_shipped_known_differences_load() -> None:
     """The checked-in list parses, so a typo in it fails here, not after an hour."""
     known = load_known_differences(KNOWN_DIFFERENCES)
@@ -222,10 +231,27 @@ def test_hold_against_known_splits_and_finds_stale() -> None:
     assert listing.stale == ["t.py::c", "t.py::gone"]
 
 
+def test_hold_against_known_leaves_entries_without_evidence() -> None:
+    """Still broken on HEAD without being new, or skipped: not stale."""
+    known = {"t.py::broken": "reason", "t.py::skipped": "reason"}
+    head = _result(broken="failed", skipped="skipped")
+
+    listing = hold_against_known([], known, head, whole_slice=True)
+
+    assert listing.stale == []
+
+
 def test_hold_against_known_part_of_the_slice() -> None:
-    """With ``--only``, only entries the HEAD run has an outcome for can be stale."""
-    known = {"t.py::c": "reason c", "t.py::gone": "reason", "m.py": "module"}
-    head = RunResult(1, {"t.py::c": "passed", "m.py::test_x": "passed"})
+    """With ``--only``, only entries that pass on HEAD can be stale."""
+    known = {
+        "t.py::c": "reason c",
+        "t.py::gone": "reason",
+        "t.py::skipped": "reason",
+        "m.py": "module",
+    }
+    head = RunResult(
+        1, {"t.py::c": "passed", "t.py::skipped": "skipped", "m.py::test_x": "passed"}
+    )
 
     listing = hold_against_known([], known, head, whole_slice=False)
 
@@ -485,7 +511,7 @@ def test_main_reports_stale_entries(
     output = tmp_path / "out"
     assert (output / "stale-known-differences.txt").read_text() == "t.py::a\n"
     summary = (output / "summary.md").read_text()
-    assert "## Stale known differences (listed, no longer failing): 1" in summary
+    assert "## Stale known differences (listed, passing on HEAD or gone): 1" in summary
     assert "- `t.py::a`: intended, Core's snapshot pins the old output" in summary
 
 
@@ -524,7 +550,7 @@ def test_main_warns_about_stale_entries_under_github_actions(
 
     assert status == EXIT_CLEAN
     warning = (
-        "::warning::Stale known difference, no longer failing: t.py::a "
+        "::warning::Stale known difference, passing on HEAD or gone: t.py::a "
         "(intended, Core's snapshot pins the old output)"
     )
     assert (warning in captured.out) is github_actions

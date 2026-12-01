@@ -29,8 +29,9 @@ is reported as inconclusive. Neither of those fails the run. Past
 
 A new failure that ``known_differences.txt`` lists is a known difference:
 Probatio changed on purpose, and Core's tests still pin the old behavior. It is
-reported in its own section and does not fail the run. A listed node that no
-longer fails is stale, and is reported so the list cannot rot.
+reported in its own section and does not fail the run. A listed node that
+passes on HEAD, or is gone from the slice, is stale, and is reported so the
+list cannot rot.
 
 Exit status: 0 when there are no new failures outside the known differences,
 1 when there are, 2 when the comparison means nothing: setup failed (the known
@@ -363,8 +364,8 @@ def load_known_differences(path: Path) -> dict[str, str]:
     runs: a list that only half loads would quietly turn real failures green.
     """
     try:
-        text = path.read_text()
-    except OSError as error:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
         message = f"Cannot read the known differences: {error}"
         raise SetupError(message) from error
 
@@ -394,15 +395,19 @@ def hold_against_known(
 ) -> Listing:
     """Split the new failures into known and unlisted, and find stale entries.
 
-    A listed node that is not among the new failures is stale: the difference
-    it names is gone (Core bumped its pin, or renamed or dropped the test), so
-    the entry should go too. A run over part of the slice (``--only``) has no
-    say on an entry the HEAD run has no outcome for: that test was not run.
+    A listed node is stale when the difference it names is gone: it passes on
+    HEAD (Core bumped its pin and updated the test), or the whole slice ran
+    without it (Core renamed or dropped the test). Anything else says nothing
+    either way: a test that still breaks on HEAD without being a confirmed new
+    failure (inconclusive, not reproduced, broken on both sides), one that was
+    skipped, or, on a run over part of the slice (``--only``), one that was
+    not run at all.
     """
     stale = [
         node
         for node in sorted(known)
-        if node not in new and (whole_slice or head.reported(node))
+        if node not in new
+        and (head.passed(node) or (whole_slice and not head.reported(node)))
     ]
     return Listing(
         unlisted=[node for node in new if node not in known],
@@ -726,7 +731,7 @@ def format_report(  # noqa: PLR0913
             _list_items(listing.known, known),
         ),
         (
-            "Stale known differences (listed, no longer failing)",
+            "Stale known differences (listed, passing on HEAD or gone)",
             _list_items(listing.stale, known),
         ),
         (
@@ -762,7 +767,9 @@ def annotate_stale(stale: list[str], known: Mapping[str, str]) -> None:
         return
 
     for node in stale:
-        message = f"Stale known difference, no longer failing: {node} ({known[node]})"
+        message = (
+            f"Stale known difference, passing on HEAD or gone: {node} ({known[node]})"
+        )
         _say(f"::warning::{_escape_workflow_data(message)}")
 
 
