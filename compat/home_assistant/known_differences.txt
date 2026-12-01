@@ -1,0 +1,16 @@
+# Known differences for core_differential.py.
+#
+# Home Assistant Core tests that break on Probatio at HEAD because Probatio
+# changed on purpose, while Core's tests still pin the behavior of the release
+# Core depends on. A listed test is reported, but does not fail the run.
+#
+# One entry per line: `<pytest node id>  # <reason>`. The reason is required.
+# Blank lines and lines starting with `#` are comments.
+#
+# Clear the entries when Core bumps its Probatio pin: by then Core's tests
+# match the new behavior, and the run reports an entry that no longer fails
+# as stale.
+
+tests/components/config/test_llm.py::test_parameters_openapi  # to_openapi now gives an EnsureList anyOf branch `not: {type: array, items: {}}`; Core's snapshot pins the older output.
+tests/helpers/test_llm.py::test_selector_serializer  # to_openapi output changed; Core's snapshot pins the older output.
+tests/helpers/test_validation_errors.py::test_validation_errors_as_dicts[object_placeholder]  # the `In` message renders an enum member as its value ('name') instead of its repr.

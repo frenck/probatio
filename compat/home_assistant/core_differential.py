@@ -27,9 +27,15 @@ One without a passing baseline on the pinned side (skipped, xfailed, missing)
 is reported as inconclusive. Neither of those fails the run. Past
 ``RERUN_LIMIT`` candidates the rerun is skipped and every candidate counts.
 
-Exit status: 0 when there are no new failures, 1 when there are, 2 when the
-comparison means nothing: setup failed, or a run (or a rerun) did not
-complete, or no test actually ran.
+A new failure that ``known_differences.txt`` lists is a known difference:
+Probatio changed on purpose, and Core's tests still pin the old behavior. It is
+reported in its own section and does not fail the run. A listed node that no
+longer fails is stale, and is reported so the list cannot rot.
+
+Exit status: 0 when there are no new failures outside the known differences,
+1 when there are, 2 when the comparison means nothing: setup failed (the known
+differences included), or a run (or a rerun) did not complete, or no test
+actually ran.
 """
 
 from __future__ import annotations
@@ -45,7 +51,10 @@ import tomllib
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # The slice: Core's validation-heavy tests. The helpers that build and run
 # schemas (config_validation, selectors, services, scripts, conditions,
@@ -91,6 +100,12 @@ TEST_SLICE = (
 HERE = Path(__file__).resolve().parent
 PROBATIO_SRC = HERE.parents[1] / "src"
 DEFAULT_OUTPUT = HERE / "results"
+KNOWN_DIFFERENCES = HERE / "known_differences.txt"
+
+# One known difference: a node id, then a ``#`` after whitespace, then the
+# reason. The node id ends at the first `` #``, so the reason may hold any
+# character, and the reason cannot be left out.
+_KNOWN_ENTRY = re.compile(r"(?P<node>\S.*?)\s+#\s*(?P<reason>\S.*)")
 
 # The plugin that writes the outcomes, and the variable naming its file. The
 # plugin module sits next to this script and is imported from there.
@@ -132,6 +147,7 @@ _RUN_FILES = (
     "head.failed",
     "summary.md",
     "new-failures.txt",
+    "stale-known-differences.txt",
 )
 
 
@@ -204,12 +220,24 @@ class RunResult:
         if node in self.outcomes:
             return self.outcomes[node] == "passed"
 
-        children = [
+        children = self._child_outcomes(node)
+        return "passed" in children and not BROKEN.intersection(children)
+
+    def reported(self, node: str) -> bool:
+        """Whether this run has an outcome for the node, or for a test under it."""
+        return (
+            node in self.outcomes
+            or node in self.collection_errors
+            or bool(self._child_outcomes(node))
+        )
+
+    def _child_outcomes(self, node: str) -> list[str]:
+        """The outcomes of the tests under a module or directory node."""
+        return [
             outcome
             for child, outcome in self.outcomes.items()
             if child.startswith((f"{node}::", f"{node}/"))
         ]
-        return "passed" in children and not BROKEN.intersection(children)
 
     def summary(self) -> str:
         """Count the outcomes per test, like pytest's own closing line."""
@@ -239,6 +267,15 @@ class Verdict:
     new: list[str]
     not_reproduced: list[str] = field(default_factory=list)
     inconclusive: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Listing:
+    """The confirmed new failures, held against the known differences."""
+
+    unlisted: list[str]
+    known: list[str]
+    stale: list[str]
 
 
 def parse_report(text: str) -> RunResult:
@@ -315,6 +352,63 @@ def settle(
             verdict.inconclusive.append(node)
 
     return verdict
+
+
+def load_known_differences(path: Path) -> dict[str, str]:
+    """Read the known differences, each node id with the reason it is listed.
+
+    One entry per line, ``<node id>  # <reason>``; blank lines and lines that
+    start with ``#`` are comments. An entry without a reason, or a node listed
+    twice, is a mistake in the list, and it stops the run before anything
+    runs: a list that only half loads would quietly turn real failures green.
+    """
+    try:
+        text = path.read_text()
+    except OSError as error:
+        message = f"Cannot read the known differences: {error}"
+        raise SetupError(message) from error
+
+    known: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+
+        match = _KNOWN_ENTRY.fullmatch(entry)
+        if match is None:
+            message = f"{path}:{number}: expected `<node id>  # <reason>`."
+            raise SetupError(message)
+
+        node = match["node"]
+        if node in known:
+            message = f"{path}:{number}: `{node}` is listed twice."
+            raise SetupError(message)
+
+        known[node] = match["reason"]
+
+    return known
+
+
+def hold_against_known(
+    new: list[str], known: Mapping[str, str], head: RunResult, *, whole_slice: bool
+) -> Listing:
+    """Split the new failures into known and unlisted, and find stale entries.
+
+    A listed node that is not among the new failures is stale: the difference
+    it names is gone (Core bumped its pin, or renamed or dropped the test), so
+    the entry should go too. A run over part of the slice (``--only``) has no
+    say on an entry the HEAD run has no outcome for: that test was not run.
+    """
+    stale = [
+        node
+        for node in sorted(known)
+        if node not in new and (whole_slice or head.reported(node))
+    ]
+    return Listing(
+        unlisted=[node for node in new if node not in known],
+        known=[node for node in new if node in known],
+        stale=stale,
+    )
 
 
 def resolve_pinned_version(core: Path) -> str:
@@ -583,12 +677,28 @@ def write_failures(path: Path, result: RunResult) -> None:
     path.write_text("".join(f"{broken[node]} {node}\n" for node in sorted(broken)))
 
 
-def format_report(
+def write_nodes(path: Path, nodes: list[str]) -> None:
+    """Write node ids, one per line."""
+    path.write_text("".join(f"{node}\n" for node in nodes))
+
+
+def _list_items(
+    nodes: list[str], reasons: Mapping[str, str] | None = None
+) -> list[str]:
+    """Render nodes as Markdown list items, each with its reason when given."""
+    if reasons is None:
+        return [f"- `{node}`" for node in nodes]
+    return [f"- `{node}`: {reasons[node]}" for node in nodes]
+
+
+def format_report(  # noqa: PLR0913
     *,
     pinned_version: str,
     results: dict[str, RunResult],
     comparison: Comparison,
     verdict: Verdict,
+    listing: Listing,
+    known: Mapping[str, str],
     skipped: list[str],
 ) -> str:
     """Render the outcome as Markdown, for the console and the job summary."""
@@ -607,19 +717,58 @@ def format_report(
 
     inconclusive = sorted({*comparison.inconclusive, *verdict.inconclusive})
     sections = (
-        ("New failures (break on HEAD, pass on the pinned release)", verdict.new),
-        ("Not reproduced on rerun (not counted)", verdict.not_reproduced),
-        ("Inconclusive, no passing pinned baseline (not counted)", inconclusive),
-        ("Fixed on HEAD (broken on the pinned release only)", comparison.fixed),
-        ("Slice paths missing from this Core checkout", skipped),
+        (
+            "New failures (break on HEAD, pass on the pinned release)",
+            _list_items(listing.unlisted),
+        ),
+        (
+            "Known differences (listed, not counted)",
+            _list_items(listing.known, known),
+        ),
+        (
+            "Stale known differences (listed, no longer failing)",
+            _list_items(listing.stale, known),
+        ),
+        (
+            "Not reproduced on rerun (not counted)",
+            _list_items(verdict.not_reproduced),
+        ),
+        (
+            "Inconclusive, no passing pinned baseline (not counted)",
+            _list_items(inconclusive),
+        ),
+        (
+            "Fixed on HEAD (broken on the pinned release only)",
+            _list_items(comparison.fixed),
+        ),
+        ("Slice paths missing from this Core checkout", _list_items(skipped)),
     )
-    for title, entries in sections:
-        lines.extend(["", f"## {title}: {len(entries)}"])
-        if entries:
+    for title, items in sections:
+        lines.extend(["", f"## {title}: {len(items)}"])
+        if items:
             lines.append("")
-            lines.extend(f"- `{entry}`" for entry in entries)
+            lines.extend(items)
 
     return "\n".join(lines) + "\n"
+
+
+def annotate_stale(stale: list[str], known: Mapping[str, str]) -> None:
+    """Print a workflow warning per stale entry, under GitHub Actions only.
+
+    A stale entry does not fail the run, so on a green run nobody opens the
+    summary; the warning puts it on the run page anyway.
+    """
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+
+    for node in stale:
+        message = f"Stale known difference, no longer failing: {node} ({known[node]})"
+        _say(f"::warning::{_escape_workflow_data(message)}")
+
+
+def _escape_workflow_data(text: str) -> str:
+    """Escape what a workflow command would otherwise read as its own syntax."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
@@ -650,6 +799,13 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=DEFAULT_OUTPUT,
         help="where the logs and failure lists go (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--known-differences",
+        type=Path,
+        default=KNOWN_DIFFERENCES,
+        metavar="PATH",
+        help="the intended differences that do not fail the run (default: %(default)s)",
     )
     parser.add_argument(
         "--workers",
@@ -715,6 +871,7 @@ def main(arguments: list[str] | None = None) -> int:
             message = f"None of the slice exists in {core}."
             raise SetupError(message)
 
+        known = load_known_differences(options.known_differences)
         pinned_version = options.pinned or resolve_pinned_version(core)
         pinned_target = output / "pinned-probatio" / pinned_version
         install_pinned(python, pinned_version, pinned_target)
@@ -738,26 +895,32 @@ def main(arguments: list[str] | None = None) -> int:
         print(error, file=sys.stderr)  # noqa: T201
         return EXIT_INCOMPLETE
 
+    listing = hold_against_known(
+        verdict.new, known, results[head.name], whole_slice=not options.only
+    )
     write_failures(output / "pinned.failed", results[pinned.name])
     write_failures(output / "head.failed", results[head.name])
-    (output / "new-failures.txt").write_text(
-        "".join(f"{node}\n" for node in verdict.new)
-    )
+    write_nodes(output / "new-failures.txt", listing.unlisted)
+    write_nodes(output / "stale-known-differences.txt", listing.stale)
+
     report = format_report(
         pinned_version=pinned_version,
         results=results,
         comparison=comparison,
         verdict=verdict,
+        listing=listing,
+        known=known,
         skipped=skipped,
     )
     (output / "summary.md").write_text(report)
     _say(report)
+    annotate_stale(listing.stale, known)
 
     if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(step_summary).open("a") as summary_file:
             summary_file.write(report)
 
-    return EXIT_NEW_FAILURES if verdict.new else EXIT_CLEAN
+    return EXIT_NEW_FAILURES if listing.unlisted else EXIT_CLEAN
 
 
 if __name__ == "__main__":
