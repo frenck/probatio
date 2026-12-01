@@ -1564,6 +1564,14 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
     unscoped = [part for part in parts if not isinstance(part, _TypeScoped)]
     rendered = _oa_merge_parts(unscoped, version, leading=leading)
 
+    # After a leading EnsureList the schema checks these on the wrapped list,
+    # while beside the alternatives it offers they would check the value as
+    # sent: a ``contains`` would let the scalar 2 pass that ``[2]`` fails. They
+    # are left out instead, which only widens.
+    if leading and scoped:
+        _imprecise("a keyword scoped to one type after a leading EnsureList")
+        return rendered
+
     return _with_type_scoped(rendered, scoped)
 
 

@@ -18,7 +18,7 @@ import jsonschema
 import pytest
 
 import probatio.codecs.jsonschema as decoder_module
-from probatio import In, Invalid, Schema, SchemaError, from_json_schema
+from probatio import All, EnsureList, In, Invalid, Schema, SchemaError, from_json_schema
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _DeferredRef,
@@ -417,3 +417,24 @@ def test_json_unequal_enum_branches_both_stay() -> None:
     schema = from_json_schema({"anyOf": [{"enum": [1, "a"]}, {"enum": [True, "a"]}]})
 
     assert to_openapi(schema, strict=True) == {"enum": [1, "a", True]}
+
+
+@pytest.mark.parametrize(
+    "decoded", [{"contains": {"const": 1}}, {"minItems": 2}, {"minLength": 2}]
+)
+def test_scoped_keywords_after_a_leading_ensure_list_are_left_out(
+    decoded: dict[str, Any],
+) -> None:
+    """The schema checks them on the wrapped list, so they cannot sit beside the scalar."""
+    schema = Schema(All(EnsureList(), from_json_schema(decoded), [int]))
+    document = to_openapi(schema, openapi_version="3.1.0")
+
+    assert document == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null"},
+            {"type": "array", "items": {"type": "integer"}},
+        ]
+    }
+    with pytest.raises(SchemaError, match="leading EnsureList"):
+        to_openapi(schema, openapi_version="3.1.0", strict=True)
