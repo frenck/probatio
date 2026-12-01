@@ -435,6 +435,28 @@ def test_items_are_only_added_on_3_0() -> None:
     }
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_metadata_a_serializer_adds_is_left_as_written(version: str) -> None:
+    """An ``x-`` extension and a ``discriminator`` hold data, not schemas."""
+    metadata = {
+        "x-payload": {"type": "array", "nullable": True},
+        "discriminator": {"propertyName": "kind", "mapping": {"type": "array"}},
+    }
+
+    def hook(node: object) -> object:
+        if node is int:
+            return {"type": "integer", **metadata}
+        return probatio.UNSUPPORTED
+
+    document = to_openapi(
+        Schema({"a": int}), custom_serializer=hook, openapi_version=version
+    )
+
+    rendered = document["properties"]["a"]
+    assert rendered["x-payload"] == metadata["x-payload"]
+    assert rendered["discriminator"] == metadata["discriminator"]
+
+
 def test_items_are_not_added_to_data() -> None:
     """A default that looks like an array schema is data, and stays as written."""
     looks_like_a_schema = {"type": "array"}

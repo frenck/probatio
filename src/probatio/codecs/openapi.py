@@ -318,34 +318,34 @@ def _admit_null(node: Any, version: str) -> Any:
     Only its own branches count: a widening elsewhere in the schema, in a
     property say, leaves a ``oneOf`` beside it exact.
     """
-    if isinstance(node, dict):
-        result: dict[str, Any] = {}
-        relax = False
-        for key, value in node.items():
-            before = widenings()
-            if key in _LITERAL_KEYWORDS:
-                # Data, not a schema: ``{"nullable": true}`` in a ``const`` is a
-                # value to match, and rewriting it would change what matches.
-                result[key] = value
-            elif key in _NAME_MAPS and isinstance(value, dict):
-                result[key] = {
-                    name: _admit_null(child, version) for name, child in value.items()
-                }
-            else:
-                result[key] = _admit_null(value, version)
-            # The keyword holds a list of branches; a property that happens to be
-            # named ``oneOf`` holds a schema.
-            if key == "oneOf" and isinstance(value, list):
-                relax = widenings() != before
+    if not isinstance(node, dict):
+        return node
 
-        if relax:
-            result = _one_of_as_any_of(result)
-        if result.get("nullable") is True:
-            _mark_nullable(result, version)
-        return result
-    if isinstance(node, list):
-        return [_admit_null(item, version) for item in node]
-    return node
+    result: dict[str, Any] = {}
+    relax = False
+    for key, value in node.items():
+        before = widenings()
+        if key in _SUBSCHEMA_KEYWORDS:
+            result[key] = _admit_null(value, version)
+        elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
+            result[key] = [_admit_null(branch, version) for branch in value]
+            if key == "oneOf":
+                relax = widenings() != before
+        elif key in _NAME_MAPS and isinstance(value, dict):
+            result[key] = {
+                name: _admit_null(child, version) for name, child in value.items()
+            }
+        else:
+            # Data, not a schema: ``{"nullable": true}`` in a ``const``, an ``x-``
+            # extension or a ``discriminator`` is a value someone wrote, and
+            # rewriting it would change what it says.
+            result[key] = value
+
+    if relax:
+        result = _one_of_as_any_of(result)
+    if result.get("nullable") is True:
+        _mark_nullable(result, version)
+    return result
 
 
 def _with_array_items(node: Any) -> Any:
@@ -358,35 +358,49 @@ def _with_array_items(node: Any) -> Any:
     which is what it already meant.
 
     It runs once, on the finished document. Added while an ``All`` still merges,
-    an empty ``items`` would conflict with a sibling's typed one. Data keywords
-    (an ``enum``, a ``default``) hold values, not schemas, and are left alone.
+    an empty ``items`` would conflict with a sibling's typed one. Only the
+    keywords that hold subschemas are followed: anything else (an ``x-``
+    extension, a ``discriminator`` mapping, an ``enum``, a ``default``) is data
+    that merely may look like a schema, and stays as written.
     """
-    if isinstance(node, dict):
-        result: dict[str, Any] = {}
-        for key, value in node.items():
-            if key in _LITERAL_KEYWORDS:
-                result[key] = value
-            elif key in _NAME_MAPS and isinstance(value, dict):
-                result[key] = {
-                    name: _with_array_items(child) for name, child in value.items()
-                }
-            else:
-                result[key] = _with_array_items(value)
+    if not isinstance(node, dict):
+        return node
 
-        if result.get("type") == "array" and "items" not in result:
-            result["items"] = {}
-        return result
+    result = dict(node)
+    for key in _SUBSCHEMA_KEYWORDS:
+        if key in result:
+            result[key] = _with_array_items(result[key])
+    for key in _SUBSCHEMA_LIST_KEYWORDS:
+        if isinstance(result.get(key), list):
+            result[key] = [_with_array_items(branch) for branch in result[key]]
+    for key in _NAME_MAPS:
+        if isinstance(result.get(key), dict):
+            result[key] = {
+                name: _with_array_items(child) for name, child in result[key].items()
+            }
 
-    if isinstance(node, list):
-        return [_with_array_items(item) for item in node]
-    return node
+    if result.get("type") == "array" and "items" not in result:
+        result["items"] = {}
+    return result
+
+
+# The keywords whose value is one subschema, and those whose value is a list of
+# them. With ``_NAME_MAPS`` these are every place a schema nests in another.
+_SUBSCHEMA_KEYWORDS = (
+    "items",
+    "additionalProperties",
+    "not",
+    "contains",
+    "propertyNames",
+)
+_SUBSCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems")
 
 
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
 
-# Keywords whose value is JSON data rather than a schema, and keywords whose value
-# maps names to schemas (so a property named ``enum`` still holds a schema).
-_LITERAL_KEYWORDS = frozenset({"enum", "const", "default", "example", "examples"})
+# Keywords whose value maps names to schemas (so a property named ``enum`` still
+# holds a schema). Any keyword outside these and the subschema keywords holds
+# data, which the passes over a finished document leave as written.
 _NAME_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
