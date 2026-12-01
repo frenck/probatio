@@ -179,10 +179,16 @@ def test_slice_integrations_keeps_only_component_directories() -> None:
         "tests/helpers/test_selector.py",
         "tests/test_config.py",
         "tests/components/knx",
-        "tests/components/mcp_server",
+        "tests/components/cast",
     ]
 
-    assert slice_integrations(paths) == ["knx", "mcp_server"]
+    # The extras the slice needs follow, each once.
+    assert slice_integrations(paths) == [
+        "knx",
+        "cast",
+        "homeassistant_hardware",
+        "qwikswitch",
+    ]
 
 
 class _StubRunner:
