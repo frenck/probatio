@@ -1,0 +1,349 @@
+{
+  "commit": "e2a68a15cd490750fd6b95e604e4054d7d978d1f",
+  "dialects": {
+    "draft2019-09": {
+      "pass": 792,
+      "refused": {
+        "additionalProperties": {
+          "unsupported-keyword": 11
+        },
+        "anchor": {
+          "non-local-$ref": 18
+        },
+        "contains": {
+          "non-integer-count": 4,
+          "unsupported-keyword": 2
+        },
+        "dependentRequired": {
+          "asymmetric-dependentRequired": 17
+        },
+        "dependentSchemas": {
+          "unsupported-keyword": 20
+        },
+        "id": {
+          "non-local-$ref": 40
+        },
+        "if-then-else": {
+          "unsupported-keyword": 26
+        },
+        "items": {
+          "items-array-form": 27
+        },
+        "maxItems": {
+          "non-integer-count": 2
+        },
+        "maxLength": {
+          "non-integer-count": 2
+        },
+        "maxProperties": {
+          "non-integer-count": 2
+        },
+        "minItems": {
+          "non-integer-count": 2
+        },
+        "minLength": {
+          "non-integer-count": 2
+        },
+        "minProperties": {
+          "non-integer-count": 2
+        },
+        "multipleOf": {
+          "multipleOf-non-integer": 10
+        },
+        "not": {
+          "unsupported-keyword": 2
+        },
+        "patternProperties": {
+          "unsupported-keyword": 23
+        },
+        "properties": {
+          "unsupported-keyword": 8
+        },
+        "recursiveRef": {
+          "unsupported-keyword": 36
+        },
+        "ref": {
+          "non-local-$ref": 13,
+          "unresolvable-pointer": 8,
+          "unsupported-keyword": 3
+        },
+        "ref-legacy": {
+          "items-array-form": 2
+        },
+        "unevaluatedItems": {
+          "items-array-form": 3,
+          "non-local-$ref": 2,
+          "unsupported-keyword": 51
+        },
+        "unevaluatedProperties": {
+          "non-local-$ref": 2,
+          "unsupported-keyword": 127
+        },
+        "uniqueItems": {
+          "items-array-form": 26
+        }
+      },
+      "wrong-reject": {
+        "additionalProperties": {
+          "additionalProperties are allowed by default": {
+            "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "allOf": {
+          "allOf": {
+            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          },
+          "allOf with base schema": {
+            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          }
+        },
+        "anyOf": {
+          "anyOf complex types": {
+            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
+          }
+        },
+        "not": {
+          "forbidden property": {
+            "property absent": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "properties": {
+          "object properties validation": {
+            "doesn't invalidate other properties": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "vocabulary": {
+          "schema that uses custom metaschema with no validation vocabulary (recursive anchor)": {
+            "no validation: invalid number, but it still validates": "vocabulary: a remote metaschema turns validation off, the decoder ignores $schema"
+          }
+        }
+      }
+    },
+    "draft2020-12": {
+      "pass": 809,
+      "refused": {
+        "additionalProperties": {
+          "unsupported-keyword": 11
+        },
+        "anchor": {
+          "non-local-$ref": 18
+        },
+        "contains": {
+          "non-integer-count": 4,
+          "unsupported-keyword": 2
+        },
+        "dependentRequired": {
+          "asymmetric-dependentRequired": 17
+        },
+        "dependentSchemas": {
+          "unsupported-keyword": 20
+        },
+        "dynamicRef": {
+          "non-local-$ref": 29,
+          "unsupported-keyword": 15
+        },
+        "id": {
+          "non-local-$ref": 40
+        },
+        "if-then-else": {
+          "unsupported-keyword": 26
+        },
+        "items": {
+          "open-prefixItems": 15
+        },
+        "maxItems": {
+          "non-integer-count": 2
+        },
+        "maxLength": {
+          "non-integer-count": 2
+        },
+        "maxProperties": {
+          "non-integer-count": 2
+        },
+        "minItems": {
+          "non-integer-count": 2
+        },
+        "minLength": {
+          "non-integer-count": 2
+        },
+        "minProperties": {
+          "non-integer-count": 2
+        },
+        "multipleOf": {
+          "multipleOf-non-integer": 10
+        },
+        "not": {
+          "unsupported-keyword": 2
+        },
+        "pattern": {
+          "regex-not-python": 6
+        },
+        "patternProperties": {
+          "unsupported-keyword": 26
+        },
+        "properties": {
+          "unsupported-keyword": 8
+        },
+        "ref": {
+          "non-local-$ref": 13,
+          "open-prefixItems": 2,
+          "unresolvable-pointer": 8,
+          "unsupported-keyword": 3
+        },
+        "unevaluatedItems": {
+          "non-local-$ref": 2,
+          "open-prefixItems": 3,
+          "unsupported-keyword": 66
+        },
+        "unevaluatedProperties": {
+          "non-local-$ref": 2,
+          "unsupported-keyword": 127
+        },
+        "uniqueItems": {
+          "open-prefixItems": 16
+        }
+      },
+      "wrong-reject": {
+        "additionalProperties": {
+          "additionalProperties are allowed by default": {
+            "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "allOf": {
+          "allOf": {
+            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          },
+          "allOf with base schema": {
+            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          }
+        },
+        "anyOf": {
+          "anyOf complex types": {
+            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
+          }
+        },
+        "not": {
+          "forbidden property": {
+            "property absent": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "properties": {
+          "object properties validation": {
+            "doesn't invalidate other properties": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "vocabulary": {
+          "schema that uses custom metaschema with no validation vocabulary": {
+            "no validation: invalid number, but it still validates": "vocabulary: a remote metaschema turns validation off, the decoder ignores $schema"
+          }
+        }
+      }
+    },
+    "draft7": {
+      "pass": 708,
+      "refused": {
+        "additionalProperties": {
+          "unsupported-keyword": 8
+        },
+        "anchor-legacy": {
+          "non-local-$ref": 14
+        },
+        "contains": {
+          "unsupported-keyword": 2
+        },
+        "dependentRequired": {
+          "unsupported-keyword": 20
+        },
+        "dependentSchemas": {
+          "unsupported-keyword": 20
+        },
+        "id": {
+          "non-local-$ref": 10
+        },
+        "id-legacy": {
+          "non-local-$ref": 26
+        },
+        "if-then-else": {
+          "unsupported-keyword": 26
+        },
+        "items": {
+          "items-array-form": 27
+        },
+        "maxItems": {
+          "non-integer-count": 2
+        },
+        "maxLength": {
+          "non-integer-count": 2
+        },
+        "maxProperties": {
+          "non-integer-count": 2
+        },
+        "minItems": {
+          "non-integer-count": 2
+        },
+        "minLength": {
+          "non-integer-count": 2
+        },
+        "minProperties": {
+          "non-integer-count": 2
+        },
+        "multipleOf": {
+          "multipleOf-non-integer": 10
+        },
+        "patternProperties": {
+          "unsupported-keyword": 23
+        },
+        "properties": {
+          "unsupported-keyword": 8
+        },
+        "ref": {
+          "non-local-$ref": 4,
+          "unsupported-keyword": 2
+        },
+        "ref-legacy": {
+          "items-array-form": 2,
+          "non-local-$ref": 9,
+          "unresolvable-pointer": 8
+        },
+        "uniqueItems": {
+          "items-array-form": 26
+        }
+      },
+      "wrong-reject": {
+        "additionalProperties": {
+          "additionalProperties are allowed by default": {
+            "additional properties are allowed": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "allOf": {
+          "allOf": {
+            "allOf": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          },
+          "allOf with base schema": {
+            "valid": "declared properties decode closed, so each allOf branch rejects the other branch's properties"
+          }
+        },
+        "anyOf": {
+          "anyOf complex types": {
+            "both anyOf valid (complex)": "declared properties decode closed, so each anyOf branch rejects the other branch's property"
+          }
+        },
+        "not": {
+          "forbidden property": {
+            "property absent": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "properties": {
+          "object properties validation": {
+            "doesn't invalidate other properties": "declared properties decode closed (strict default), so an undeclared property is rejected"
+          }
+        },
+        "ref-legacy": {
+          "ref overrides any sibling keywords": {
+            "ref valid, maxItems ignored": "draft 7: $ref overrides sibling keywords, the decoder applies them all"
+          }
+        }
+      }
+    }
+  }
+}
