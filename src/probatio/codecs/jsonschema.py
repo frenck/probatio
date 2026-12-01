@@ -73,7 +73,6 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     render_self,
-    retarget_length,
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
@@ -1270,7 +1269,7 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     # A scoped keyword that disagrees with the rest moves into an ``allOf`` of
     # its own, and the rest stays on top: there an All around this one can still
     # see the type it carries.
-    retargeted = settle_bounds(retarget_length(merged), unscoped)
+    retargeted = settle_bounds(merged, unscoped)
     merged = _merge_parts([retargeted, *scoped])
     if merged is None:
         branches = [*retargeted.get("allOf", []), *scoped]
@@ -1351,7 +1350,7 @@ def _all_part(node: Any, *, extra: int) -> dict[str, Any]:
     ``custom_serializer`` still gets the first say, as in ``_convert``. A subclass
     with its own ``__call__`` never gets here: ``pipeline_parts`` widens it.
     """
-    if not isinstance(node, Length | Range | Clamp | MultipleOf):
+    if not isinstance(node, Length | NonEmpty | Range | Clamp | MultipleOf):
         return _branch(node, extra=extra)
 
     custom = _options().custom
@@ -1370,6 +1369,9 @@ def _bare_bounds(node: Any) -> RawLength | RawNumber | None:
         return RawNumber({"multipleOf": node.factor})
     if isinstance(node, Length):
         return length_bounds(node)
+    if isinstance(node, NonEmpty):
+        # A non-empty string, list or dict, and nothing else: ``Length(min=1)``.
+        return RawLength({"minLength": 1})
 
     return None
 
@@ -1565,11 +1567,6 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
         # ``duration`` is the standard JSON Schema format for an ISO 8601 duration
         # (draft 2019-09 onward), the string these validators accept.
         return {"type": "string", "format": "duration"}
-
-    if isinstance(node, NonEmpty):
-        # ``NonEmpty`` requires a non-empty value; ``minLength`` carries that for a
-        # string (the common case), and is ignored for a non-string per the spec.
-        return {"minLength": 1}
 
     if isinstance(node, DefaultTo):
         # ``DefaultTo`` accepts any value and substitutes its default for a missing

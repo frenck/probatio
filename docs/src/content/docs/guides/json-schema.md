@@ -119,8 +119,11 @@ those later parts out and reports that as a widening.
 so their keywords travel with a type. On its own a `Range` is a `number`. A
 bounded `Length` on its own is one branch per sized type (`string`, `array`,
 `object`), with the bounds on that type's keyword: `Length` takes all three, and
-`minLength` alone constrains only strings and lets `5` through. Beside a type in
-an `All`, the bounds take that type instead. An unbounded `Range()` or `Length()`
+`minLength` alone constrains only strings and lets `5` through. In an `All`
+whose parts merge into one schema, a number bound takes the `type` a sibling
+gives, and a `Length` takes a sibling's `string`, `array` or `object`; beside
+any other type the length keeps its branches. Parts that conflict stay apart
+under `allOf`, each typed on its own. An unbounded `Range()` or `Length()`
 checks nothing and renders as `{}`.
 
 ```python

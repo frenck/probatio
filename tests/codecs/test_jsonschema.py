@@ -2408,11 +2408,22 @@ def test_duration_exports_format_duration() -> None:
     }
 
 
-def test_non_empty_exports_min_length() -> None:
-    """NonEmpty requires a non-empty value, exported as minLength for strings."""
+def test_non_empty_exports_one_branch_per_sized_type() -> None:
+    """NonEmpty takes a non-empty string, list or dict, as ``Length(min=1)`` does."""
     from probatio.validators import NonEmpty  # noqa: PLC0415
 
-    assert to_json_schema(Schema(NonEmpty())) == {"minLength": 1}
+    assert to_json_schema(Schema(NonEmpty()), strict=True) == {
+        "anyOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "array", "minItems": 1},
+            {"type": "object", "minProperties": 1},
+        ]
+    }
+    assert to_json_schema(Schema(All([int], NonEmpty())), strict=True) == {
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": 1,
+    }
 
 
 def test_default_to_exports_a_default() -> None:

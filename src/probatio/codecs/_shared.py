@@ -1456,10 +1456,6 @@ LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
     "object": ("minProperties", "maxProperties"),
 }
 
-# Keys that already say what type a value has, so a bare bound beside one needs
-# no type of its own. A ``$ref`` is complete on its own.
-_TYPING_KEYS = frozenset({"type", "anyOf", "oneOf", "allOf", "not", "$ref"})
-
 
 class RawLength(dict[str, Any]):
     """The bounds of a ``Length`` as one part of an ``All``, still untyped.
@@ -1523,12 +1519,14 @@ def length_branches(bounds: dict[str, Any]) -> dict[str, Any]:
     return {"anyOf": branches}
 
 
-def retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
+def _retarget_length(merged: dict[str, Any], raw_lengths: set[str]) -> dict[str, Any]:
     """Move a merged Length's string-length keys onto the array/object keyword.
 
     The type decides which keyword. A part that is a reference to a hoisted
     definition carries none of its own, so the definition is asked; the bounds
-    stay beside the reference, where they apply to this use alone.
+    stay beside the reference, where they apply to this use alone. Only keys a
+    ``RawLength`` part brought move: a ``custom_serializer`` answer means what
+    it says.
     """
     typed = merged if "type" in merged else referenced_definition(merged) or merged
     keys = LENGTH_KEYS_BY_TYPE.get(typed.get("type", ""))
@@ -1539,9 +1537,9 @@ def retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
     # A bound the merge already carries (an ``ExactSequence`` pins both) stands
     # beside the one from the ``Length``: the larger minimum and the smaller
     # maximum hold.
-    if "minLength" in merged:
+    if "minLength" in merged and "minLength" in raw_lengths:
         merged[min_key] = max(merged.pop("minLength"), merged.get(min_key, 0))
-    if "maxLength" in merged:
+    if "maxLength" in merged and "maxLength" in raw_lengths:
         merged[max_key] = min(merged.pop("maxLength"), merged.get(max_key, math.inf))
 
     return merged
@@ -1552,19 +1550,25 @@ def settle_bounds(
 ) -> dict[str, Any]:
     """Type the bounds a merged ``All`` still carries bare.
 
-    Run after ``retarget_length``, with the parts the merge was made from. Only
-    bounds a ``RawNumber`` or ``RawLength`` part brought are typed: the same
-    keyword from a ``custom_serializer`` answer is the caller's, and may mean to
-    let other types through. Number bounds with nothing typing them make the
-    schema a number. Length bounds left on anything but a string (no type at
-    all, a union, a type with no length) would constrain strings only, so they
-    keep their own typed branches and the rest of the merge intersects them.
+    Pass the parts the merge was made from. Only bounds a ``RawNumber`` or
+    ``RawLength`` part brought are touched: the same keyword from a
+    ``custom_serializer`` answer is the caller's, and may mean to let other
+    types through.
+
+    Length bounds beside an array or object type move onto its keyword. Number
+    bounds with no ``type`` beside them make the schema a number. That holds
+    beside a union too: ``type`` and ``anyOf`` intersect, and the validator
+    rejects every non-number the union would let past. Length bounds left on
+    anything but a string (no type at all, a union, a type with no length)
+    would constrain strings only, so they keep their own typed branches and the
+    rest of the merge intersects them.
     """
     parts = list(parts)
     raw_numbers = {key for part in parts if isinstance(part, RawNumber) for key in part}
     raw_lengths = {key for part in parts if isinstance(part, RawLength) for key in part}
+    merged = _retarget_length(merged, raw_lengths)
 
-    if merged.keys() & raw_numbers and not merged.keys() & _TYPING_KEYS:
+    if merged.keys() & raw_numbers and "type" not in merged:
         merged = {"type": "number", **merged}
 
     typed = merged if "type" in merged else referenced_definition(merged) or merged

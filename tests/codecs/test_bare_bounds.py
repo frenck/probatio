@@ -190,3 +190,42 @@ def test_a_custom_answer_inside_an_all_is_not_typed(
         document = to_openapi(schema, custom_serializer=serializer)
 
     assert document == custom
+
+
+@pytest.mark.parametrize("bound", ["MultipleOf", "Range"])
+@pytest.mark.parametrize("encoder", ["json_schema", "openapi"])
+def test_a_number_bound_beside_a_union_still_rejects_other_types(
+    bound: str, encoder: str
+) -> None:
+    """``type: number`` beside the ``anyOf`` intersects it, as the validator does."""
+    from probatio import MultipleOf  # noqa: PLC0415
+
+    node = MultipleOf(2) if bound == "MultipleOf" else Range(min=1)
+    schema = Schema(All(AnyOf(int, str), node))
+    encode = to_json_schema if encoder == "json_schema" else to_openapi
+    validator = jsonschema.Draft202012Validator(encode(schema, strict=True))
+
+    with pytest.raises(Invalid):
+        schema("a")
+    assert not validator.is_valid("a")
+    assert validator.is_valid(4)
+
+
+@pytest.mark.parametrize("encoder", ["json_schema", "openapi"])
+def test_a_custom_length_beside_an_object_is_not_retargeted(encoder: str) -> None:
+    """A ``minLength`` a ``custom_serializer`` returns is not moved onto ``minProperties``."""
+
+    def predicate(value: object) -> object:
+        """Accept anything; the custom answer below describes it."""
+        return value
+
+    def serializer(value: object) -> object:
+        """Render the predicate as a string-length keyword."""
+        return {"minLength": 2} if value is predicate else UNSUPPORTED
+
+    schema = Schema(All(dict, predicate))
+    encode = to_json_schema if encoder == "json_schema" else to_openapi
+    document = encode(schema, custom_serializer=serializer)
+
+    assert "minProperties" not in document
+    assert jsonschema.Draft202012Validator(document).is_valid({})
