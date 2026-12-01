@@ -47,7 +47,10 @@ in an `All` that merges into one schema, it takes a sibling's type, as in
 typed on its own. An enum is
 typed only when every member shares one scalar type. A mixed enum
 stays untyped, since a `string` stamp would reject the `1` in `In([1, "x"])`, and
-so does one with a list or dict member, like `In([[1, 2], [3]])`. An `In` with
+so does one with a list or dict member, like `In([[1, 2], [3]])`. The enum under
+a `NotIn`'s `not` is never typed: there a type only shrinks what is excluded, and
+3.0 does not count `1.0` as an `integer`. An empty `In` accepts nothing, and 3.0
+wants at least one enum member, so there it renders `{"not": {}}`. An `In` with
 `fold_case` or `space` renders as a plain string (or open, with a non-string
 member), because an enum cannot list the spellings it normalizes; `strict=True`
 refuses that. A `Match` pattern is anchored at the start, since `Match` is and
@@ -90,12 +93,19 @@ one-member `enum`:
 ```python
 from probatio import from_json_schema, to_openapi
 
-schema = from_json_schema({"pattern": "^[a-z]+$", "not": {"const": 0}})
+schema = from_json_schema({"pattern": "^[a-z]+$", "not": {"const": 0.5}})
 to_openapi(schema, openapi_version="3.1.0")
-# {'not': {'const': 0}, 'pattern': '^[a-z]+$'}
+# {'not': {'const': 0.5}, 'pattern': '^[a-z]+$'}
 to_openapi(schema)
-# {'not': {'type': 'integer', 'enum': [0]}, 'pattern': '^[a-z]+$'}
+# {'not': {'type': 'number', 'enum': [0.5]}, 'pattern': '^[a-z]+$'}
 ```
+
+That enum carries the type of its members, as voluptuous-openapi does, and on
+3.0 `type: integer` does not take `0.0` where `const: 0` (and `In([0])`) does.
+So a `not` over an integer enum would let `0.0` through, and widens to open
+instead, which `strict=True` refuses. An exactly-one `SomeOf` over one, like
+`SomeOf([In([2]), float], min_valid=1, max_valid=1)`, renders `anyOf` on 3.0 for
+the same reason. On 3.1 `integer` takes `2.0`, and both stay as they are.
 
 3.0 has no `contains` either, nor its `minContains` and `maxContains`, so a decoded
 `contains` is dropped there the way a `Contains` is (see

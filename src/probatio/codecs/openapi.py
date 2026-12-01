@@ -26,19 +26,23 @@ from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hin
 from probatio.codecs._shared import (
     FORMAT_BY_TYPE,
     STRING_TYPES,
+    UNIQUE_REASON,
     UNSUPPORTED,
     ExclusiveGroup,
     RawLength,
     RawNumber,
     TypeScoped,
+    UniqueChain,
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
+    compared_members,
     compares_numbers,
     conditional_required_constraint,
     constraint_names,
     contains_count,
     contested_names,
+    count_cross_type_narrowing,
     covers_every_property_name,
     custom_field,
     demands_presence,
@@ -51,6 +55,7 @@ from probatio.codecs._shared import (
     forbid_listed_names,
     forbids_every_other_name,
     inclusive_constraints,
+    inexact_renderings,
     is_one_of,
     is_shape_key,
     key_presence_constraint,
@@ -65,6 +70,7 @@ from probatio.codecs._shared import (
     names_handed_elsewhere_first,
     negation,
     nested_self_scope,
+    note_cross_type_narrowing,
     note_widening,
     only_string_members,
     overridden_base,
@@ -79,6 +85,7 @@ from probatio.codecs._shared import (
     standalone,
     type_scoped,
     widenings,
+    with_cross_type_twins,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
 from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
@@ -338,6 +345,26 @@ def _admit_null(node: Any, version: str) -> Any:
     return node
 
 
+def _unique_with_items(schema: dict[str, Any], version: str) -> dict[str, Any]:
+    """Give a ``Unique`` array that says nothing of its items an ``items`` on 3.0.
+
+    OpenAPI 3.0 says ``items`` must be present when ``type`` is ``array``. A
+    ``Unique`` types the array without saying what the items are, so where it
+    stands without an ``items`` (on its own, or as an ``allOf`` branch) it gets
+    ``items: {}``, any item, which is what it already meant. Only once it stands
+    alone: merged beside a typed ``items``, an empty one would conflict.
+    """
+    if (
+        version == _V3_0
+        and schema.get("uniqueItems") is True
+        and schema.get("type") == "array"
+        and "items" not in schema
+    ):
+        return {**schema, "items": {}}
+
+    return schema
+
+
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
 
 # Keywords whose value is JSON data rather than a schema, and keywords whose value
@@ -403,6 +430,21 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
         result.pop("nullable", None)
         return
 
+    described = {
+        key: value
+        for key, value in result.items()
+        if key in _ANNOTATIONS and key != "nullable"
+    }
+    asserted = {key: value for key, value in result.items() if key not in _ANNOTATIONS}
+    if version != _V3_1 and asserted == _NOTHING:
+        # Nothing or null is null alone, like ``Maybe(In([]))``. A branch of the
+        # null 3.0 spells as a nullable object would let every object through,
+        # where an enum of null alone is exact. (3.1 spells nothing ``false``.)
+        result.clear()
+        result.update({"enum": [None], "nullable": True})
+        result.update(described)
+        return
+
     if "not" in result or any(key in result for key in _COMBINATORS):
         # A negation has no type to carry null either, and 3.0 ignores the flag
         # beside one, so ``Maybe(NotIn([None]))`` came out rejecting the null it
@@ -413,14 +455,6 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
         #
         # What describes the schema (its description, its default, ``writeOnly``)
         # stays on the outside, where a reader of the property looks for it.
-        described = {
-            key: value
-            for key, value in result.items()
-            if key in _ANNOTATIONS and key != "nullable"
-        }
-        asserted = {
-            key: value for key, value in result.items() if key not in _ANNOTATIONS
-        }
         result.clear()
         result["anyOf"] = [asserted, _oa_null(version)]
         result.update(described)
@@ -1214,7 +1248,10 @@ def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, A
         # An infinity or NaN is no JSON number: open, never emitted raw.
         if _json_safe(node) is _UNREPRESENTABLE:
             return _open("a literal with no JSON form")
-        return {"type": _OPENAPI_TYPES[type(node)], "enum": [node]}
+        note_cross_type_narrowing([node])
+        return _integer_stamp_noted(
+            {"type": _OPENAPI_TYPES[type(node)], "enum": [node]}, version
+        )
     if node is None:
         return _oa_null(version)
 
@@ -1310,9 +1347,11 @@ def _oa_combinator(
         return {"type": "string", "pattern": source}
 
     if isinstance(node, Equal | Literal):
-        return _oa_enum([node.target if isinstance(node, Equal) else node.lit])
+        target = node.target if isinstance(node, Equal) else node.lit
+        note_cross_type_narrowing([target])
+        return _integer_stamp_noted(_oa_enum([target]), version)
     if isinstance(node, In):
-        return _oa_in(node)
+        return _oa_in(node, version)
     if isinstance(node, NotIn):
         return _oa_not_in(node)
     if is_one_of(node, _OPENAPI_FORMATS):
@@ -1351,9 +1390,12 @@ def _oa_some_of(
     ``oneOf`` is only right when every branch rendered exactly. A branch that came
     out wider than its validator can match a value another branch matches too, and
     ``oneOf`` would then reject a value exactly one validator accepts. Exactly one
-    then renders as ``anyOf``, which is wider and never rejects such a value.
+    then renders as ``anyOf``, which is wider and never rejects such a value. A
+    branch narrowed across types does the same from the other side: ``enum: [1]``
+    turns ``true`` away where ``In([1])`` takes it, so a second branch that takes
+    ``true`` matches alone, and ``oneOf`` accepts what the validator counted twice.
     """
-    before = widenings()
+    before = inexact_renderings()
     branches = [
         _oa(validator, custom, version, extra=extra) for validator in node.validators
     ]
@@ -1364,7 +1406,13 @@ def _oa_some_of(
         return chained
 
     if node.min_valid == node.max_valid == 1:
-        if count > 1 and widenings() != before:
+        if count > 1 and inexact_renderings() != before:
+            # A branch that widened reported that already. One that only narrowed
+            # did not, and the ``anyOf`` passes a value two branches match: that
+            # is a widening a scope around this one has to hear, and strict mode
+            # refuses it.
+            if widenings() == before[0]:
+                _imprecise("an exactly-one SomeOf over a branch narrowed across types")
             return {"anyOf": branches}
 
         return {"oneOf": branches}
@@ -1385,7 +1433,10 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
     says so instead of quietly handing back a looser array.
     """
     if isinstance(node, Unique):
-        return {"type": "array", "uniqueItems": True}
+        # Without an ``All`` around it nothing says what the items are (see
+        # ``_oa_all_part``).
+        _imprecise(UNIQUE_REASON)
+        return _unique_with_items({"type": "array", "uniqueItems": True}, version)
     if isinstance(node, Contains):
         if version == _V3_1:
             return {
@@ -1468,7 +1519,7 @@ def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
         return {"pattern": node.pattern.pattern}
 
     if isinstance(node, _JsonEnum):
-        return _oa_enum(node.values)
+        return _integer_stamp_noted(_oa_enum(node.values), version)
 
     if isinstance(node, _JsonConst):
         return _oa_const(node.value, version)
@@ -1502,7 +1553,7 @@ def _oa_const(value: Any, version: str) -> dict[str, Any]:
     through ``_oa_enum`` the way an ``Equal`` does.
     """
     if version != _V3_1:
-        return _oa_enum([value])
+        return _integer_stamp_noted(_oa_enum([value]), version)
 
     safe = _json_safe(value)
     if safe is _UNREPRESENTABLE:
@@ -1563,8 +1614,20 @@ def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
     )
 
 
-def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[str, Any]:
-    """Merge an All's parts, falling back to allOf when keys conflict."""
+def _oa_all(
+    node: All[Any],
+    custom: Any,
+    version: str,
+    *,
+    extra: int,
+    chain: UniqueChain | None = None,
+) -> dict[str, Any]:
+    """Merge an All's parts, falling back to allOf when keys conflict.
+
+    ``chain`` is what the parts before this ``All`` did to the items, when it is
+    a part of another: its own parts carry on in the same chain (see
+    ``UniqueChain``).
+    """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
@@ -1590,14 +1653,22 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
+    standing = chain is None
+    chain = chain if chain is not None else UniqueChain()
     parts = pipeline_parts(
         rest,
         custom,
-        render=partial(_oa_all_part, custom=custom, version=version, extra=extra),
+        render=partial(
+            _oa_all_part, custom=custom, version=version, extra=extra, chain=chain
+        ),
         widen=_open,
     )
     if claimed is not None:
         parts.insert(0, claimed)
+    # A part with its own ``__call__`` never reaches ``_oa_all_part``, and nobody
+    # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
+    if any(overridden_base(member) is not None for member in rest):
+        chain.changed = True
 
     # Keywords scoped to one type stay out of the merge until it is done. The
     # merge types bare bounds as a number and spreads bare length bounds over
@@ -1605,6 +1676,10 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
     scoped = [part for part in parts if isinstance(part, TypeScoped)]
     unscoped = [part for part in parts if not isinstance(part, TypeScoped)]
     rendered = _oa_merge_parts(unscoped, version, leading=leading)
+    # A part of another ``All`` still merges with its siblings, where an empty
+    # ``items`` would conflict with a typed one; only a standing ``All`` gets it.
+    if standing:
+        rendered = _unique_with_items(rendered, version)
 
     # After a leading EnsureList the schema checks these on the wrapped list,
     # while beside the alternatives it offers they would check the value as
@@ -1658,7 +1733,7 @@ def _oa_merge_parts(
     if fallback:
         # A bare part waits for a sibling to type it. With no merge there is no
         # sibling, so it takes the form it has on its own.
-        all_of = [standalone(part) for part in all_of]
+        all_of = [_unique_with_items(standalone(part), version) for part in all_of]
         return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
 
     settled = settle_bounds(merged, all_of)
@@ -1785,22 +1860,42 @@ def _oa_bound(
 
 
 def _oa_all_part(
-    validator: Any, custom: Any, version: str, *, extra: int
+    validator: Any,
+    custom: Any,
+    version: str,
+    *,
+    extra: int,
+    chain: UniqueChain | None = None,
 ) -> dict[str, Any]:
-    """Render one part of an All for the merge.
+    """Render one part of an All for the merge, following it in the chain.
 
     A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
     may supply the type, and ``settle_bounds`` types whatever it leaves. A
-    ``custom_serializer`` still gets the first say, as in ``_oa``. A subclass with
-    its own ``__call__`` never gets here: ``pipeline_parts`` widens it.
+    ``Unique`` is judged by what the parts before it did to the items (see
+    ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
+    is the same pipeline as its parts in place. A ``custom_serializer`` still
+    gets the first say, as in ``_oa``. A subclass with its own ``__call__``
+    never gets here: ``pipeline_parts`` widens it.
     """
-    if not isinstance(validator, Length | Range | Clamp | MultipleOf):
-        return _oa(validator, custom, version, extra=extra)
+    chain = chain if chain is not None else UniqueChain()
+    if not isinstance(validator, Length | Range | Clamp | MultipleOf | Unique | All):
+        rendered = _oa(validator, custom, version, extra=extra)
+        chain.follow(validator)
+        return rendered
 
     override = custom(validator) if custom is not None else UNSUPPORTED
     if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
 
+    if isinstance(validator, All):
+        return _oa_all(validator, custom, version, extra=extra, chain=chain)
+
+    if isinstance(validator, Unique):
+        if not chain.exempts_unique(custom):
+            _imprecise(UNIQUE_REASON)
+        return {"type": "array", "uniqueItems": True}
+
+    chain.follow(validator)
     return cast("dict[str, Any]", _oa_bare_bounds(validator, version))
 
 
@@ -1818,7 +1913,7 @@ def _oa_bare_bounds(node: Any, version: str) -> RawLength | RawNumber | None:
     return None
 
 
-def _oa_in(node: In) -> dict[str, Any]:
+def _oa_in(node: In, version: str) -> dict[str, Any]:
     """Render an ``In`` as an enum, unless its options widen what it accepts.
 
     ``fold_case`` and ``space`` normalize the value and the string members before
@@ -1826,10 +1921,17 @@ def _oa_in(node: In) -> dict[str, Any]:
     validator accepts. Such an ``In`` widens to what is certain: a string when every
     member is one, anything otherwise. Strict mode refuses the widening like any
     other. Options that cannot matter (no string member) keep the exact enum.
+
+    An ``In`` with no members accepts nothing. OpenAPI 3.0 wants at least one
+    member in an enum, so there it takes the version's own spelling of nothing.
     """
     members = _ordered(node.container)
+    if not members and version != _V3_1:
+        return cast("dict[str, Any]", _oa_nothing(version))
+
     if not membership_normalizes_strings(node, members):
-        return _oa_enum(members)
+        note_cross_type_narrowing(compared_members(node.container, members))
+        return _integer_stamp_noted(_oa_enum(members), version)
 
     _open("an In that normalizes the case or spacing of its string members")
     if only_string_members(members):
@@ -1844,15 +1946,32 @@ def _oa_not_in(node: NotIn) -> dict[str, Any]:
     A member whose JSON form no longer equals it (a tuple rendered as a list, say)
     is left out: the validator accepts that list, so excluding it would reject a
     valid value. Leaving a member out widens, which strict mode refuses.
+
+    What Python equates across types is excluded too: ``NotIn([1])`` rejects
+    ``True``, so the ``not`` lists ``true`` beside ``1`` (see
+    ``with_cross_type_twins``). A list or a dict with such a twin inside keeps
+    only its own form, which lets its twins through, and that is reported.
+
+    The enum goes under the ``not`` without a type. There a type only shrinks
+    what is excluded: ``type: integer`` would let ``1.0`` through on 3.0, which
+    does not count it as an integer, where ``NotIn([1])`` rejects it.
     """
     members = _ordered(node.container)
     excluded = members_a_json_value_can_equal(members)
     if len(excluded) != len(members):
         _open("a NotIn member that no JSON value equals")
-        if not excluded:
-            return {}
+
+    # Nothing to exclude accepts everything, which is the empty schema. An empty
+    # enum under the ``not`` would say the same, and is no OpenAPI 3.0 schema.
+    if not excluded:
+        return {}
+
+    excluded, complete = with_cross_type_twins(excluded)
+    if not complete:
+        _imprecise("a NotIn member holding a value Python equates across types")
 
     enum = _oa_enum(excluded)
+    enum.pop("type", None)
     return {"not": enum} if enum else {}
 
 
@@ -1868,6 +1987,21 @@ def _oa_scalar_type(member: Any) -> str | None:
             return name
 
     return None
+
+
+def _integer_stamp_noted(rendered: dict[str, Any], version: str) -> dict[str, Any]:
+    """Count an OpenAPI 3.0 ``type: integer`` beside an enum as a cross-type narrowing.
+
+    The stamp is kept for voluptuous-openapi parity, but on 3.0 ``integer`` does
+    not take ``2.0``, which ``In([2])`` does (``2 == 2.0``). That is a narrowing
+    of every integral member, not only of ``0`` and ``1``, so it is counted
+    outright, and a ``not`` or an exactly-one around it hears it. On 3.1, which is
+    JSON Schema 2020-12, ``integer`` takes ``2.0``, so nothing is turned away.
+    """
+    if version != _V3_1 and rendered.get("type") == "integer":
+        count_cross_type_narrowing()
+
+    return rendered
 
 
 def _oa_enum(values: list[Any]) -> dict[str, Any]:
@@ -2105,7 +2239,9 @@ def _oa_type(node: Any, version: str) -> dict[str, Any] | None:
         if node in (list, set, tuple):
             return {"type": "array", "items": {}}
         if issubclass(node, Enum):
-            return _oa_enum([item.value for item in node])
+            values = [item.value for item in node]
+            note_cross_type_narrowing(values)
+            return _integer_stamp_noted(_oa_enum(values), version)
         if node is _NONE_TYPE:
             return _oa_null(version)
 

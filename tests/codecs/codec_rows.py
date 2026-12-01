@@ -22,6 +22,7 @@ import datetime as dt
 import enum
 import math
 import re
+from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired, TypedDict
 
 from probatio import (
@@ -576,6 +577,27 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
             "SomeOf([int, str, None], min_valid=1, max_valid=2)",
             lambda: SomeOf([int, str, None], min_valid=1, max_valid=2),
         ),
+        # A branch that equates across types (``In([1])`` takes ``True``) under
+        # exactly one: the document may not count one match where Python counts two.
+        (
+            "SomeOf([In([1]), bool], min_valid=1, max_valid=1)",
+            lambda: SomeOf([In([1]), bool], min_valid=1, max_valid=1),
+        ),
+        (
+            "SomeOf([Equal(True), int], min_valid=1, max_valid=1)",
+            lambda: SomeOf([Equal(True), int], min_valid=1, max_valid=1),
+        ),
+        # Listing the twin itself keeps ``oneOf`` exact: ``true`` matches twice
+        # in JSON too.
+        (
+            "SomeOf([In([1, True]), bool], min_valid=1, max_valid=1)",
+            lambda: SomeOf([In([1, True]), bool], min_valid=1, max_valid=1),
+        ),
+        # OpenAPI 3.0's ``type: integer`` beside the enum turns ``2.0`` away.
+        (
+            "SomeOf([In([2]), float], min_valid=1, max_valid=1)",
+            lambda: SomeOf([In([2]), float], min_valid=1, max_valid=1),
+        ),
     ],
     "Maybe": [
         ("Maybe(int)", lambda: Maybe(int)),
@@ -590,8 +612,15 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("In([b'raw'])", lambda: In([b"raw"])),
         ("In(Color)", lambda: In(Color)),
         ("In(['A', 'b'], fold_case=True)", lambda: In(["A", "b"], fold_case=True)),
+        ("In([])", lambda: In([])),
     ],
-    "NotIn": [("NotIn(['a', 'b'])", lambda: NotIn(["a", "b"]))],
+    "NotIn": [
+        ("NotIn(['a', 'b'])", lambda: NotIn(["a", "b"])),
+        ("NotIn([1])", lambda: NotIn([1])),
+        ("NotIn([True])", lambda: NotIn([True])),
+        ("NotIn([[1]])", lambda: NotIn([[1]])),
+        ("NotIn([Decimal(1)])", lambda: NotIn([Decimal(1)])),
+    ],
     "Equal": [
         ("Equal(5)", lambda: Equal(5)),
         ("Equal([1, 2])", lambda: Equal([1, 2])),
@@ -762,6 +791,11 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     "Unique": [
         ("Unique()", lambda: Unique()),
         ("All([int], Unique())", lambda: All([int], Unique())),
+        ("All([str], Unique())", lambda: All([str], Unique())),
+        ("All([str], All(Unique()))", lambda: All([str], All(Unique()))),
+        # The items render as strings, but lowercasing makes ``"A"`` and ``"a"``
+        # duplicates before ``Unique`` compares them.
+        ("All([Lower], Unique())", lambda: All([Lower], Unique())),
     ],
     "EnsureList": [("EnsureList()", lambda: EnsureList())],
     "Set": [("Set()", lambda: Set())],

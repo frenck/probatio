@@ -954,6 +954,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "In :: In([])": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "In :: In([b'raw'])": {
     "field_list": "rendered",
     "json_schema": "open",
@@ -1459,6 +1468,42 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "NotIn :: NotIn([1])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "NotIn :: NotIn([Decimal(1)])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "NotIn :: NotIn([True])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "NotIn :: NotIn([[1]])": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "refuses"
+  },
   "Number :: Number(precision=4, scale=2)": {
     "field_list": "raises:ValueError",
     "json_schema": "open",
@@ -1879,6 +1924,42 @@
     "openapi_3.1": "open",
     "openapi_3.1_strict": "refuses"
   },
+  "SomeOf :: SomeOf([Equal(True), int], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "SomeOf :: SomeOf([In([1, True]), bool], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "SomeOf :: SomeOf([In([1]), bool], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "refuses"
+  },
+  "SomeOf :: SomeOf([In([2]), float], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "SomeOf :: SomeOf([int, Range(min=0)], min_valid=1, max_valid=1)": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",
@@ -2079,7 +2160,35 @@
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
   },
+  "Unique :: All([Lower], Unique())": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "refuses"
+  },
   "Unique :: All([int], Unique())": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Unique :: All([str], All(Unique()))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Unique :: All([str], Unique())": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",
     "json_schema_strict": "ok",
@@ -2092,13 +2201,13 @@
     "field_list": "raises:ValueError",
     "json_schema": "NARROWER+wider",
     "json_schema_reason": "declared-type",
-    "json_schema_strict": "ok",
+    "json_schema_strict": "refuses",
     "openapi_3.0": "NARROWER+wider",
     "openapi_3.0_reason": "declared-type",
-    "openapi_3.0_strict": "ok",
+    "openapi_3.0_strict": "refuses",
     "openapi_3.1": "NARROWER+wider",
     "openapi_3.1_reason": "declared-type",
-    "openapi_3.1_strict": "ok"
+    "openapi_3.1_strict": "refuses"
   },
   "Unordered :: Unordered([int, str])": {
     "field_list": "raises:ValueError",
