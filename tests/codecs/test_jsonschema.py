@@ -3408,8 +3408,8 @@ def test_unique_over_float_items_is_reported() -> None:
             encode(schema, strict=True)
 
 
-@pytest.mark.parametrize("item", [str, int, bool])
-def test_unique_over_items_of_one_scalar_type_is_exact(item: type) -> None:
+@pytest.mark.parametrize("item", [str, int, bool, type(None), None])
+def test_unique_over_items_of_one_scalar_type_is_exact(item: object) -> None:
     """Items of one scalar JSON type never mix a boolean with a number."""
     document = to_json_schema(Schema(All([item], Unique())), strict=True)
 

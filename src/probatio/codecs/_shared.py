@@ -1917,12 +1917,16 @@ class UniqueChain:
 
 
 def _plain_item_sequence(node: Any) -> bool:
-    """Whether ``node`` is a list schema of one plain item type, like ``[str]``."""
-    return (
-        type(node) is list
-        and len(node) == 1
-        and any(node[0] is item_type for item_type in _SET_ALIKE_ITEM_TYPES)
-    )
+    """Whether ``node`` is a list schema of one plain item type, like ``[str]``.
+
+    A literal ``None`` counts too: ``[None]`` holds only nulls, which Python and
+    JSON both count as one item, and it changes nothing.
+    """
+    if type(node) is not list or len(node) != 1:
+        return False
+
+    item = node[0]
+    return item is None or any(item is item_type for item_type in _SET_ALIKE_ITEM_TYPES)
 
 
 def compares_numbers(low: Any, high: Any) -> bool:
