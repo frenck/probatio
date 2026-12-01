@@ -18,7 +18,16 @@ import jsonschema
 import pytest
 
 import probatio.codecs.jsonschema as decoder_module
-from probatio import All, EnsureList, In, Invalid, Schema, SchemaError, from_json_schema
+from probatio import (
+    All,
+    EnsureList,
+    In,
+    Invalid,
+    Schema,
+    SchemaError,
+    from_json_schema,
+    from_openapi,
+)
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _DeferredRef,
@@ -438,3 +447,77 @@ def test_scoped_keywords_after_a_leading_ensure_list_are_left_out(
     }
     with pytest.raises(SchemaError, match="leading EnsureList"):
         to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+
+def _openapi_accepts(document: dict[str, Any], value: Any, version: str) -> bool:
+    """Whether an OpenAPI document accepts a value, read with its version's draft."""
+    validator = (
+        jsonschema.Draft4Validator
+        if version == "3.0"
+        else jsonschema.Draft202012Validator
+    )
+    return bool(validator(document).is_valid(value))
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_enum_branches_merge_only_when_the_rest_agrees(version: str) -> None:
+    """Under one branch's ``minimum``, the other branch's enum would no longer pass."""
+    schema = from_json_schema(
+        {"anyOf": [{"enum": [1, 2], "minimum": 2}, {"enum": [0]}]}
+    )
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert schema(0) == 0
+    assert _openapi_accepts(document, 0, version)
+    assert not _openapi_accepts(document, 1, version)
+
+
+def test_a_not_over_a_nullable_union_opens_on_openapi_30() -> None:
+    """3.0 admits null as a nullable object, which a negation would turn into a rejection."""
+    schema = from_openapi(
+        {"not": {"nullable": True, "anyOf": [{"type": "string"}, {"type": "integer"}]}}
+    )
+
+    assert schema({}) == {}
+    assert to_openapi(schema) == {}
+    with pytest.raises(SchemaError):
+        to_openapi(schema, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_literal_data_that_looks_like_a_schema_stays_as_written(version: str) -> None:
+    """A ``const`` holding ``nullable`` is a value to match, not a schema to rewrite."""
+    literal = {"nullable": True, "n": 1}
+    schema = from_json_schema({"const": literal})
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert schema(literal) == literal
+    assert _openapi_accepts(document, literal, version)
+    assert not _openapi_accepts(document, {"n": 1}, version)
+
+
+def test_a_property_named_like_a_literal_keyword_still_admits_null() -> None:
+    """Under ``properties`` the names are names, so ``enum`` there holds a schema."""
+    from probatio import Maybe  # noqa: PLC0415
+
+    document = to_openapi(Schema({"enum": Maybe(int)}), openapi_version="3.1.0")
+
+    assert _openapi_accepts(document, {"enum": None}, "3.1.0")
+
+
+def test_an_any_of_with_keywords_beside_it_is_not_flattened() -> None:
+    """A keyword beside a nested ``anyOf`` holds for each of its branches."""
+    schema = from_json_schema(
+        {
+            "anyOf": [
+                {"minimum": 1, "required": ["a"], "additionalProperties": False},
+                {"const": True},
+            ]
+        }
+    )
+    document = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    with pytest.raises(Invalid):
+        schema(0)
+    assert not _openapi_accepts(document, 0, "3.1.0")
+    assert _openapi_accepts(document, 1, "3.1.0")

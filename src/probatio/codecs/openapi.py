@@ -304,7 +304,16 @@ def _admit_null(node: Any, version: str) -> Any:
         relax = False
         for key, value in node.items():
             before = widenings()
-            result[key] = _admit_null(value, version)
+            if key in _LITERAL_KEYWORDS:
+                # Data, not a schema: ``{"nullable": true}`` in a ``const`` is a
+                # value to match, and rewriting it would change what matches.
+                result[key] = value
+            elif key in _NAME_MAPS and isinstance(value, dict):
+                result[key] = {
+                    name: _admit_null(child, version) for name, child in value.items()
+                }
+            else:
+                result[key] = _admit_null(value, version)
             # The keyword holds a list of branches; a property that happens to be
             # named ``oneOf`` holds a schema.
             if key == "oneOf" and isinstance(value, list):
@@ -321,6 +330,11 @@ def _admit_null(node: Any, version: str) -> Any:
 
 
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+# Keywords whose value is JSON data rather than a schema, and keywords whose value
+# maps names to schemas (so a property named ``enum`` still holds a schema).
+_LITERAL_KEYWORDS = frozenset({"enum", "const", "default", "example", "examples"})
+_NAME_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
 
 
 def _one_of_as_any_of(result: dict[str, Any]) -> dict[str, Any]:
@@ -1432,7 +1446,13 @@ def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
         return {"uniqueItems": True}
 
     if isinstance(node, _Not):
-        return negation(partial(_oa, node.subschema, custom, version), widen=_open)
+        # Null is admitted here rather than in the final pass, so a child that
+        # widens doing it (3.0 spells null as a nullable object) opens the
+        # negation instead of narrowing it.
+        return negation(
+            lambda: _admit_null(_oa(node.subschema, custom, version), version),
+            widen=_open,
+        )
 
     if isinstance(node, _ContainsCount):
         return _oa_contains_count(node, custom, version)
@@ -1986,7 +2006,10 @@ def _flatten_any(any_of: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bo
     nullable = False
 
     for item in any_of:
-        if item.get("anyOf"):
+        # Only a branch that is nothing but an ``anyOf`` (and maybe nullable)
+        # unfolds: a keyword beside it holds for every inner branch, and would be
+        # lost once they stand on their own.
+        if item.get("anyOf") and item.keys() <= {"anyOf", "nullable"}:
             flattened.extend(item["anyOf"])
             nullable = nullable or bool(item.get("nullable"))
         else:
@@ -2086,7 +2109,7 @@ def _enum_twin(
     item: dict[str, Any],
     merged: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Find an already-merged entry that shares this item's enum type, if any.
+    """Find an already-merged entry whose enum this item's can join, if any.
 
     A *non-empty* enum is required on both sides, matching voluptuous-openapi's
     truthiness check (an empty enum, as ``In([None])`` produces, never merges).
@@ -2094,9 +2117,23 @@ def _enum_twin(
     if not item.get("enum"):
         return None
     for candidate in merged:
-        if candidate.get("enum") and candidate.get("type") == item.get("type"):
+        if candidate.get("enum") and _json_equal(
+            _beside_enum(candidate), _beside_enum(item)
+        ):
             return candidate
     return None
+
+
+def _beside_enum(branch: dict[str, Any]) -> dict[str, Any]:
+    """Everything a branch asserts next to its enum, apart from ``nullable``.
+
+    Two enum branches merge into one only when the rest agrees: under one
+    ``minimum: 2``, the ``0`` of ``enum: [0]`` would no longer pass. A
+    ``nullable`` on either side carries over to the merge, which stays exact.
+    """
+    return {
+        key: value for key, value in branch.items() if key not in ("enum", "nullable")
+    }
 
 
 def _oa_type(node: Any, version: str) -> dict[str, Any] | None:
