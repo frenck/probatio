@@ -439,7 +439,21 @@ def _serialize_alternatives(members: list[Any], custom: Any) -> dict[str, Any]:
     true to say but "any value", the open field. voluptuous-serialize raises
     there instead, which takes down the whole form.
     """
+    # A member that admits null (a nested ``Maybe``) says so with ``allow_none``.
+    # That is about null, not about the field, so it is set aside while the
+    # fields are compared and carried over to whatever they become.
     rendered = [_serialize_value(member, custom) for member in members]
+    nullable = any(field.get("allow_none") for field in rendered)
+    rendered = [
+        {key: value for key, value in field.items() if key != "allow_none"}
+        for field in rendered
+    ]
+    field = _one_field(rendered)
+    return _allow_none(field) if field and nullable else field
+
+
+def _one_field(rendered: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine the rendered members of an ``Any`` into one field, or the open one."""
     if rendered and all(field == rendered[0] for field in rendered):
         return rendered[0]
 

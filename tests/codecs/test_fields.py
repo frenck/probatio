@@ -741,3 +741,17 @@ def test_any_of_choices_is_one_select() -> None:
         "options": [("a", "a"), ("b", "b")],
         "allow_none": True,
     }
+
+
+def test_any_keeps_the_null_a_nested_alternative_admits() -> None:
+    """A nested ``Maybe`` alternative still admits null in the combined field."""
+    assert to_field_list(Schema(ProbAny(ProbAny(None, "a"), "b"))) == {
+        "type": "select",
+        "options": [("a", "a"), ("b", "b")],
+        "allow_none": True,
+    }
+    assert to_field_list(Schema(ProbAny(probatio.Maybe(int), int))) == {
+        "type": "integer",
+        "allow_none": True,
+    }
+    assert to_field_list(Schema(ProbAny(probatio.Maybe(int), str))) == {}
