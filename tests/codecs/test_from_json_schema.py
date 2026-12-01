@@ -2957,6 +2957,40 @@ def test_closed_base_opens_when_a_branch_admits_unlisted_names(
     _agrees_with_reference(document, [{"b": 1}, {"b": "x"}, {"c": 1}, {"long": 1}])
 
 
+def test_closed_base_stays_closed_beside_a_branch_that_filters_its_own_names() -> None:
+    """``propertyNames`` beside ``additionalProperties: false`` admits no new names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                True,
+                {
+                    "additionalProperties": False,
+                    "propertyNames": {"maxLength": 3},
+                    "properties": {"a": {}},
+                },
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert not _accepts(schema, {"extra": 1})
+
+
+def test_reference_beside_only_annotations_fills_its_defaults() -> None:
+    """A ``$ref`` next to ``title`` or ``description`` feeds no check, so defaults fill."""
+    schema = from_json_schema(
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "$ref": "#/$defs/D",
+            "title": "T",
+            "description": "d",
+        },
+    )
+
+    assert schema({}) == {"a": 1}
+
+
 def test_closed_base_ignores_object_keywords_a_branch_does_not_apply() -> None:
     """A boolean branch, or one whose ``type`` skips object keywords, admits no names."""
     schema = from_json_schema(
@@ -3055,6 +3089,23 @@ def test_each_reference_resolves_once_per_decode(
     )
 
     assert resolved == ["#/$defs/base"]
+
+
+def test_branch_budget_runs_out_on_a_queued_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Following a ``$ref`` costs a unit too; with none left the base reads open."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 1)
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "allOf": [{"$ref": "#/$defs/A"}],
+        },
+    )
+
+    assert _accepts(schema, {"b": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x"})
 
 
 def test_spent_branch_budget_leaves_objects_without_combinators_closed(

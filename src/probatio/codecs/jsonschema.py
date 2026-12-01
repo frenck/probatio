@@ -1950,11 +1950,11 @@ class _Decode:
     # the pointer; a lookup of a string Python has hashed before costs nothing.
     targets: dict[str, Any] = field(default_factory=dict)
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
-    # ``oneOf`` or ``not`` subtree (see ``_from_open_node``).
+    # ``oneOf`` or ``not`` subtree (see ``_from_node``).
     open_objects: bool = False
     # Whether a property ``default`` is filled in. Not where the output feeds
-    # another check: inside a combinator, or a ``$ref`` beside other keywords (see
-    # ``_defaults_left_out``).
+    # another check: inside a combinator, or a ``$ref`` beside a keyword that
+    # validates (see ``_defaults_left_out``).
     fill_defaults: bool = True
     # What is left of the work ``_branch_names`` may do in this decode, shared by
     # every closed object (see ``_BRANCH_NAME_BUDGET``).
@@ -2023,8 +2023,29 @@ def _decode(schema: dict[str, Any], *, openapi: bool) -> Schema:
     return node if isinstance(node, Schema) else Schema(node)
 
 
-def _from_node(node: Any, ctx: _Decode) -> Any:
-    """Convert one JSON Schema node into a probatio schema fragment, depth-guarded."""
+def _from_node(node: Any, ctx: _Decode, *, open_objects: bool = False) -> Any:
+    """Convert one JSON Schema node into a probatio schema fragment, depth-guarded.
+
+    ``open_objects`` marks a combinator branch: from there down, objects read
+    open, as JSON Schema says they are. A declared ``properties`` set without
+    ``additionalProperties`` decodes closed, probatio's strict default, and that
+    is only safe where it narrows. Under ``not`` it flips into a widening (the
+    inner schema rejects an extra key, so the negation accepts it), under
+    ``oneOf`` a value both branches accept in the spec matches only one, and two
+    closed ``allOf`` branches reject each other's names. So the whole subtree
+    reads objects open: nested property values, items, references and deeper
+    combinators included. An explicit ``additionalProperties`` keeps its meaning
+    everywhere. A branch's output feeds the next check, so it fills in no
+    defaults either (see ``_defaults_left_out``).
+
+    The modes switch here rather than in a wrapper, so a combinator level costs
+    no extra stack frame: the depth guard has to answer before Python's own
+    recursion limit does.
+    """
+    outer_open, outer_fill = ctx.open_objects, ctx.fill_defaults
+    if open_objects:
+        ctx.open_objects, ctx.fill_defaults = True, False
+
     ctx.depth += 1
     try:
         if ctx.depth > _MAX_SCHEMA_DEPTH:
@@ -2036,29 +2057,7 @@ def _from_node(node: Any, ctx: _Decode) -> Any:
         return _build_node(node, ctx)
     finally:
         ctx.depth -= 1
-
-
-def _from_open_node(node: Any, ctx: _Decode) -> Any:
-    """Convert a node whose objects must read open, as JSON Schema says they are.
-
-    A declared ``properties`` set without ``additionalProperties`` decodes closed,
-    probatio's strict default. That is only safe where it narrows: a closed object
-    accepts less, so the document as a whole accepts less. Under a combinator it
-    does not stay a narrowing. Under ``not`` it flips into a widening (the inner
-    schema rejects an extra key, so the negation accepts it), under ``oneOf`` a
-    value both branches accept in the spec matches only one, and two closed
-    ``allOf`` branches reject each other's names. So the whole subtree of a
-    combinator reads objects open: nested property values, items, references and
-    deeper combinators included. An explicit ``additionalProperties`` keeps its
-    meaning everywhere.
-    """
-    outer = ctx.open_objects
-    ctx.open_objects = True
-    try:
-        with _defaults_left_out(ctx):
-            return _from_node(node, ctx)
-    finally:
-        ctx.open_objects = outer
+        ctx.open_objects, ctx.fill_defaults = outer_open, outer_fill
 
 
 @contextlib.contextmanager
@@ -2068,7 +2067,8 @@ def _defaults_left_out(ctx: _Decode) -> Generator[None]:
     ``All`` hands each facet's output to the next, so a filled-in ``default`` is
     seen by every check after it, and one ``required`` there would be met by a key
     the instance never had. Inside a combinator that is every branch; outside
-    one, a ``$ref`` beside other keywords (an implicit ``allOf``) runs first.
+    one, a ``$ref`` beside a keyword that validates (an implicit ``allOf``)
+    runs first.
     """
     outer = ctx.fill_defaults
     ctx.fill_defaults = False
@@ -2130,7 +2130,7 @@ def _collect_facets(node: dict[str, Any], ctx: _Decode) -> list[Any]:
     if "enum" in node:
         facets.append(_from_enum(node["enum"]))
     if "not" in node:
-        facets.append(_Not(_from_open_node(node["not"], ctx)))
+        facets.append(_Not(_from_node(node["not"], ctx, open_objects=True)))
     if "allOf" in node:
         facets.append(_from_combinator(node["allOf"], "allOf", All, ctx))
     if "anyOf" in node:
@@ -2535,7 +2535,7 @@ def _from_combinator(
             f"JSON Schema {keyword!r} must be an array, got {type(subschemas).__name__}"
         )
         raise SchemaError(message)
-    return factory(*[_from_open_node(sub, ctx) for sub in subschemas])
+    return factory(*[_from_node(sub, ctx, open_objects=True) for sub in subschemas])
 
 
 def _from_oneof(subschemas: Any, ctx: _Decode) -> Any:
@@ -2550,7 +2550,7 @@ def _from_oneof(subschemas: Any, ctx: _Decode) -> Any:
             f"JSON Schema 'oneOf' must be an array, got {type(subschemas).__name__}"
         )
         raise SchemaError(message)
-    branches = [_from_open_node(sub, ctx) for sub in subschemas]
+    branches = [_from_node(sub, ctx, open_objects=True) for sub in subschemas]
     return SomeOf(branches, min_valid=1, max_valid=1)
 
 
@@ -3184,6 +3184,20 @@ def _base_reads_open(
     return False
 
 
+def _admits_unlisted_names(branch: dict[str, Any]) -> bool:
+    """Whether a branch lets through property names it does not list.
+
+    ``additionalProperties: true`` or a schema does. So does ``propertyNames``,
+    except beside ``additionalProperties: false``: there it only filters names
+    the branch already lists, and admits nothing new.
+    """
+    additional = branch.get("additionalProperties")
+    if additional is True or isinstance(additional, dict):
+        return True
+
+    return "propertyNames" in branch and additional is not False
+
+
 # The combinators whose branches a value must (or may) match, so a name one of
 # them declares is a name the value may carry. ``not`` is absent on purpose: a
 # name it declares is one the value must *not* match on.
@@ -3201,7 +3215,8 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
     stays closed against everything else.
 
     None means a branch admits names nobody listed: ``additionalProperties: true``
-    or a schema, or a ``propertyNames`` pattern. That is a branch saying extra
+    or a schema, or a ``propertyNames`` pattern without ``additionalProperties:
+    false`` (see ``_admits_unlisted_names``). That is a branch saying extra
     names are expected, so the base reads open. The base is open in the spec, so
     that is never wider than the document; closing it would reject exactly the
     names the branch was written for. None also means the decode ran out of
@@ -3212,28 +3227,36 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
     """
     names: set[str] = set()
     followed: set[str] = set()
-    pending: list[Any] = [
-        branch for keyword in _BRANCH_KEYWORDS for branch in node.get(keyword, [])
-    ]
+    pending: list[Any] = []
+
+    def queue(branches: list[Any]) -> bool:
+        """Queue branches, paid for before they are copied; False once spent.
+
+        Paying at the queue rather than at the pop means a walk that returns early
+        has still paid for every list it copied, once for each object sharing it.
+        """
+        ctx.branch_budget -= len(branches)
+        if ctx.branch_budget < 0:
+            return False
+
+        pending.extend(branches)
+        return True
+
+    seed = [branch for keyword in _BRANCH_KEYWORDS for branch in node.get(keyword, [])]
     # Without branches there is nothing to admit and nothing to spend. Asking the
     # budget anyway would open every plain closed object once an earlier one used
     # it up.
-    if not pending:
+    if not seed:
         return frozenset()
+    if not queue(seed):
+        return None
 
     while pending:
-        ctx.branch_budget -= 1
-        if ctx.branch_budget < 0:
-            return None
-
         branch = pending.pop()
         if not isinstance(branch, dict):
             continue
 
-        additional = branch.get("additionalProperties")
-        if additional is True or isinstance(additional, dict):
-            return None
-        if "propertyNames" in branch:
+        if _admits_unlisted_names(branch):
             return None
 
         # A branch under a non-object ``type`` may carry these keywords unchecked,
@@ -3260,18 +3283,12 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
         ref = branch.get("$ref")
         if isinstance(ref, str) and ref not in followed:
             followed.add(ref)
-            pending.append(_ref_target(ref, ctx))
-
-        # Charged when queued, before the copy: a branch that returns early on
-        # its first pop would otherwise leave a long list copied for free, once
-        # for every object sharing it.
-        for keyword in _BRANCH_KEYWORDS:
-            branches = branch.get(keyword, [])
-            ctx.branch_budget -= len(branches)
-            if ctx.branch_budget < 0:
+            if not queue([_ref_target(ref, ctx)]):
                 return None
 
-            pending.extend(branches)
+        for keyword in _BRANCH_KEYWORDS:
+            if not queue(branch.get(keyword, [])):
+                return None
 
     return frozenset(names)
 
@@ -3298,10 +3315,10 @@ def _from_key(
     it. The engine validates a filled-in default like any other value, so one the
     schema rejects would turn an absent key into an invalid one.
 
-    Inside a combinator, and in a ``$ref`` beside other keywords, the default is
-    dropped (see ``_defaults_left_out``). There the output does not stay output:
-    it feeds the next branch or facet, and a filled-in default would satisfy a
-    ``required`` the instance never met.
+    Inside a combinator, and in a ``$ref`` beside a keyword that validates, the
+    default is dropped (see ``_defaults_left_out``). There the output does not
+    stay output: it feeds the next branch or facet, and a filled-in default
+    would satisfy a ``required`` the instance never met.
     """
     marker_cls = Required if required else Optional
     description = subschema.get("description") if isinstance(subschema, dict) else None
@@ -3541,7 +3558,7 @@ def _from_array(node: dict[str, Any], ctx: _Decode) -> Any:
         # ``items`` carrying only an ``anyOf``; decode that shape back to the
         # branch list. Any sibling keyword beside the ``anyOf`` makes it a
         # normal node whose facets must all apply, handled below.
-        sequence = [_from_open_node(sub, ctx) for sub in items["anyOf"]]
+        sequence = [_from_node(sub, ctx, open_objects=True) for sub in items["anyOf"]]
     else:
         sequence = [_from_node(items, ctx)]
 
@@ -3582,7 +3599,7 @@ def _from_contains(node: dict[str, Any], ctx: _Decode) -> Any:
     # ``maxContains`` caps the matches, so a closed item object would count fewer
     # of them than the document does and let through an array it forbids.
     if "maxContains" in node:
-        item = _from_open_node(node["contains"], ctx)
+        item = _from_node(node["contains"], ctx, open_objects=True)
     else:
         item = _from_node(node["contains"], ctx)
     min_count = _item_count(node, "minContains")

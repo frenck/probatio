@@ -306,7 +306,8 @@ widening; closed under `allOf`, two branches would reject each other's names. An
 explicit `additionalProperties` (`false`, `true` or a schema) keeps its meaning
 everywhere. A closed object beside an `allOf`, `anyOf` or `oneOf` also admits
 every name those branches declare, and reads open when a branch admits names it
-does not list (`additionalProperties: true` or a schema, or `propertyNames`):
+does not list (`additionalProperties: true` or a schema, or `propertyNames`
+without `additionalProperties: false`):
 
 ```python
 from probatio import from_json_schema
@@ -322,7 +323,11 @@ schema({"name": "web", "port": 8080})  # {'name': 'web', 'port': 8080}
 ```
 
 The same document rejects `{"name": "web", "colour": "red"}`: `colour` is
-declared nowhere, so the strict default still applies to it.
+declared nowhere, so the strict default still applies to it. Collecting those
+branch names has a cost per object, so one decode gets a fixed budget for it.
+In a document large enough to spend that budget, a closed object beside a
+combinator reads open instead, which is what JSON Schema says anyway: the strict
+default gives way there, the spec's own reading does not.
 
 A `Self` means "the nearest schema of its own around me". At the top level that is
 the whole document, `{"$ref": "#"}`. It can also be bound to something nested: a
@@ -385,10 +390,12 @@ check runs the decoded schema once, so it is bounded: the default is left out
 without being checked when it is large (more than 256 characters and members
 together), or when the property's schema spreads out to more than ten thousand
 nodes once its references are followed. The larger the default, the smaller that
-second limit. Inside `allOf`, `anyOf`, `oneOf` or `not`, and in a `$ref` that
-sits beside other keywords, a `default` is never filled in: that output feeds the
-next branch or the node's other keywords, so a filled-in key would satisfy a
-`required` the instance never met.
+second limit. Inside `allOf`, `anyOf`, `oneOf` or `not`, and in a `$ref` beside
+a keyword that validates (such as `type`, `required`, `enum` or a combinator), a
+`default` is never filled in: that output feeds the next branch or the node's
+other checks, so a filled-in key would satisfy a `required` the instance never
+met. A `$ref` beside only annotations like `title` or `description` fills its
+defaults like a lone one.
 
 `from_openapi` adds the OpenAPI `nullable` keyword, covered in
 [OpenAPI](/guides/openapi/).
