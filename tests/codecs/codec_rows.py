@@ -22,6 +22,7 @@ import datetime as dt
 import enum
 import math
 import re
+from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired, TypedDict
 
 from probatio import (
@@ -586,6 +587,12 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
             "SomeOf([Equal(True), int], min_valid=1, max_valid=1)",
             lambda: SomeOf([Equal(True), int], min_valid=1, max_valid=1),
         ),
+        # Listing the twin itself keeps ``oneOf`` exact: ``true`` matches twice
+        # in JSON too.
+        (
+            "SomeOf([In([1, True]), bool], min_valid=1, max_valid=1)",
+            lambda: SomeOf([In([1, True]), bool], min_valid=1, max_valid=1),
+        ),
         # OpenAPI 3.0's ``type: integer`` beside the enum turns ``2.0`` away.
         (
             "SomeOf([In([2]), float], min_valid=1, max_valid=1)",
@@ -612,6 +619,7 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("NotIn([1])", lambda: NotIn([1])),
         ("NotIn([True])", lambda: NotIn([True])),
         ("NotIn([[1]])", lambda: NotIn([[1]])),
+        ("NotIn([Decimal(1)])", lambda: NotIn([Decimal(1)])),
     ],
     "Equal": [
         ("Equal(5)", lambda: Equal(5)),
@@ -784,6 +792,7 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("Unique()", lambda: Unique()),
         ("All([int], Unique())", lambda: All([int], Unique())),
         ("All([str], Unique())", lambda: All([str], Unique())),
+        ("All([str], All(Unique()))", lambda: All([str], All(Unique()))),
     ],
     "EnsureList": [("EnsureList()", lambda: EnsureList())],
     "Set": [("Set()", lambda: Set())],

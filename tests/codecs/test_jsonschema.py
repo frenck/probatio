@@ -3320,6 +3320,177 @@ def test_unique_over_items_of_one_scalar_type_is_exact(item: type) -> None:
     assert document["uniqueItems"] is True
 
 
+class _UnhashableInt(int):
+    """An int with the builtin equality and no hash."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _LooseDecimal(Decimal):
+    """A Decimal that equals every other value."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = Decimal.__hash__
+
+
+class _FalsyInt(int):
+    """An int whose truth disagrees with its value."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([1, True], id="one_and_true"),
+        pytest.param([0, False, 1, True], id="both_pairs"),
+        pytest.param([1.0, True], id="float_and_true"),
+    ],
+)
+def test_exactly_one_over_an_in_that_lists_its_twins_stays_one_of(
+    members: list[object],
+) -> None:
+    """``true`` matches both branches in JSON too, so ``oneOf`` stays exact."""
+    schema = Schema(SomeOf([In(members), bool], min_valid=1, max_valid=1))
+    document = to_json_schema(schema, strict=True)
+
+    assert list(document) == ["oneOf"]
+    with pytest.raises(Invalid):
+        schema(True)
+    assert not jsonschema.Draft202012Validator(document).is_valid(True)
+
+
+@pytest.mark.parametrize(
+    ("validator", "other", "value"),
+    [
+        pytest.param(In([Decimal(1)]), bool, True, id="decimal"),
+        pytest.param(In([[Decimal(0)]]), list, [False], id="nested_decimal"),
+    ],
+)
+def test_exactly_one_over_a_decimal_twin_is_any_of(
+    validator: object, other: type, value: object
+) -> None:
+    """``Decimal("1") == True``, so a Decimal member keeps ``oneOf`` out too."""
+    schema = Schema(SomeOf([validator, other], min_valid=1, max_valid=1))
+
+    with pytest.raises(Invalid):
+        schema(value)
+    assert "oneOf" not in to_json_schema(schema)
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(schema, strict=True)
+
+
+def test_exactly_one_over_a_decimal_without_a_twin_stays_one_of() -> None:
+    """``Decimal("2")`` equals no boolean."""
+    schema = Schema(SomeOf([In([Decimal(2)]), bool], min_valid=1, max_valid=1))
+
+    assert list(to_json_schema(schema, strict=True)) == ["oneOf"]
+
+
+@pytest.mark.parametrize(
+    ("container", "expected", "rejected"),
+    [
+        pytest.param([Decimal(1)], [1.0, True], [1, True], id="decimal_one"),
+        pytest.param([Decimal(2)], [2.0], [2], id="decimal_two"),
+        pytest.param([_UnhashableInt(2)], [2], [2], id="unhashable"),
+        pytest.param([_FalsyInt(1)], [1, True], [1, True], id="falsy_one"),
+    ],
+)
+def test_not_in_excludes_the_twins_of_any_number_class(
+    container: list[object], expected: list[object], rejected: list[object]
+) -> None:
+    """A Decimal or an int subclass gets its twin by value, not by hash or truth."""
+    schema = Schema(NotIn(container))
+    document = to_json_schema(schema, strict=True)
+
+    assert document == {"not": {"enum": expected}}
+    for value in rejected:
+        with pytest.raises(Invalid):
+            schema(value)
+        assert not jsonschema.Draft202012Validator(document).is_valid(value)
+
+
+def test_not_in_still_leaves_out_a_decimal_its_float_does_not_hold() -> None:
+    """``Decimal("0.1")`` is not the float ``0.1`` a JSON value parses to."""
+    schema = Schema(NotIn([Decimal("0.1")]))
+
+    assert schema(0.1) == 0.1
+    assert to_json_schema(schema) == {}
+    with pytest.raises(SchemaError, match="NotIn member"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        pytest.param(Decimal("sNaN"), id="signalling_nan"),
+        pytest.param(Decimal("Infinity"), id="infinity"),
+        pytest.param(Decimal("1e400"), id="beyond_a_float"),
+        pytest.param(_LooseDecimal(1), id="own_equality"),
+    ],
+)
+def test_not_in_leaves_out_a_decimal_no_json_number_equals(member: Decimal) -> None:
+    """A Decimal with no finite float form is left out, without comparing it."""
+    assert to_json_schema(Schema(NotIn([member, "a"]))) == {"not": {"enum": ["a"]}}
+
+
+def test_exactly_one_over_a_decimal_with_its_own_equality_is_any_of() -> None:
+    """A Decimal class with its own ``__eq__`` may equal anything."""
+    schema = Schema(SomeOf([In([_LooseDecimal(5)]), str], min_valid=1, max_valid=1))
+
+    assert "oneOf" not in to_json_schema(schema)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(All([str], All(Unique())), id="unique_nested"),
+        pytest.param(All(All([str]), Unique()), id="items_nested"),
+        pytest.param(All(All(Unique()), All(Length(min=1), [bool])), id="both_nested"),
+        pytest.param(All([str], All(All(Unique()))), id="twice_nested"),
+        pytest.param(All([str], All(Unique(), msg="duplicate")), id="with_msg"),
+    ],
+)
+def test_unique_sees_items_across_a_nested_all(schema: object) -> None:
+    """A nested ``All`` is the same pipeline, so it judges ``Unique`` as the flat one."""
+    document = to_json_schema(Schema(schema), strict=True)
+
+    assert document["uniqueItems"] is True
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(All(All(Unique())), id="no_items"),
+        pytest.param(All([Any(int, bool)], All(Unique())), id="mixed_items"),
+        pytest.param([All(Unique())], id="no_enclosing_all"),
+        pytest.param(SomeOf([All(Unique()), str], min_valid=1), id="in_a_some_of"),
+    ],
+)
+def test_unique_without_items_beside_it_is_still_reported(schema: object) -> None:
+    """A ``Unique`` that no enclosing ``All`` clears keeps its report."""
+    with pytest.raises(SchemaError, match="item comparison of a Unique"):
+        to_json_schema(Schema(schema), strict=True)
+
+
+def test_a_nested_all_a_custom_serializer_claims_stays_in_place() -> None:
+    """The hook is asked once about the nested ``All``, and its answer is kept."""
+    inner = All(Unique())
+    asked: list[object] = []
+
+    def hook(node: object) -> object:
+        asked.append(node)
+        return {"type": "array", "custom": True} if node is inner else UNSUPPORTED
+
+    document = to_json_schema(Schema(All([str], inner)), custom_serializer=hook)
+
+    assert document["custom"] is True
+    assert asked.count(inner) == 1
+
+
 def test_strict_refuses_a_not_in_member_no_json_value_equals() -> None:
     """Leaving a member out of the ``not`` widens, which strict mode reports."""
     with pytest.raises(SchemaError, match="NotIn member"):

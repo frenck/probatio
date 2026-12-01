@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from typing import Any, TypeVar
 
@@ -2774,6 +2775,139 @@ def test_unique_in_an_all_over_items_that_may_mix_is_reported(
     """Only items of one scalar type rule out what a Python set sees differently."""
     with pytest.raises(probatio.SchemaError, match="item comparison of a Unique"):
         to_openapi(Schema(schema), openapi_version=version, strict=True)
+
+
+class _UnhashableInt(int):
+    """An int with the builtin equality and no hash."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _FalsyInt(int):
+    """An int whose truth disagrees with its value."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([1, True], id="one_and_true"),
+        pytest.param([0, False, 1, True], id="both_pairs"),
+    ],
+)
+def test_exactly_one_over_an_in_that_lists_its_twins_stays_one_of(
+    members: list[Any], version: str
+) -> None:
+    """``true`` matches both branches in JSON too, so ``oneOf`` stays exact."""
+    schema = Schema(
+        probatio.SomeOf([probatio.In(members), bool], min_valid=1, max_valid=1)
+    )
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert list(document) == ["oneOf"]
+    assert not _accepts(schema, True)
+    assert not _validates(document, version, True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "other", "value"),
+    [
+        pytest.param(probatio.In([Decimal(1)]), bool, True, id="decimal"),
+        pytest.param(probatio.In([[Decimal(0)]]), list, [False], id="nested_decimal"),
+    ],
+)
+def test_exactly_one_over_a_decimal_twin_is_any_of(
+    validator: Any, other: type, value: Any, version: str
+) -> None:
+    """``Decimal("1") == True``, so a Decimal member keeps ``oneOf`` out too."""
+    schema = Schema(probatio.SomeOf([validator, other], min_valid=1, max_valid=1))
+
+    assert not _accepts(schema, value)
+    assert "oneOf" not in to_openapi(schema, openapi_version=version)
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("container", "expected", "rejected"),
+    [
+        pytest.param([Decimal(1)], [1.0, True], [1, True], id="decimal_one"),
+        pytest.param([Decimal(2)], [2.0], [2], id="decimal_two"),
+        pytest.param([_UnhashableInt(2)], [2], [2], id="unhashable"),
+        pytest.param([_FalsyInt(1)], [1, True], [1, True], id="falsy_one"),
+    ],
+)
+def test_not_in_excludes_the_twins_of_any_number_class(
+    container: list[Any], expected: list[Any], rejected: list[Any], version: str
+) -> None:
+    """A Decimal or an int subclass gets its twin by value, not by hash or truth."""
+    schema = Schema(probatio.NotIn(container))
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert document == {"not": {"enum": expected}}
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+    for value in rejected:
+        assert not _accepts(schema, value)
+        assert not _validates(document, version, value)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            probatio.All([str], probatio.All(probatio.Unique())), id="unique_nested"
+        ),
+        pytest.param(
+            probatio.All(probatio.All([str]), probatio.Unique()), id="items_nested"
+        ),
+        pytest.param(
+            probatio.All([bool], probatio.All(probatio.All(probatio.Unique()))),
+            id="twice_nested",
+        ),
+    ],
+)
+def test_unique_sees_items_across_a_nested_all(schema: Any, version: str) -> None:
+    """A nested ``All`` is the same pipeline, so it judges ``Unique`` as the flat one."""
+    document = to_openapi(Schema(schema), openapi_version=version, strict=True)
+
+    assert document["uniqueItems"] is True
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(probatio.All(probatio.All(probatio.Unique())), id="no_items"),
+        pytest.param([probatio.All(probatio.Unique())], id="no_enclosing_all"),
+    ],
+)
+def test_unique_without_items_beside_it_is_still_reported(
+    schema: Any, version: str
+) -> None:
+    """A ``Unique`` that no enclosing ``All`` clears keeps its report."""
+    with pytest.raises(probatio.SchemaError, match="item comparison of a Unique"):
+        to_openapi(Schema(schema), openapi_version=version, strict=True)
+
+
+def test_a_nested_all_a_custom_serializer_claims_stays_in_place() -> None:
+    """The hook is asked once about the nested ``All``, and its answer is kept."""
+    inner = probatio.All(probatio.Unique())
+    asked: list[Any] = []
+
+    def hook(node: Any) -> Any:
+        asked.append(node)
+        return {"type": "array", "custom": True} if node is inner else UNSUPPORTED
+
+    document = to_openapi(Schema(probatio.All([str], inner)), custom_serializer=hook)
+
+    assert document["custom"] is True
+    assert asked.count(inner) == 1
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

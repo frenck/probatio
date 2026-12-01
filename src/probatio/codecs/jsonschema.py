@@ -1146,7 +1146,9 @@ def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
     return _open("a SomeOf with a min/max count JSON Schema cannot express")
 
 
-def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
+def _convert_all(
+    node: All[Any], *, extra: int, unjudged: list[bool] | None = None
+) -> dict[str, Any]:
     """Merge an All's validators into one schema, or ``allOf`` when keys conflict.
 
     Merging with ``dict.update`` is the common, compact case (``All(int, Range)``
@@ -1164,6 +1166,9 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     Agreement is judged under JSON's type model, since the document is read by a
     JSON Schema consumer: ``const: 1`` and ``const: true`` are different values
     there, however Python compares them, so they keep their own branches.
+
+    ``unjudged`` is set when this ``All`` is a part of another: a ``Unique`` it
+    cannot clear is left there for the outer one to judge (see ``_all_part``).
     """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
@@ -1190,16 +1195,20 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         members = members[: cut + 1]
 
+    nested: list[bool] = []
     parts = pipeline_parts(
         members,
         _options().custom,
-        render=partial(_all_part, extra=extra),
+        render=partial(_all_part, extra=extra, unjudged=nested),
         widen=_open,
     )
     if claimed is not None:
         parts.insert(0, claimed)
-    if unique_widens(parts):
-        _imprecise(UNIQUE_REASON)
+    if unique_widens(parts, nested=bool(nested)):
+        if unjudged is None:
+            _imprecise(UNIQUE_REASON)
+        else:
+            unjudged.append(True)
 
     # Keywords scoped to one type join only after the length bounds are moved
     # onto the array or object keyword: a decoded ``minLength`` counts string
@@ -1291,23 +1300,32 @@ def _merge_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
     return merged
 
 
-def _all_part(node: Any, *, extra: int) -> dict[str, Any]:
+def _all_part(
+    node: Any, *, extra: int, unjudged: list[bool] | None = None
+) -> dict[str, Any]:
     """Render one part of an All for the merge.
 
     A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
     may supply the type, and ``settle_bounds`` types whatever it leaves. A
     ``Unique`` goes in unjudged: a sibling may say what the items are, and
-    ``_convert_all`` reports it once the parts are known. A ``custom_serializer``
+    ``_convert_all`` reports it once the parts are known. A nested ``All`` hands
+    a ``Unique`` it cannot clear on to the same judgement, through ``unjudged``,
+    since it is the same pipeline as its parts in place. A ``custom_serializer``
     still gets the first say, as in ``_convert``. A subclass with its own
     ``__call__`` never gets here: ``pipeline_parts`` widens it.
     """
-    if not isinstance(node, Length | NonEmpty | Range | Clamp | MultipleOf | Unique):
+    nested_all = isinstance(node, All) and unjudged is not None
+    bare = isinstance(node, Length | NonEmpty | Range | Clamp | MultipleOf | Unique)
+    if not bare and not nested_all:
         return _branch(node, extra=extra)
 
     custom = _options().custom
     override = custom(node) if custom is not None else UNSUPPORTED
     if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
+
+    if isinstance(node, All):
+        return _convert_all(node, extra=extra, unjudged=unjudged)
 
     if isinstance(node, Unique):
         return UniqueItems({"type": "array", "uniqueItems": True})

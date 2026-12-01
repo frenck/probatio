@@ -1587,8 +1587,19 @@ def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
     )
 
 
-def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[str, Any]:
-    """Merge an All's parts, falling back to allOf when keys conflict."""
+def _oa_all(
+    node: All[Any],
+    custom: Any,
+    version: str,
+    *,
+    extra: int,
+    unjudged: list[bool] | None = None,
+) -> dict[str, Any]:
+    """Merge an All's parts, falling back to allOf when keys conflict.
+
+    ``unjudged`` is set when this ``All`` is a part of another: a ``Unique`` it
+    cannot clear is left there for the outer one to judge (see ``_oa_all_part``).
+    """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
@@ -1614,16 +1625,22 @@ def _oa_all(node: All[Any], custom: Any, version: str, *, extra: int) -> dict[st
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
+    nested: list[bool] = []
     parts = pipeline_parts(
         rest,
         custom,
-        render=partial(_oa_all_part, custom=custom, version=version, extra=extra),
+        render=partial(
+            _oa_all_part, custom=custom, version=version, extra=extra, unjudged=nested
+        ),
         widen=_open,
     )
     if claimed is not None:
         parts.insert(0, claimed)
-    if unique_widens(parts):
-        _imprecise(UNIQUE_REASON)
+    if unique_widens(parts, nested=bool(nested)):
+        if unjudged is None:
+            _imprecise(UNIQUE_REASON)
+        else:
+            unjudged.append(True)
 
     # Keywords scoped to one type stay out of the merge until it is done. The
     # merge types bare bounds as a number and spreads bare length bounds over
@@ -1811,23 +1828,35 @@ def _oa_bound(
 
 
 def _oa_all_part(
-    validator: Any, custom: Any, version: str, *, extra: int
+    validator: Any,
+    custom: Any,
+    version: str,
+    *,
+    extra: int,
+    unjudged: list[bool] | None = None,
 ) -> dict[str, Any]:
     """Render one part of an All for the merge.
 
     A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
     may supply the type, and ``settle_bounds`` types whatever it leaves. A
     ``Unique`` goes in unjudged: a sibling may say what the items are, and
-    ``_oa_all`` reports it once the parts are known. A ``custom_serializer`` still
-    gets the first say, as in ``_oa``. A subclass with its own ``__call__`` never
-    gets here: ``pipeline_parts`` widens it.
+    ``_oa_all`` reports it once the parts are known. A nested ``All`` hands a
+    ``Unique`` it cannot clear on to the same judgement, through ``unjudged``,
+    since it is the same pipeline as its parts in place. A ``custom_serializer``
+    still gets the first say, as in ``_oa``. A subclass with its own ``__call__``
+    never gets here: ``pipeline_parts`` widens it.
     """
-    if not isinstance(validator, Length | Range | Clamp | MultipleOf | Unique):
+    nested_all = isinstance(validator, All) and unjudged is not None
+    bare = isinstance(validator, Length | Range | Clamp | MultipleOf | Unique)
+    if not bare and not nested_all:
         return _oa(validator, custom, version, extra=extra)
 
     override = custom(validator) if custom is not None else UNSUPPORTED
     if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
+
+    if isinstance(validator, All):
+        return _oa_all(validator, custom, version, extra=extra, unjudged=unjudged)
 
     if isinstance(validator, Unique):
         return UniqueItems({"type": "array", "uniqueItems": True})

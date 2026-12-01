@@ -1602,11 +1602,27 @@ def note_cross_type_narrowing(members: Iterable[Any]) -> None:
     validator saw two. Such a construct compares ``inexact_renderings`` before
     and after its children, the way it would for a widening.
 
-    Only recorded when a member actually has such a twin, so an ``In`` of strings
-    leaves a ``oneOf`` around it exact.
+    Only recorded when a member has such a twin the members do not list
+    themselves: ``In(["a"])`` and ``In([1, True])`` leave a ``oneOf`` around them
+    exact. A list or a dict with a twin inside always counts, since its twins
+    are every mix of ``1`` and ``true`` in every place.
     """
-    if any(has_cross_type_twin(member) for member in members):
+    members = list(members)
+    listed = {key for member in members if (key := _scalar_key(member)) is not None}
+    if any(_twin_unlisted(member, listed) for member in members):
         count_cross_type_narrowing()
+
+
+def _twin_unlisted(member: Any, listed: set[tuple[str, Any]]) -> bool:
+    """Whether a member has a twin of another type that ``listed`` does not hold."""
+    if type(member) is list or type(member) is dict:
+        return has_cross_type_twin(member)
+
+    twin = _scalar_twin(member)
+    if twin is None:
+        return False
+
+    return twin is _ANY_TWIN or twin not in listed
 
 
 def count_cross_type_narrowing() -> None:
@@ -1631,29 +1647,100 @@ def inexact_renderings() -> tuple[int, int]:
 def has_cross_type_twin(member: Any) -> bool:
     """Whether a JSON value of another type equals ``member`` in Python.
 
-    ``True == 1 == 1.0`` and ``False == 0 == 0.0``, where JSON keeps booleans and
-    numbers apart. So a boolean has a twin, a number has one when it equals 0 or
-    1, and a list or a dict has one when anything inside does. A number whose
-    class brings its own equality could equal anything, so it counts as having
-    one. Anything else (a string, null, a tuple no JSON value equals) has none.
+    ``True == 1 == 1.0 == Decimal(1)`` and the same for ``False`` and 0, where
+    JSON keeps booleans and numbers apart. So a boolean has a twin, a number has
+    one when it equals 0 or 1, and a list or a dict has one when anything inside
+    does. A number whose class brings its own equality could equal anything, so
+    it counts as having one. Anything else (a string, null, a tuple no JSON value
+    equals) has none.
     """
-    if isinstance(member, bool):
-        return True
-
-    if isinstance(member, int | float):
-        builtin = int if isinstance(member, int) else float
-        if type(member).__eq__ is not builtin.__eq__:
-            return True
-
-        return member in (0, 1)
-
     if type(member) is list:
         return any(has_cross_type_twin(item) for item in member)
 
     if type(member) is dict:
         return any(has_cross_type_twin(value) for value in member.values())
 
-    return False
+    return _scalar_twin(member) is not None
+
+
+# What ``_scalar_twin`` returns for a number whose class brings its own equality:
+# it may equal anything, so its twin cannot be named.
+_ANY_TWIN = object()
+
+# What ``_builtin_number`` returns for such a number.
+_OWN_EQUALITY = object()
+
+
+def _scalar_twin(member: Any) -> Any:
+    """Key the JSON value of another type that equals ``member``, or None if none does.
+
+    A boolean's twin is its number, and a number equal to 1 or 0 has ``true`` or
+    ``false``. The number is compared as its builtin value, so a class that
+    changes ``__bool__`` or ``__hash__`` (but not equality) still gets the right
+    twin. ``_ANY_TWIN`` when the class compares its own way.
+    """
+    if isinstance(member, bool):
+        return ("number", int(member))
+
+    number = _builtin_number(member)
+    if number is _OWN_EQUALITY:
+        return _ANY_TWIN
+
+    if number is None or number not in (0, 1):
+        return None
+
+    return ("boolean", number == 1)
+
+
+def _scalar_key(member: Any) -> tuple[str, Any] | None:
+    """Key a JSON scalar by JSON equality, from its builtin value, or None if not one.
+
+    A boolean never matches a number, and ``1``, ``1.0`` and ``Decimal(1)`` are
+    one JSON number. Built from the builtin value, so a member whose class drops
+    ``__hash__`` still has a key.
+    """
+    if member is None:
+        return ("null", None)
+
+    if isinstance(member, bool):
+        return ("boolean", member)
+
+    if isinstance(member, str):
+        return (
+            ("string", str.__str__(member))
+            if type(member).__eq__ is str.__eq__
+            else None
+        )
+
+    number = _builtin_number(member)
+    if number is None or number is _OWN_EQUALITY:
+        return None
+
+    return ("number", number)
+
+
+def _builtin_number(member: Any) -> Any:
+    """Return a number member as its builtin ``int``, ``float`` or ``Decimal``.
+
+    ``_OWN_EQUALITY`` when its class compares its own way, None when it is no
+    number, or a ``Decimal`` infinity or NaN (a signalling NaN raises on
+    comparison, and neither equals 0 or 1).
+    """
+    if isinstance(member, int):
+        own = type(member).__eq__ is not int.__eq__
+        return _OWN_EQUALITY if own else int.__int__(member)
+
+    if isinstance(member, float):
+        own = type(member).__eq__ is not float.__eq__
+        return _OWN_EQUALITY if own else float.__float__(member)
+
+    if isinstance(member, Decimal):
+        if type(member).__eq__ is not Decimal.__eq__:
+            return _OWN_EQUALITY
+
+        return Decimal(member) if member.is_finite() else None
+
+    return None
 
 
 # The validators ``from_json_schema`` builds come back out of both encoders. The
@@ -1773,15 +1860,20 @@ UNIQUE_REASON = (
 _SET_ALIKE_TYPES = frozenset({"string", "number", "integer", "boolean", "null"})
 
 
-def unique_widens(parts: list[dict[str, Any]]) -> bool:
+def unique_widens(parts: list[dict[str, Any]], *, nested: bool = False) -> bool:
     """Whether a ``Unique`` among the rendered parts of an ``All`` renders wider.
 
     ``Unique`` puts the items in a ``set``. There ``1`` and ``True`` are one item
     where JSON sees two, and a list or a dict cannot go in at all where JSON
     compares them, so ``uniqueItems`` accepts arrays ``Unique`` rejects. Unless a
     part keeps every item to one scalar JSON type: then neither can happen.
+
+    ``nested`` says an ``All`` among the parts held a ``Unique`` it could not
+    clear on its own, and left it for this one, where a sibling may say what
+    the items are: ``All([str], All(Unique()))`` is the same pipeline as
+    ``All([str], Unique())``.
     """
-    if not any(isinstance(part, UniqueItems) for part in parts):
+    if not nested and not any(isinstance(part, UniqueItems) for part in parts):
         return False
 
     return not any(_items_set_alike(part.get("items")) for part in parts)
@@ -2274,45 +2366,35 @@ def with_cross_type_twins(members: list[Any]) -> tuple[list[Any], bool]:
     ``1`` and ``true`` in every place), so it stays as it is. The second value
     says whether every member was covered, which the caller reports otherwise.
     """
-    listed = {_scalar_key(member) for member in members if _is_scalar(member)}
+    listed = {key for member in members if (key := _scalar_key(member)) is not None}
     expanded: list[Any] = []
     complete = True
     for member in members:
         expanded.append(member)
-        if not has_cross_type_twin(member):
+        if type(member) is list or type(member) is dict:
+            complete = complete and not has_cross_type_twin(member)
             continue
 
-        if not _is_scalar(member):
-            complete = False
-            continue
-
-        twin = int(member) if isinstance(member, bool) else bool(member)
-        if _scalar_key(twin) not in listed:
-            listed.add(_scalar_key(twin))
-            expanded.append(twin)
+        # Every member compares with the builtin equality already (see
+        # ``members_a_json_value_can_equal``), so its twin has a name.
+        twin = _scalar_twin(member)
+        if twin is not None and twin not in listed:
+            listed.add(twin)
+            expanded.append(twin[1])
 
     return expanded, complete
 
 
-def _is_scalar(member: Any) -> bool:
-    """Whether a member is a JSON scalar: a string, a number, a boolean or null."""
-    return member is None or isinstance(member, str | int | float)
-
-
-def _scalar_key(member: Any) -> tuple[bool, Any]:
-    """Key a JSON scalar by JSON equality: a boolean never matches a number."""
-    return isinstance(member, bool), member
-
-
-def _compares_like_its_json_form(member: Any) -> bool:
+def _compares_like_its_json_form(member: Any) -> bool:  # noqa: PLR0911 - one per kind
     """Whether a JSON value equals ``member`` exactly when it equals its JSON form.
 
     Decided from the type alone, without comparing anything, so no ``__eq__`` of a
     member runs here. A scalar qualifies when its class still compares with the
     builtin's own ``__eq__``: a ``StrEnum`` member does, a subclass that defines
-    its own equality does not. A list or a dict qualifies when it is exactly that
-    type and everything in it qualifies; a tuple never equals the list it renders
-    as.
+    its own equality does not. A ``Decimal`` qualifies when the float it renders
+    as holds it exactly, which only the builtin comparison decides. A list or a
+    dict qualifies when it is exactly that type and everything in it qualifies; a
+    tuple never equals the list it renders as.
     """
     if member is None or type(member) is bool:
         return True
@@ -2320,6 +2402,9 @@ def _compares_like_its_json_form(member: Any) -> bool:
     if isinstance(member, float):
         # JSON has no spelling for a NaN or an infinity.
         return type(member).__eq__ is float.__eq__ and math.isfinite(member)
+
+    if isinstance(member, Decimal):
+        return _decimal_is_its_float(member)
 
     for scalar in (str, int):
         if isinstance(member, scalar):
@@ -2335,6 +2420,20 @@ def _compares_like_its_json_form(member: Any) -> bool:
         )
 
     return False
+
+
+def _decimal_is_its_float(member: Decimal) -> bool:
+    """Whether a ``Decimal`` equals the float it renders as, by builtin comparison.
+
+    A JSON value equals the rendered float, so it equals the ``Decimal`` only
+    when the float holds it exactly: ``Decimal("1")`` does, ``Decimal("0.1")``
+    does not. ``is_finite`` comes first, since a signalling NaN raises.
+    """
+    if type(member).__eq__ is not Decimal.__eq__ or not member.is_finite():
+        return False
+
+    as_float = Decimal.__float__(member)
+    return math.isfinite(as_float) and Decimal.__eq__(member, as_float)
 
 
 # Flags a pattern can switch on with a group, like ``(?i)`` or ``(?s:...)``,
