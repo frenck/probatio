@@ -793,6 +793,9 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("All([int], Unique())", lambda: All([int], Unique())),
         ("All([str], Unique())", lambda: All([str], Unique())),
         ("All([str], All(Unique()))", lambda: All([str], All(Unique()))),
+        # The items render as strings, but lowercasing makes ``"A"`` and ``"a"``
+        # duplicates before ``Unique`` compares them.
+        ("All([Lower], Unique())", lambda: All([Lower], Unique())),
     ],
     "EnsureList": [("EnsureList()", lambda: EnsureList())],
     "Set": [("Set()", lambda: Set())],

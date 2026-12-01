@@ -91,7 +91,8 @@ from probatio import (
     Unique,
     Url,
 )
-from probatio.codecs._shared import overridden_base
+from probatio.codecs import jsonschema as jsonschema_codec
+from probatio.codecs._shared import UNIQUE_REASON, overridden_base
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _Not,
@@ -3375,6 +3376,18 @@ class _UnhashableInt(int):
     __hash__ = None  # type: ignore[assignment]
 
 
+def _lowered(value: list[str]) -> list[str]:
+    """Lowercase every item of a list."""
+    return [item.lower() for item in value]
+
+
+class _Rewrap(All):
+    """An ``All`` with its own ``__call__``: what it hands on is unknown."""
+
+    def __call__(self, value: object) -> object:
+        return value
+
+
 class _LooseDecimal(Decimal):
     """A Decimal that equals every other value."""
 
@@ -3410,6 +3423,57 @@ def test_exactly_one_over_an_in_that_lists_its_twins_stays_one_of(
     with pytest.raises(Invalid):
         schema(True)
     assert not jsonschema.Draft202012Validator(document).is_valid(True)
+
+
+class _Values(list[object]):
+    """A list subclass that keeps the builtin equality."""
+
+
+class _Mapping(dict[str, object]):
+    """A dict subclass that keeps the builtin equality."""
+
+
+class _AnyMapping(dict[str, object]):
+    """A dict that equals every other value."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _AnyList(list[object]):
+    """A list that equals every other value."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        pytest.param(Equal(_Values([1])), [True], id="list_subclass"),
+        pytest.param(In([_Values([0])]), [False], id="list_subclass_in"),
+        pytest.param(Equal(_Mapping(a=1)), {"a": True}, id="dict_subclass"),
+        pytest.param(Equal(_AnyList()), [], id="own_equality"),
+        pytest.param(Equal(_AnyMapping()), {}, id="own_dict_equality"),
+    ],
+)
+def test_exactly_one_over_a_container_subclass_is_any_of(
+    validator: object, value: object
+) -> None:
+    """A list or dict subclass compares as one, so its twins keep ``oneOf`` out."""
+    other = list if isinstance(value, list) else dict
+    schema = Schema(SomeOf([validator, other], min_valid=1, max_valid=1))
+    document = to_json_schema(schema)
+
+    with pytest.raises(Invalid):
+        schema(value)
+    assert "oneOf" not in document
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(schema, strict=True)
 
 
 @pytest.mark.parametrize(
@@ -3498,8 +3562,10 @@ def test_exactly_one_over_a_decimal_with_its_own_equality_is_any_of() -> None:
     [
         pytest.param(All([str], All(Unique())), id="unique_nested"),
         pytest.param(All(All([str]), Unique()), id="items_nested"),
-        pytest.param(All(All(Unique()), All(Length(min=1), [bool])), id="both_nested"),
+        pytest.param(All(All(Length(min=1), [bool]), All(Unique())), id="both_nested"),
         pytest.param(All([str], All(All(Unique()))), id="twice_nested"),
+        pytest.param(All(Length(min=1), [str], Unique()), id="pure_check_first"),
+        pytest.param(All(list, [int], Unique()), id="list_type_first"),
         pytest.param(All([str], All(Unique(), msg="duplicate")), id="with_msg"),
     ],
 )
@@ -3515,6 +3581,11 @@ def test_unique_sees_items_across_a_nested_all(schema: object) -> None:
     [
         pytest.param(All(All(Unique())), id="no_items"),
         pytest.param(All([Any(int, bool)], All(Unique())), id="mixed_items"),
+        pytest.param(All(All(Unique()), [str]), id="items_checked_after"),
+        pytest.param(All([Lower], Unique()), id="converting_item"),
+        pytest.param(All([Coerce(int)], Unique()), id="coerced_item"),
+        pytest.param(All([str], [Lower], Unique()), id="converter_between"),
+        pytest.param(All([str], All([Lower]), Unique()), id="converter_nested"),
         pytest.param([All(Unique())], id="no_enclosing_all"),
         pytest.param(SomeOf([All(Unique()), str], min_valid=1), id="in_a_some_of"),
     ],
@@ -3523,6 +3594,45 @@ def test_unique_without_items_beside_it_is_still_reported(schema: object) -> Non
     """A ``Unique`` that no enclosing ``All`` clears keeps its report."""
     with pytest.raises(SchemaError, match="item comparison of a Unique"):
         to_json_schema(Schema(schema), strict=True)
+
+
+def test_unique_after_an_item_converter_is_reported_with_a_witness() -> None:
+    """``[Lower]`` renders as strings, yet makes ``"A"`` and ``"a"`` duplicates."""
+    schema = Schema(All([Lower], Unique()))
+    document = to_json_schema(schema)
+
+    with pytest.raises(Invalid):
+        schema(["A", "a"])
+    assert jsonschema.Draft202012Validator(document).is_valid(["A", "a"])
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(All([str], _lowered, Unique()), id="callable_between"),
+        pytest.param(All([str], All(_Rewrap()), Unique()), id="own_call_nested"),
+    ],
+)
+def test_unique_after_an_unrenderable_part_is_reported(
+    schema: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A part nobody can render may hand on anything, ``Unique`` reports its own."""
+    reasons: list[str] = []
+    monkeypatch.setattr(jsonschema_codec, "_imprecise", reasons.append)
+
+    to_json_schema(Schema(schema))
+
+    assert UNIQUE_REASON in reasons
+
+
+def test_unique_with_a_custom_serializer_is_reported() -> None:
+    """A hook may render the item type its own way, so the items are not known."""
+    with pytest.raises(SchemaError, match="item comparison of a Unique"):
+        to_json_schema(
+            Schema(All([str], Unique())),
+            strict=True,
+            custom_serializer=lambda _node: UNSUPPORTED,
+        )
 
 
 def test_a_nested_all_a_custom_serializer_claims_stays_in_place() -> None:

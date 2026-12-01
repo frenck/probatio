@@ -38,7 +38,7 @@ from probatio.codecs._shared import (
     RawLength,
     RawNumber,
     TypeScoped,
-    UniqueItems,
+    UniqueChain,
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
@@ -87,7 +87,6 @@ from probatio.codecs._shared import (
     some_of_after_dropped_keys,
     standalone,
     type_scoped,
-    unique_widens,
     with_cross_type_twins,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
@@ -1148,7 +1147,7 @@ def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
 
 
 def _convert_all(
-    node: All[Any], *, extra: int, unjudged: list[bool] | None = None
+    node: All[Any], *, extra: int, chain: UniqueChain | None = None
 ) -> dict[str, Any]:
     """Merge an All's validators into one schema, or ``allOf`` when keys conflict.
 
@@ -1168,8 +1167,9 @@ def _convert_all(
     JSON Schema consumer: ``const: 1`` and ``const: true`` are different values
     there, however Python compares them, so they keep their own branches.
 
-    ``unjudged`` is set when this ``All`` is a part of another: a ``Unique`` it
-    cannot clear is left there for the outer one to judge (see ``_all_part``).
+    ``chain`` is what the parts before this ``All`` did to the items, when it is
+    a part of another: its own parts carry on in the same chain (see
+    ``UniqueChain``).
     """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
@@ -1196,20 +1196,19 @@ def _convert_all(
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         members = members[: cut + 1]
 
-    nested: list[bool] = []
+    chain = chain if chain is not None else UniqueChain()
     parts = pipeline_parts(
         members,
         _options().custom,
-        render=partial(_all_part, extra=extra, unjudged=nested),
+        render=partial(_all_part, extra=extra, chain=chain),
         widen=_open,
     )
     if claimed is not None:
         parts.insert(0, claimed)
-    if unique_widens(parts, nested=bool(nested)):
-        if unjudged is None:
-            _imprecise(UNIQUE_REASON)
-        else:
-            unjudged.append(True)
+    # A part with its own ``__call__`` never reaches ``_all_part``, and nobody
+    # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
+    if any(overridden_base(member) is not None for member in members):
+        chain.changed = True
 
     # Keywords scoped to one type join only after the length bounds are moved
     # onto the array or object keyword: a decoded ``minLength`` counts string
@@ -1302,35 +1301,40 @@ def _merge_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def _all_part(
-    node: Any, *, extra: int, unjudged: list[bool] | None = None
+    node: Any, *, extra: int, chain: UniqueChain | None = None
 ) -> dict[str, Any]:
-    """Render one part of an All for the merge.
+    """Render one part of an All for the merge, following it in the chain.
 
     A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
     may supply the type, and ``settle_bounds`` types whatever it leaves. A
-    ``Unique`` goes in unjudged: a sibling may say what the items are, and
-    ``_convert_all`` reports it once the parts are known. A nested ``All`` hands
-    a ``Unique`` it cannot clear on to the same judgement, through ``unjudged``,
-    since it is the same pipeline as its parts in place. A ``custom_serializer``
-    still gets the first say, as in ``_convert``. A subclass with its own
-    ``__call__`` never gets here: ``pipeline_parts`` widens it.
+    ``Unique`` is judged by what the parts before it did to the items (see
+    ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
+    is the same pipeline as its parts in place. A ``custom_serializer`` still
+    gets the first say, as in ``_convert``. A subclass with its own ``__call__``
+    never gets here: ``pipeline_parts`` widens it.
     """
-    nested_all = isinstance(node, All) and unjudged is not None
-    bare = isinstance(node, Length | NonEmpty | Range | Clamp | MultipleOf | Unique)
-    if not bare and not nested_all:
-        return _branch(node, extra=extra)
-
+    chain = chain if chain is not None else UniqueChain()
     custom = _options().custom
+    if not isinstance(
+        node, Length | NonEmpty | Range | Clamp | MultipleOf | Unique | All
+    ):
+        rendered = _branch(node, extra=extra)
+        chain.follow(node)
+        return rendered
+
     override = custom(node) if custom is not None else UNSUPPORTED
     if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
 
     if isinstance(node, All):
-        return _convert_all(node, extra=extra, unjudged=unjudged)
+        return _convert_all(node, extra=extra, chain=chain)
 
     if isinstance(node, Unique):
-        return UniqueItems({"type": "array", "uniqueItems": True})
+        if not chain.exempts_unique(custom):
+            _imprecise(UNIQUE_REASON)
+        return {"type": "array", "uniqueItems": True}
 
+    chain.follow(node)
     return cast("dict[str, Any]", _bare_bounds(node))
 
 

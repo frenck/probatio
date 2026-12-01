@@ -2160,6 +2160,16 @@
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
   },
+  "Unique :: All([Lower], Unique())": {
+    "field_list": "raises:ValueError",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "converts",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "refuses"
+  },
   "Unique :: All([int], Unique())": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",

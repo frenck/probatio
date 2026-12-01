@@ -64,6 +64,7 @@ from probatio.validators import (
     MacAddress,
     Maybe,
     Msg,
+    NonEmpty,
     NormalizeMacAddress,
     NoWhitespace,
     PrintableASCII,
@@ -1615,7 +1616,7 @@ def note_cross_type_narrowing(members: Iterable[Any]) -> None:
 
 def _twin_unlisted(member: Any, listed: set[tuple[str, Any]]) -> bool:
     """Whether a member has a twin of another type that ``listed`` does not hold."""
-    if type(member) is list or type(member) is dict:
+    if isinstance(member, list | dict):
         return has_cross_type_twin(member)
 
     twin = _scalar_twin(member)
@@ -1663,15 +1664,24 @@ def has_cross_type_twin(member: Any) -> bool:
     ``True == 1 == 1.0 == Decimal(1)`` and the same for ``False`` and 0, where
     JSON keeps booleans and numbers apart. So a boolean has a twin, a number has
     one when it equals 0 or 1, and a list or a dict has one when anything inside
-    does. A number whose class brings its own equality could equal anything, so
-    it counts as having one. Anything else (a string, null, a tuple no JSON value
-    equals) has none.
-    """
-    if type(member) is list:
-        return any(has_cross_type_twin(item) for item in member)
+    does. A number, a string, a list or a dict whose class brings its own
+    equality could equal anything, so it counts as having one. Anything else
+    (null, a tuple no JSON value equals) has none.
 
-    if type(member) is dict:
-        return any(has_cross_type_twin(value) for value in member.values())
+    A list or dict subclass that keeps the builtin equality compares as one, so
+    it is read through the builtin methods, which run none of its own code.
+    """
+    if isinstance(member, list):
+        if type(member).__eq__ is not list.__eq__:
+            return True
+
+        return any(has_cross_type_twin(item) for item in list.__iter__(member))
+
+    if isinstance(member, dict):
+        if type(member).__eq__ is not dict.__eq__:
+            return True
+
+        return any(has_cross_type_twin(value) for value in dict.values(member))
 
     return _scalar_twin(member) is not None
 
@@ -1857,54 +1867,61 @@ class RawNumber(dict[str, Any]):
         self.compares = compares or bool(bounds)
 
 
-class UniqueItems(dict[str, Any]):
-    """The rendering of a ``Unique`` as one part of an ``All``, judged once merged.
-
-    Whether ``uniqueItems`` says what ``Unique`` does depends on the items, and
-    only the ``All`` knows those (see ``unique_widens``). A type of its own so the
-    ``All`` can find it among its parts.
-    """
-
-
 # Why a ``uniqueItems`` can be wider than the ``Unique`` it renders.
 UNIQUE_REASON = (
     "the item comparison of a Unique, which counts 1 and true as one item and "
     "refuses an array of lists or objects"
 )
 
-# The JSON types whose values a Python ``set`` tells apart the way ``uniqueItems``
-# does. A number and a boolean never meet in one of them, and none is unhashable.
-_SET_ALIKE_TYPES = frozenset({"string", "number", "integer", "boolean", "null"})
+# The item types a Python ``set`` tells apart the way ``uniqueItems`` does: a
+# number never meets a boolean among them, none is unhashable, and none turns
+# an item into a different value (``float`` turns ``2`` into ``2.0``, which JSON
+# counts as the same number).
+_SET_ALIKE_ITEM_TYPES = (str, int, float, bool, type(None))
 
 
-def unique_widens(parts: list[dict[str, Any]], *, nested: bool = False) -> bool:
-    """Whether a ``Unique`` among the rendered parts of an ``All`` renders wider.
+@dataclass
+class UniqueChain:
+    """What the parts of an ``All`` that ran so far did to the items.
 
     ``Unique`` puts the items in a ``set``. There ``1`` and ``True`` are one item
     where JSON sees two, and a list or a dict cannot go in at all where JSON
-    compares them, so ``uniqueItems`` accepts arrays ``Unique`` rejects. Unless a
-    part keeps every item to one scalar JSON type: then neither can happen.
+    compares them, so ``uniqueItems`` accepts arrays ``Unique`` rejects. Unless
+    the parts before it in the chain check every item as one plain type and
+    change nothing: ``All([str], Unique())``. Judged from the validators, not
+    the rendering: ``All([Lower], Unique())`` renders ``items: {type: string}``,
+    yet lowercases ``"A"`` and ``"a"`` into duplicates.
 
-    ``nested`` says an ``All`` among the parts held a ``Unique`` it could not
-    clear on its own, and left it for this one, where a sibling may say what
-    the items are: ``All([str], All(Unique()))`` is the same pipeline as
-    ``All([str], Unique())``.
+    A nested ``All`` runs its parts in the same chain, so it follows them with
+    the chain of the ``All`` around it.
     """
-    if not nested and not any(isinstance(part, UniqueItems) for part in parts):
-        return False
 
-    return not any(_items_set_alike(part.get("items")) for part in parts)
+    typed: bool = False
+    changed: bool = False
+
+    def follow(self, node: Any) -> None:
+        """Account for a part that ran: a plain item type, a pure check, or else."""
+        if _plain_item_sequence(node):
+            self.typed = True
+        elif node is not list and not isinstance(node, Length | NonEmpty):
+            self.changed = True
+
+    def exempts_unique(self, custom: Any) -> bool:
+        """Whether a ``Unique`` here compares the items the way ``uniqueItems`` does.
+
+        A custom serializer may render any part (or the item type in it) its own
+        way, so with one the document no longer says what the items are.
+        """
+        return custom is None and self.typed and not self.changed
 
 
-def _items_set_alike(items: Any) -> bool:
-    """Whether an ``items`` schema keeps every item to one scalar JSON type."""
-    if not isinstance(items, dict):
-        return False
-
-    # A list of types (``["string", "null"]`` on 3.1) may mix them, so only a
-    # single one counts.
-    item_type = items.get("type")
-    return isinstance(item_type, str) and item_type in _SET_ALIKE_TYPES
+def _plain_item_sequence(node: Any) -> bool:
+    """Whether ``node`` is a list schema of one plain item type, like ``[str]``."""
+    return (
+        type(node) is list
+        and len(node) == 1
+        and any(node[0] is item_type for item_type in _SET_ALIKE_ITEM_TYPES)
+    )
 
 
 def compares_numbers(low: Any, high: Any) -> bool:
@@ -1934,13 +1951,10 @@ def standalone(part: dict[str, Any]) -> dict[str, Any]:
 
     A validator that never measures the value passes every one, so that is the
     empty schema: a ``Length`` with no bounds, a ``Range`` that compares nothing.
-    A ``Unique`` was judged by the ``All`` already and hands back its plain
-    keywords. Any other part is already whole.
+    Any other part is already whole.
     """
     if isinstance(part, RawNumber):
         return {"type": "number", **part} if part.compares else {}
-    if isinstance(part, UniqueItems):
-        return dict(part)
     if not isinstance(part, RawLength) or not part:
         return part
 
@@ -2388,7 +2402,7 @@ def with_cross_type_twins(members: list[Any]) -> tuple[list[Any], bool]:
     complete = True
     for member in members:
         expanded.append(member)
-        if type(member) is list or type(member) is dict:
+        if isinstance(member, list | dict):
             complete = complete and not has_cross_type_twin(member)
             continue
 

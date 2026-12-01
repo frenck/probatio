@@ -160,8 +160,11 @@ an object member holding a boolean, `0` or `1` cannot list every mix, and is
 reported). An exactly-one `SomeOf` over such a branch renders `anyOf`, since
 `oneOf` would count one match where Python counts two, and reports it. `Unique()`
 counts `1` and `true` as one item and refuses an array of lists, which
-`uniqueItems` does not, so it is reported unless its `All` keeps the items to one
-scalar type, as in `All([str], Unique())`.
+`uniqueItems` does not, so it is reported unless the parts before it in its `All`
+check the items as one plain type (`str`, `int`, `float`, `bool` or `None`) and
+change nothing, as in `All([str], Unique())`. `All([Lower], Unique())` is
+reported: its items render as strings, but `"A"` and `"a"` are lowercased into
+duplicates first.
 
 ```python
 from probatio import All, NotIn, Schema, Unique, to_json_schema
@@ -235,7 +238,7 @@ its document is a plain empty array, which decodes to a list schema with a
 | Probatio construct            | JSON Schema output                                                                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `ExactSequence`               | `prefixItems` (with `items: false`, matching `minItems`/`maxItems`); an empty one leaves `prefixItems` out, since it cannot be empty |
-| `Unique`                      | `uniqueItems`; reported unless an `All` keeps the items to one scalar type                                                           |
+| `Unique`                      | `uniqueItems`; reported unless the parts before it in an `All` check the items as one plain type                                     |
 | `Contains`                    | `contains`                                                                                                                           |
 | `Equal` / `Literal`           | `const` (`type: null` for a `None` target)                                                                                           |
 | `NotIn`                       | `not` over an `enum`, with `true` beside a `1` and `false` beside a `0`, and the other way round                                     |

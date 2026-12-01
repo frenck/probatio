@@ -2614,6 +2614,17 @@ def test_not_in_reports_a_container_member_it_cannot_expand(version: str) -> Non
         to_openapi(schema, openapi_version=version, strict=True)
 
 
+@pytest.mark.parametrize("value", [None, {}, {"a": 1}, "a"])
+def test_maybe_of_an_empty_in_is_null_alone_on_3_0(value: Any) -> None:
+    """Nothing or null is null, not the nullable object that takes every object."""
+    schema = Schema(probatio.Maybe(probatio.In([])))
+    document = to_openapi(schema, strict=True)
+
+    assert document == {"enum": [None], "nullable": True}
+    OAS30Validator.check_schema(document)
+    assert _validates(document, "3.0", value) == _accepts(schema, value)
+
+
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 def test_not_in_with_no_members_accepts_everything(version: str) -> None:
     """Nothing to exclude is the empty schema, never an empty enum."""
@@ -2812,6 +2823,61 @@ def test_exactly_one_over_an_in_that_lists_its_twins_stays_one_of(
     assert not _validates(document, version, True)
 
 
+class _Values(list[Any]):
+    """A list subclass that keeps the builtin equality."""
+
+
+class _Mapping(dict[str, Any]):
+    """A dict subclass that keeps the builtin equality."""
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        pytest.param(probatio.Equal(_Values([1])), [True], id="list_subclass"),
+        pytest.param(probatio.Equal(_Mapping(a=1)), {"a": True}, id="dict_subclass"),
+    ],
+)
+def test_exactly_one_over_a_container_subclass_is_any_of(
+    validator: Any, value: Any, version: str
+) -> None:
+    """A list or dict subclass compares as one, so its twins keep ``oneOf`` out."""
+    other = list if isinstance(value, list) else dict
+    schema = Schema(probatio.SomeOf([validator, other], min_valid=1, max_valid=1))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert not _accepts(schema, value)
+    assert "oneOf" not in document
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_unique_after_an_item_converter_is_reported_with_a_witness(
+    version: str,
+) -> None:
+    """``[Lower]`` renders as strings, yet makes ``"A"`` and ``"a"`` duplicates."""
+    schema = Schema(probatio.All([probatio.Lower], probatio.Unique()))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert not _accepts(schema, ["A", "a"])
+    assert _validates(document, version, ["A", "a"])
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_unique_after_pure_checks_and_a_plain_item_type_is_exact(version: str) -> None:
+    """``Length`` and ``list`` change nothing, so ``[str]`` still clears ``Unique``."""
+    schema = Schema(
+        probatio.All(probatio.Length(min=1), list, [str], probatio.Unique())
+    )
+
+    document = to_openapi(schema, openapi_version=version, strict=True)
+
+    assert '"uniqueItems": true' in json.dumps(document)
+
+
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 @pytest.mark.parametrize(
     ("validator", "other", "value"),
@@ -2885,6 +2951,20 @@ def test_unique_sees_items_across_a_nested_all(schema: Any, version: str) -> Non
     [
         pytest.param(probatio.All(probatio.All(probatio.Unique())), id="no_items"),
         pytest.param([probatio.All(probatio.Unique())], id="no_enclosing_all"),
+        pytest.param(
+            probatio.All(probatio.All(probatio.Unique()), [str]),
+            id="items_checked_after",
+        ),
+        pytest.param(
+            probatio.All([probatio.Lower], probatio.Unique()), id="converting"
+        ),
+        pytest.param(
+            probatio.All([probatio.Coerce(int)], probatio.Unique()), id="coerced"
+        ),
+        pytest.param(
+            probatio.All([str], [probatio.Lower], probatio.Unique()),
+            id="converter_between",
+        ),
     ],
 )
 def test_unique_without_items_beside_it_is_still_reported(

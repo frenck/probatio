@@ -32,7 +32,7 @@ from probatio.codecs._shared import (
     RawLength,
     RawNumber,
     TypeScoped,
-    UniqueItems,
+    UniqueChain,
     abandoned_group_names,
     claimed_canonical_name,
     claimed_canonical_names,
@@ -84,7 +84,6 @@ from probatio.codecs._shared import (
     some_of_after_dropped_keys,
     standalone,
     type_scoped,
-    unique_widens,
     widenings,
     with_cross_type_twins,
 )
@@ -411,6 +410,21 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
         result.pop("nullable", None)
         return
 
+    described = {
+        key: value
+        for key, value in result.items()
+        if key in _ANNOTATIONS and key != "nullable"
+    }
+    asserted = {key: value for key, value in result.items() if key not in _ANNOTATIONS}
+    if version != _V3_1 and asserted == _NOTHING:
+        # Nothing or null is null alone, like ``Maybe(In([]))``. A branch of the
+        # null 3.0 spells as a nullable object would let every object through,
+        # where an enum of null alone is exact. (3.1 spells nothing ``false``.)
+        result.clear()
+        result.update({"enum": [None], "nullable": True})
+        result.update(described)
+        return
+
     if "not" in result or any(key in result for key in _COMBINATORS):
         # A negation has no type to carry null either, and 3.0 ignores the flag
         # beside one, so ``Maybe(NotIn([None]))`` came out rejecting the null it
@@ -421,14 +435,6 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
         #
         # What describes the schema (its description, its default, ``writeOnly``)
         # stays on the outside, where a reader of the property looks for it.
-        described = {
-            key: value
-            for key, value in result.items()
-            if key in _ANNOTATIONS and key != "nullable"
-        }
-        asserted = {
-            key: value for key, value in result.items() if key not in _ANNOTATIONS
-        }
         result.clear()
         result["anyOf"] = [asserted, _oa_null(version)]
         result.update(described)
@@ -1594,12 +1600,13 @@ def _oa_all(
     version: str,
     *,
     extra: int,
-    unjudged: list[bool] | None = None,
+    chain: UniqueChain | None = None,
 ) -> dict[str, Any]:
     """Merge an All's parts, falling back to allOf when keys conflict.
 
-    ``unjudged`` is set when this ``All`` is a part of another: a ``Unique`` it
-    cannot clear is left there for the outer one to judge (see ``_oa_all_part``).
+    ``chain`` is what the parts before this ``All`` did to the items, when it is
+    a part of another: its own parts carry on in the same chain (see
+    ``UniqueChain``).
     """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
@@ -1626,22 +1633,21 @@ def _oa_all(
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         rest = rest[: cut + 1]
 
-    nested: list[bool] = []
+    chain = chain if chain is not None else UniqueChain()
     parts = pipeline_parts(
         rest,
         custom,
         render=partial(
-            _oa_all_part, custom=custom, version=version, extra=extra, unjudged=nested
+            _oa_all_part, custom=custom, version=version, extra=extra, chain=chain
         ),
         widen=_open,
     )
     if claimed is not None:
         parts.insert(0, claimed)
-    if unique_widens(parts, nested=bool(nested)):
-        if unjudged is None:
-            _imprecise(UNIQUE_REASON)
-        else:
-            unjudged.append(True)
+    # A part with its own ``__call__`` never reaches ``_oa_all_part``, and nobody
+    # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
+    if any(overridden_base(member) is not None for member in rest):
+        chain.changed = True
 
     # Keywords scoped to one type stay out of the merge until it is done. The
     # merge types bare bounds as a number and spreads bare length bounds over
@@ -1834,34 +1840,37 @@ def _oa_all_part(
     version: str,
     *,
     extra: int,
-    unjudged: list[bool] | None = None,
+    chain: UniqueChain | None = None,
 ) -> dict[str, Any]:
-    """Render one part of an All for the merge.
+    """Render one part of an All for the merge, following it in the chain.
 
     A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
     may supply the type, and ``settle_bounds`` types whatever it leaves. A
-    ``Unique`` goes in unjudged: a sibling may say what the items are, and
-    ``_oa_all`` reports it once the parts are known. A nested ``All`` hands a
-    ``Unique`` it cannot clear on to the same judgement, through ``unjudged``,
-    since it is the same pipeline as its parts in place. A ``custom_serializer``
-    still gets the first say, as in ``_oa``. A subclass with its own ``__call__``
+    ``Unique`` is judged by what the parts before it did to the items (see
+    ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
+    is the same pipeline as its parts in place. A ``custom_serializer`` still
+    gets the first say, as in ``_oa``. A subclass with its own ``__call__``
     never gets here: ``pipeline_parts`` widens it.
     """
-    nested_all = isinstance(validator, All) and unjudged is not None
-    bare = isinstance(validator, Length | Range | Clamp | MultipleOf | Unique)
-    if not bare and not nested_all:
-        return _oa(validator, custom, version, extra=extra)
+    chain = chain if chain is not None else UniqueChain()
+    if not isinstance(validator, Length | Range | Clamp | MultipleOf | Unique | All):
+        rendered = _oa(validator, custom, version, extra=extra)
+        chain.follow(validator)
+        return rendered
 
     override = custom(validator) if custom is not None else UNSUPPORTED
     if override is not UNSUPPORTED:
         return cast("dict[str, Any]", override)
 
     if isinstance(validator, All):
-        return _oa_all(validator, custom, version, extra=extra, unjudged=unjudged)
+        return _oa_all(validator, custom, version, extra=extra, chain=chain)
 
     if isinstance(validator, Unique):
-        return UniqueItems({"type": "array", "uniqueItems": True})
+        if not chain.exempts_unique(custom):
+            _imprecise(UNIQUE_REASON)
+        return {"type": "array", "uniqueItems": True}
 
+    chain.follow(validator)
     return cast("dict[str, Any]", _oa_bare_bounds(validator, version))
 
 
