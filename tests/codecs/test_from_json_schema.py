@@ -3008,6 +3008,55 @@ def test_branch_budget_charges_every_repeated_required_entry(
     assert not _accepts(schema, {"b": "x", "c": 1})
 
 
+def test_branch_budget_charges_a_queued_branch_list_before_copying_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested branch list is paid for when queued, even if the walk stops early."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 4)
+    early_out = [True, True, True, {"additionalProperties": True}]
+    schema = from_json_schema(
+        {
+            "properties": {
+                "first": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"allOf": early_out}],
+                },
+                "second": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+            },
+        },
+    )
+
+    # The first object spent one unit on its branch and four on the queued list,
+    # so the budget is gone before the second object asks, and it reads open.
+    assert _accepts(schema, {"second": {"c": 1, "e": 1}})
+
+
+def test_each_reference_resolves_once_per_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pointer followed by many closed objects' walks is resolved a single time."""
+    resolved: list[str] = []
+    resolve = jsonschema_codec._resolve_pointer
+
+    def counting(ref: str, root: dict[str, Any]) -> Any:
+        resolved.append(ref)
+        return resolve(ref, root)
+
+    monkeypatch.setattr(jsonschema_codec, "_resolve_pointer", counting)
+    shared = {"properties": {"b": _INTEGER}, "allOf": [{"$ref": "#/$defs/base"}]}
+    from_json_schema(
+        {
+            "$defs": {"base": {"properties": {"c": _INTEGER}}},
+            "properties": {"x": shared, "y": dict(shared), "z": dict(shared)},
+        },
+    )
+
+    assert resolved == ["#/$defs/base"]
+
+
 def test_spent_branch_budget_leaves_objects_without_combinators_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1945,6 +1945,10 @@ class _Decode:
     # inside and outside a combinator, so a decode made for one must never be
     # handed to the other.
     refs: dict[tuple[str, bool, bool], _DeferredRef] = field(default_factory=dict)
+    # Every pointer resolved so far, to its target. ``_branch_names`` follows the
+    # same references once per closed object, and resolving costs the length of
+    # the pointer; a lookup of a string Python has hashed before costs nothing.
+    targets: dict[str, Any] = field(default_factory=dict)
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
     # ``oneOf`` or ``not`` subtree (see ``_from_open_node``).
     open_objects: bool = False
@@ -2577,7 +2581,11 @@ def _ref_target(ref: Any, ctx: _Decode) -> Any:
         message = f"JSON Schema '$ref' must be a string, got {type(ref).__name__}"
         raise SchemaError(message)
 
-    return _resolve_pointer(ref, ctx.root)
+    try:
+        return ctx.targets[ref]
+    except KeyError:
+        target = ctx.targets[ref] = _resolve_pointer(ref, ctx.root)
+        return target
 
 
 def _resolve_pointer(ref: str, root: dict[str, Any]) -> Any:
@@ -3252,10 +3260,18 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
         ref = branch.get("$ref")
         if isinstance(ref, str) and ref not in followed:
             followed.add(ref)
-            pending.append(_resolve_pointer(ref, ctx.root))
+            pending.append(_ref_target(ref, ctx))
 
+        # Charged when queued, before the copy: a branch that returns early on
+        # its first pop would otherwise leave a long list copied for free, once
+        # for every object sharing it.
         for keyword in _BRANCH_KEYWORDS:
-            pending.extend(branch.get(keyword, []))
+            branches = branch.get(keyword, [])
+            ctx.branch_budget -= len(branches)
+            if ctx.branch_budget < 0:
+                return None
+
+            pending.extend(branches)
 
     return frozenset(names)
 
