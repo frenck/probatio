@@ -662,10 +662,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
         additional = either(removing_values) if removing_values else False
     else:
         additional = _additional_properties(
-            variable_key_names,
-            variable_values,
-            keeping_keys,
-            allow_extra=allow_extra,
+            variable_values, keeping_keys, allow_extra=allow_extra
         )
     let_removed_properties_pass_on(
         node,
@@ -824,7 +821,6 @@ def _is_required(marker: Marker | None, *, required_default: bool) -> bool:
 
 
 def _additional_properties(
-    variable_key_names: list[Any],
     variable_values: list[dict[str, Any]],
     keeping_keys: list[tuple[Any, dict[str, Any]]],
     *,
@@ -870,7 +866,7 @@ def _additional_properties(
     if len(variable_values) == 1:
         return variable_values[0]
 
-    report_unpaired_values(variable_key_names, variable_values, widen=_open)
+    report_unpaired_values(variable_values, widen=_open)
     return {"anyOf": variable_values}
 
 

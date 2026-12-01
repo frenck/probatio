@@ -1103,7 +1103,6 @@ def covers_every_property_name(key: Any) -> bool:
 
 
 def report_unpaired_values(
-    keys: list[Any],
     values: list[Any],
     *,
     widen: Callable[[str], dict[str, Any]],
@@ -1112,24 +1111,16 @@ def report_unpaired_values(
 
     Several variable keys render one ``additionalProperties``, the union of
     their value schemas, and the union forgets which value goes with which key.
-    ``{Match("^a"): int, Match("^b"): str}`` rejects ``{"a": "v"}``: the only key
-    matching ``a`` wants an integer. The union takes it. That is a widening,
+    The engine hands each name to the first key that matches it, in its own
+    order, and that key's value schema alone decides: a failing value is not
+    retried against the next key. So ``{Match("^a"): int, Match("^b"): str}``
+    rejects ``{"a": "v"}``, and so does ``{str: object, Match("^a"): int}``,
+    where ``Match`` is tried first. The union takes both. That is a widening,
     reported through ``widen``, the encoder's own report.
 
-    Pairing only stops mattering in three cases. Every value schema is the same,
-    so there is nothing to pair. Every key takes every name, so each name may use
-    any of the values: the engine tries the next matching key when a value
-    fails. Or a key that takes every name takes every value too, so every
-    property passes whatever the others say.
+    Only identical value schemas leave nothing to pair, whatever the keys.
     """
     if len(values) < 2 or all(value == values[0] for value in values):
-        return
-    if all(map(covers_every_property_name, keys)):
-        return
-    if any(
-        covers_every_property_name(key) and value in ({}, True)
-        for key, value in zip(keys, values, strict=True)
-    ):
         return
 
     widen("variable keys whose value schemas hold for different names")

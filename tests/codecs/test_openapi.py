@@ -2123,9 +2123,9 @@ def test_a_key_union_with_a_converting_branch_is_dropped(
     ("mapping", "paired"),
     [
         ({probatio.Match(r"^a"): int, probatio.Match(r"^b"): str}, False),
-        ({str: object, probatio.Match(r"^a"): int}, True),
+        ({str: object, probatio.Match(r"^a"): int}, False),
         ({probatio.Match(r"^a"): object, str: int}, False),
-        ({str: int, probatio.Extra: str}, True),
+        ({str: int, probatio.Extra: str}, False),
         ({str: int, probatio.Match(r"^a"): int}, True),
     ],
     ids=[

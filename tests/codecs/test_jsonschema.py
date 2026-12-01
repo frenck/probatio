@@ -930,13 +930,28 @@ def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
         to_json_schema(schema, strict=True)
 
 
+def test_first_matching_key_alone_decides_the_value() -> None:
+    """A failing value is not retried against the next key that matches the name."""
+    assert not _accepts_value(Schema({str: int, Extra: str}), {"a": "s"})
+    assert not _accepts_value(Schema({str: object, Match(r"^a"): int}), {"a": "v"})
+
+
+def _accepts_value(schema: Schema, data: dict[str, object]) -> bool:
+    """Whether the schema validates the data."""
+    try:
+        schema(data)
+    except Invalid:
+        return False
+    return True
+
+
 @pytest.mark.parametrize(
     ("mapping", "paired"),
     [
         ({Match(r"^a"): int, Match(r"^b"): str}, False),
-        ({str: object, Match(r"^a"): int}, True),
+        ({str: object, Match(r"^a"): int}, False),
         ({Match(r"^a"): object, str: int}, False),
-        ({str: int, Extra: str}, True),
+        ({str: int, Extra: str}, False),
         ({str: int, Match(r"^a"): int}, True),
     ],
     ids=[
