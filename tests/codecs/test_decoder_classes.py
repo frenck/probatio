@@ -521,3 +521,36 @@ def test_an_any_of_with_keywords_beside_it_is_not_flattened() -> None:
         schema(0)
     assert not _openapi_accepts(document, 0, "3.1.0")
     assert _openapi_accepts(document, 1, "3.1.0")
+
+
+@pytest.mark.parametrize("lead", [False, True], ids=["plain", "after_ensure_list"])
+@pytest.mark.parametrize(
+    ("decoded", "other", "accepted"),
+    [
+        pytest.param({"minLength": 2}, [int], [1], id="min_length_beside_a_list"),
+        pytest.param({"maxLength": 1}, [int], [1, 2], id="max_length_beside_a_list"),
+        pytest.param({"minLength": 2}, dict, {"a": 1}, id="min_length_beside_a_dict"),
+    ],
+)
+def test_a_decoded_length_is_not_moved_onto_another_type(
+    decoded: dict[str, Any], other: Any, accepted: Any, *, lead: bool
+) -> None:
+    """A typeless ``minLength`` counts characters, never items or properties.
+
+    After a leading ``EnsureList`` the forms it wraps cannot be told apart from a
+    string keyword beside the list, so the document opens there and strict mode
+    says so. Either way it never rejects what the schema accepts.
+    """
+    if lead and other is dict:
+        pytest.skip("EnsureList wraps into a list, which a dict part rejects")
+    parts = [EnsureList()] if lead else []
+    schema = Schema(All(*parts, from_json_schema(decoded), other))
+    document = to_json_schema(schema)
+
+    assert schema(accepted) == accepted
+    assert jsonschema.Draft202012Validator(document).is_valid(accepted)
+    if lead:
+        with pytest.raises(SchemaError, match="leading EnsureList"):
+            to_json_schema(schema, strict=True)
+    else:
+        assert to_json_schema(schema, strict=True) == document

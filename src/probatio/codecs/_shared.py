@@ -1406,9 +1406,17 @@ _UNSCOPED_KEYWORDS = frozenset(
 )
 
 
-def type_scoped(
-    rendered: dict[str, Any], scope: type | tuple[type, ...]
-) -> dict[str, Any]:
+class TypeScoped(dict[str, Any]):
+    """Keywords decoded from a typeless JSON Schema, scoped to one type of value.
+
+    ``{"minimum": 1}`` constrains numbers and passes everything else, and so does
+    the validator ``from_json_schema`` builds for it. A type of its own, so an
+    ``All`` merge can keep these apart from the bounds of a ``Length`` or a
+    ``Range``, which reject other types and may be retyped or retargeted.
+    """
+
+
+def type_scoped(rendered: dict[str, Any], scope: type | tuple[type, ...]) -> TypeScoped:
     """Render the contents of a decoded type-scoped keyword for every type of value.
 
     A JSON Schema keyword like ``pattern`` or ``minimum`` constrains only values of
@@ -1426,9 +1434,11 @@ def type_scoped(
     if rendered.get("type", json_type) == json_type and not (
         rendered.keys() & _UNSCOPED_KEYWORDS
     ):
-        return {key: value for key, value in rendered.items() if key != "type"}
+        return TypeScoped(
+            {key: value for key, value in rendered.items() if key != "type"}
+        )
 
-    return {"anyOf": [{"not": {"type": json_type}}, rendered]}
+    return TypeScoped({"anyOf": [{"not": {"type": json_type}}, rendered]})
 
 
 def negation(
