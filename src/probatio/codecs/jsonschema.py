@@ -1270,7 +1270,7 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     # A scoped keyword that disagrees with the rest moves into an ``allOf`` of
     # its own, and the rest stays on top: there an All around this one can still
     # see the type it carries.
-    retargeted = settle_bounds(retarget_length(merged))
+    retargeted = settle_bounds(retarget_length(merged), unscoped)
     merged = _merge_parts([retargeted, *scoped])
     if merged is None:
         branches = [*retargeted.get("allOf", []), *scoped]

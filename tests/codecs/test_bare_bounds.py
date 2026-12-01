@@ -163,3 +163,30 @@ def test_a_custom_serializer_still_overrides_a_bound_inside_an_all(
     )
 
     assert document == {"type": "integer", "x-range": "custom"}
+
+
+@pytest.mark.parametrize(
+    ("custom", "bare"),
+    [
+        pytest.param({"minimum": 1}, "Range", id="number_bounds"),
+        pytest.param({"minLength": 1}, "Length", id="length_bounds"),
+    ],
+)
+@pytest.mark.parametrize("encoder", ["json_schema", "openapi"])
+def test_a_custom_answer_inside_an_all_is_not_typed(
+    custom: dict[str, Any], bare: str, encoder: str
+) -> None:
+    """Bounds a ``custom_serializer`` returns are the caller's, and stay untyped."""
+    node = Range(min=1) if bare == "Range" else Length(min=1)
+
+    def serializer(value: object) -> object:
+        """Answer for the one bounds validator, defer on everything else."""
+        return dict(custom) if value is node else UNSUPPORTED
+
+    schema = Schema(All(node))
+    if encoder == "json_schema":
+        document = to_json_schema(schema, custom_serializer=serializer)
+    else:
+        document = to_openapi(schema, custom_serializer=serializer)
+
+    assert document == custom

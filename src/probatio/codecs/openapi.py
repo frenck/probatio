@@ -1584,7 +1584,7 @@ def _oa_merge_parts(
         all_of = [standalone(part) for part in all_of]
         return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
 
-    settled = settle_bounds(retarget_length(merged))
+    settled = settle_bounds(retarget_length(merged), all_of)
     return _widen_for_ensure_list(settled, version, leading=leading)
 
 

@@ -1456,10 +1456,6 @@ LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
     "object": ("minProperties", "maxProperties"),
 }
 
-_NUMBER_KEYS = frozenset(
-    {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
-)
-
 # Keys that already say what type a value has, so a bare bound beside one needs
 # no type of its own. A ``$ref`` is complete on its own.
 _TYPING_KEYS = frozenset({"type", "anyOf", "oneOf", "allOf", "not", "$ref"})
@@ -1551,15 +1547,24 @@ def retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def settle_bounds(merged: dict[str, Any]) -> dict[str, Any]:
+def settle_bounds(
+    merged: dict[str, Any], parts: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
     """Type the bounds a merged ``All`` still carries bare.
 
-    Run after ``retarget_length``. Number bounds with nothing typing them make
-    the schema a number. Length bounds left on anything but a string (no type
-    at all, a union, a type with no length) would constrain strings only, so
-    they keep their own typed branches and the rest of the merge intersects them.
+    Run after ``retarget_length``, with the parts the merge was made from. Only
+    bounds a ``RawNumber`` or ``RawLength`` part brought are typed: the same
+    keyword from a ``custom_serializer`` answer is the caller's, and may mean to
+    let other types through. Number bounds with nothing typing them make the
+    schema a number. Length bounds left on anything but a string (no type at
+    all, a union, a type with no length) would constrain strings only, so they
+    keep their own typed branches and the rest of the merge intersects them.
     """
-    if merged.keys() & _NUMBER_KEYS and not merged.keys() & _TYPING_KEYS:
+    parts = list(parts)
+    raw_numbers = {key for part in parts if isinstance(part, RawNumber) for key in part}
+    raw_lengths = {key for part in parts if isinstance(part, RawLength) for key in part}
+
+    if merged.keys() & raw_numbers and not merged.keys() & _TYPING_KEYS:
         merged = {"type": "number", **merged}
 
     typed = merged if "type" in merged else referenced_definition(merged) or merged
@@ -1567,7 +1572,9 @@ def settle_bounds(merged: dict[str, Any]) -> dict[str, Any]:
         return merged
 
     bounds: dict[str, Any] = {
-        key: merged.pop(key) for key in ("minLength", "maxLength") if key in merged
+        key: merged.pop(key)
+        for key in ("minLength", "maxLength")
+        if key in merged and key in raw_lengths
     }
     if not bounds:
         return merged
