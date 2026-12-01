@@ -1925,12 +1925,13 @@ class _DeferredRef:
             return self.schema(data)
 
 
-# How many branches and names ``_branch_names`` may visit in one decode, across
-# every closed object in it. Each closed object walks its own branch closure, so
-# an untrusted document that shares one large ``allOf`` between thousands of
-# objects would cost the product of the two. Real documents use a tiny fraction
-# of this. Once it runs out, a closed object beside a combinator reads open:
-# that is what the spec says anyway, so it costs strictness, never correctness.
+# How many branches and name entries ``_branch_names`` may visit in one decode,
+# across every closed object in it. Each closed object walks its own branch
+# closure, so an untrusted document that shares one large ``allOf`` between
+# thousands of objects would cost the product of the two. Real documents use a
+# tiny fraction of this. Once it runs out, a closed object beside a combinator
+# reads open: that is what the spec says anyway, so it costs strictness, never
+# correctness.
 _BRANCH_NAME_BUDGET = 100_000
 
 
@@ -3230,11 +3231,23 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
         # A branch under a non-object ``type`` may carry these keywords unchecked,
         # so their shape is not guaranteed; a name from one is still harmless.
         properties = branch.get("properties")
-        if isinstance(properties, dict):
-            names.update(properties)
+        if not isinstance(properties, dict):
+            properties = {}
         required = branch.get("required")
-        if isinstance(required, list):
-            names.update(entry for entry in required if isinstance(entry, str))
+        if not isinstance(required, list):
+            required = []
+
+        # Charged per entry before the scan, not per distinct name after it: a
+        # ``required`` list may repeat one name a million times, and every
+        # object sharing that branch would scan it in full. The distinct names
+        # are never more than the entries, so this also bounds the mapping they
+        # become.
+        ctx.branch_budget -= len(properties) + len(required)
+        if ctx.branch_budget < 0:
+            return None
+
+        names.update(properties)
+        names.update(entry for entry in required if isinstance(entry, str))
 
         ref = branch.get("$ref")
         if isinstance(ref, str) and ref not in followed:
@@ -3243,12 +3256,6 @@ def _branch_names(node: dict[str, Any], ctx: _Decode) -> frozenset[str] | None:
 
         for keyword in _BRANCH_KEYWORDS:
             pending.extend(branch.get(keyword, []))
-
-    # Every admitted name becomes a mapping key, so the names are charged too:
-    # the decoded schema itself would otherwise grow with the same product.
-    ctx.branch_budget -= len(names)
-    if ctx.branch_budget < 0:
-        return None
 
     return frozenset(names)
 

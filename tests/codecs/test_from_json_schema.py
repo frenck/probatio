@@ -2994,6 +2994,20 @@ def test_closed_base_reads_open_once_the_branch_budget_runs_out(
     assert not _accepts(schema, {"c": "x"})
 
 
+def test_branch_budget_charges_every_repeated_required_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``required`` list repeating one name costs one unit per entry, not one in all."""
+    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 5)
+    schema = from_json_schema(
+        {"properties": {"b": _INTEGER}, "allOf": [{"required": ["c"] * 5}]},
+    )
+
+    # One branch plus five entries is six units: over the budget, so it reads open.
+    assert _accepts(schema, {"c": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x", "c": 1})
+
+
 def test_spent_branch_budget_leaves_objects_without_combinators_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
