@@ -1196,8 +1196,10 @@ def _convert_all(node: All[Any], *, extra: int) -> dict[str, Any]:
     merged = _merge_parts(unscoped)
     if merged is None:
         # With no merge there is no sibling to type a bare part, so each takes
-        # the form it has on its own.
-        conflicted = {"allOf": [standalone(part) for part in parts if part]}
+        # the form it has on its own. Only then is an empty one dropped: a
+        # ``Range(min=-inf)`` renders no keyword, yet stands as a number.
+        settled = [standalone(part) for part in parts]
+        conflicted = {"allOf": [part for part in settled if part]}
         return _widen_for_ensure_list(conflicted, leading=leading)
 
     # A scoped keyword that disagrees with the rest moves into an ``allOf`` of

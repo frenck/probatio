@@ -295,6 +295,16 @@ def test_a_bound_that_bounds_nothing_still_types_the_value(
             assert reference.is_valid(value) is _accepts(schema, value), value
 
 
+def test_a_bound_that_bounds_nothing_keeps_its_type_beside_conflicting_parts() -> None:
+    """With no merge each part stands alone, and the infinite bound still a number."""
+    schema = Schema(All(Any(str, int), Any(str, float), Range(min=-math.inf)))
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        reference = jsonschema.Draft202012Validator(document)
+        for value in ("x", 1.5, 3):
+            assert reference.is_valid(value) is _accepts(schema, value), value
+
+
 def test_a_bound_of_another_kind_does_not_type_the_value_as_a_number() -> None:
     """A string bound compares strings, so the document stays untyped (and reported)."""
     schema = Schema(Range(min="a", max="f"))
