@@ -268,6 +268,53 @@ def test_an_infinite_bound_on_its_own_side_is_left_out(
 
 
 @pytest.mark.parametrize(
+    ("validator", "expected"),
+    [
+        (Range(min=-math.inf), {"type": "number"}),
+        (Range(max=math.inf), {"type": "number"}),
+        (Range(min=-math.inf, max=math.inf), {"type": "number"}),
+        (Clamp(min=-math.inf), {"type": "number"}),
+        (
+            All(str, Range(min=-math.inf)),
+            {"allOf": [{"type": "string"}, {"type": "number"}]},
+        ),
+        (Range(), {}),
+    ],
+    ids=["min-neg-inf", "max-inf", "both", "clamp", "beside-str", "no-bound"],
+)
+def test_a_bound_that_bounds_nothing_still_types_the_value(
+    validator: object, expected: dict[str, object]
+) -> None:
+    """Comparing with an infinity turns every non-number away; no bound passes all."""
+    schema = Schema(validator)
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        assert document == expected
+        reference = jsonschema.Draft202012Validator(document)
+        for value in (-10, 1.5, "x", None, [1]):
+            assert reference.is_valid(value) is _accepts(schema, value), value
+
+
+def test_a_bound_that_bounds_nothing_keeps_its_type_beside_conflicting_parts() -> None:
+    """With no merge each part stands alone, and the infinite bound still a number."""
+    schema = Schema(All(Any(str, int), Any(str, float), Range(min=-math.inf)))
+    for encode in (to_json_schema, to_openapi):
+        document = encode(schema, strict=True)
+        reference = jsonschema.Draft202012Validator(document)
+        for value in ("x", 1.5, 3):
+            assert reference.is_valid(value) is _accepts(schema, value), value
+
+
+def test_a_bound_of_another_kind_does_not_type_the_value_as_a_number() -> None:
+    """A string bound compares strings, so the document stays untyped (and reported)."""
+    schema = Schema(Range(min="a", max="f"))
+
+    assert _accepts(schema, "b")
+    assert to_json_schema(schema) == {}
+    assert to_openapi(schema) == {}
+
+
+@pytest.mark.parametrize(
     "validator",
     [
         Clamp(min=math.inf),
@@ -278,11 +325,15 @@ def test_an_infinite_bound_on_its_own_side_is_left_out(
     ids=["min-inf", "max-neg-inf", "nan", "decimal-beyond-float"],
 )
 def test_a_bound_json_cannot_hold_is_refused_under_strict(validator: object) -> None:
-    """Any other non-finite bound has no JSON number: strict refuses, else left out."""
+    """Any other non-finite bound has no JSON number: strict refuses, else left out.
+
+    The bound is still a number, so the validator still turns every non-number
+    away, and the document keeps the type.
+    """
     for encode in (to_json_schema, to_openapi):
         with pytest.raises(SchemaError, match="no JSON number form"):
             encode(Schema(validator), strict=True)
-        assert encode(Schema(validator)) == {}
+        assert encode(Schema(validator)) == {"type": "number"}
 
 
 @pytest.mark.parametrize(
