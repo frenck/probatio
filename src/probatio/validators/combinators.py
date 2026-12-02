@@ -32,6 +32,8 @@ from probatio.validators._base import _SafeValidator
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from probatio._protocols import NeedsExtraHook
+
 # A schema, described by what it produces. A bare type used as a schema asserts
 # the value is one (``str``), and a callable one returns the validated value, so
 # either way the type that comes out is the one worth naming.
@@ -66,7 +68,10 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
     directly, through a sequence, or through a validator that hands the policy on
     itself (a nested combinator, a ``Maybe``) and says so. It does not reach into
     a nested ``Schema`` or a wrapper like ``Msg`` (they compile their own contents
-    under their own policy), so those are leaves here.
+    under their own policy), so those are leaves here. That is why it asks each
+    validator (``NeedsExtraHook`` in ``probatio._protocols``) instead of walking
+    ``child_schemas``, which would reach into ``Msg``, ``ExactSequence``, and
+    ``Unordered`` as well.
     """
     if isinstance(node, dict):
         return True
@@ -84,7 +89,7 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
     if isinstance(node, type):
         return False
 
-    needs_extra = getattr(node, "__probatio_needs_extra__", None)
+    needs_extra: NeedsExtraHook | None = getattr(node, "__probatio_needs_extra__", None)
     return needs_extra is not None and needs_extra()
 
 

@@ -34,6 +34,7 @@ from probatio._engine import (
     _SequenceValidator,
     stores_its_default,
 )
+from probatio._protocols import child_schemas
 from probatio.error import (
     EnumInvalid,
     Invalid,
@@ -61,6 +62,8 @@ from probatio.markers import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
+
+    from probatio._protocols import NeedsExtraHook, SelfValidateHook, WithExtraHook
 
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
 # compile runs). Held as a plain reference so this module needs no import of
@@ -162,8 +165,9 @@ def _schema_uses_self(node: Any) -> bool:
 
     Only such schemas record an active root when validated (the contextvar is not
     free), so every non-recursive schema skips that cost. The walk descends into
-    mappings, sequences, and the raw children of combinators and wrappers; it does
-    not enter a nested ``Schema``, which resolves its own ``Self``.
+    mappings, sequences, and the raw children of combinators and wrappers (see
+    ``child_schemas``); it does not enter a nested ``Schema``, which resolves its
+    own ``Self``.
     """
     if node is Self:
         return True
@@ -173,15 +177,7 @@ def _schema_uses_self(node: Any) -> bool:
         )
     if isinstance(node, list | tuple | set | frozenset):
         return any(_schema_uses_self(element) for element in node)
-    # A validator that wraps other schemas (a combinator, a sequence shaper,
-    # ``Maybe``/``Msg``) exposes them through ``__probatio_child_schemas__``, so the
-    # walk reaches them without guessing which attribute each stored them under.
-    # A validator class used as a schema is a type check with no children; its
-    # hook is unbound.
-    child_schemas = getattr(node, "__probatio_child_schemas__", None)
-    if child_schemas is not None and not isinstance(node, type):
-        return any(_schema_uses_self(child) for child in child_schemas())
-    return False
+    return any(_schema_uses_self(child) for child in child_schemas(node))
 
 
 def _match_any_key(key: Any) -> Any:
@@ -375,11 +371,15 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # combinator so the policy reaches dict schemas nested inside it
         # (matching voluptuous), on a copy so the shared instance is untouched.
         if ctx.extra != PREVENT_EXTRA:
-            rebind = getattr(schema, "__probatio_with_extra__", None)
+            rebind: WithExtraHook | None = getattr(
+                schema, "__probatio_with_extra__", None
+            )
             # Rebinding only matters when a branch holds a nested mapping (the
             # policy changes how a dict compiles); a combinator of types and
             # lists compiles identically, so skip the copy and recompile.
-            needs = getattr(schema, "__probatio_needs_extra__", None)
+            needs: NeedsExtraHook | None = getattr(
+                schema, "__probatio_needs_extra__", None
+            )
             if rebind is not None and (needs is None or needs()):
                 schema = rebind(ctx.extra)
 
@@ -387,7 +387,11 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # the compile walk never descends into them; detect a ``Self`` nested in
         # one on the branch node itself. Only a node that holds child schemas
         # (``validators``/``validator``) can carry a nested ``Self``, so a plain
-        # leaf validator skips the walk entirely.
+        # leaf validator skips the walk entirely. The test sniffs those two
+        # attributes rather than asking ``child_schemas``: a third-party node
+        # with the hook but neither attribute is never walked, and a property
+        # behind either attribute runs here. Asking the hook instead would
+        # change both.
         if not ctx.uses_self and (
             hasattr(schema, "validators") or hasattr(schema, "validator")
         ):
@@ -885,7 +889,7 @@ def _compile_type(schema: type) -> CompiledSchema:
         return cached
 
     _warn_voluptuous_hook(schema)
-    protocol = getattr(schema, "__probatio_validate__", None)
+    protocol: SelfValidateHook | None = getattr(schema, "__probatio_validate__", None)
     if callable(protocol):
         return _compile_callable(protocol)
     if issubclass(schema, Enum):

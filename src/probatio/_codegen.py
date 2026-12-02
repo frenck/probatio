@@ -50,6 +50,7 @@ from probatio._engine import (
     _MappingValidator,
     stores_its_default,
 )
+from probatio._protocols import child_schemas
 from probatio.error import Invalid
 from probatio.markers import Undefined
 
@@ -170,7 +171,7 @@ def _reaches_recursive_ref(values: list[Any]) -> bool:
 
     So the walk follows everything a value can call into, not just the values the
     generator would inline: nested mappings and sequences, a nested ``Schema``, and
-    the children any wrapper exposes through ``__probatio_child_schemas__`` (a
+    the children any wrapper exposes through ``child_schemas`` (a
     combinator, ``Maybe``, ``Msg``, the JSON Schema decoder's own wrappers). Missing
     one hides the reference again. It stops at the reference itself, so it never
     walks around the loop. The decoder marks every reference, not only one that
@@ -200,9 +201,7 @@ def _reaches_recursive_ref(values: list[Any]) -> bool:
         elif isinstance(node, schema_cls):
             pending.append(node.schema)
         else:
-            child_schemas = getattr(node, "__probatio_child_schemas__", None)
-            if child_schemas is not None:
-                pending.extend(child_schemas())
+            pending.extend(child_schemas(node))
 
     return False
 
