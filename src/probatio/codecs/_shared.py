@@ -2841,6 +2841,9 @@ _ECMA_OUTSIDE_A_CLASS = {
 }
 
 
+_ASCII_DIGITS = frozenset("0123456789")
+
+
 def _spell_whitespace(
     source: str, whitespace: str, outside_a_class: dict[str, str] | None = None
 ) -> str:
@@ -2863,9 +2866,10 @@ def _spell_whitespace(
     for token in _regex_tokens(source):
         text = token.text
         if token.in_class:
-            # A digit right after a dropped ``\S`` would join the escape before
-            # it (``[\0\S11]`` would read ``\011``, a tab), so it goes as hex.
-            if after_a_drop and text.isdigit():
+            # An ASCII digit right after a dropped ``\S`` would join the escape
+            # before it (``[\0\S11]`` would read ``\011``, a tab), so it goes as
+            # hex. Only ASCII: ``"٣"`` is a digit to ``isdigit`` but no escape's.
+            if after_a_drop and text in _ASCII_DIGITS:
                 text = f"\\x{ord(text):02x}"
             after_a_drop = text == r"\S"
 

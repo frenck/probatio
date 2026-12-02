@@ -2014,6 +2014,15 @@ def test_a_decoded_octal_escape_keeps_its_length_beside_non_space() -> None:
         schema("\t")
 
 
+def test_a_decoded_unicode_digit_range_beside_non_space_stays_a_range() -> None:
+    """A Unicode digit range after ``\\S`` stays a range; a no-break space is not in it."""
+    schema = from_json_schema({"type": "string", "pattern": "^[\\S\u0663-\u0665]$"})
+
+    assert schema("\u0664") == "\u0664"
+    with pytest.raises(Invalid):
+        schema("\xa0")
+
+
 def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
     r"""ECMA's ``\B`` matches ``""``, which Python's only does from 3.14 on."""
     schema = from_json_schema({"type": "string", "pattern": r"^\B$"})
