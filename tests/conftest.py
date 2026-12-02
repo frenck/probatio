@@ -7,9 +7,11 @@ interpreted twin, the entire suite is the parity check: if it passes interpreted
 and passes compiled, the two engines agree across the whole behavioral surface,
 not just the curated cases in ``test_codegen.py``.
 
-Run it with ``just test-compiled``. The compile-specific suites (``test_codegen``
-and ``test_compile_policy``) drive both modes themselves, so the recipe excludes
-them from this lane.
+Run it with ``just test-compiled``. The compile-specific suites (``test_codegen``,
+``test_codegen_source``, and ``test_compile_policy``) drive both modes themselves,
+and the property-based suites (``test_safe_contract`` and the fuzz suites) churn
+unique schemas, so this lane skips them (see
+``_COMPILED_LANE_EXCLUDE_FILES``).
 
 The ``--lazy-auto`` option runs the same suite the way a large application runs
 probatio: schemas build on first use (``BuildPolicy.LAZY``) and compile once they

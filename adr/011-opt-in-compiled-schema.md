@@ -3,6 +3,53 @@
 **Date**: 2026-06-29
 **Status**: Accepted
 
+**Amendment (2026-12-02)**: The decision stands. `AUTO` has been the default since
+this ADR landed with [#55](https://github.com/frenck/probatio/pull/55); the "opt-in"
+in the file name and in the first `Consequences` bullet is left over from the
+off-by-default draft the `Decision` mentions. What grew is the machinery, so read
+these claims below as historical:
+
+- **Size and reach.** `_codegen.py` is about 980 lines, not ~330. It generates
+  mappings (TypedDict schemas and mappings nested inline as values included),
+  dataclasses (validation fused with construction), and single-element list
+  schemas. Every `exec` goes through one helper, `define_function`, which the
+  trusted constructor of [ADR-012](012-trusted-construction-without-validation.md)
+  shares ([#654](https://github.com/frenck/probatio/pull/654)). Each generated
+  source gets a filename of its own, and under `python -X dev` its lines go into
+  `linecache`, so tracebacks and `inspect.getsource` show the generated code. The
+  "every reader must vet `exec`" caution is answered by that one entry point and by
+  `set_compile_policy(OFF)`, not by opt-in.
+- **Memory.** `AUTO` does not bound memory by construction. It keeps a cold schema
+  from paying, and same-shape schemas share one code object through a bounded
+  cache, but every schema that compiles keeps its own function and namespace. A
+  workload with an unbounded number of distinct hot schemas still grows; `OFF` is
+  still the answer there.
+- **"Identical either way."** It holds for the value and the error of a pure
+  validator. Any bail re-runs the interpreted engine, so a validator or `default`
+  factory that already ran runs again, on a failing input and on a valid one the
+  fast path does not settle (see the `_codegen` module docstring). Failure cost is
+  not identical either. A failure deep in mappings nested inline runs the
+  interpreted engine once, from the outermost schema
+  ([#577](https://github.com/frenck/probatio/pull/577)). Through a chain of
+  separately compiled `Schema` objects, each level still bails and re-validates the
+  subtree below it, so the cost doubles with every level of depth. That one is
+  open.
+- **Recursion.** A mapping that can reach a recursive `$ref` through anything it
+  calls into (a nested mapping or `Schema`, a combinator, `Maybe`, `Msg`, the JSON
+  Schema decoder's wrappers) stays interpreted, the same as `Self`
+  ([#655](https://github.com/frenck/probatio/pull/655)).
+- **Lifecycle.** How a schema moves from built to armed, counting, and compiled is
+  an explicit state machine, drawn at the top of `schema.py`
+  ([#649](https://github.com/frenck/probatio/pull/649)). Its `DEFERRED` state
+  comes from the lazy build policy (`set_build_policy(LAZY)`,
+  [#169](https://github.com/frenck/probatio/pull/169)), which defers the
+  interpreted build itself to first use. That policy has no ADR of its own.
+- **Test lanes.** The `--compiled` lane skips the compile-specific suites
+  (`test_codegen`, `test_codegen_source`, `test_compile_policy`) and the fuzz
+  suites. A second lane, `just test-lazy-auto`
+  ([#591](https://github.com/frenck/probatio/pull/591)), runs the suite the way a
+  large application runs probatio: lazy builds, and `AUTO` with a lowered threshold.
+
 **Context**: ADR-004 removed a codegen engine. Not declined, removed: an earlier
 iteration shipped an interpreted engine plus a codegen engine that generated and
 `exec`'d Python source for a mapping, with a plain `Schema` adaptively upgrading

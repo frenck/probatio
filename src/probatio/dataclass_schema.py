@@ -158,15 +158,15 @@ def _base_asserts_the_result(base_schema: TypingAny) -> bool:
     runs on the metadata's result. An ``Enum`` class and a type carrying a
     ``__probatio_validate__`` protocol (ADR-007) are bare types too, but they *coerce* a
     raw value into the validated form when compiled, so they are producers and run first
-    (like a registry coercer, a nested schema, or a container).
+    (like a nested schema or a container).
 
     A ``Maybe`` (from ``X | None``) or a union (from ``X | Y``) asserts when every
     branch does: it only checks that the raw value is ``None`` or one of the member
     types. So a coercer in the metadata runs first and the ``Maybe``/union confirms
-    the result, extending the ADR-008 rule from a bare type to a nullable or union
-    base (``Annotated[int | None, Coerce(...)]``). A ``Maybe``/union that wraps a
-    producer (a nested dataclass, a container) is itself a producer and keeps
-    running first.
+    the result, extending the plain-type rule (see the module docstring) from a bare
+    type to a nullable or union base (``Annotated[int | None, Coerce(...)]``). A
+    ``Maybe``/union that wraps a producer (a nested dataclass, a container) is itself
+    a producer and keeps running first.
     """
     if isinstance(base_schema, type):
         if issubclass(base_schema, enum.Enum):
@@ -188,7 +188,7 @@ def _base_asserts_the_result(base_schema: TypingAny) -> bool:
 def _metadata_coerces(item: TypingAny) -> bool:
     """Whether an ``Annotated`` metadata item *coerces* (so it should run first).
 
-    A plain type base runs its metadata first and then confirms the result (ADR-008):
+    A plain type base runs its metadata first and then confirms the result:
     ``Annotated[int, Coerce(int)]`` coerces, then the ``int`` asserts. A *producing*
     base (an ``Enum``, a nested schema, a container) normally runs first instead, so a
     constraint layers on top of the produced value. That leaves no way to preprocess a
@@ -253,8 +253,8 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
         # (``Annotated[int, Coerce(int)]``, ``Annotated[datetime, AsDatetime()]``) then
         # produces the value the type confirms, keeping the field honestly typed. A base
         # that *produces* the value runs first, so a constraint layers on top of the
-        # produced value (ADR-008): a registry coercer, a nested schema, a container, and
-        # also a bare type that coerces when compiled (an ``Enum`` class, or a type with a
+        # produced value: a nested schema, a container, and also a bare type that
+        # coerces when compiled (an ``Enum`` class, or a type with a
         # ``__probatio_validate__`` protocol from ADR-007, both turn a raw value into the
         # validated form).
         #
@@ -1048,9 +1048,10 @@ def _build_constructor(
     field straight from ``data`` (recursing into nested dataclasses and lists of
     them, filling defaults for absent keys) and calls the constructor. Returns
     ``None`` if the shape is not one it handles (a recursive dataclass, a dataclass
-    behind an Optional or a tuple, an unresolvable hint), so the caller can fall back
-    to validating. The constructed instance equals what validating then constructing
-    would build, with one trust-path difference: a plain container value (a
+    inside a tuple, set, or dict, an ambiguous union, a ``Key`` facet that renames
+    a field or adds a presence rule), so the caller can fall back to validating.
+    The constructed instance equals what validating then constructing would build,
+    with one trust-path difference: a plain container value (a
     ``list[int]``) is passed through as-is rather than rebuilt, so it may alias the
     input where the validating path returns a fresh copy.
     """

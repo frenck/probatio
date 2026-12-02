@@ -4,7 +4,7 @@ description: How Probatio validates fast, how it compiles a hot schema, how it c
 ---
 
 Probatio is pure Python with no native extension. That is a deliberate choice
-(see [ADR-001](https://github.com/frenck/probatio/blob/main/adr/001-clean-room-reimplementation-of-voluptuous.md)
+(see [ADR-005](https://github.com/frenck/probatio/blob/main/adr/005-pure-python-no-required-dependencies.md)
 and [ADR-011](https://github.com/frenck/probatio/blob/main/adr/011-opt-in-compiled-schema.md)):
 the drop-in promise and easy installation matter more than a native core. Even so,
 the interpreted engine is well ahead of voluptuous, and a hot schema compiles itself

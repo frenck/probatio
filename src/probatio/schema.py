@@ -565,15 +565,16 @@ class Schema:
     def _arm_compile(self) -> None:
         """Set up first-use compilation when this schema is eligible.
 
-        Eligibility is decided now from the flag and the current policy, so the
-        common default (policy off, no flag) arms nothing and pays nothing. An
-        eligible schema swaps its validator for a one-shot bootstrap that generates
-        on the first call, keeping construction cheap: no code generation at import.
+        Eligibility is decided now from the flag and the current policy. Under the
+        default (``AUTO``, no flag) a mapping or sequence schema arms, and its first
+        call installs the call counter rather than generating anything. An eligible
+        schema swaps its validator for a one-shot bootstrap that resolves on the
+        first call, keeping construction cheap: no code generation at import.
         """
         if not self._should_compile() or not self._compilable():
-            # ``compile=False`` or the off policy arms nothing (the default pays
-            # nothing). A literal, type, or sequence schema never generates, so
-            # arming it would only add a bootstrap a combinator could capture.
+            # ``compile=False`` or the off policy arms nothing and pays nothing. A
+            # literal, type, callable, or ``Self``-recursive schema never generates,
+            # so arming it would only add a bootstrap a combinator could capture.
             return
 
         self._interpreted = self._compiled

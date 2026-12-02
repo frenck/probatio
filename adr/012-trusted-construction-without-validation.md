@@ -3,6 +3,28 @@
 **Date**: 2026-06-30
 **Status**: Accepted
 
+**Amendment (2026-12-02)**: The decision stands. Four details below do not match
+the code as it is today:
+
+- **No registered type conversions.** The `Consequences` mention "registered type
+  conversions". The type-to-validator registry was reversed before release
+  ([ADR-008](008-type-to-validator-registry.md)), so `Coerce` is the conversion
+  `construct` skips.
+- **Where the constructor lives.** A `DataclassSchema` builds its constructor on the
+  first `construct` call and keeps it on the schema, one per schema. Since
+  [#654](https://github.com/frenck/probatio/pull/654) the source runs through
+  `_codegen.define_function`, the same entry point as the compiled variant
+  ([ADR-011](011-opt-in-compiled-schema.md)): its code object sits in the shared,
+  bounded code cache, so same-shape dataclasses share one, and under
+  `python -X dev` its lines show in tracebacks.
+- **What falls back.** Besides the shapes the `Decision` names, a field whose `Key`
+  facet renames it or adds a presence rule (`alias`, `remove`, `forbidden`,
+  `inclusive`, `exclusive`, `required`;
+  [ADR-013](013-markers-on-annotated-fields.md)) and a union with a dict-shaped
+  alternative (a `dict`, a `Mapping`, a TypedDict) fall back to validating.
+- **TypedDicts.** `TypedDictSchema.construct` reads nothing field by field. A
+  TypedDict is a plain dict at runtime, so it returns the trusted input unchanged.
+
 **Context**: Probatio is a validation library. Its whole value is checking that
 arbitrary data matches a schema before you trust it. But a `DataclassSchema` does two
 things on every call: it validates each field, and it constructs the instance. There
