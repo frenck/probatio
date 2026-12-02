@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from probatio._protocols import NeedsExtraHook
+    from probatio.schema import CompiledSchema
 
 # A schema, described by what it produces. A bare type used as a schema asserts
 # the value is one (``str``), and a callable one returns the validated value, so
@@ -105,11 +106,23 @@ class _Combinator(_SafeValidator):
     """
 
     _extra: int
+    required: bool
     validators: list[typing.Any]
 
     def _compile_branches(self) -> None:  # pragma: no cover - each combinator overrides
         """Recompile ``self.validators`` into ``self._compiled`` under ``self._extra``."""
         raise NotImplementedError
+
+    def _compile_validators(self) -> list[CompiledSchema]:
+        """Compile each raw validator under this combinator's required and extra policy.
+
+        The one place the policy pair is threaded into the branches, so a rebind
+        through ``__probatio_with_extra__`` reaches every combinator the same way.
+        """
+        return [
+            compile_schema(validator, required=self.required, extra=self._extra)
+            for validator in self.validators
+        ]
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
         """Return the raw child schemas this combinator wraps, for ``Self`` detection."""
@@ -311,10 +324,7 @@ class All[T](_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         # The two-validator form (``All(Coerce(int), Range(...))``) dominates real
         # schemas, so ``__call__`` unrolls it; precompute the pair here, the single
         # place ``self._compiled`` is (re)built. Typed so the unrolled path carries
@@ -581,10 +591,7 @@ class Any(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each branch under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         self._types = _type_tuple(self.validators, self._compiled)
         # When a float tower blocks the single-isinstance path, keep a cheap miss
         # rejection via the accept superset (ADR-017). Only computed when needed.
@@ -646,10 +653,7 @@ class Union(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each branch under the current extra policy, indexing by id."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         # Map each raw validator to its compiled form by identity, so a
         # discriminant's chosen subset resolves in one lookup per choice instead
         # of scanning every validator for each choice.
@@ -863,10 +867,7 @@ class SomeOf(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
 
     def __call__(self, value: typing.Any) -> typing.Any:
         """Run every validator, returning the value if the pass count is in range.

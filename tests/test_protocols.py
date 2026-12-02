@@ -31,7 +31,10 @@ from probatio._protocols import child_schemas
 from probatio.codecs import jsonschema
 
 # Building one of these inside a class body is what holding a sub-schema means.
-_COMPILERS = frozenset({"Schema", "compile_schema", "compile_node"})
+# ``_compile_validators`` is the combinators' shared wrapper around ``compile_schema``.
+_COMPILERS = frozenset(
+    {"Schema", "compile_schema", "compile_node", "_compile_validators"}
+)
 
 # The validators known to hold sub-schemas, so the scan below cannot pass by
 # finding nothing: the public ones, and the JSON Schema decoder's own wrappers.
