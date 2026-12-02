@@ -205,6 +205,9 @@ class _TypeCheck:
     def __call__(self, data: Any) -> Any:
         """Require the value to be an instance of the expected type."""
         if not isinstance(data, self.checked_type):
+            # Built inline, not through ``_engine._type_error``: a miss here is also
+            # how a mixed ``Any`` moves on to its next branch on a valid input, and
+            # the extra call measured about 5% on that path.
             raise TypeInvalid(
                 context={"expected": self._expected},
                 translation_key="expected_type",
@@ -906,24 +909,35 @@ def _compile_callable(schema: Callable[[Any], Any]) -> CompiledSchema:
         """Run the callable, turning a ValueError into an Invalid.
 
         A standard-library or user callable raises ``ValueError`` with a
-        reason ("invalid isoformat string", say). voluptuous discards that
-        reason and reports a bare "not a valid value"; probatio keeps it, so
-        the message tells you why. The detail is appended only when the
-        exception carries one (carry-forward of voluptuous issue #417).
+        reason ("invalid isoformat string", say); ``invalid_from_value_error``
+        keeps that reason in the message.
         """
         try:
             return schema(data)
         except Invalid:
             raise
         except ValueError as exc:
-            if detail := str(exc):
-                raise ValueInvalid(
-                    translation_key="not_a_valid_value_detail",
-                    placeholders={"detail": detail},
-                ) from exc
-            raise ValueInvalid(translation_key="not_a_valid_value") from exc
+            raise invalid_from_value_error(exc) from exc
 
     return validate
+
+
+def invalid_from_value_error(exc: ValueError) -> ValueInvalid:
+    """Build the ``ValueInvalid`` a ``ValueError`` from user code turns into.
+
+    voluptuous discards the exception's reason and reports a bare "not a valid
+    value"; probatio keeps it, so the message tells you why. The detail is
+    appended only when the exception carries one (carry-forward of voluptuous
+    issue #417). Shared by the callable guard and the fused dataclass engine, which
+    must report a constructor's ``ValueError`` exactly as the guard does.
+    """
+    if detail := str(exc):
+        return ValueInvalid(
+            translation_key="not_a_valid_value_detail",
+            placeholders={"detail": detail},
+        )
+
+    return ValueInvalid(translation_key="not_a_valid_value")
 
 
 def _literal_key_is_looked_up(data: Any) -> Any:

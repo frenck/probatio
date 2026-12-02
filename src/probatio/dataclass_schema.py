@@ -63,9 +63,9 @@ from typing import Required as RequiredHint
 from typing import Union as TypingUnion
 
 from probatio._codegen import compile_mapping, define_function
-from probatio._compile import recursion_guard
+from probatio._compile import invalid_from_value_error, recursion_guard
 from probatio._engine import _MappingValidator
-from probatio.error import Invalid, MultipleInvalid, SchemaError, ValueInvalid
+from probatio.error import Invalid, MultipleInvalid, SchemaError
 from probatio.fields import Key
 from probatio.markers import (
     UNDEFINED,
@@ -857,13 +857,7 @@ def _fuse_validate_and_construct(
 
     def _constructor_error(exc: ValueError) -> MultipleInvalid:
         """Build the tower-identical error for a constructor ``ValueError``."""
-        if detail := str(exc):
-            error = ValueInvalid(
-                translation_key="not_a_valid_value_detail",
-                placeholders={"detail": detail},
-            )
-        else:
-            error = ValueInvalid(translation_key="not_a_valid_value")
+        error = invalid_from_value_error(exc)
         error.__cause__ = exc
         return MultipleInvalid([error])
 

@@ -71,10 +71,12 @@ _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
-    """Build the error an inlined type check raises (only hit when it fails).
+    """Build the error a failed type check raises (only hit when it fails).
 
-    Matches what the compiled type check plus the engine's error tagging would
-    produce, so inlining the isinstance is invisible to callers.
+    Every engine loop that inlines the isinstance builds it here, with the path
+    and error type the engine's tagging would have added, so inlining is
+    invisible to callers. The compiled checks (``_TypeCheck``, ``_FloatCheck``)
+    build the same error inline, because a mixed ``Any`` hits them on valid input.
     """
     return TypeInvalid(
         path=path,
@@ -825,14 +827,7 @@ class _SequenceValidator:
                     if isinstance(item, item_type):
                         append(item)
                     else:
-                        errors.append(
-                            TypeInvalid(
-                                path=[index],
-                                context={"expected": expected},
-                                translation_key="expected_type",
-                                placeholders={"expected": expected},
-                            ),
-                        )
+                        errors.append(_type_error(expected, [index], None))
             elif (check := self._single) is not None:
                 append = result.append
                 for index, item in enumerate(data):
