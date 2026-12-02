@@ -44,6 +44,7 @@ from probatio.codecs._shared import (
     claimed_canonical_names,
     compared_members,
     compares_numbers,
+    compile_ecma_pattern,
     conditional_required_constraint,
     contains_count,
     contested_names,
@@ -51,6 +52,7 @@ from probatio.codecs._shared import (
     custom_field,
     demands_presence,
     ecma_pattern,
+    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -1106,7 +1108,7 @@ def _convert_any(branches: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
-    """Render a SomeOf for the counts JSON Schema can express, else an open schema.
+    r"""Render a SomeOf for the counts JSON Schema can express, else an open schema.
 
     Exactly one branch (``min == max == 1``) is ``oneOf``; at least one
     (``min == 1``, ``max`` the branch count) is ``anyOf``; every branch
@@ -1117,9 +1119,10 @@ def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
     out wider than its validator can match a value another branch matches too, and
     ``oneOf`` would then reject a value exactly one validator accepts. Exactly one
     then renders as ``anyOf``, which is wider and never rejects such a value. A
-    branch narrowed across types does the same from the other side: ``enum: [1]``
-    turns ``true`` away where ``In([1])`` takes it, so a second branch that takes
-    ``true`` matches alone, and ``oneOf`` accepts what the validator counted twice.
+    branch with a named narrowing does the same from the other side: ``enum: [1]``
+    turns ``true`` away where ``In([1])`` takes it (and a ``pattern``'s ASCII
+    ``\d`` turns ``"٣"`` away), so a second branch that takes ``true`` matches
+    alone, and ``oneOf`` accepts what the validator counted twice.
     """
     before = inexact_renderings()
     branches = [_branch(validator, extra=extra) for validator in node.validators]
@@ -1614,18 +1617,26 @@ def _convert_named(node: Any) -> dict[str, Any] | None:
 
 
 def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
-    """Render a Match as a string, with a JSON Schema ``pattern`` when ECMA-safe.
+    r"""Render a Match as a string, with a JSON Schema ``pattern`` when ECMA-safe.
 
     JSON Schema patterns are ECMA-262 regular expressions, while ``Match`` holds a
     Python ``re`` pattern (see ``ecma_pattern``). One with no ECMA spelling, like a
-    Python-only construct, a ``bytes`` pattern or ``re.IGNORECASE``, is dropped,
-    leaving a plain ``{"type": "string"}``: a valid document, but wider than the
-    schema, which strict mode refuses.
+    Python-only construct, a ``bytes`` pattern, ``re.IGNORECASE`` or a ``\D`` that
+    ECMA reads wider, is dropped, leaving a plain ``{"type": "string"}``: a valid
+    document, but wider than the schema, which strict mode refuses.
 
-    A ``_JsonPattern`` came *from* a JSON Schema ``pattern`` and already searches,
-    so it gets no start anchor and keeps its meaning across a round trip.
+    A ``_JsonPattern`` came *from* a JSON Schema ``pattern``: it already searches
+    and reads the ECMA way, so it goes back out as it came in, unless it holds
+    syntax only Python reads (``(?i)``), which no consumer could compile.
     """
-    source = ecma_pattern(node.pattern, anchor=not isinstance(node, _JsonPattern))
+    if isinstance(node, _JsonPattern):
+        if ecma_spells(node.source):
+            return {"type": "string", "pattern": node.source}
+
+        _imprecise(f"the pattern of {node!r}")
+        return {"type": "string"}
+
+    source = ecma_pattern(node.pattern, anchor=True)
     if source is None:
         _imprecise(f"the pattern of {node!r}")
         return {"type": "string"}
@@ -2331,7 +2342,7 @@ class _Not:
 
 
 class _JsonPattern:
-    """Decode of JSON Schema ``pattern``: an unanchored search, not a match.
+    r"""Decode of JSON Schema ``pattern``: an unanchored search, not a match.
 
     JSON Schema defines ``pattern`` as "the regular expression matches somewhere
     in the string", the semantics of ``re.search``. ``Match`` mirrors voluptuous
@@ -2340,17 +2351,20 @@ class _JsonPattern:
     went unnoticed; under ``not`` it inverted into a widening, accepting exactly
     what the document forbids.
 
-    The pattern is kept compiled (read the source as ``.pattern.pattern``) so the
-    encoder can re-emit it unanchored and the round trip keeps its meaning.
+    The pattern is ECMA-262, so it is compiled to read the ECMA way (see
+    ``compile_ecma_pattern``): its ``\d`` takes ASCII digits only, as every JSON
+    Schema validator's does. ``source`` keeps it as written, so the encoder can
+    re-emit it unanchored and the round trip keeps its meaning.
     """
 
     def __init__(self, pattern: str) -> None:
         """Compile the pattern (already vetted by ``_safe_pattern``)."""
-        self.pattern = re.compile(pattern)
+        self.source = pattern
+        self.pattern = compile_ecma_pattern(pattern)
 
     def __repr__(self) -> str:
         """Render readably for error paths."""
-        return f"JsonPattern({self.pattern.pattern!r})"
+        return f"JsonPattern({self.source!r})"
 
     def __call__(self, value: Any) -> Any:
         """Return the value if the pattern is found anywhere in it."""
@@ -3710,8 +3724,10 @@ def _safe_pattern(pattern: Any) -> Any:
         raise SchemaError(message)
 
     try:
-        re.compile(pattern)
-    except re.error as exc:
+        compile_ecma_pattern(pattern)
+    except (re.error, ValueError) as exc:
+        # ``ValueError`` too: an inline ``(?u)`` clashes with the ``re.ASCII`` the
+        # pattern is compiled with to read the ECMA way.
         message = (
             f"JSON Schema 'pattern' is not a valid regular expression: {pattern!r}"
         )

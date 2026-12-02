@@ -14,9 +14,9 @@ validates its instance with the result. Every test lands in one bucket:
 - ``crash``: anything else escaped, the decode or the validation, including a
   ``RecursionError``.
 
-Only the required tests run: ``validation/tests/*.json``, not ``optional/`` or
-``proposals/``. A test case tagged ``format-assertion`` is skipped: each is a
-typeless ``{"format": ...}``, which the decoder reads as an annotation, the
+The required tests run, ``validation/tests/*.json``, plus the optional files in
+``OPTIONAL_FILES``; the rest of ``optional/`` and ``proposals/`` do not. A test
+case tagged ``format-assertion`` is skipped: each is a typeless ``{"format": ...}``, which the decoder reads as an annotation, the
 default 2019-09 and 2020-12 require and draft 7 allows. (Beside ``type: string``
 it asserts the formats it recognizes; the required tests never put one there.)
 ``format-annotation`` cases run like any other.
@@ -46,6 +46,11 @@ from probatio import Invalid, SchemaError, from_json_schema
 
 TESTS_DIR = CHECKOUT / "validation" / "tests"
 EXPECTATIONS_PATH = Path(__file__).with_name("expectations.json")
+
+# Optional files that run beside the required ones. ``ecmascript-regex`` pins
+# that a decoded ``pattern`` reads the ECMA-262 way (an ASCII ``\d``, say), as
+# every JSON Schema validator does.
+OPTIONAL_FILES = ("optional/ecmascript-regex.json",)
 
 # The dialects under test, by the release number the suite's ``compatibility``
 # property uses for them.
@@ -162,7 +167,10 @@ def run_dialect(tests_dir: Path, release: int) -> DialectResult:
     """Run every compatible test case of the suite for one release."""
     result = DialectResult()
 
-    for path in sorted(tests_dir.glob("*.json")):
+    optional = [tests_dir / name for name in OPTIONAL_FILES]
+    for path in [*sorted(tests_dir.glob("*.json")), *optional]:
+        # A required file goes by its name, an optional one by its path too.
+        file = path.relative_to(tests_dir).with_suffix("").as_posix()
         document = json.loads(path.read_text(encoding="utf-8"))
         for case in document["tests"]:
             if not is_compatible(case.get("compatibility"), release):
@@ -173,7 +181,7 @@ def run_dialect(tests_dir: Path, release: int) -> DialectResult:
                 result.skipped += len(tests)
                 continue
 
-            buckets = _run_case(path.stem, case, result)
+            buckets = _run_case(file, case, result)
             if case.get("externalSchemas"):
                 result.external.update(buckets)
 

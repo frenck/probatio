@@ -92,7 +92,11 @@ from probatio import (
     Url,
 )
 from probatio.codecs import jsonschema as jsonschema_codec
-from probatio.codecs._shared import UNIQUE_REASON, overridden_base
+from probatio.codecs._shared import (
+    UNIQUE_REASON,
+    compile_ecma_pattern,
+    overridden_base,
+)
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _Not,
@@ -3025,12 +3029,57 @@ def test_match_drops_a_pattern_whose_flags_change_what_it_matches(
     assert _document_accepts(schema, accepted)
 
 
-def test_match_drops_an_ascii_pattern_that_reads_whitespace() -> None:
-    r"""ASCII narrows ``\s`` in Python only, so ``\S`` would reject a no-break space."""
-    schema = Schema(Match(re.compile(r"\S", re.ASCII)))
+@pytest.mark.parametrize(
+    ("source", "flags"),
+    [
+        pytest.param(r"\s", 0, id="space"),
+        pytest.param(r"\S", 0, id="non_space"),
+        pytest.param(r"[^a\s]", 0, id="negated_class"),
+        pytest.param(r"[a\S]", 0, id="non_space_in_a_class"),
+        pytest.param(r"[ a\S]", 0, id="space_and_non_space_in_a_class"),
+        pytest.param(r"[a-z-\s]", 0, id="literal_hyphen_after_a_range"),
+        pytest.param(r"[\0\S11]", 0, id="octal_escape_before_non_space"),
+        pytest.param("[\\S\u0663-\u0665]", 0, id="unicode_digit_after_non_space"),
+        pytest.param(r"[a-z-\S]", 0, id="literal_hyphen_before_non_space"),
+        pytest.param(r"[^a\S]", 0, id="non_space_in_a_negated_class"),
+        pytest.param(r"\s", re.ASCII, id="ascii_space"),
+        pytest.param(r"\S", re.ASCII, id="ascii_non_space"),
+    ],
+)
+def test_match_spells_out_its_whitespace_exactly(source: str, flags: int) -> None:
+    r"""Python's ``\s`` goes as the list of what it matches, read alike by ECMA."""
+    pattern = re.compile(source, flags)
 
-    assert schema("\N{NO-BREAK SPACE}") == "\N{NO-BREAK SPACE}"
+    rendered = to_json_schema(Schema(Match(pattern)), strict=True)["pattern"]
+
+    ecma = compile_ecma_pattern(rendered)
+    for point in range(0x10000):
+        character = chr(point)
+        assert bool(ecma.search(character)) == bool(pattern.match(character)), hex(
+            point
+        )
+
+
+def test_match_drops_a_narrowed_pattern_with_a_backreference() -> None:
+    r"""A lookahead capture repeated by ``\1`` can turn ECMA's narrower ``\w`` wider."""
+    schema = Schema(Match(r"^(?=(\w+))\1\u00e9$"))
+
+    # ECMA's \w stops at "a", so the lookahead takes "a" and "\u00e9" follows;
+    # Python's takes "a\u00e9" whole, and the "\u00e9" after it is missing.
+    with pytest.raises(Invalid):
+        schema("a\u00e9")
     assert to_json_schema(schema) == {"type": "string"}
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+def test_match_ascii_non_boundary_on_the_empty_string() -> None:
+    r"""An ASCII ``\B`` reads as ECMA's only where Python's takes ``""`` too (3.14)."""
+    pattern = re.compile(r"\B", re.ASCII)
+
+    document = to_json_schema(Schema(Match(pattern)))
+
+    assert ("pattern" in document) == bool(pattern.match(""))
 
 
 def test_match_keeps_an_ascii_pattern_that_reads_no_whitespace() -> None:
@@ -3051,6 +3100,94 @@ def test_match_keeps_a_pattern_with_only_the_default_unicode_flag() -> None:
         "type": "string",
         "pattern": "^(?:a)",
     }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(r"^\d+$", id="digit"),
+        pytest.param(r"^\w+$", id="word"),
+        pytest.param(r"^[\d_]+$", id="digit_in_a_class"),
+        pytest.param(r"^[^\D]+$", id="non_digit_in_a_negated_class"),
+        pytest.param(r"^a.b", id="dot"),
+        pytest.param(r"^(?!(?!\d))", id="doubly_negated_lookahead"),
+    ],
+)
+def test_match_keeps_a_pattern_ecma_reads_narrower(source: str) -> None:
+    r"""ECMA's ASCII ``\d`` turns ``"٣"`` away, a named narrowing strict mode lets be."""
+    assert to_json_schema(Schema(Match(source)), strict=True) == {
+        "type": "string",
+        "pattern": source,
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "rejected"),
+    [
+        pytest.param(r"^\D+$", "\N{ARABIC-INDIC DIGIT THREE}", id="non_digit"),
+        pytest.param(r"^\W+$", "\N{LATIN SMALL LETTER E WITH ACUTE}", id="non_word"),
+        pytest.param(r"^[^\d]+$", "\N{ARABIC-INDIC DIGIT THREE}", id="negated_class"),
+        pytest.param(r"^(?!\d)", "\N{ARABIC-INDIC DIGIT THREE}", id="lookahead"),
+        pytest.param(r"^a\b", "a\N{ARABIC-INDIC DIGIT THREE}", id="boundary"),
+        pytest.param(r"^a\B", "a", id="non_boundary"),
+    ],
+)
+def test_match_drops_a_pattern_ecma_reads_wider(source: str, rejected: str) -> None:
+    r"""ECMA's ``\D`` takes ``"٣"``, which ``Match`` rejects: dropped and reported."""
+    schema = Schema(Match(source))
+
+    with pytest.raises(Invalid):
+        schema(rejected)
+    assert to_json_schema(schema) == {"type": "string"}
+    with pytest.raises(SchemaError, match="pattern"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(r"^[\b]$", id="backspace_in_a_class"),
+        pytest.param(r"^\\D$", id="escaped_backslash"),
+        pytest.param(r"^[\w\W]", id="anything_class"),
+        pytest.param(r"^[^\d\Da]", id="nothing_class"),
+    ],
+)
+def test_match_keeps_a_pattern_ecma_reads_the_same(source: str) -> None:
+    r"""``[\b]`` is a backspace in both dialects, ``[\w\W]`` anything in both."""
+    assert to_json_schema(Schema(Match(source)), strict=True) == {
+        "type": "string",
+        "pattern": source,
+    }
+
+
+@pytest.mark.parametrize("source", [r"^\d\D\w\W\b$", r"^a\B"])
+def test_match_keeps_an_ascii_pattern_with_word_and_digit_escapes(source: str) -> None:
+    r"""Under ``re.ASCII`` Python reads ``\d``, ``\w`` and ``\b`` the way ECMA does."""
+    schema = Schema(Match(re.compile(source, re.ASCII)))
+
+    assert to_json_schema(schema, strict=True) == {"type": "string", "pattern": source}
+
+
+def test_an_exactly_one_some_of_over_an_ascii_digit_pattern_falls_back() -> None:
+    r"""ECMA's ``\d`` misses ``"٣"``, so ``oneOf`` would count one match, not two."""
+    schema = Schema(SomeOf([Match(r"^\d+$"), str], min_valid=1, max_valid=1))
+
+    with pytest.raises(Invalid):
+        schema("\N{ARABIC-INDIC DIGIT THREE}")
+    assert to_json_schema(schema) == {
+        "anyOf": [{"type": "string", "pattern": r"^\d+$"}, {"type": "string"}]
+    }
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_not_over_an_ascii_digit_pattern_opens() -> None:
+    r"""A ``not`` around ``\d`` would take ``"٣"``, which the schema rejects."""
+    schema = Schema(_Not(Match(r"^\d+$")))
+
+    assert to_json_schema(schema) == {}
+    with pytest.raises(SchemaError, match="not whose subschema"):
+        to_json_schema(schema, strict=True)
 
 
 @pytest.mark.parametrize(

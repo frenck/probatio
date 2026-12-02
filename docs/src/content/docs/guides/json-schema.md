@@ -141,10 +141,27 @@ to_json_schema(Schema(All(list, Length(min=1))))
 
 A `Match` pattern goes into the document as written, and a consumer reads it as
 ECMA-262, the regex dialect of JSON Schema and OpenAPI. The two dialects differ
-at the edges: Python's `$` also matches before a final line break, and its `\d`
-and `\w` take any Unicode digit or letter where ECMA's take ASCII. So
-`Match(r"^\d+$")` accepts `"12\n"` and `"١٢"`, and the document does not.
-Neither is a value a producer means to send.
+at the edges: Python's `$` also matches before a final line break, its `.` takes
+a `\r`, and its `\d` and `\w` take any Unicode digit or letter where ECMA's take
+ASCII. So `Match(r"^\d+$")` accepts `"12\n"` and `"١٢"`, and the document does
+not. Neither is a value a producer means to send, so the pattern goes as written,
+`strict=True` included. Where ECMA would read a pattern wider, the `pattern` is
+left out and reported instead: ECMA's `\D` and `\W` (or a `[^\d]`) take
+`"١٢"`, which Python's reject, and `\b` and `\B` differ both ways. Under `re.ASCII`, `\d`,
+`\w` and `\b` read the same in both. The two dialects' whitespace differs too
+(ECMA's has `U+FEFF` and lacks `\x1c` to `\x1f` and `U+0085`), so `\s` and `\S`
+go as the list of what Python's `\s` matches, exactly. As with `True == 1`
+below, a `not` or an exactly-one `SomeOf` would turn the narrowing into a
+widening, so there the encoder falls back and reports it.
+
+```python
+from probatio import Match, Schema, to_json_schema
+
+to_json_schema(Schema(Match(r"^\d+$")), strict=True)
+# {'type': 'string', 'pattern': '^\\d+$'}
+to_json_schema(Schema(Match(r"^\D+$")))
+# {'type': 'string'}
+```
 
 ## Widening the encoder, and overriding it
 
@@ -429,7 +446,9 @@ rejects `True` (a boolean is not a JSON number) and accepts `1.0` (a number with
 no fractional part), and a decoded `enum` or `const` keeps booleans distinct from
 `1` and `0`. On the encode side, `Datetime`, `Date`, and `Time` render ISO
 strings, and a decoded `format: date-time` accepts RFC 3339 timestamps (a `Z` or
-a numeric offset, with or without fractional seconds).
+a numeric offset, with or without fractional seconds). A decoded `pattern` reads
+the ECMA-262 way, as every JSON Schema validator does: `{"pattern": "^\\d+$"}`
+rejects `"١٢"` and `"12\n"`.
 :::
 
 ## Untrusted input is the default assumption

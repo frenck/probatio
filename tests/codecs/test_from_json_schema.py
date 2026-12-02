@@ -7,6 +7,7 @@ data matters more than the exact internal shape, so that is what is asserted.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import jsonschema
@@ -26,6 +27,7 @@ from probatio import (
     to_json_schema,
     to_openapi,
 )
+from probatio.codecs._shared import _opens_a_class_on_a_bracket, compile_ecma_pattern
 from probatio.codecs.jsonschema import _JsonPrefixItems
 from probatio.error import LengthInvalid, SchemaError, SequenceTypeInvalid
 from probatio.markers import Forbidden
@@ -1881,6 +1883,204 @@ def test_pattern_round_trips_unanchored() -> None:
     encoded = to_json_schema(from_json_schema({"type": "string", "pattern": "x"}))
     again = from_json_schema(encoded)
     assert again("ax") == "ax"
+
+
+# What ECMA-262 (no ``u`` flag) matches, one BMP code unit at a time, as node 22
+# measured it: ASCII digits and word characters, its own whitespace (with the
+# byte order mark, without Python's ``\x1c``-``\x1f`` and ``\x85``), and a ``.``
+# that stops at every line terminator.
+_ECMA_DIGITS = frozenset(range(0x30, 0x3A))
+_ECMA_WORD = _ECMA_DIGITS | set(range(0x41, 0x5B)) | {0x5F} | set(range(0x61, 0x7B))
+_ECMA_WHITESPACE = frozenset(
+    [
+        *range(0x09, 0x0E),
+        0x20,
+        0xA0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        0xFEFF,
+    ]
+)
+_BMP = frozenset(range(0x10000))
+_ECMA_DOT = _BMP - {0x0A, 0x0D, 0x2028, 0x2029}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(r"\d", _ECMA_DIGITS, id="digit"),
+        pytest.param(r"\D", _BMP - _ECMA_DIGITS, id="non_digit"),
+        pytest.param(r"\w", _ECMA_WORD, id="word"),
+        pytest.param(r"\W", _BMP - _ECMA_WORD, id="non_word"),
+        pytest.param(r"\s", _ECMA_WHITESPACE, id="space"),
+        pytest.param(r"\S", _BMP - _ECMA_WHITESPACE, id="non_space"),
+        pytest.param(r"[^\d]", _BMP - _ECMA_DIGITS, id="negated_digit_class"),
+        pytest.param(r"[\D]", _BMP - _ECMA_DIGITS, id="non_digit_class"),
+        pytest.param(r"[^\w]", _BMP - _ECMA_WORD, id="negated_word_class"),
+        pytest.param(r"[\s]", _ECMA_WHITESPACE, id="space_class"),
+        pytest.param(r"[^\s]", _BMP - _ECMA_WHITESPACE, id="negated_space_class"),
+        pytest.param(r"[\S]", _BMP - _ECMA_WHITESPACE, id="non_space_class"),
+        pytest.param(r"[^\S]", _ECMA_WHITESPACE, id="negated_non_space_class"),
+        pytest.param(r"[\s\S]", _BMP, id="anything"),
+        pytest.param(r"[^\s\S]", frozenset(), id="nothing"),
+        pytest.param(r"[\d\S]", _BMP - _ECMA_WHITESPACE, id="digit_or_non_space"),
+        pytest.param(r"[^a\S]", _ECMA_WHITESPACE, id="space_but_not_a"),
+        pytest.param(r"[^^\S]", _ECMA_WHITESPACE, id="space_but_not_a_caret"),
+        pytest.param(r"[\b]", frozenset({0x08}), id="backspace"),
+        pytest.param(r".", _ECMA_DOT, id="dot"),
+        pytest.param(r".\b", _ECMA_WORD, id="boundary_after"),
+        pytest.param(r".\B", _ECMA_DOT - _ECMA_WORD, id="no_boundary_after"),
+    ],
+)
+def test_a_decoded_pattern_reads_its_escapes_the_ecma_way(
+    source: str, expected: frozenset[int]
+) -> None:
+    """Over every BMP character, a decoded escape matches what ECMA-262 matches."""
+    compiled = compile_ecma_pattern(f"^(?:{source})$")
+
+    matched = {point for point in _BMP if compiled.search(chr(point))}
+
+    assert matched == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "accepted", "rejected"),
+    [
+        pytest.param(r"^\d+$", "12", "\N{ARABIC-INDIC DIGIT THREE}", id="digit"),
+        pytest.param(r"^\w+$", "a_1", "\N{LATIN SMALL LETTER E WITH ACUTE}", id="word"),
+        pytest.param(r"^\s$", "\N{ZERO WIDTH NO-BREAK SPACE}", "\x1c", id="space"),
+        pytest.param(r"^a\b", "a\N{ARABIC-INDIC DIGIT THREE}", "a1", id="boundary"),
+        pytest.param(r"^a.b$", "a b", "a\rb", id="dot"),
+        pytest.param(r"^a$", "a", "a\n", id="dollar"),
+    ],
+)
+def test_a_decoded_pattern_matches_what_every_json_schema_validator_does(
+    pattern: str, accepted: str, rejected: str
+) -> None:
+    r"""A decoded ``\d`` turns ``"٣"`` away, as the ECMA ``pattern`` it came from does."""
+    for decode in (from_json_schema, from_openapi):
+        schema = decode({"type": "string", "pattern": pattern})
+
+        assert schema(accepted) == accepted
+        with pytest.raises(Invalid):
+            schema(rejected)
+
+
+def test_a_decoded_not_pattern_lets_a_unicode_digit_through() -> None:
+    r"""ECMA's ``\d`` misses ``"٣"``, so a ``not`` around it accepts ``"٣"``."""
+    schema = from_json_schema({"not": {"type": "string", "pattern": r"^\d+$"}})
+
+    assert schema("\N{ARABIC-INDIC DIGIT THREE}") == "\N{ARABIC-INDIC DIGIT THREE}"
+    with pytest.raises(Invalid):
+        schema("12")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^\d+$",
+        r"[\s\S]",
+        r"^\D.$",
+        r"[^a\S]\b",
+        r"^[a-z-\s]+$",
+        r"^[a-z-\S]+$",
+        r"^[\]]$",
+    ],
+)
+def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
+    """The decoder reads ECMA escapes its own way, but encodes the source unchanged."""
+    document = {"type": "string", "pattern": pattern}
+
+    assert to_json_schema(from_json_schema(document), strict=True) == document
+    assert to_openapi(from_openapi(document), strict=True) == document
+
+
+def test_a_decoded_python_only_pattern_does_not_go_back_out() -> None:
+    """A decoded ``(?i)`` loads, but no ECMA consumer could compile it as written."""
+    document = {"type": "string", "pattern": "(?i)a"}
+
+    assert to_json_schema(from_json_schema(document)) == {"type": "string"}
+    assert to_openapi(from_openapi(document)) == {"type": "string"}
+    with pytest.raises(SchemaError):
+        to_json_schema(from_json_schema(document), strict=True)
+    with pytest.raises(SchemaError):
+        to_openapi(from_openapi(document), strict=True)
+
+
+@pytest.mark.parametrize("source", ["[]a]", "[^]", "a[]"])
+def test_a_class_opening_on_a_bracket_is_found(source: str) -> None:
+    """A class that opens on ``]`` is found, wherever it stands."""
+    assert _opens_a_class_on_a_bracket(source)
+
+
+@pytest.mark.parametrize("source", ["[[]]", "[a[]", r"[\]]", r"\[]"])
+def test_a_bracket_inside_a_class_is_not_an_opening(source: str) -> None:
+    """``[]`` inside a class (a member ``[``, then the close) is not an opening."""
+    assert not _opens_a_class_on_a_bracket(source)
+
+
+def test_a_decoded_octal_escape_keeps_its_length_beside_non_space() -> None:
+    r"""``[\0\S11]`` is NUL, non-space, ``1``: never ``\011``, a tab."""
+    schema = from_json_schema({"type": "string", "pattern": r"^[\0\S11]$"})
+
+    assert schema("\x00") == "\x00"
+    assert schema("1") == "1"
+    with pytest.raises(Invalid):
+        schema("\t")
+
+
+def test_a_decoded_unicode_digit_range_beside_non_space_stays_a_range() -> None:
+    """A Unicode digit range after ``\\S`` stays a range; a no-break space is not in it."""
+    schema = from_json_schema({"type": "string", "pattern": "^[\\S\u0663-\u0665]$"})
+
+    assert schema("\u0664") == "\u0664"
+    with pytest.raises(Invalid):
+        schema("\xa0")
+
+
+def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
+    r"""ECMA's ``\B`` matches ``""``, which Python's only does from 3.14 on."""
+    schema = from_json_schema({"type": "string", "pattern": r"^\B$"})
+
+    assert schema("") == ""
+    with pytest.raises(Invalid):
+        schema("a")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param("(?u)a", id="unicode_flag_beside_ascii"),
+        pytest.param("a[bc", id="unterminated_class"),
+        pytest.param("[]a]", id="empty_class"),
+        pytest.param("[^]", id="any_character_class"),
+        pytest.param(r"[\x00-\s]", id="range_ending_on_whitespace"),
+        pytest.param(r"[\s-z]", id="range_starting_on_whitespace"),
+        pytest.param(r"[\x00-\Sz]", id="range_ending_on_non_whitespace"),
+        pytest.param("a)", id="unbalanced_group"),
+    ],
+)
+def test_a_pattern_python_cannot_read_the_ecma_way_is_refused(pattern: str) -> None:
+    """A pattern that does not compile once read the ECMA way is refused."""
+    with pytest.raises(SchemaError, match="not a valid regular expression"):
+        from_json_schema({"type": "string", "pattern": pattern})
+
+
+@pytest.mark.parametrize("pattern", [r"^[a\S]+$", r"^[ a\S]+$"])
+def test_a_class_with_a_non_space_does_not_backtrack(pattern: str) -> None:
+    r"""A decoded ``[a\S]+`` fails fast: its split branches never take one character."""
+    schema = from_json_schema({"type": "string", "pattern": pattern})
+
+    # Two branches that both took ``a`` would try 2**40 ways before giving up.
+    started = time.perf_counter()
+    with pytest.raises(Invalid):
+        schema("a" * 40 + "\x00\t")
+    assert time.perf_counter() - started < 1
 
 
 def _agrees_with_reference(document: dict[str, Any], instances: list[Any]) -> None:

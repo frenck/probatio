@@ -42,11 +42,12 @@ from probatio.codecs._shared import (
     constraint_names,
     contains_count,
     contested_names,
-    count_cross_type_narrowing,
+    count_polarity_narrowing,
     covers_every_property_name,
     custom_field,
     demands_presence,
     ecma_pattern,
+    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -1424,7 +1425,7 @@ def _oa_combinator(
 def _oa_some_of(
     node: SomeOf, custom: Any, version: str, *, extra: int
 ) -> dict[str, Any]:
-    """Render a SomeOf for the counts OpenAPI can express, else an open schema.
+    r"""Render a SomeOf for the counts OpenAPI can express, else an open schema.
 
     Exactly one branch (``min == max == 1``) is ``oneOf``, at least one
     (``min == 1``, ``max`` the branch count) is ``anyOf``, and every branch
@@ -1434,9 +1435,10 @@ def _oa_some_of(
     out wider than its validator can match a value another branch matches too, and
     ``oneOf`` would then reject a value exactly one validator accepts. Exactly one
     then renders as ``anyOf``, which is wider and never rejects such a value. A
-    branch narrowed across types does the same from the other side: ``enum: [1]``
-    turns ``true`` away where ``In([1])`` takes it, so a second branch that takes
-    ``true`` matches alone, and ``oneOf`` accepts what the validator counted twice.
+    branch with a named narrowing does the same from the other side: ``enum: [1]``
+    turns ``true`` away where ``In([1])`` takes it (and a ``pattern``'s ASCII
+    ``\d`` turns ``"٣"`` away), so a second branch that takes ``true`` matches
+    alone, and ``oneOf`` accepts what the validator counted twice.
     """
     before = inexact_renderings()
     branches = [
@@ -1455,7 +1457,7 @@ def _oa_some_of(
             # is a widening a scope around this one has to hear, and strict mode
             # refuses it.
             if widenings() == before[0]:
-                _imprecise("an exactly-one SomeOf over a branch narrowed across types")
+                _imprecise("an exactly-one SomeOf over a narrowed branch")
             return {"anyOf": branches}
 
         return {"oneOf": branches}
@@ -1558,8 +1560,12 @@ def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
 
     if isinstance(node, _JsonPattern):
         # OpenAPI ``pattern`` is an unanchored search too, so it goes back out
-        # exactly as it came in.
-        return {"pattern": node.pattern.pattern}
+        # exactly as it came in, unless only Python can read it.
+        if ecma_spells(node.source):
+            return {"pattern": node.source}
+
+        _imprecise(f"the pattern of {node!r}")
+        return {}
 
     if isinstance(node, _JsonEnum):
         return _integer_stamp_noted(_oa_enum(node.values), version)
@@ -2037,7 +2043,7 @@ def _integer_stamp_noted(rendered: dict[str, Any], version: str) -> dict[str, An
     JSON Schema 2020-12, ``integer`` takes ``2.0``, so nothing is turned away.
     """
     if version != _V3_1 and rendered.get("type") == "integer":
-        count_cross_type_narrowing()
+        count_polarity_narrowing()
 
     return rendered
 

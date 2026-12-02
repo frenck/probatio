@@ -1263,11 +1263,14 @@
   },
   "Match :: Match('^a+$')": {
     "field_list": "rendered",
-    "json_schema": "exact",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "regex-dialect",
     "json_schema_strict": "ok",
-    "openapi_3.0": "exact",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "regex-dialect",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "exact",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "regex-dialect",
     "openapi_3.1_strict": "ok"
   },
   "Match :: Match('^a|b')  (anchor on one alternative)": {
@@ -1317,12 +1320,72 @@
   },
   "Match:dollar :: Match('^a$')  ($ matches before trailing newline)": {
     "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "regex-dialect",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "regex-dialect",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "regex-dialect",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:ecma-classes :: Match(r'^[^\\d]+$')  (negated class)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Match:ecma-classes :: Match(r'^\\D+$')": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "Match:ecma-classes :: Match(r'^\\S+')  (spelled out)": {
+    "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
     "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
+  },
+  "Match:ecma-classes :: Match(r'^\\d+$')": {
+    "field_list": "rendered",
+    "json_schema": "NARROWER",
+    "json_schema_reason": "regex-dialect",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "NARROWER",
+    "openapi_3.0_reason": "regex-dialect",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "NARROWER",
+    "openapi_3.1_reason": "regex-dialect",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:ecma-classes :: Match(re.compile(r'^\\d+', re.A))": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "Match:ecma-classes :: SomeOf([Match(r'^\\d+$'), str], min_valid=1, max_valid=1)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
   },
   "Match:flags :: Match(re.compile('^a$', re.M))": {
     "field_list": "rendered",

@@ -1585,11 +1585,14 @@ def widenings() -> int:
     return _WIDENINGS.get()
 
 
-# How many equality renderings so far turned away a JSON value of another type
-# that their validator accepts (``enum: [1]`` and ``true``). Kept apart from the
-# widenings: strict mode reads those, and this narrowing is a named one it lets be.
-_CROSS_TYPE_NARROWINGS: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "_CROSS_TYPE_NARROWINGS", default=0
+# How many renderings so far came out narrower than their validator for a named
+# reason that a ``not`` or an exactly-one ``oneOf`` turns into a widening: an
+# equality across JSON types (``enum: [1]`` turns ``true`` away), or a regex
+# construct ECMA-262 reads narrower (its ``\d`` turns ``"٣"`` away). Kept apart
+# from the widenings: strict mode reads those, and these are named narrowings it
+# lets be.
+_POLARITY_NARROWINGS: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "_POLARITY_NARROWINGS", default=0
 )
 
 
@@ -1611,7 +1614,7 @@ def note_cross_type_narrowing(members: Iterable[Any]) -> None:
     members = list(members)
     listed = {key for member in members if (key := _scalar_key(member)) is not None}
     if any(_twin_unlisted(member, listed) for member in members):
-        count_cross_type_narrowing()
+        count_polarity_narrowing()
 
 
 def _twin_unlisted(member: Any, listed: set[tuple[str, Any]]) -> bool:
@@ -1626,23 +1629,24 @@ def _twin_unlisted(member: Any, listed: set[tuple[str, Any]]) -> bool:
     return twin is _ANY_TWIN or twin not in listed
 
 
-def count_cross_type_narrowing() -> None:
-    """Record one cross-type narrowing outright, whatever the members are.
+def count_polarity_narrowing() -> None:
+    """Record one named narrowing outright, whatever the members are.
 
     For a rendering whose narrowing comes from its own form rather than from a
     member: an OpenAPI 3.0 ``type: integer`` beside an enum turns away ``2.0``,
-    which ``In([2])`` takes, for every integral member alike.
+    which ``In([2])`` takes, for every integral member alike, and a ``pattern``
+    whose digit class ECMA-262 reads as ASCII only (see ``ecma_pattern``).
     """
-    _CROSS_TYPE_NARROWINGS.set(_CROSS_TYPE_NARROWINGS.get() + 1)
+    _POLARITY_NARROWINGS.set(_POLARITY_NARROWINGS.get() + 1)
 
 
 def inexact_renderings() -> tuple[int, int]:
-    """Return the widenings and cross-type narrowings so far, to compare across a render.
+    """Return the widenings and polarity narrowings so far, to compare across a render.
 
     For the constructs a narrowing turns into a widening: a ``not``, an exactly-one
     ``oneOf``, a ``maxContains``. Anything else reads ``widenings`` alone.
     """
-    return _WIDENINGS.get(), _CROSS_TYPE_NARROWINGS.get()
+    return _WIDENINGS.get(), _POLARITY_NARROWINGS.get()
 
 
 def compared_members(container: Any, members: list[Any]) -> list[Any]:
@@ -2079,10 +2083,11 @@ def negation(
 
     A subschema rendered wider than its validator makes the negation narrower
     (``{"not": {}}`` rejects everything), so then the whole negation opens
-    instead. Strict mode already refused the inner widening. A subschema that
-    turns away a value of another type its validator equals (``enum: [1]`` and
-    ``true``) would make the negation let that value through, so it opens too,
-    and that one strict mode refuses here.
+    instead. Strict mode already refused the inner widening. A subschema with a
+    named narrowing, one that turns away a value of another type its validator
+    equals (``enum: [1]`` and ``true``) or a ``pattern`` ECMA reads narrower,
+    would make the negation let that value through, so it opens too, and that one
+    strict mode refuses here.
     """
     before = inexact_renderings()
     negated = render()
@@ -2150,8 +2155,8 @@ class _EncodingState:
     the stack is empty. The remaining fields serve the ``$defs`` rendering: the
     hoisted ``definitions`` by name, what a ``Schema`` instance was given
     (``by_schema``, keyed on identity so one instance is one definition: its name,
-    whether rendering it widened, and whether it narrowed across types), and how
-    many names were handed out.
+    whether rendering it widened, and whether it narrowed in a way a ``not``
+    flips), and how many names were handed out.
     """
 
     root_wrappers: frozenset[int] = frozenset()
@@ -2202,11 +2207,11 @@ def encoding_root(schema: Any) -> Generator[_EncodingState]:
     state = _EncodingState(root_wrappers(schema))
     token = _SELF_SCOPE.set(state)
     widened = _WIDENINGS.set(_WIDENINGS.get())
-    narrowed = _CROSS_TYPE_NARROWINGS.set(_CROSS_TYPE_NARROWINGS.get())
+    narrowed = _POLARITY_NARROWINGS.set(_POLARITY_NARROWINGS.get())
     try:
         yield state
     finally:
-        _CROSS_TYPE_NARROWINGS.reset(narrowed)
+        _POLARITY_NARROWINGS.reset(narrowed)
         _WIDENINGS.reset(widened)
         _SELF_SCOPE.reset(token)
 
@@ -2320,16 +2325,16 @@ def hoisted_scope(
         name, widened, narrowed = state.by_schema[id(node)]
         # The definition is not rendered again, so what its rendering reported
         # is: a construct around this use has to learn that it widened, or that
-        # it narrowed across types.
+        # it narrowed in a way a ``not`` flips.
         if widened:
             note_widening()
         if narrowed:
-            count_cross_type_narrowing()
+            count_polarity_narrowing()
 
         return definition_reference(name)
 
     before = widenings()
-    narrowings_before = _CROSS_TYPE_NARROWINGS.get()
+    narrowings_before = _POLARITY_NARROWINGS.get()
     frame = _SelfFrame()
     state.frames.append(frame)
     try:
@@ -2348,7 +2353,7 @@ def hoisted_scope(
 
     state.definitions[frame.name] = body
     if isinstance(node, Schema):
-        narrowed = _CROSS_TYPE_NARROWINGS.get() != narrowings_before
+        narrowed = _POLARITY_NARROWINGS.get() != narrowings_before
         state.by_schema[id(node)] = (frame.name, widened, narrowed)
 
     return definition_reference(frame.name)
@@ -2486,29 +2491,30 @@ INLINE_REGEX_FLAGS = r"\(\?[aiLmsux]+[:)]|\(\?[aiLmsux]*-[aiLmsux]+:"
 # - LOCALE: bytes patterns only, and those have no document form at all.
 #
 # UNICODE is left out on purpose: every ``str`` pattern carries it. ASCII is
-# handled apart, since ECMA already limits ``\w``, ``\d`` and ``\b`` to ASCII.
+# handled with the escapes it changes (see ``_ecma_drift``), since it makes
+# ``\w``, ``\d`` and ``\b`` read exactly as ECMA reads them.
 _MEANING_CHANGING_FLAGS = (
     re.IGNORECASE | re.VERBOSE | re.DOTALL | re.MULTILINE | re.LOCALE
 )
-_WHITESPACE_CLASS = re.compile(r"\\[sS]")
+
+
+def ecma_spells(source: str) -> bool:
+    """Whether a decoded ``pattern`` uses only syntax ECMA-262 reads.
+
+    The decoder compiles a ``pattern`` with Python's ``re``, which takes syntax
+    no ECMA consumer can compile, like ``(?i)``. Such a pattern cannot go back
+    out as it came in.
+    """
+    return not _PYTHON_ONLY_REGEX.search(source)
 
 
 def regex_flags_change_meaning(pattern: re.Pattern[Any]) -> bool:
-    r"""Whether the flags on a compiled pattern make it match differently as ECMA.
+    """Whether the flags on a compiled pattern make it match differently as ECMA.
 
     Such a pattern cannot be emitted as it is, because the document would accept
-    a different set of strings than ``Match`` does. ASCII only matters for ``\s``
-    and ``\S``: ECMA reads them as Unicode whitespace, Python's ASCII mode as
-    the six ASCII whitespace characters, so ``\S`` would reject a non-breaking
-    space that ``Match`` accepts. The check is a loose match on the source, which
-    can only drop a pattern that was safe, never keep one that was not.
+    a different set of strings than ``Match`` does.
     """
-    if pattern.flags & _MEANING_CHANGING_FLAGS:
-        return True
-
-    return bool(pattern.flags & re.ASCII) and bool(
-        _WHITESPACE_CLASS.search(pattern.pattern)
-    )
+    return bool(pattern.flags & _MEANING_CHANGING_FLAGS)
 
 
 # Regex syntax that Python's ``re`` accepts but ECMA-262, the dialect of a JSON
@@ -2534,10 +2540,18 @@ _PYTHON_ONLY_REGEX = re.compile(
 
 
 def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
-    """Spell a compiled Python pattern as an ECMA-262 ``pattern``, None if it has none.
+    r"""Spell a compiled Python pattern as an ECMA-262 ``pattern``, None if it has none.
 
     A ``bytes`` pattern has no form (JSON strings are text), and neither has one
-    that uses Python-only syntax or flags that change what it matches.
+    that uses Python-only syntax or flags that change what it matches, nor one
+    that ECMA would read wider anywhere (like ``\D``, see ``_ecma_drift``).
+
+    One that ECMA only reads narrower, like ``\d`` (ASCII digits) or ``$`` (no
+    final line break), goes as written: the document asks for the form senders
+    use. That narrowing is counted with ``count_polarity_narrowing``, so a ``not``
+    or an exactly-one ``oneOf`` around it, which would turn it into a widening,
+    falls back. ``\s`` and ``\S`` read a whitespace set ECMA can list, so they go
+    as that list (``[\t\n...]``), exactly.
 
     ``Match`` validates with ``re.match``, anchored at the start, where a
     ``pattern`` searches anywhere in the string. With ``anchor`` the source is
@@ -2552,6 +2566,18 @@ def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
         or regex_flags_change_meaning(pattern)
     ):
         return None
+
+    ascii_only = bool(pattern.flags & re.ASCII)
+    drift = _ecma_drift(source, ascii_only=ascii_only)
+    if drift is _Drift.WIDER or _empty_string_reads_otherwise(pattern):
+        return None
+
+    if drift is _Drift.NARROWER:
+        count_polarity_narrowing()
+
+    # Python's whitespace is a set ECMA can list, so ``\s`` goes as that list.
+    whitespace = _PYTHON_ASCII_WHITESPACE if ascii_only else _PYTHON_WHITESPACE
+    source = _spell_whitespace(source, whitespace)
 
     # A leading ``^`` anchors only its own alternative: ``^a|b`` still finds the
     # ``b`` anywhere, so only a source without a top-level ``|`` can go as it is.
@@ -2593,6 +2619,349 @@ def _alternates_at_top_level(source: str) -> bool:
         index += 1
 
     return False
+
+
+@dataclass(frozen=True)
+class _RegexToken:
+    r"""One piece of a regex source, and where it stands.
+
+    ``text`` is a single character, a backslash escape (``\d``), the opening of a
+    class (``[`` or ``[^``), or the opening of a negative lookaround (``(?!`` or
+    ``(?<!``). ``negated`` tells a class member whether its class is ``[^...]``
+    (and a class opening whether it opens one). ``flipped`` is whether the token
+    sits inside an odd number of negative lookarounds, which turn a match into a
+    rejection and back.
+    """
+
+    text: str
+    in_class: bool = False
+    negated: bool = False
+    flipped: bool = False
+
+
+def _regex_tokens(source: str) -> Generator[_RegexToken]:
+    """Split a regex source into tokens, reading classes the way Python does.
+
+    A backslash and the character after it are one token, so an escape is only
+    ever counted after an even run of backslashes. A ``]`` right after the
+    opening ``[`` or ``[^`` is a literal, as in ``_alternates_at_top_level``.
+    """
+    in_class = negated = False
+    class_body = 0
+    lookarounds: list[bool] = []
+    index = 0
+    while index < len(source):
+        flipped = sum(lookarounds) % 2 == 1
+        character = source[index]
+
+        if character == "\\":
+            text = source[index : index + 2]
+        elif in_class and character == "]" and index != class_body:
+            in_class = negated = False
+            text = character
+        elif in_class:
+            text = character
+        elif character == "[":
+            negated = source[index + 1 : index + 2] == "^"
+            text = "[^" if negated else "["
+            yield _RegexToken(text, negated=negated, flipped=flipped)
+            in_class = True
+            index += len(text)
+            class_body = index
+            continue
+        elif character == "(":
+            negative = source.startswith(("(?!", "(?<!"), index)
+            text = source[index : source.index("!", index) + 1] if negative else "("
+            lookarounds.append(negative)
+        else:
+            text = character
+            if character == ")" and lookarounds:
+                lookarounds.pop()
+
+        yield _RegexToken(text, in_class=in_class, negated=negated, flipped=flipped)
+        index += len(text)
+
+
+class _Drift(Enum):
+    """How the strings a pattern matches as ECMA-262 compare with Python's."""
+
+    EXACT = "exact"
+    NARROWER = "narrower"
+    WIDER = "wider"
+
+
+# How Python's ``re`` reads a construct of a ``str`` pattern compared with
+# ECMA-262 without the ``u`` flag, the way JSON Schema validators commonly compile
+# a ``pattern``. Measured, not reasoned: every code point, one character at a
+# time, Python against node 22. "More" means Python matches more, so the document
+# is narrower; "less" means the document is wider.
+#
+#   construct   no flag                                re.ASCII
+#   \d  \w      more (any Unicode digit, letter)       the same
+#   \D  \W      less                                   the same
+#   \s          both: Python adds \x1c-\x1f and \x85,  less (six ASCII spaces)
+#               ECMA adds \ufeff
+#   \S          both                                   more
+#   \b  \B      both (a boundary next to "٣")          the same (but see below)
+#   .           more (ECMA also stops at \r, \u2028, \u2029)
+#   $           more (Python also matches before a final \n)
+#   [\b]        the same (a backspace in both)
+#
+# A ``[^...]`` class flips more and less for its members, and so does a negative
+# lookaround. With the ``u`` flag ECMA reads the same sets. Without it ECMA
+# counts an astral code point as two characters where Python counts one, which
+# shifts any pattern that counts characters, not just these constructs; astral
+# characters are read the ``u`` way here, as Python and ajv's default do.
+#
+# Before Python 3.14 a ``\B`` never matched the empty string, where ECMA's
+# does: the one string an ASCII ``\B`` can read otherwise on (see
+# ``_empty_string_reads_otherwise``). ``\s`` and ``\S`` never drift:
+# the encoder spells them out as Python's whitespace (see ``_spell_whitespace``).
+_PYTHON_READS_MORE = frozenset({r"\d", r"\w"})
+_PYTHON_READS_LESS = frozenset({r"\D", r"\W"})
+_PYTHON_READS_OTHERWISE = frozenset({r"\b", r"\B"})
+_PYTHON_READS_MORE_OUTSIDE_A_CLASS = frozenset({".", "$"})
+_ASCII_READS_THE_SAME = frozenset({r"\d", r"\w", r"\D", r"\W", r"\b", r"\B"})
+
+# A numeric backreference, which repeats what a group took. Where a group's
+# construct reads narrower as ECMA, the text it takes can differ, and a
+# lookahead (which does not give back what it took) can turn that into a match
+# Python never makes: ``^(?=(\w+))\1é$`` takes ``"aé"`` as ECMA only.
+_BACKREFERENCE = re.compile(r"\\[1-9]")
+
+
+def _empty_string_reads_otherwise(pattern: re.Pattern[str]) -> bool:
+    r"""Whether an ASCII ``\B`` makes ECMA-262 take ``""`` where this Python does not.
+
+    Before Python 3.14 a ``\B`` never matched the empty string, ECMA's always
+    does. That is the only string they disagree on, so trying ``""`` against
+    the ECMA reading, the empty string allowed, settles it: ``^a\B`` agrees,
+    ``\B`` alone does not. From 3.14 on the two always agree.
+    """
+    if not pattern.flags & re.ASCII or r"\B" not in pattern.pattern:
+        return False
+
+    ecma_reading = _spell_whitespace(
+        pattern.pattern, _PYTHON_ASCII_WHITESPACE, {r"\B": r"(?:\B|\A\Z)"}
+    )
+    takes_empty = re.compile(ecma_reading, pattern.flags).match("") is not None
+    return takes_empty != (pattern.match("") is not None)
+
+
+def _ecma_drift(source: str, *, ascii_only: bool) -> _Drift:
+    r"""How a Python pattern's matches change when ECMA-262 reads its source.
+
+    Wider as soon as one construct makes ECMA match a string Python rejects;
+    narrower when ECMA only ever rejects strings Python matches. Under
+    ``re.ASCII`` the word and digit escapes read exactly as ECMA reads them.
+    """
+    narrower = False
+    for token in _drifting_tokens(source):
+        text = token.text
+        if ascii_only and text in _ASCII_READS_THE_SAME:
+            continue
+
+        if text in _PYTHON_READS_OTHERWISE:
+            return _Drift.WIDER
+
+        if text in _PYTHON_READS_MORE:
+            reads_more = True
+        elif text in _PYTHON_READS_LESS:
+            reads_more = False
+        elif text in _PYTHON_READS_MORE_OUTSIDE_A_CLASS and not token.in_class:
+            reads_more = True
+        else:
+            continue
+
+        # A ``[^...]`` class or a negative lookaround rejects what the construct
+        # matches, so it turns Python's extra matches into extra rejections.
+        if not reads_more ^ token.negated ^ token.flipped:
+            return _Drift.WIDER
+
+        narrower = True
+
+    if narrower and any(
+        _BACKREFERENCE.fullmatch(token.text) for token in _regex_tokens(source)
+    ):
+        return _Drift.WIDER
+
+    return _Drift.NARROWER if narrower else _Drift.EXACT
+
+
+# An escape beside its complement in one class makes the class match every
+# character (or none, negated), in both dialects: ``[\s\S]`` is the usual way
+# to write "anything, line breaks too".
+_COMPLEMENTS = ({r"\d", r"\D"}, {r"\w", r"\W"}, {r"\s", r"\S"})
+
+
+def _drifting_tokens(source: str) -> Generator[_RegexToken]:
+    r"""Yield the tokens of a pattern that can read differently as ECMA-262.
+
+    Leaves out the members of a class an escape and its complement fill, and a
+    ``\b`` inside a class, which is a backspace in both dialects.
+    """
+    members: list[_RegexToken] | None = None
+    for token in _regex_tokens(source):
+        if token.in_class:
+            if members is not None and token.text != r"\b":
+                members.append(token)
+        elif members is not None:
+            # The token after the members is the ``]`` that closes the class.
+            escapes = {member.text for member in members}
+            if not any(pair <= escapes for pair in _COMPLEMENTS):
+                yield from members
+            members = None
+        elif token.text in {"[", "[^"}:
+            members = []
+        else:
+            yield token
+
+
+# The whitespace each dialect's ``\s`` matches, as class members both dialects
+# read alike (measured, see the table above). Python's adds ``\x1c``-``\x1f`` and
+# ``\x85`` and lacks ECMA's ``\ufeff``; under ``re.ASCII`` it is the first six.
+_PYTHON_WHITESPACE = (
+    r"\t\n\x0b\x0c\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+_PYTHON_ASCII_WHITESPACE = r"\t\n\x0b\x0c\r "
+_ECMA_WHITESPACE = (
+    r"\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+# ECMA spellings outside a class that Python reads otherwise, and the Python
+# that reads them the ECMA way: a ``.`` that stops at every line terminator, not
+# at ``\n`` alone, and a ``$`` that is the very end (``\Z``), where Python's also
+# matches before a final line break. A ``\B`` takes the empty string too, which
+# Python's only does from 3.14 on.
+_ECMA_OUTSIDE_A_CLASS = {
+    ".": r"[^\n\r\u2028\u2029]",
+    "$": r"\Z",
+    r"\B": r"(?:\B|\A\Z)",
+}
+
+
+_ASCII_DIGITS = frozenset("0123456789")
+
+
+def _spell_whitespace(
+    source: str, whitespace: str, outside_a_class: dict[str, str] | None = None
+) -> str:
+    r"""Rewrite a pattern's ``\s`` and ``\S`` as an explicit ``whitespace`` class.
+
+    The result reads the same in Python and ECMA-262, whichever dialect's
+    whitespace ``whitespace`` lists. ``outside_a_class`` respells more tokens
+    outside a class. ``\S`` has no form inside a class of members, so a class
+    holding one is split: ``[a\S]`` is ``a`` or anything but whitespace, and
+    ``[^a\S]`` is whitespace that is not ``a``.
+
+    The source has to compile in Python already: a class that never closes, or
+    a range ending on ``\s``, would come out with a different meaning.
+    """
+    outside = {r"\s": f"[{whitespace}]", r"\S": f"[^{whitespace}]"}
+    outside |= outside_a_class or {}
+    parts: list[str] = []
+    members: list[str] = []
+    in_class = negated = excludes_whitespace = after_a_drop = False
+    for token in _regex_tokens(source):
+        text = token.text
+        if token.in_class:
+            # An ASCII digit right after a dropped ``\S`` would join the escape
+            # before it (``[\0\S11]`` would read ``\011``, a tab), so it goes as
+            # hex. Only ASCII: ``"٣"`` is a digit to ``isdigit`` but no escape's.
+            if after_a_drop and text in _ASCII_DIGITS:
+                text = f"\\x{ord(text):02x}"
+            after_a_drop = text == r"\S"
+
+            if text == r"\s":
+                members.append(whitespace)
+            elif text == r"\S":
+                excludes_whitespace = True
+            else:
+                members.append(text)
+        elif in_class:
+            # The token after the members is the ``]`` that closes the class.
+            body = "".join(members)
+            parts.append(
+                _class_with_whitespace(
+                    body, whitespace, negated=negated, excludes=excludes_whitespace
+                )
+            )
+            in_class = False
+        elif text in {"[", "[^"}:
+            members, in_class, excludes_whitespace = [], True, False
+            negated = token.negated
+        else:
+            parts.append(outside.get(text, text))
+
+    return "".join(parts)
+
+
+def _class_with_whitespace(
+    body: str, whitespace: str, *, negated: bool, excludes: bool
+) -> str:
+    r"""Spell a class whose members are ``body``, and ``\S`` when it ``excludes``."""
+    # The members of ``[^^a]`` start with a literal ``^``, which would negate a
+    # class of their own if it stood first there unescaped.
+    if body.startswith("^"):
+        body = "\\" + body
+
+    if not excludes:
+        return f"[{'^' if negated else ''}{body}]"
+
+    if negated:
+        return f"(?:(?![{body}])[{whitespace}])" if body else f"[{whitespace}]"
+
+    # The second branch takes only the whitespace among the members. A plain
+    # ``[body]`` there would overlap the first branch on every other member, and
+    # under a quantifier (``[a\S]+``) two branches taking the same character
+    # backtrack exponentially, in the decoder and in every consumer alike.
+    if not body:
+        return f"[^{whitespace}]"
+
+    return f"(?:[^{whitespace}]|(?=[{body}])[{whitespace}])"
+
+
+def _opens_a_class_on_a_bracket(source: str) -> bool:
+    """Whether a class opens on ``]``, which Python reads as its first member.
+
+    Read by tokens, not text: in ``[[]]`` the ``[]`` is a member ``[`` and the
+    ``]`` that closes the class, the same in both dialects.
+    """
+    previous = None
+    for token in _regex_tokens(source):
+        if previous in {"[", "[^"} and token.in_class and token.text == "]":
+            return True
+
+        previous = token.text
+
+    return False
+
+
+def compile_ecma_pattern(source: str) -> re.Pattern[str]:
+    r"""Compile an ECMA-262 ``pattern`` into a Python pattern that matches the same.
+
+    Raises ``re.error`` for a source Python cannot compile. ``re.ASCII`` reads
+    ``\d``, ``\w`` and ``\b`` (and their complements) the way ECMA does, without
+    the ``u`` flag or with it. The rest is spelled out: ``\s`` and ``\S`` as
+    ECMA's whitespace, ``.`` as ECMA's line terminators and ``$`` as the very end.
+    Without that a decoded ``\d`` would take ``"٣"``, which every JSON Schema
+    validator turns away: a decoded schema wider than its document.
+    """
+    # Python's own parser first: it refuses a range with a class escape at one
+    # end (``[\x00-\s]``), which ECMA reads as a literal ``-``, and the list
+    # spelled in for ``\s`` would otherwise turn into a range there. A ``-``
+    # after a finished range (``[a-z-\s]``) is a literal to both, and passes.
+    re.compile(source, re.ASCII)
+
+    # ECMA reads a class that opens on ``]`` as empty (``[]`` matches nothing,
+    # ``[^]`` anything), Python as a literal ``]`` member: ``[]a]`` would take
+    # ``"a"``, which ECMA never matches. Refused rather than guessed.
+    if _opens_a_class_on_a_bracket(source):
+        message = "a class that opens on ']' reads otherwise in ECMA-262"
+        raise re.error(message, source)
+
+    python = _spell_whitespace(source, _ECMA_WHITESPACE, _ECMA_OUTSIDE_A_CLASS)
+    return re.compile(python, re.ASCII)
 
 
 def ordered_values(values: Any) -> list[Any]:
