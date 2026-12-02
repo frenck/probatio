@@ -2693,7 +2693,7 @@ def test_prefix_validator_in_openapi_31_leaves_an_empty_prefix_out() -> None:
 
     encoded = to_openapi(original, openapi_version="3.1.0")
 
-    assert encoded == {"type": "array", "items": False, "minItems": 1, "maxItems": 0}
+    assert encoded == {"type": "array", "items": False, "minItems": 1}
 
 
 def test_prefix_validator_in_openapi_30_keeps_the_length_and_reports_the_loss() -> None:
@@ -2733,7 +2733,6 @@ def test_prefix_validator_without_a_minimum_leaves_min_items_out_of_openapi() ->
         "type": "array",
         "prefixItems": [{"type": "integer"}] * 2,
         "items": False,
-        "maxItems": 2,
     }
 
 

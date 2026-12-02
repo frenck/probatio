@@ -28,6 +28,7 @@ from probatio import (
     from_json_schema,
     from_openapi,
 )
+from probatio.codecs._shared import decoded_renderer
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _DeferredRef,
@@ -151,12 +152,7 @@ _CASES: dict[str, Case] = {
         decoder_module._JsonPrefixItems,
         {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         {"type": "array", "maxItems": 1, "items": {}},
-        {
-            "type": "array",
-            "prefixItems": [{"type": "integer"}],
-            "items": False,
-            "maxItems": 1,
-        },
+        {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         lossy_30=True,
     ),
     "typeless minLength": Case(
@@ -293,6 +289,24 @@ def test_every_decoder_class_has_a_case() -> None:
     covered = {case.covers for case in _CASES.values()}
 
     assert _decoder_classes() - _NOT_COVERED == covered
+
+
+def test_every_decoder_class_renders_through_one_shared_renderer() -> None:
+    """Both encoders find each decoder class in the one table ``_shared`` keeps."""
+    for decoder_class in _decoder_classes() - _NOT_COVERED:
+        assert decoded_renderer(object.__new__(decoder_class)) is not None
+
+    assert decoded_renderer(_DeferredRef()) is None
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_decoded_pattern_renders_alike_in_every_encoder(version: str) -> None:
+    """The pattern check rejects a non-string, so every encoder keeps the type."""
+    schema = Schema(decoder_module._JsonPattern("a"))
+    expected = {"type": "string", "pattern": "a"}
+
+    assert to_json_schema(schema) == expected
+    assert to_openapi(schema, openapi_version=version) == expected
 
 
 @pytest.mark.parametrize("name", _CASES)
@@ -644,3 +658,43 @@ def test_scoped_keywords_that_disagree_twice_keep_every_branch(*, typed: bool) -
         except Invalid:
             accepted = False
         assert validator.is_valid(value) == accepted, value
+
+
+class _Guarded(type):
+    """A metaclass that refuses to show a class's MRO."""
+
+    def __getattribute__(cls, name: str) -> object:
+        """Raise for the MRO, which a naive class lookup would read."""
+        if name == "__mro__":
+            message = "not for you"
+            raise RuntimeError(message)
+
+        return super().__getattribute__(name)
+
+
+class _Unhashable(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _GuardedCallable(metaclass=_Guarded):
+    """A plain callable whose metaclass hides the MRO."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+class _UnhashableCallable(metaclass=_Unhashable):
+    """A plain callable whose class cannot be a dictionary key."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+@pytest.mark.parametrize("callable_class", [_GuardedCallable, _UnhashableCallable])
+def test_the_renderer_lookup_runs_no_metaclass_hook(callable_class: type) -> None:
+    """A caller's callable is looked up without its metaclass's hooks or hash."""
+    assert decoded_renderer(callable_class()) is None

@@ -34,6 +34,7 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNIQUE_REASON,
     UNSUPPORTED,
+    DecodedDialect,
     ExclusiveGroup,
     RawLength,
     RawNumber,
@@ -46,13 +47,12 @@ from probatio.codecs._shared import (
     compares_numbers,
     compile_ecma_pattern,
     conditional_required_constraint,
-    contains_count,
     contested_names,
     covers_every_property_name,
     custom_field,
+    decoded_renderer,
     demands_presence,
     ecma_pattern,
-    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -74,7 +74,6 @@ from probatio.codecs._shared import (
     members_a_json_value_can_equal,
     membership_normalizes_strings,
     names_handed_elsewhere_first,
-    negation,
     note_cross_type_narrowing,
     note_widening,
     only_string_members,
@@ -84,11 +83,11 @@ from probatio.codecs._shared import (
     pipeline_parts,
     property_names_for,
     render_self,
+    render_type_scoped,
     report_unpaired_values,
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
-    type_scoped,
     with_cross_type_twins,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
@@ -356,13 +355,9 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
         )
 
     if isinstance(node, _WhenType) and overridden_base(node) is None:
-        # The wrapper carries "applies only to this JSON type", which is what a
-        # JSON Schema keyword already means, so it re-emits as its contents with
-        # the type dropped (see ``type_scoped``). A ``Length`` goes in bare, as an
-        # ``All`` part does: the wrapper already names the one type it applies
-        # to. The wrapper compiles its contents under its own policy, so the
-        # enclosing one stops here.
-        return type_scoped(_all_part(node.subschema, extra=PREVENT_EXTRA), node.base)
+        # Ahead of the custom serializer: the wrapper is only the decoder's
+        # carrier, and the serializer still gets its say on the contents.
+        return render_type_scoped(node, _JSON_SCHEMA_DIALECT)
 
     custom = _options().custom
     if custom is not None:
@@ -970,6 +965,12 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
         # is hoisted into ``$defs`` and referenced by name.
         return render_self()
 
+    # The validators ``from_json_schema`` builds re-emit the keyword they were
+    # decoded from, so a decoded schema round-trips.
+    renderer = decoded_renderer(node)
+    if renderer is not None:
+        return renderer(node, _JSON_SCHEMA_DIALECT)
+
     json_format = getattr(node, "__probatio_json_format__", None)
 
     if json_format is not None:
@@ -1480,14 +1481,6 @@ def _convert_equality(node: Any) -> dict[str, Any] | None:
         note_cross_type_narrowing([node.lit])
         return _const(node.lit)
 
-    # The decoder's JSON-strict enum/const (numbers and booleans kept distinct)
-    # re-emit their keyword, so a decoded schema round-trips.
-    if isinstance(node, _JsonEnum):
-        return _enum(node.values)
-
-    if isinstance(node, _JsonConst):
-        return _const(node.value)
-
     return None
 
 
@@ -1501,7 +1494,7 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if bare is not None:
         return standalone(bare)
 
-    if isinstance(node, Match | _JsonPattern):
+    if isinstance(node, Match):
         return _convert_match(node)
 
     temporal = _convert_temporal_node(node)
@@ -1513,10 +1506,6 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if isinstance(node, FromEpoch):
         return {"type": "number"}
 
-    # The decoder's JSON-value uniqueness check re-emits its keyword as it came,
-    # so a decoded schema round-trips.
-    if isinstance(node, _JsonUnique):
-        return {"uniqueItems": True}
     if isinstance(node, Unique):
         # ``Unique()`` takes any collection, but an array of distinct items is
         # what it is declared for, as ``to_openapi`` renders it. Without an
@@ -1542,23 +1531,7 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
 
 
 def _convert_misc(node: Any) -> dict[str, Any] | None:
-    """Render the small single-keyword validators, or None if not one.
-
-    Includes the decoder's ``not`` and counted-``contains`` wrappers, which
-    re-emit their keyword so a schema decoded from ``{"not": ...}`` or
-    ``{"contains": ...}`` round-trips instead of collapsing to an open schema.
-    """
-    if isinstance(node, _Not):
-        return negation(partial(_child, node.subschema), widen=_open)
-
-    if isinstance(node, _ContainsCount):
-        return contains_count(
-            node.minimum, node.maximum, partial(_child, node.item), widen=_open
-        )
-
-    if isinstance(node, _JsonPrefixItems):
-        return _convert_prefix_items(node)
-
+    """Render the small single-keyword validators, or None if not one."""
     if isinstance(node, Duration | AsTimedelta):
         # ``duration`` is the standard JSON Schema format for an ISO 8601 duration
         # (draft 2019-09 onward), the string these validators accept.
@@ -1591,11 +1564,6 @@ def _convert_typed(node: Any) -> dict[str, Any] | None:
     if isinstance(node, Base64):
         return {"type": "string", "contentEncoding": "base64"}
 
-    # The decoder's JSON-strict numeric types re-emit their keyword, so a
-    # decoded schema round-trips.
-    if isinstance(node, _JsonNumberType):
-        return {"type": "integer" if node.integer else "number"}
-
     return None
 
 
@@ -1616,7 +1584,7 @@ def _convert_named(node: Any) -> dict[str, Any] | None:
     return None
 
 
-def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
+def _convert_match(node: Match) -> dict[str, Any]:
     r"""Render a Match as a string, with a JSON Schema ``pattern`` when ECMA-safe.
 
     JSON Schema patterns are ECMA-262 regular expressions, while ``Match`` holds a
@@ -1624,18 +1592,7 @@ def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
     Python-only construct, a ``bytes`` pattern, ``re.IGNORECASE`` or a ``\D`` that
     ECMA reads wider, is dropped, leaving a plain ``{"type": "string"}``: a valid
     document, but wider than the schema, which strict mode refuses.
-
-    A ``_JsonPattern`` came *from* a JSON Schema ``pattern``: it already searches
-    and reads the ECMA way, so it goes back out as it came in, unless it holds
-    syntax only Python reads (``(?i)``), which no consumer could compile.
     """
-    if isinstance(node, _JsonPattern):
-        if ecma_spells(node.source):
-            return {"type": "string", "pattern": node.source}
-
-        _imprecise(f"the pattern of {node!r}")
-        return {"type": "string"}
-
     source = ecma_pattern(node.pattern, anchor=True)
     if source is None:
         _imprecise(f"the pattern of {node!r}")
@@ -1743,26 +1700,21 @@ def _convert_exact_sequence(node: ExactSequence) -> dict[str, Any]:
     return document
 
 
-def _convert_prefix_items(node: _JsonPrefixItems) -> dict[str, Any]:
-    """Render a decoded closed ``prefixItems`` back to its keywords.
-
-    ``minItems`` is emitted when the shortest length is above zero and
-    ``maxItems`` when the longest is below the number of positions, so the
-    document decodes to the same range. ``prefixItems`` must hold a schema, so an
-    empty prefix (only reachable with an impossible range, ``minItems`` above
-    zero) leaves it out; ``items: false`` still closes the array.
-    """
-    prefix = _convert_positions(node.validators)
-
-    document: dict[str, Any] = {"type": "array", "items": False}
-    if prefix:
-        document["prefixItems"] = prefix
-    if node.shortest > 0:
-        document["minItems"] = node.shortest
-    if node.longest < len(prefix):
-        document["maxItems"] = node.longest
-
-    return document
+# How ``to_json_schema`` renders the parts of a node the decoder built (see
+# ``DecodedDialect``). A type-scoped keyword compiles its contents under its own
+# policy, so the enclosing one stops there.
+_JSON_SCHEMA_DIALECT = DecodedDialect(
+    name="JSON Schema",
+    modern_keywords=True,
+    subschema=_child,
+    negated=_child,
+    scoped=partial(_all_part, extra=PREVENT_EXTRA),
+    positions=lambda node: _convert_positions(node.validators),
+    enum=_enum,
+    const=_const,
+    widen=_open,
+    imprecise=_imprecise,
+)
 
 
 def _iso_parsable(value: str) -> str:
