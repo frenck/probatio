@@ -469,15 +469,26 @@ def existing_slice(core: Path) -> list[str]:
     return [path for path in TEST_SLICE if (core / path).exists()]
 
 
-def slice_integrations(paths: list[str]) -> list[str]:
-    """Return the integrations whose tests are in the slice.
+# Integrations the slice imports without testing them directly, so their
+# requirements are not reached from the slice's own component directories:
+# ``zwave_js``'s config flow tests import ``homeassistant_hardware`` (not in its
+# manifest), ``lovelace``'s cast tests need PyChromecast from ``cast``, and
+# ``tests/test_config.py`` imports ``pyqwikswitch``. Missing, every test that
+# needs one errors on both sides and drops out of the comparison unseen.
+EXTRA_INTEGRATIONS = ("homeassistant_hardware", "cast", "qwikswitch")
 
-    Their requirements are what a fresh Core virtualenv needs on top of Core's
-    own and its test requirements, which is how the nightly workflow keeps the
-    install small.
+
+def slice_integrations(paths: list[str]) -> list[str]:
+    """Return the integrations whose requirements the slice needs.
+
+    Those whose tests are in the slice, plus ``EXTRA_INTEGRATIONS``. Their
+    requirements are what a fresh Core virtualenv needs on top of Core's own and
+    its test requirements, which is how the nightly workflow keeps the install
+    small.
     """
     prefix = "tests/components/"
-    return [path.removeprefix(prefix) for path in paths if path.startswith(prefix)]
+    tested = [path.removeprefix(prefix) for path in paths if path.startswith(prefix)]
+    return [*tested, *(name for name in EXTRA_INTEGRATIONS if name not in tested)]
 
 
 def install_pinned(python: Path, version: str, target: Path) -> None:

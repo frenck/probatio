@@ -59,8 +59,9 @@ jobs:
             core/requirements*.txt
             core/homeassistant/package_constraints.txt
       # The Python version Core itself develops on, from its .python-version.
-      # Core's own and test requirements first, then Core and its pytest plugin
-      # the way Core's CI installs them, then only the requirements of the
+      # Core's own and test requirements first, then Core, hassfest and its
+      # pytest plugin the way Core's CI installs them (Core's requirements
+      # installer imports hassfest), then only the requirements of the
       # integrations the slice tests (Core's own installer resolves their
       # dependencies), not all of requirements_all.txt.
       - name: 🏗 Install Home Assistant Core
@@ -71,7 +72,7 @@ jobs:
           uv pip install --python .venv/bin/python \
             -r requirements.txt -r requirements_test.txt
           uv pip install --python .venv/bin/python \
-            -e . -e packages/pytest-homeassistant \
+            -e . -e packages/hassfest -e packages/pytest-homeassistant \
             --config-settings editable_mode=compat
           read -ra integrations <<< "$(.venv/bin/python \
             ../probatio/compat/home_assistant/core_differential.py . \
