@@ -1815,19 +1815,23 @@ def decoded_renderer(node: Any) -> DecodedRenderer | None:
     """Return how to render a node ``from_json_schema`` built, or None if not one.
 
     Looked up along the class hierarchy, so a subclass renders as the decoder
-    class it extends, the way an ``isinstance`` check would have it.
+    class it extends, the way an ``isinstance`` check would have it. Every leaf
+    of a caller's schema passes through here, so the walk reads the MRO through
+    ``type``'s own descriptor and compares classes by identity: no hook of the
+    node's class or metaclass runs, and an unhashable metaclass cannot break it
+    (the same care as ``overridden_base``).
     """
     renderers = _decoded_renderers()
-    for klass in type(node).__mro__:
-        renderer = renderers.get(klass)
-        if renderer is not None:
-            return renderer
+    for klass in MRO_OF.__get__(type(node)):
+        for decoder_class, renderer in renderers:
+            if klass is decoder_class:
+                return renderer
 
     return None
 
 
 @cache
-def _decoded_renderers() -> dict[type, DecodedRenderer]:
+def _decoded_renderers() -> tuple[tuple[type, DecodedRenderer], ...]:
     """Map each decoder class to its renderer, built on first use.
 
     The decoder classes live beside ``from_json_schema``, in a module that
@@ -1848,19 +1852,19 @@ def _decoded_renderers() -> dict[type, DecodedRenderer]:
         _WhenType,
     )
 
-    return {
-        _WhenType: render_type_scoped,
-        _JsonDateTime: _render_format,
-        _JsonTime: _render_format,
-        _JsonNumberType: _render_number_type,
-        _JsonPattern: _render_pattern,
-        _JsonEnum: lambda node, dialect: dialect.enum(node.values),
-        _JsonConst: lambda node, dialect: dialect.const(node.value),
-        _JsonUnique: _render_unique,
-        _Not: _render_not,
-        _ContainsCount: _render_contains_count,
-        _JsonPrefixItems: _render_prefix_items,
-    }
+    return (
+        (_WhenType, render_type_scoped),
+        (_JsonDateTime, _render_format),
+        (_JsonTime, _render_format),
+        (_JsonNumberType, _render_number_type),
+        (_JsonPattern, _render_pattern),
+        (_JsonEnum, lambda node, dialect: dialect.enum(node.values)),
+        (_JsonConst, lambda node, dialect: dialect.const(node.value)),
+        (_JsonUnique, _render_unique),
+        (_Not, _render_not),
+        (_ContainsCount, _render_contains_count),
+        (_JsonPrefixItems, _render_prefix_items),
+    )
 
 
 def render_type_scoped(node: Any, dialect: DecodedDialect) -> dict[str, Any]:

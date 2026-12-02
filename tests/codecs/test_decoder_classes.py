@@ -658,3 +658,43 @@ def test_scoped_keywords_that_disagree_twice_keep_every_branch(*, typed: bool) -
         except Invalid:
             accepted = False
         assert validator.is_valid(value) == accepted, value
+
+
+class _Guarded(type):
+    """A metaclass that refuses to show a class's MRO."""
+
+    def __getattribute__(cls, name: str) -> object:
+        """Raise for the MRO, which a naive class lookup would read."""
+        if name == "__mro__":
+            message = "not for you"
+            raise RuntimeError(message)
+
+        return super().__getattribute__(name)
+
+
+class _Unhashable(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _GuardedCallable(metaclass=_Guarded):
+    """A plain callable whose metaclass hides the MRO."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+class _UnhashableCallable(metaclass=_Unhashable):
+    """A plain callable whose class cannot be a dictionary key."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+@pytest.mark.parametrize("callable_class", [_GuardedCallable, _UnhashableCallable])
+def test_the_renderer_lookup_runs_no_metaclass_hook(callable_class: type) -> None:
+    """A caller's callable is looked up without its metaclass's hooks or hash."""
+    assert decoded_renderer(callable_class()) is None
