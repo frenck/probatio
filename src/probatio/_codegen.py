@@ -31,9 +31,15 @@ return ``None``, and the schema stays interpreted.
 
 from __future__ import annotations
 
+import itertools
+import linecache
+import sys
+import threading
+import weakref
 from enum import Enum
 from functools import lru_cache
 from math import isfinite
+from types import CodeType
 from typing import TYPE_CHECKING, Any
 
 from probatio._engine import (
@@ -48,7 +54,6 @@ from probatio.markers import Undefined
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from types import CodeType
 
     from probatio._engine import _Candidate
 
@@ -63,6 +68,47 @@ class _Bail(Exception):  # noqa: N818 - a control-flow signal, not an error
     """Raised inside the fast path to fall back to the interpreted validator."""
 
 
+# Every compiled source gets a filename of its own, so a traceback tells generated
+# sources apart. A counter rather than a hash of the source: a source compiled again
+# after the cache evicted it gets a new name, so the finalizer of an old ``linecache``
+# entry can never remove the new one.
+_FILENAME_NUMBERS = itertools.count(1)
+_FILENAME_LOCK = threading.Lock()
+
+
+def _registers_source() -> bool:
+    """Report whether generated source goes into ``linecache`` (development mode)."""
+    return sys.flags.dev_mode
+
+
+def _forget_source(filename: str) -> None:
+    """Drop a generated source from ``linecache`` once nothing can run it anymore."""
+    linecache.cache.pop(filename, None)
+
+
+def _register_source(source: str, filename: str, module_code: CodeType) -> None:
+    """Put generated source in ``linecache`` for as long as its function can run.
+
+    Then tracebacks show the generated lines and ``inspect.getsource`` reads them.
+    The entry carries no modification time, which ``linecache.checkcache`` takes as
+    "not a file on disk" and leaves alone. It lives as long as the generated
+    function's code object: the code cache holds that, and so does every function
+    built from it, long after an eviction. A finalizer on it removes the entry when
+    the last one goes.
+    """
+    lines = source.splitlines(keepends=True)
+    lines[-1] += "\n"
+    linecache.cache[filename] = (len(source), None, lines, filename)
+
+    # Each generated module defines exactly one function, whose code object is the
+    # one code constant of the module.
+    function_code = next(
+        const for const in module_code.co_consts if isinstance(const, CodeType)
+    )
+    # Not run at interpreter exit: the cache goes away with the process anyway.
+    weakref.finalize(function_code, _forget_source, filename).atexit = False
+
+
 @lru_cache(maxsize=512)
 def _compile_source(source: str) -> CodeType:
     """Compile generated source to a code object, cached by the source text.
@@ -74,8 +120,36 @@ def _compile_source(source: str) -> CodeType:
     time, which is cheap. The cache is bounded, so an unusual churn of unique shapes
     evicts the oldest rather than growing without bound, and same-shape schemas now
     share one code object instead of each holding its own.
+
+    In Python's development mode (``python -X dev``) the source is also registered
+    in ``linecache``, so tracebacks and ``inspect.getsource`` show the generated
+    lines. It is off otherwise because the lines cost about twice the code object's
+    memory, for every distinct source a process generates.
+
+    Two threads missing the cache on the same source at once both compile it, each
+    under its own filename, and only one result is cached. The other is still a
+    complete code object; it is just not shared.
     """
-    return compile(source, "<probatio-generated>", "exec")
+    with _FILENAME_LOCK:
+        filename = f"<probatio-generated-{next(_FILENAME_NUMBERS)}>"
+    module_code = compile(source, filename, "exec")
+
+    if _registers_source():
+        _register_source(source, filename, module_code)
+    return module_code
+
+
+def define_function(
+    source: str, namespace: dict[str, Any], name: str
+) -> Callable[..., Any]:
+    """Run generated source in ``namespace`` and return the function it defines.
+
+    The one place generated code is executed. The source must define exactly one
+    function, named ``name``, and nothing else. Its globals are ``namespace``, so
+    everything the source refers to beyond builtins has to be bound there first.
+    """
+    exec(_compile_source(source), namespace)  # noqa: S102 - generated from a trusted schema
+    return namespace[name]  # type: ignore[no-any-return]
 
 
 def _holds_recursive_ref(value: Any) -> bool:
@@ -817,8 +891,7 @@ def compile_mapping(
         *tail,
     ]
 
-    exec(_compile_source("\n".join(lines)), namespace)  # noqa: S102 - trusted schema
-    return namespace["_validate"]  # type: ignore[no-any-return]
+    return define_function("\n".join(lines), namespace, "_validate")
 
 
 def compile_sequence(
@@ -853,5 +926,4 @@ def compile_sequence(
         "        return _interpreted(data)",
         "    return _v",
     ]
-    exec(_compile_source("\n".join(lines)), namespace)  # noqa: S102 - trusted schema
-    return namespace["_validate"]  # type: ignore[no-any-return]
+    return define_function("\n".join(lines), namespace, "_validate")

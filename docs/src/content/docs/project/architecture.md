@@ -75,6 +75,21 @@ and ordering. So compiling changes speed, never behavior, and the semantics
 still live in one place. The knobs are in the
 [compiled schemas guide](/guides/compiled-schemas/).
 
+Generated code is not a black box. Every `exec` of it lives in `_codegen.py`,
+and each generated source gets a name of its own, like
+`<probatio-generated-17>`, so a traceback tells them apart. To see the actual
+lines, run in Python's development mode (`python -X dev`, or
+`PYTHONDEVMODE=1`). Probatio then registers each generated source with
+`linecache`: tracebacks show the real lines, and
+`inspect.getsource(schema.compile()._compiled)` returns the code a schema runs.
+That is a private attribute, fine for debugging and nothing to build on. A shape
+that does not generate keeps its interpreted validator there instead: an engine
+object, on which `inspect.getsource` raises a `TypeError`, or a plain Probatio
+function, whose source it shows from the package. Generated code is the function
+whose `__code__.co_filename` starts with `<probatio-generated-`. Registration is off otherwise
+because the lines cost about twice the memory of the compiled code, for every
+distinct source, and a large application generates thousands.
+
 One small optimization stays: validators can declare `__probatio_safe__` to
 promise they only raise `Invalid`, and the engine then calls them without the
 extra guard that wraps stray `ValueError`. The promise covers the `__call__`

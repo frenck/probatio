@@ -62,7 +62,7 @@ from typing import Any as TypingAny
 from typing import Required as RequiredHint
 from typing import Union as TypingUnion
 
-from probatio._codegen import compile_mapping
+from probatio._codegen import compile_mapping, define_function
 from probatio._compile import recursion_guard
 from probatio._engine import _MappingValidator
 from probatio.error import Invalid, MultipleInvalid, SchemaError, ValueInvalid
@@ -1088,8 +1088,7 @@ def _build_constructor(
         parts.append(f"{field.name}={expr}")
 
     source = f"def _construct(data):\n    return _Type({', '.join(parts)})"
-    exec(source, namespace)  # noqa: S102 - generated from the trusted dataclass shape
-    return namespace["_construct"]
+    return define_function(source, namespace, "_construct")
 
 
 class DataclassSchema[DataclassT](Schema):

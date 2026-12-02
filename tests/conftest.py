@@ -92,6 +92,7 @@ def pytest_configure(config: pytest.Config) -> None:
 _COMPILED_LANE_EXCLUDE_FILES = frozenset(
     {
         "test_codegen.py",
+        "test_codegen_source.py",
         "test_compile_policy.py",
         "test_safe_contract.py",
     },
