@@ -33,12 +33,19 @@ PYTHONPATH=/path/to/probatio/compat/home_assistant \
 
 ## Result
 
-136 of the 142 tests in `tests/helpers/test_config_validation.py` pass against
-Probatio. The 6 that fail all assert the exact voluptuous-rendered error string
+Before Core switched to Probatio (2026.9), 136 of the then 142 tests in
+`tests/helpers/test_config_validation.py` passed against Probatio. The 6 that
+failed all asserted the exact voluptuous-rendered error string
 (`"... for dictionary value @ data[...]"`), which Probatio deliberately renders
 differently since ADR-015 (a dotted path, no error-type clause). The `path`
-segments, error classes, and bare messages still match; only the rendering
-around them differs.
+segments, error classes, and bare messages matched; only the rendering around
+them differed.
+
+Core's tests are written against Probatio now. On 2026-12-02 the same command
+against a Core checkout gave 546 passed and 4 xfailed. The 4 are Core's own strict
+`xfail` marks: a rebuilding mapping schema returns a new `NodeDictClass` without
+the `__config_file__` and `__line__` slots the input carried (voluptuous does
+the same).
 
 Getting there surfaced (and fixed) several real compatibility gaps that pure unit
 tests had not:

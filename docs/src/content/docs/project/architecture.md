@@ -71,8 +71,12 @@ generates a flat, success-path-only function for a schema's exact shape, and
 compiles itself only once it has proven hot. The generated code handles only
 the happy path. On any failure (a missing key, a type mismatch, a validator
 raising) it bails to the interpreted engine, which produces every error, path,
-and ordering. So compiling changes speed, never behavior, and the semantics
-still live in one place. The knobs are in the
+and ordering. For pure validators and default factories compiling changes speed, not the
+value or the error, and the semantics still live in one place. A validator with side effects
+can tell the difference: a bail runs it a second time, and generated code calls
+validators in schema order where the engine walks the input.
+[The seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)
+shows both. The knobs are in the
 [compiled schemas guide](/guides/compiled-schemas/). To watch one schema go
 through all of this, from construction to the generated source to a failing
 call, read [Life of a validation](/project/life-of-a-validation/).

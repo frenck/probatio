@@ -8,9 +8,13 @@ schema into a specialized validator: a flat function generated for that exact
 schema, with the common per-key work unrolled and the common validators inlined.
 It is faster, and it is the same result: on a representative config schema,
 compiling takes a validation from roughly 2 µs to under 1 µs, about seven times
-faster than the same schema in voluptuous (see [Numbers](#numbers)). Compiling
-only changes speed, never what a schema accepts, rejects, or how it reports an
-error.
+faster than the same schema in voluptuous (see [Numbers](#numbers)). With pure
+validators and default factories, compiling only changes speed, never what a schema accepts, rejects, or
+how it reports an error. One with side effects can see the difference:
+the "Keep validators pure" caution under
+[What compiles](#what-compiles-and-what-does-not) and
+[the seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)
+explain how.
 
 By default this happens on its own. You do not have to do anything to get it, and in
 most cases you should not have to think about it at all. This page explains what it
@@ -149,9 +153,11 @@ interpreted engine, a validator or a `default` factory that already ran before t
 point runs a second time in the interpreted re-run. That happens on every failing
 validation, and on the few valid inputs the generated code does not settle itself,
 like a float for `Coerce(int)`, anywhere in the schema, nested mappings included. With
-pure validators the returned value and the raised error are always identical; only
+pure validators and default factories the returned value and the raised error are always identical; only
 the number of calls differs. So a validator or default factory that mutates state (a counter, a
-log line, an external call) can fire more than once for a single validation. Keep them
+log line, an external call) can fire more than once for a single validation. The
+order differs too: generated code calls the validators in schema order, the
+interpreted engine in input order. Keep them
 pure, which is the right shape for a validator regardless of compilation.
 :::
 

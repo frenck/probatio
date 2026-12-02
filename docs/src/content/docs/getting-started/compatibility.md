@@ -47,8 +47,11 @@ your application entry point, not from a library, and call it before the first
 
 ## Intentional deviations
 
-Compatibility is the target. A few behaviors still differ on purpose, and each
-is a deliberate improvement over a sharp edge:
+Compatibility is the target. Some behaviors still differ on purpose. These are
+the ones most code notices; the
+[compatibility matrix](/reference/compatibility-matrix/#intentional-deviations)
+has the complete list, including the corners where Probatio skips a voluptuous
+internal:
 
 - `str(error)` renders a dotted path and drops the error-type clause (ADR-015).
   voluptuous's `expected int for dictionary value @ data['server']['port']`
@@ -70,9 +73,10 @@ is a deliberate improvement over a sharp edge:
 - Any `Mapping` is accepted, not only `dict`. A `MappingProxyType`, a multidict,
   or any custom mapping validates and returns a plain `dict`, where voluptuous
   rejects it. A genuine `dict` subclass is preserved as its own class, matching
-  voluptuous, so a Home Assistant `NodeDictClass` keeps its type (and the source
-  line it carries) across validation. A strict superset, so dict code is
-  unaffected.
+  voluptuous, so a Home Assistant `NodeDictClass` keeps its type across
+  validation. Like voluptuous, a mapping schema builds a new instance and does
+  not copy attributes such as its `__line__` slot. A strict superset, so dict
+  code is unaffected.
 - A callable validator that raises `ValueError("reason")` keeps the reason in
   the error ("not a valid value: reason"), where voluptuous drops it. A
   `ValueError` with no message still reads "not a valid value".
@@ -110,10 +114,11 @@ it), and three layers of evidence back the claim:
 - **voluptuous's own test suite runs against Probatio.** Through the shim,
   upstream `tests.py` at 0.16.0 imports Probatio instead of voluptuous. Of its
   167 tests, 115 pass. The other 52 are known divergences, each marked as a
-  strict expected failure with its reason: a documented deviation, a reworded
-  message, or a voluptuous internal the test reaches into. A failure in one of
-  the 115 fails the run, and strict means a marked test that starts to pass
-  fails it too. A new difference inside a test that is already marked would not
+  strict expected failure with its reason in `compat/voluptuous/conftest.py`: 25
+  assert voluptuous's rendered error string (ADR-015), 26 hit another documented
+  deviation such as a reworded message, and one tests a voluptuous internal. A
+  failure in one of the 115 fails the run, and strict means a marked test that
+  starts to pass fails it too. A new difference inside a test that is already marked would not
   show here; the differential tests below are for that. This is voluptuous's own
   authors' notion of the contract, checked.
 - **Differential tests in Probatio's suite** (`tests/test_conformance.py`,

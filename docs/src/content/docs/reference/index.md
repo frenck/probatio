@@ -13,8 +13,11 @@ except `humanize_error` and `validate_with_humanized_errors`, which live in
 
 ```python
 class Schema:
-    def __init__(self, schema, required=False, extra=PREVENT_EXTRA): ...
-    def __call__(self, data): ...
+    def __init__(
+        self, schema, required=False, extra=PREVENT_EXTRA, *, compile=None
+    ): ...
+    def __call__(self, data, *, context=...): ...
+    def compile(self) -> Schema: ...
     def extend(self, schema, required=None, extra=None) -> Schema: ...
     @classmethod
     def infer(cls, data, **kwargs) -> Schema: ...
@@ -25,6 +28,15 @@ called, returning the normalized result or raising `MultipleInvalid`. `required`
 and `extra` are positional, matching voluptuous. `extend` returns a new schema
 with another mapping's keys merged in (nested mappings merge recursively). Two
 schemas compare equal when their definitions match, regardless of dict key order.
+
+Two keyword-only arguments are Probatio additions. `compile` opts one schema into
+a generated, faster validator: `True` on first use, `False` not unless `.compile()`
+is called, `None` (the default) follows the process-wide
+[compile policy](#compile-policy). `.compile()` generates it now and returns the
+schema. A shape the generator does not handle, like a bare `Schema(int)`, stays
+interpreted either way. `context` hands per-call state to validators
+that read `current_context()`; leaving it out inherits the context of an
+enclosing call, and an explicit `None` clears it.
 
 `Schema.infer(data)` builds a schema from concrete example data: each value
 becomes its type, recursing into mappings and lists, so an API response can seed a
@@ -79,6 +91,8 @@ The extra-key policy is set with the `extra` argument to `Schema`:
 ## Constants and sentinels
 
 - `UNDEFINED`: the "no value" sentinel for marker defaults.
+- `PASSTHROUGH`: pass it as `Map`'s `default` to return an unmapped value
+  unchanged. Without a `default`, a miss fails.
 - `Undefined`: the type of `UNDEFINED`, for `isinstance` checks.
 - `default_factory(value)`: normalize a marker default into a zero-argument
   factory (the voluptuous helper).
@@ -91,6 +105,7 @@ The extra-key policy is set with the `extra` argument to `Schema`:
 - `Any(*validators, msg=None, required=False)`: the first validator that accepts the value wins. Aliased as `Or`.
 - `Union(*validators, msg=None, required=False, discriminant=None)`: like `Any`, but a `discriminant(value, validators)` can narrow which validators to try, for a tagged union. Aliased as `Switch`.
 - `SomeOf(validators, min_valid=None, max_valid=None, msg=None, required=False)`: the value must pass between `min_valid` and `max_valid` of the validators. Raises `NotEnoughValid` or `TooManyValid`.
+- `TaggedUnion(key, cases, *, default=None, msg=None, required=False)`: route a mapping on the value of one key. `cases` is a `{tag: schema}` mapping, or a list of branches that each pin the key to a literal. An unlisted tag falls back to `default`, or is rejected with the valid tags named, so a failure is reported against the branch the value selected.
 
 ```python
 from probatio import All, Any, SomeOf, Range, Schema
@@ -149,6 +164,18 @@ mean ...?`) and records them on the error's `candidates`.
   numeric string, checking precision/scale.
 - `Positive(msg=None)`, `Negative(msg=None)`, `NonNegative(msg=None)`: sign
   conveniences (`> 0`, `< 0`, `>= 0`) over `Range`.
+- `Abs(*, msg=None)`: the absolute value of a number.
+- `Round(ndigits=None, *, msg=None)`: round to `ndigits` decimals, or to the
+  nearest integer by default. `RoundUp(*, msg=None)` and `RoundDown(*, msg=None)`
+  round to the next and previous whole integer (ceiling and floor).
+- `Snap(step, *, msg=None)`: round to the nearest multiple of `step`.
+- `Multiply(factor, *, msg=None)`, `Divide(divisor, *, msg=None)`,
+  `Offset(amount, *, msg=None)`, `Modulo(n, *, msg=None)`: one arithmetic step
+  (`value * factor`, `value / divisor`, `value + amount`, `value % n`).
+- `Scale(factor=1, *, divisor=1, offset=0, round=None, msg=None)`: an affine
+  rescale, `value * factor / divisor + offset`, optionally rounded.
+- `Remap(in_low, in_high, out_low, out_high, *, msg=None)`: map a number linearly
+  from one range onto another.
 - `MultipleOf(factor, msg=None)`: require a number to be an integer multiple of
   `factor`.
 - `Percentage(msg=None)`: validate a number or `"NN%"` string in 0 to 100, returned
@@ -175,6 +202,18 @@ mean ...?`) and records them on the error's `candidates`.
 - `NonEmpty(msg=None)`: require a sized value (string, list, mapping) to not be
   empty.
 - `Sorted(msg=None)`: require a sequence to be in ascending order.
+- `Sort(*, reverse=False, msg=None)`: sort a sequence, returning a new list.
+- `Dedupe(msg=None)`: drop duplicate items, keeping first-seen order, returning a
+  list.
+- `Without(*values, msg=None)`: drop every item equal to one of `values`, returning
+  a new list.
+- `First(msg=None)`, `Last(msg=None)`: the first or last item of a sequence; an
+  empty one fails.
+- `EmptyToNone(msg=None)`: turn an empty `str`, `bytes`, `list`, `tuple`, `dict`,
+  `set` or `frozenset` into `None`, leaving every other value alone.
+- `Map(mapping, *, default=UNDEFINED, msg=None)`: translate a value through
+  `mapping`, like a status code to a name. A miss fails unless a `default` is
+  given; `default=PASSTHROUGH` returns the value unchanged.
 
 ```python
 from probatio import Object, Schema, Unordered
@@ -199,6 +238,16 @@ The transforms are plain functions; use them bare (`Lower`, not `Lower()`).
   transforms.
 - `Replace(pattern, substitution, msg=None)`: replace every match of a regular
   expression in a string.
+- `CollapseWhitespace(msg=None)`: collapse each whitespace run to one space and
+  trim the ends.
+- `RemovePrefix(prefix, *, msg=None)`, `RemoveSuffix(suffix, *, msg=None)`: strip
+  a leading or trailing affix when present.
+- `Truncate(max_length, *, msg=None)`: cut a string to at most `max_length`
+  characters.
+- `Split(sep=",", *, strip=True, drop_empty=True, msg=None)`: split a delimited
+  string into a list, stripping items and dropping empty ones by default.
+  `Join(sep=",", *, msg=None)` joins a sequence of strings with `sep`. It is not
+  an exact inverse: the items `Split` dropped or stripped do not come back.
 - `Email(msg=None, clsoverride=None)`, `Url(msg=None, clsoverride=None)`,
   `FqdnUrl(msg=None, clsoverride=None)`: format validators that avoid
   backtracking regular expressions. Call them: `Email()`.
@@ -400,6 +449,8 @@ value and render it in `str(error)`.
 - `SchemaError`: the schema definition itself is invalid (a programming error).
 - `Invalid`: a single validation failure, with a `path`.
 - `MultipleInvalid`: a collection of `Invalid` errors, proxying the first.
+- `VirtualPathComponent`: the path segment an `Inclusive` or `Exclusive` group
+  failure carries. It compares equal to the group name and renders as `<group>`.
 
 Semantic subclasses let callers catch by kind: `TypeInvalid`, `RangeInvalid`,
 `CoerceInvalid`, `RequiredFieldInvalid`, `ExtraKeysInvalid` (which carries
@@ -443,6 +494,7 @@ guide](/guides/typeddict/)):
 
 - `DataclassSchema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping and constructs an instance of `dataclass_type`.
 - `create_dataclass_schema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.
+- `SchemaMixin`: a dataclass base that adds a cached, validating `from_dict` classmethod. Pass the extra-key policy as a class argument (`class Config(SchemaMixin, extra=REMOVE_EXTRA)`); the `DataclassSchema` is built on the first `from_dict`.
 - `is_dataclass(obj)`: the standard-library check, re-exported.
 - `TypedDictSchema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping against a `TypedDict` and returns it typed as that `TypedDict` (nothing is constructed).
 - `create_typeddict_schema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.

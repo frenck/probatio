@@ -118,7 +118,7 @@ fuzz seconds='30':
     for harness in fuzz/fuzz_*.py; do
       echo "=== ${harness} ({{seconds}}s) ==="
       uv run --no-project --isolated --python 3.13 \
-        --with 'atheris==3.1.0' --with-editable '.[fast,yaml,toml]' \
+        --with 'atheris==3.1.0' --with-editable . \
         python "${harness}" -max_total_time={{seconds}} -artifact_prefix=./
     done
 

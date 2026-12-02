@@ -61,15 +61,17 @@ packages = ["src/probatio"]
 
 # The sdist is explicit so its contents are auditable, rather than relying on
 # Hatchling's default file selection. It carries the package, the tests, and the
-# project metadata; build output and caches stay out.
+# project metadata; build output and caches stay out. Each pattern is anchored to
+# the project root with a leading `/`: unanchored, `README.md` and `tests` also
+# match every nested README and the workspace package's tests.
 [tool.hatch.build.targets.sdist]
 include = [
-  "src/probatio",
-  "tests",
-  "pyproject.toml",
-  "README.md",
-  "LICENSE",
-  "THIRD_PARTY_LICENSES.md",
+  "/src/probatio",
+  "/tests",
+  "/pyproject.toml",
+  "/README.md",
+  "/LICENSE",
+  "/THIRD_PARTY_LICENSES.md",
 ]
 
 [dependency-groups]
