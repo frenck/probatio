@@ -1980,7 +1980,10 @@ def test_a_decoded_not_pattern_lets_a_unicode_digit_through() -> None:
         schema("12")
 
 
-@pytest.mark.parametrize("pattern", [r"^\d+$", r"[\s\S]", r"^\D.$", r"[^a\S]\b"])
+@pytest.mark.parametrize(
+    "pattern",
+    [r"^\d+$", r"[\s\S]", r"^\D.$", r"[^a\S]\b", r"^[a-z-\s]+$", r"^[a-z-\S]+$"],
+)
 def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
     """The decoder reads ECMA escapes its own way, but encodes the source unchanged."""
     document = {"type": "string", "pattern": pattern}

@@ -2850,17 +2850,18 @@ def _spell_whitespace(
     outside a class. ``\S`` has no form inside a class of members, so a class
     holding one is split: ``[a\S]`` is ``a`` or anything but whitespace, and
     ``[^a\S]`` is whitespace that is not ``a``.
+
+    The source has to compile in Python already: a class that never closes, or
+    a range ending on ``\s``, would come out with a different meaning.
     """
     outside = {r"\s": f"[{whitespace}]", r"\S": f"[^{whitespace}]"}
     outside |= outside_a_class or {}
     parts: list[str] = []
     members: list[str] = []
-    written: list[str] = []
     in_class = negated = excludes_whitespace = False
     for token in _regex_tokens(source):
         text = token.text
         if token.in_class:
-            written.append(text)
             if text == r"\s":
                 members.append(whitespace)
             elif text == r"\S":
@@ -2869,7 +2870,6 @@ def _spell_whitespace(
                 members.append(text)
         elif in_class:
             # The token after the members is the ``]`` that closes the class.
-            _refuse_a_range_on_whitespace(written, source)
             body = "".join(members)
             parts.append(
                 _class_with_whitespace(
@@ -2878,38 +2878,12 @@ def _spell_whitespace(
             )
             in_class = False
         elif text in {"[", "[^"}:
-            members, written, in_class, excludes_whitespace = [], [], True, False
+            members, in_class, excludes_whitespace = [], True, False
             negated = token.negated
         else:
             parts.append(outside.get(text, text))
 
-    # The members of a class that never closes were held back, so without this
-    # the pattern would read as if the class were not there.
-    if in_class:
-        message = "unterminated character set"
-        raise re.error(message, source)
-
     return "".join(parts)
-
-
-def _refuse_a_range_on_whitespace(written: list[str], source: str) -> None:
-    r"""Refuse a class where ``\s`` or ``\S`` stands at one end of a ``-``.
-
-    Python refuses such a range outright. ECMA-262 (without the ``u`` flag)
-    reads the ``-`` beside a class escape as a literal, but the spelled-out list
-    put in its place would end a range there: ``[\x00-\s]`` would take ``\x05``
-    and turn ``-`` away. Refusing is the reading Python already has.
-    """
-    for index, text in enumerate(written):
-        if text not in {r"\s", r"\S"}:
-            continue
-
-        # A ``-`` first or last in the class is a literal, not a range.
-        closes_a_range = index >= 2 and written[index - 1] == "-"
-        opens_a_range = index + 2 < len(written) and written[index + 1] == "-"
-        if closes_a_range or opens_a_range:
-            message = f"bad character range next to {text}"
-            raise re.error(message, source)
 
 
 def _class_with_whitespace(
@@ -2947,6 +2921,11 @@ def compile_ecma_pattern(source: str) -> re.Pattern[str]:
     Without that a decoded ``\d`` would take ``"٣"``, which every JSON Schema
     validator turns away: a decoded schema wider than its document.
     """
+    # Python's own parser first: it refuses a range with a class escape at one
+    # end (``[\x00-\s]``), which ECMA reads as a literal ``-``, and the list
+    # spelled in for ``\s`` would otherwise turn into a range there. A ``-``
+    # after a finished range (``[a-z-\s]``) is a literal to both, and passes.
+    re.compile(source, re.ASCII)
     python = _spell_whitespace(source, _ECMA_WHITESPACE, _ECMA_OUTSIDE_A_CLASS)
     return re.compile(python, re.ASCII)
 
