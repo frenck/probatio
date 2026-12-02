@@ -3038,6 +3038,7 @@ def test_match_drops_a_pattern_whose_flags_change_what_it_matches(
         pytest.param(r"[a\S]", 0, id="non_space_in_a_class"),
         pytest.param(r"[ a\S]", 0, id="space_and_non_space_in_a_class"),
         pytest.param(r"[a-z-\s]", 0, id="literal_hyphen_after_a_range"),
+        pytest.param(r"[\0\S11]", 0, id="octal_escape_before_non_space"),
         pytest.param(r"[a-z-\S]", 0, id="literal_hyphen_before_non_space"),
         pytest.param(r"[^a\S]", 0, id="non_space_in_a_negated_class"),
         pytest.param(r"\s", re.ASCII, id="ascii_space"),

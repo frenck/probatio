@@ -2004,6 +2004,16 @@ def test_a_decoded_python_only_pattern_does_not_go_back_out() -> None:
         to_openapi(from_openapi(document), strict=True)
 
 
+def test_a_decoded_octal_escape_keeps_its_length_beside_non_space() -> None:
+    r"""``[\0\S11]`` is NUL, non-space, ``1``: never ``\011``, a tab."""
+    schema = from_json_schema({"type": "string", "pattern": r"^[\0\S11]$"})
+
+    assert schema("\x00") == "\x00"
+    assert schema("1") == "1"
+    with pytest.raises(Invalid):
+        schema("\t")
+
+
 def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
     r"""ECMA's ``\B`` matches ``""``, which Python's only does from 3.14 on."""
     schema = from_json_schema({"type": "string", "pattern": r"^\B$"})
@@ -2018,6 +2028,8 @@ def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
     [
         pytest.param("(?u)a", id="unicode_flag_beside_ascii"),
         pytest.param("a[bc", id="unterminated_class"),
+        pytest.param("[]a]", id="empty_class"),
+        pytest.param("[^]", id="any_character_class"),
         pytest.param(r"[\x00-\s]", id="range_ending_on_whitespace"),
         pytest.param(r"[\s-z]", id="range_starting_on_whitespace"),
         pytest.param(r"[\x00-\Sz]", id="range_ending_on_non_whitespace"),

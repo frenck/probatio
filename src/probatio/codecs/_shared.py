@@ -2537,6 +2537,7 @@ _PYTHON_ONLY_REGEX = re.compile(
     # ``[]`` as a class that matches nothing and ``[^]`` as one that matches all
     r"|(?<!\\)(?:\\\\)*\[\^?\]",
 )
+_EMPTY_CLASS_OPENING = re.compile(r"(?<!\\)(?:\\\\)*\[\^?\]")
 
 
 def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
@@ -2858,10 +2859,16 @@ def _spell_whitespace(
     outside |= outside_a_class or {}
     parts: list[str] = []
     members: list[str] = []
-    in_class = negated = excludes_whitespace = False
+    in_class = negated = excludes_whitespace = after_a_drop = False
     for token in _regex_tokens(source):
         text = token.text
         if token.in_class:
+            # A digit right after a dropped ``\S`` would join the escape before
+            # it (``[\0\S11]`` would read ``\011``, a tab), so it goes as hex.
+            if after_a_drop and text.isdigit():
+                text = f"\\x{ord(text):02x}"
+            after_a_drop = text == r"\S"
+
             if text == r"\s":
                 members.append(whitespace)
             elif text == r"\S":
@@ -2926,6 +2933,14 @@ def compile_ecma_pattern(source: str) -> re.Pattern[str]:
     # spelled in for ``\s`` would otherwise turn into a range there. A ``-``
     # after a finished range (``[a-z-\s]``) is a literal to both, and passes.
     re.compile(source, re.ASCII)
+
+    # ECMA reads a class that opens on ``]`` as empty (``[]`` matches nothing,
+    # ``[^]`` anything), Python as a literal ``]`` member: ``[]a]`` would take
+    # ``"a"``, which ECMA never matches. Refused rather than guessed.
+    if _EMPTY_CLASS_OPENING.search(source):
+        message = "a class that opens on ']' reads otherwise in ECMA-262"
+        raise re.error(message, source)
+
     python = _spell_whitespace(source, _ECMA_WHITESPACE, _ECMA_OUTSIDE_A_CLASS)
     return re.compile(python, re.ASCII)
 

@@ -24,6 +24,8 @@ from probatio.codecs._regex_safety import (
 from probatio.error import SchemaError
 
 CATASTROPHIC = [
+    # ECMA's \s takes a U+FEFF, which the decoder reads its \s as, too.
+    "^(\\s\ufeff|\ufeff)+$",
     # Nested unbounded quantifiers.
     "(a+)+",
     "(a*)*",

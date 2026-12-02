@@ -82,7 +82,12 @@ def _brace_is_unbounded(pattern: str, start: int) -> bool:
 # whether two quantified atoms can match a shared character.
 _DIGITS = frozenset("0123456789")
 _WORD = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-_SPACE = frozenset(" \t\n\r\f\v")
+# Whitespace is every character either dialect's ``\s`` takes: the decoder
+# reads ``\s`` the ECMA way, which takes a ``U+FEFF`` Python's does not, so a
+# literal one beside ``\s`` (``(\s\ufeff|\ufeff)+``) has to count as an overlap.
+_SPACE = frozenset(
+    " \t\n\r\f\v\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff"
+) | frozenset(map(chr, range(0x2000, 0x200B)))
 _ESCAPE_SETS = {"d": _DIGITS, "w": _WORD, "s": _SPACE}
 
 # A matchable set is one of: ``None`` (matches anything), a ``frozenset`` of
