@@ -26,6 +26,9 @@ from probatio.error import SchemaError
 CATASTROPHIC = [
     # ECMA's \s takes a U+FEFF, which the decoder reads its \s as, too.
     "^(\\s\ufeff|\ufeff)+$",
+    # Each dialect's \S takes what only the other calls whitespace.
+    "^(\\S\x85|\x85)+$",
+    "^(\\S\x1c|\x1c)+$",
     # Nested unbounded quantifiers.
     "(a+)+",
     "(a*)*",

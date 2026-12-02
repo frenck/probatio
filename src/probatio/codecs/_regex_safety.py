@@ -90,6 +90,17 @@ _SPACE = frozenset(
 ) | frozenset(map(chr, range(0x2000, 0x200B)))
 _ESCAPE_SETS = {"d": _DIGITS, "w": _WORD, "s": _SPACE}
 
+# What ``\D``, ``\W`` and ``\S`` leave out. For ``\S`` that is only the
+# whitespace both dialects agree on: each one's ``\S`` takes the characters
+# only the other calls whitespace (ECMA's ``\S`` takes ``\x85``), so leaving
+# those out of the overlap would miss ``(\S\x85|\x85)+``.
+_SPACE_IN_BOTH = _SPACE - frozenset("\x1c\x1d\x1e\x1f\x85\ufeff")
+_NEGATED_ESCAPE_SETS = {
+    "D": ("neg", _DIGITS),
+    "W": ("neg", _WORD),
+    "S": ("neg", _SPACE_IN_BOTH),
+}
+
 # A matchable set is one of: ``None`` (matches anything), a ``frozenset`` of
 # characters (positive), or ``("neg", frozenset)`` (everything except the set).
 _CharSet = Any
@@ -158,8 +169,8 @@ def _next_atom(pattern: str, index: int) -> tuple[_CharSet, int]:  # noqa: PLR09
         nxt = pattern[index + 1]
         if nxt in _ESCAPE_SETS:
             return _ESCAPE_SETS[nxt], index + 2
-        if nxt.lower() in _ESCAPE_SETS and nxt.isupper():
-            return ("neg", _ESCAPE_SETS[nxt.lower()]), index + 2
+        if nxt in _NEGATED_ESCAPE_SETS:
+            return _NEGATED_ESCAPE_SETS[nxt], index + 2
         if nxt.isalnum():
             return None, index + 2  # \b, \A, ... assume ANY.
         return frozenset({nxt}), index + 2  # An escaped literal like \. or \+.
