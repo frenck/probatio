@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 if TYPE_CHECKING:
@@ -1776,8 +1777,186 @@ def _builtin_number(member: Any) -> Any:
 
 # The validators ``from_json_schema`` builds come back out of both encoders. The
 # rules below are the parts that do not depend on the encoder: what the decoded
-# keyword means, and when re-emitting it would narrow. Each encoder hands in how
-# it renders a child and how it reports a widening.
+# keyword means, and when re-emitting it would narrow. Each encoder hands in a
+# ``DecodedDialect`` that says how it renders a child, how it spells the parts
+# its dialect spells differently, and how it reports a widening. One renderer
+# per class, here, so the two encoders cannot drift apart on them again.
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedDialect:
+    """What one encoder contributes to rendering a node the decoder built."""
+
+    # Named in a widening the dialect cannot avoid ("OpenAPI 3.0").
+    name: str
+    # Whether the dialect has the JSON Schema 2019-09 array keywords: ``contains``
+    # with its counts, ``prefixItems`` and ``items: false``. OpenAPI 3.0 has none.
+    modern_keywords: bool
+    # A child the engine compiles under its own policy (the item of a
+    # ``contains``).
+    subschema: Callable[[Any], dict[str, Any]]
+    # The subject of a ``not``. Not always ``subschema``: OpenAPI admits null
+    # there, so a child that widens doing it opens the negation.
+    negated: Callable[[Any], dict[str, Any]]
+    # The contents of a type-scoped keyword, rendered as an ``All`` part.
+    scoped: Callable[[Any], dict[str, Any]]
+    # The positions of a decoded ``prefixItems``, given the node.
+    positions: Callable[[Any], list[dict[str, Any]]]
+    enum: Callable[[list[Any]], dict[str, Any]]
+    const: Callable[[Any], dict[str, Any]]
+    widen: Callable[[str], dict[str, Any]]
+    imprecise: Callable[[str], None]
+
+
+type DecodedRenderer = Callable[[Any, DecodedDialect], dict[str, Any]]
+
+
+def decoded_renderer(node: Any) -> DecodedRenderer | None:
+    """Return how to render a node ``from_json_schema`` built, or None if not one.
+
+    Looked up along the class hierarchy, so a subclass renders as the decoder
+    class it extends, the way an ``isinstance`` check would have it.
+    """
+    renderers = _decoded_renderers()
+    for klass in type(node).__mro__:
+        renderer = renderers.get(klass)
+        if renderer is not None:
+            return renderer
+
+    return None
+
+
+@cache
+def _decoded_renderers() -> dict[type, DecodedRenderer]:
+    """Map each decoder class to its renderer, built on first use.
+
+    The decoder classes live beside ``from_json_schema``, in a module that
+    imports this one, so importing them here at the top would be circular. By
+    the time an encoder renders anything, both modules are loaded.
+    """
+    from probatio.codecs.jsonschema import (  # noqa: PLC0415
+        _ContainsCount,
+        _JsonConst,
+        _JsonDateTime,
+        _JsonEnum,
+        _JsonNumberType,
+        _JsonPattern,
+        _JsonPrefixItems,
+        _JsonTime,
+        _JsonUnique,
+        _Not,
+        _WhenType,
+    )
+
+    return {
+        _WhenType: render_type_scoped,
+        _JsonDateTime: _render_format,
+        _JsonTime: _render_format,
+        _JsonNumberType: _render_number_type,
+        _JsonPattern: _render_pattern,
+        _JsonEnum: lambda node, dialect: dialect.enum(node.values),
+        _JsonConst: lambda node, dialect: dialect.const(node.value),
+        _JsonUnique: _render_unique,
+        _Not: _render_not,
+        _ContainsCount: _render_contains_count,
+        _JsonPrefixItems: _render_prefix_items,
+    }
+
+
+def render_type_scoped(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a typeless keyword as its contents, with the type dropped.
+
+    The wrapper carries "applies only to this JSON type", which is what a JSON
+    Schema keyword already means (see ``_type_scoped``). A ``Length`` inside goes
+    in bare, as an ``All`` part does: the wrapper already names the one type it
+    applies to.
+    """
+    return _type_scoped(dialect.scoped(node.subschema), node.base)
+
+
+def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``date-time`` or ``time`` back to its format."""
+    return {"type": "string", "format": node.__probatio_json_format__}
+
+
+def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded JSON-strict ``integer`` or ``number`` back to its type."""
+    return {"type": "integer" if node.integer else "number"}
+
+
+def _render_unique(_node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``uniqueItems``, which passes anything but an array."""
+    return {"uniqueItems": True}
+
+
+def _render_pattern(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``pattern`` as it came in, unless only Python reads it.
+
+    The decoded check already searches unanchored and reads the ECMA way, as
+    the keyword does, so the source goes back out unchanged. One holding syntax
+    only Python reads (``(?i)``) is something no consumer could compile, so it
+    is left out, which leaves a plain string.
+    """
+    if ecma_spells(node.source):
+        return {"type": "string", "pattern": node.source}
+
+    dialect.imprecise(f"the pattern of {node!r}")
+    return {"type": "string"}
+
+
+def _render_not(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``not`` around its subject (see ``_negation``)."""
+    return _negation(partial(dialect.negated, node.subschema), widen=dialect.widen)
+
+
+def _render_contains_count(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded counted ``contains``, or drop it where there is no keyword.
+
+    The decoder only builds one behind an array check, which carries the type
+    on its own, so dropping the check leaves an array of anything.
+    """
+    if not dialect.modern_keywords:
+        return dialect.widen(
+            f"a contains on {dialect.name}, which has no contains keyword"
+        )
+
+    return _contains_count(
+        node.minimum,
+        node.maximum,
+        partial(dialect.subschema, node.item),
+        widen=dialect.widen,
+    )
+
+
+def _render_prefix_items(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded closed ``prefixItems`` with the length range it allows.
+
+    ``items: false`` closes the array, so ``maxItems`` is only needed below the
+    number of positions, and ``minItems`` only above zero: the document decodes
+    to the same range. ``prefixItems`` must hold a schema, so an empty prefix
+    (only reachable with an impossible range) leaves it out.
+
+    Without ``prefixItems`` only the length range survives, ``maxItems``
+    included, and the per-position types are reported as a loss.
+    """
+    document: dict[str, Any] = {"type": "array"}
+    if dialect.modern_keywords:
+        document["items"] = False
+        prefix = dialect.positions(node)
+        if prefix:
+            document["prefixItems"] = prefix
+    elif node.validators:
+        dialect.widen(
+            f"the per-position types of a closed prefixItems on {dialect.name}"
+        )
+
+    if node.shortest > 0:
+        document["minItems"] = node.shortest
+    if node.longest < len(node.validators) or not dialect.modern_keywords:
+        document["maxItems"] = node.longest
+
+    return document
+
 
 # The JSON type each Python type a decoded keyword is scoped to stands for. The
 # numeric keywords are scoped to ``(int, float)``, which JSON calls a number.
@@ -1805,7 +1984,9 @@ class TypeScoped(dict[str, Any]):
     """
 
 
-def type_scoped(rendered: dict[str, Any], scope: type | tuple[type, ...]) -> TypeScoped:
+def _type_scoped(
+    rendered: dict[str, Any], scope: type | tuple[type, ...]
+) -> TypeScoped:
     """Render the contents of a decoded type-scoped keyword for every type of value.
 
     A JSON Schema keyword like ``pattern`` or ``minimum`` constrains only values of
@@ -2074,7 +2255,7 @@ def settle_bounds(
     return {"allOf": [merged, branches]} if merged else branches
 
 
-def negation(
+def _negation(
     render: Callable[[], dict[str, Any]],
     *,
     widen: Callable[[str], dict[str, Any]],
@@ -2097,7 +2278,7 @@ def negation(
     return {"not": negated}
 
 
-def contains_count(
+def _contains_count(
     minimum: int,
     maximum: int | None,
     render_item: Callable[[], dict[str, Any]],

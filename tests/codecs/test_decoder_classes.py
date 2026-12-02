@@ -28,6 +28,7 @@ from probatio import (
     from_json_schema,
     from_openapi,
 )
+from probatio.codecs._shared import decoded_renderer
 from probatio.codecs.jsonschema import (
     _ContainsCount,
     _DeferredRef,
@@ -151,12 +152,7 @@ _CASES: dict[str, Case] = {
         decoder_module._JsonPrefixItems,
         {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         {"type": "array", "maxItems": 1, "items": {}},
-        {
-            "type": "array",
-            "prefixItems": [{"type": "integer"}],
-            "items": False,
-            "maxItems": 1,
-        },
+        {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         lossy_30=True,
     ),
     "typeless minLength": Case(
@@ -293,6 +289,24 @@ def test_every_decoder_class_has_a_case() -> None:
     covered = {case.covers for case in _CASES.values()}
 
     assert _decoder_classes() - _NOT_COVERED == covered
+
+
+def test_every_decoder_class_renders_through_one_shared_renderer() -> None:
+    """Both encoders find each decoder class in the one table ``_shared`` keeps."""
+    for decoder_class in _decoder_classes() - _NOT_COVERED:
+        assert decoded_renderer(object.__new__(decoder_class)) is not None
+
+    assert decoded_renderer(_DeferredRef()) is None
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_decoded_pattern_renders_alike_in_every_encoder(version: str) -> None:
+    """The pattern check rejects a non-string, so every encoder keeps the type."""
+    schema = Schema(decoder_module._JsonPattern("a"))
+    expected = {"type": "string", "pattern": "a"}
+
+    assert to_json_schema(schema) == expected
+    assert to_openapi(schema, openapi_version=version) == expected
 
 
 @pytest.mark.parametrize("name", _CASES)

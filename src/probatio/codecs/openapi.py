@@ -28,6 +28,7 @@ from probatio.codecs._shared import (
     STRING_TYPES,
     UNIQUE_REASON,
     UNSUPPORTED,
+    DecodedDialect,
     ExclusiveGroup,
     RawLength,
     RawNumber,
@@ -40,14 +41,13 @@ from probatio.codecs._shared import (
     compares_numbers,
     conditional_required_constraint,
     constraint_names,
-    contains_count,
     contested_names,
     count_polarity_narrowing,
     covers_every_property_name,
     custom_field,
+    decoded_renderer,
     demands_presence,
     ecma_pattern,
-    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -69,7 +69,6 @@ from probatio.codecs._shared import (
     members_a_json_value_can_equal,
     membership_normalizes_strings,
     names_handed_elsewhere_first,
-    negation,
     nested_self_scope,
     note_cross_type_narrowing,
     note_widening,
@@ -84,7 +83,6 @@ from probatio.codecs._shared import (
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
-    type_scoped,
     widenings,
     with_cross_type_twins,
 )
@@ -94,21 +92,7 @@ from probatio.codecs._shared import json_safe as _json_safe
 from probatio.codecs._shared import numeric_bounds as _numeric_bounds
 from probatio.codecs._shared import ordered_values as _ordered
 from probatio.codecs._shared import single_item_type as _single_item_type
-from probatio.codecs.jsonschema import (
-    _ContainsCount,
-    _json_equal,
-    _JsonConst,
-    _JsonDateTime,
-    _JsonEnum,
-    _JsonNumberType,
-    _JsonPattern,
-    _JsonPrefixItems,
-    _JsonTime,
-    _JsonUnique,
-    _Not,
-    _unique_key,
-    _WhenType,
-)
+from probatio.codecs.jsonschema import _json_equal, _unique_key
 from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
@@ -1511,88 +1495,61 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
     return None
 
 
-def _oa_prefix_items(
-    node: _JsonPrefixItems, custom: Any, version: str
-) -> dict[str, Any]:
-    """Render a decoded closed ``prefixItems`` with the length range it allows.
-
-    A prefix is only empty beside an impossible range, and ``prefixItems`` must hold
-    a schema, so it is left out then. On 3.0 only the length range survives, and
-    the per-position types are reported as a loss, the way an ``ExactSequence``
-    does.
-    """
-    document: dict[str, Any] = {"type": "array"}
-    if version == _V3_1:
-        with nested_self_scope(node):
-            prefix = [_oa(v, custom, version) for v in node.validators]
-        if prefix:
-            document["prefixItems"] = prefix
-        document["items"] = False
-    elif node.validators:
-        _open("the per-position types of a closed prefixItems on OpenAPI 3.0")
-    if node.shortest > 0:
-        document["minItems"] = node.shortest
-    document["maxItems"] = node.longest
-
-    return document
-
-
 def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     """Render a validator ``from_json_schema`` builds, or None if not one.
 
-    Each re-emits the keyword it was decoded from, so a document read back in
-    goes out again with its constraints, as it does through ``to_json_schema``.
-    A recursive ``$ref`` is the one exception, and opens.
+    Each re-emits the keyword it was decoded from (see ``decoded_renderer``), so
+    a document read back in goes out again with its constraints, as it does
+    through ``to_json_schema``. A recursive ``$ref`` is the one exception, and
+    opens.
     """
-    if isinstance(node, _WhenType):
-        # A ``Length`` goes in as raw string-length bounds, the way an ``All``
-        # part does: the wrapper already names the one type they apply to. The
-        # wrapper compiles its contents under its own policy, so the enclosing
-        # one stops here.
-        contents = _oa_all_part(node.subschema, custom, version, extra=PREVENT_EXTRA)
-        return type_scoped(contents, node.base)
+    renderer = decoded_renderer(node)
+    if renderer is None:
+        return None
 
-    if isinstance(node, _JsonDateTime | _JsonTime):
-        return {"type": "string", "format": node.__probatio_json_format__}
+    return renderer(node, _oa_dialect(custom, version))
 
-    if isinstance(node, _JsonNumberType):
-        return {"type": "integer" if node.integer else "number"}
 
-    if isinstance(node, _JsonPattern):
-        # OpenAPI ``pattern`` is an unanchored search too, so it goes back out
-        # exactly as it came in, unless only Python can read it.
-        if ecma_spells(node.source):
-            return {"pattern": node.source}
+def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
+    """Say how ``to_openapi`` renders the parts of a node the decoder built.
 
-        _imprecise(f"the pattern of {node!r}")
-        return {}
+    Built per node, since a child renders with the serializer and the version of
+    the call. OpenAPI 3.0 has no ``const`` and none of the 2019-09 array
+    keywords, so it gets the one-member enum and the wider forms.
+    """
 
-    if isinstance(node, _JsonEnum):
-        return _integer_stamp_noted(_oa_enum(node.values), version)
+    def subschema(child: Any) -> dict[str, Any]:
+        return _oa(child, custom, version)
 
-    if isinstance(node, _JsonConst):
-        return _oa_const(node.value, version)
-
-    if isinstance(node, _JsonUnique):
-        # The decoded check passes anything but an array, as the keyword does.
-        return {"uniqueItems": True}
-
-    if isinstance(node, _Not):
+    def negated(child: Any) -> dict[str, Any]:
         # Null is admitted here rather than in the final pass, so a child that
         # widens doing it (3.0 spells null as a nullable object) opens the
         # negation instead of narrowing it.
-        return negation(
-            lambda: _admit_null(_oa(node.subschema, custom, version), version),
-            widen=_open,
-        )
+        return cast("dict[str, Any]", _admit_null(subschema(child), version))
 
-    if isinstance(node, _ContainsCount):
-        return _oa_contains_count(node, custom, version)
+    def positions(node: Any) -> list[dict[str, Any]]:
+        with nested_self_scope(node):
+            return [subschema(validator) for validator in node.validators]
 
-    if isinstance(node, _JsonPrefixItems):
-        return _oa_prefix_items(node, custom, version)
+    def enum(values: list[Any]) -> dict[str, Any]:
+        return _integer_stamp_noted(_oa_enum(values), version)
 
-    return None
+    return DecodedDialect(
+        name=f"OpenAPI {version}",
+        modern_keywords=version == _V3_1,
+        subschema=subschema,
+        negated=negated,
+        # The wrapper compiles its contents under its own policy, so the
+        # enclosing one stops here.
+        scoped=partial(
+            _oa_all_part, custom=custom, version=version, extra=PREVENT_EXTRA
+        ),
+        positions=positions,
+        enum=enum,
+        const=partial(_oa_const, version=version),
+        widen=_open,
+        imprecise=_imprecise,
+    )
 
 
 def _oa_const(value: Any, version: str) -> dict[str, Any]:
@@ -1609,25 +1566,6 @@ def _oa_const(value: Any, version: str) -> dict[str, Any]:
         return _open("a const value with no OpenAPI form")
 
     return {"const": safe}
-
-
-def _oa_contains_count(
-    node: _ContainsCount, custom: Any, version: str
-) -> dict[str, Any]:
-    """Render a decoded counted ``contains``, which OpenAPI 3.0 has no keyword for.
-
-    On 3.0 the check is dropped, as a ``Contains`` is there. The decoder only
-    builds one behind an array check, which carries the type on its own.
-    """
-    if version != _V3_1:
-        return _open("a contains on OpenAPI 3.0, which has no contains keyword")
-
-    return contains_count(
-        node.minimum,
-        node.maximum,
-        lambda: _oa(node.item, custom, version),
-        widen=_open,
-    )
 
 
 def _oa_typed(node: Any) -> dict[str, Any] | None:
