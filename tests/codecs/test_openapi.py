@@ -2629,9 +2629,6 @@ def test_in_whose_options_cannot_matter_keeps_the_exact_enum() -> None:
         pytest.param(re.compile("a b", re.VERBOSE), "ab", id="verbose"),
         pytest.param(re.compile("a.b", re.DOTALL), "a\nb", id="dotall"),
         pytest.param(re.compile("a$", re.MULTILINE), "a\nb", id="multiline"),
-        pytest.param(
-            re.compile(r"\S", re.ASCII), "\N{NO-BREAK SPACE}", id="ascii_whitespace"
-        ),
         pytest.param(re.compile("(?i)a"), "A", id="inline_global"),
         pytest.param(re.compile("(?i:a)b"), "Ab", id="inline_scoped"),
     ],
@@ -2664,6 +2661,73 @@ def test_match_keeps_a_pattern_whose_flags_change_nothing(
         "type": "string",
         "pattern": f"^(?:{pattern.pattern})",
     }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_match_keeps_a_digit_pattern_ecma_reads_narrower(version: str) -> None:
+    r"""ECMA's ASCII ``\d`` turns ``"٣"`` away, a named narrowing strict mode lets be."""
+    schema = Schema(probatio.Match(r"^\d+$"))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "type": "string",
+        "pattern": r"^\d+$",
+    }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(r"^\D+$", id="non_digit"),
+        pytest.param(r"^[^\d]+$", id="negated_class"),
+    ],
+)
+def test_match_drops_a_pattern_ecma_reads_wider(source: str, version: str) -> None:
+    r"""ECMA's ``\D`` takes ``"٣"``, which ``Match`` rejects: dropped and reported."""
+    schema = Schema(probatio.Match(source))
+
+    assert to_openapi(schema, openapi_version=version) == {"type": "string"}
+    with pytest.raises(probatio.SchemaError, match="pattern"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_match_spells_out_its_whitespace(version: str) -> None:
+    r"""Python's ``\S`` goes as the whitespace it excludes, which ECMA lists alike."""
+    schema = Schema(probatio.Match(re.compile(r"^\S+$", re.ASCII)))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "type": "string",
+        "pattern": r"^[^\t\n\x0b\x0c\r ]+$",
+    }
+
+
+def test_match_keeps_a_backspace_class_and_an_ascii_pattern() -> None:
+    r"""``[\b]`` is a backspace in both dialects; ``re.ASCII`` reads ``\D`` as ECMA."""
+    assert to_openapi(Schema(probatio.Match(r"^[\b]$")), strict=True) == {
+        "type": "string",
+        "pattern": r"^[\b]$",
+    }
+    ascii_only = Schema(probatio.Match(re.compile(r"^\D\b", re.ASCII)))
+    assert to_openapi(ascii_only, strict=True) == {
+        "type": "string",
+        "pattern": r"^\D\b",
+    }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_an_exactly_one_some_of_over_an_ascii_digit_pattern_falls_back(
+    version: str,
+) -> None:
+    r"""ECMA's ``\d`` misses ``"٣"``, so ``oneOf`` would count one match, not two."""
+    branches = [probatio.Match(r"^\d+$"), str]
+    schema = Schema(probatio.SomeOf(branches, min_valid=1, max_valid=1))
+
+    assert to_openapi(schema, openapi_version=version) == {
+        "anyOf": [{"type": "string", "pattern": r"^\d+$"}, {"type": "string"}]
+    }
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

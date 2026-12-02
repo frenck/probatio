@@ -887,6 +887,23 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     "Match:dollar": [
         ("Match('^a$')  ($ matches before trailing newline)", lambda: Match("^a$"))
     ],
+    # Python reads ``\d`` as any Unicode digit, ECMA-262 as ASCII: kept where
+    # that only narrows, dropped where ECMA would read it wider. ``\S`` goes as
+    # the whitespace Python excludes, spelled out.
+    "Match:ecma-classes": [
+        (r"Match(r'^\d+$')", lambda: Match(r"^\d+$")),
+        (r"Match(r'^\D+$')", lambda: Match(r"^\D+$")),
+        (r"Match(r'^[^\d]+$')  (negated class)", lambda: Match(r"^[^\d]+$")),
+        (r"Match(r'^\S+')  (spelled out)", lambda: Match(r"^\S+")),
+        (
+            r"Match(re.compile(r'^\d+$', re.A))",
+            lambda: Match(re.compile(r"^\d+$", re.ASCII)),
+        ),
+        (
+            r"SomeOf([Match(r'^\d+$'), str], min_valid=1, max_valid=1)",
+            lambda: SomeOf([Match(r"^\d+$"), str], min_valid=1, max_valid=1),
+        ),
+    ],
     "Exclusive:required": [
         (
             "{Exclusive('a','g', required=True): int, Exclusive('b','g'): int}",
@@ -1035,6 +1052,9 @@ BATTERY: list[object] = [
     # ``$`` in a Python pattern also matches before a final newline, so the
     # ``Match:dollar`` row needs a value that ends in one.
     "a\n",
+    # An Arabic-Indic digit: Python's ``\d`` takes it, ECMA-262's does not, so the
+    # ``Match:ecma-classes`` rows need one.
+    "\u0663",
     "b",
     "c",
     "A",

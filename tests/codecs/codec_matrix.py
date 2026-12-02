@@ -38,23 +38,59 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import jsonschema
+from jsonschema import validators
 from openapi_schema_validator import OAS30Validator, OAS31Validator
 
 from probatio import Schema, SchemaError, to_field_list, to_json_schema, to_openapi
+from probatio.codecs._shared import compile_ecma_pattern
 from tests.codecs.codec_rows import BATTERY, ROWS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 EXPECTATIONS_PATH = Path(__file__).with_name("codec_expectations.json")
+
+
+def _ecma_pattern_keyword(
+    validator: Any, pattern: str, instance: Any, _schema: Any
+) -> Iterator[jsonschema.ValidationError]:
+    r"""Check ``pattern`` the ECMA-262 way, as a consumer of the document does.
+
+    The reference validators compile a ``pattern`` with Python's ``re``, which
+    reads ``\d`` as any Unicode digit and would hide every place the dialects
+    part. ``compile_ecma_pattern`` reads it the ECMA way; the decoder tests pin
+    it against what node measures.
+    """
+    if validator.is_type(instance, "string") and not compile_ecma_pattern(
+        pattern
+    ).search(instance):
+        yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+def _reading_ecma_patterns(validator_class: Any) -> Any:
+    """The validator class, with its ``pattern`` keyword read the ECMA way."""
+    return validators.extend(validator_class, {"pattern": _ecma_pattern_keyword})
+
 
 # Each encoder cell: the encoder, the reference validator for what it emits, and
 # the keyword arguments that select the dialect. Format assertion stays off (the
 # validators' default), so an advisory ``format`` never rejects a value.
 ENCODERS: dict[str, tuple[Callable[..., Any], Any, dict[str, str]]] = {
-    "json_schema": (to_json_schema, jsonschema.Draft202012Validator, {}),
-    "openapi_3.0": (to_openapi, OAS30Validator, {"openapi_version": "3.0"}),
-    "openapi_3.1": (to_openapi, OAS31Validator, {"openapi_version": "3.1.0"}),
+    "json_schema": (
+        to_json_schema,
+        _reading_ecma_patterns(jsonschema.Draft202012Validator),
+        {},
+    ),
+    "openapi_3.0": (
+        to_openapi,
+        _reading_ecma_patterns(OAS30Validator),
+        {"openapi_version": "3.0"},
+    ),
+    "openapi_3.1": (
+        to_openapi,
+        _reading_ecma_patterns(OAS31Validator),
+        {"openapi_version": "3.1.0"},
+    ),
 }
 
 NARROWER_CLASSES = frozenset({"NARROWER", "NARROWER+wider"})

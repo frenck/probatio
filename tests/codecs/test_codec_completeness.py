@@ -41,6 +41,7 @@ REASONS = {
     "parses": "The schema parses into a Python object and its parser takes more forms than the one the document describes.",
     "second-spelling": "The schema takes a spelled-out form next to the plain one (`'75%'` next to `75`); the document renders the plain one.",
     "json-equality": "Python equality matches across types (`True == 1`); the document compares JSON values, which do not.",
+    "regex-dialect": "Python's `re` reads `\\d`, `\\w`, `.` and `$` more broadly than ECMA-262 (`\\d` takes `'٣'`, `$` a final line break); the document asks for the form senders use.",
     "parameter-hint": "The schema is a plain callable; the document renders its parameter hint, which the callable does not enforce.",
     "uncalled-factory": "A validator factory passed uncalled accepts anything; the document renders the validator it would build.",
     "declared-type": "The document renders a container type as declared; the schema does not check the items, or takes any collection.",

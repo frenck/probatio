@@ -56,8 +56,10 @@ member), because an enum cannot list the spellings it normalizes; `strict=True`
 refuses that. A `Match` pattern is anchored at the start, since `Match` is and
 an OpenAPI `pattern` is not. One whose flags change what it matches, like
 `re.IGNORECASE`, renders as a plain string without its `pattern`, which
-`strict=True` refuses as well. A bounded `Length` on its own
-renders one branch per sized type (`string`, `array`, `object`) with the bounds on
+`strict=True` refuses as well. So does one that ECMA-262 would read wider, like
+`\D` or `\b`; a `\d` or `\w`, which ECMA reads as ASCII only, stays, and `\s`
+goes as the list of what Python's matches (see the JSON Schema guide). A bounded
+`Length` on its own renders one branch per sized type (`string`, `array`, `object`) with the bounds on
 that type's keyword, because
 `Length` accepts all three and `minLength` alone constrains only strings. Beside a
 sized type, as in `All(str, Length(min=1))`, the bounds land on that type's keyword

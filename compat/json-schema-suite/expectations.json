@@ -2,7 +2,7 @@
   "commit": "e2a68a15cd490750fd6b95e604e4054d7d978d1f",
   "dialects": {
     "draft2019-09": {
-      "pass": 795,
+      "pass": 841,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
@@ -52,6 +52,10 @@
         },
         "not": {
           "unsupported-keyword": 2
+        },
+        "optional/ecmascript-regex": {
+          "regex-not-python": 4,
+          "unsupported-keyword": 10
         },
         "patternProperties": {
           "unsupported-keyword": 23
@@ -107,7 +111,7 @@
       }
     },
     "draft2020-12": {
-      "pass": 812,
+      "pass": 858,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
@@ -162,6 +166,10 @@
         "not": {
           "unsupported-keyword": 2
         },
+        "optional/ecmascript-regex": {
+          "regex-not-python": 11,
+          "unsupported-keyword": 17
+        },
         "pattern": {
           "regex-not-python": 6
         },
@@ -214,7 +222,7 @@
       }
     },
     "draft7": {
-      "pass": 711,
+      "pass": 757,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 8
@@ -263,6 +271,10 @@
         },
         "multipleOf": {
           "multipleOf-non-integer": 10
+        },
+        "optional/ecmascript-regex": {
+          "regex-not-python": 4,
+          "unsupported-keyword": 10
         },
         "patternProperties": {
           "unsupported-keyword": 23
