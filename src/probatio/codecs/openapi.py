@@ -183,6 +183,13 @@ _OPENAPI_FORMATS: dict[Any, str] = {
 _OPEN_OBJECT: dict[str, Any] = {"type": "object", "additionalProperties": True}
 # The schema no value satisfies, spelled with the keywords OpenAPI 3.0 has.
 _NOTHING: dict[str, Any] = {"not": {}}
+# OpenAPI 3.0 has no null type. The closest it comes is a nullable object, which
+# lets every object through as well (see ``_oa_null``).
+_NULL_ON_3_0: dict[str, Any] = {
+    "type": "object",
+    "nullable": True,
+    "description": "Must be null",
+}
 _OA_PORT_MIN = 1
 _OA_PORT_MAX = 65535
 _OA_PERCENT_MIN = 0
@@ -1683,6 +1690,13 @@ def _oa_merge_parts(
     ``enum: [1]`` and ``enum: [true]`` are different there, however Python
     compares them, so they keep their own branches.
     """
+    # A part that turns null away decides null for the whole ``All``, so the
+    # other parts no longer need to admit it. Their ``nullable`` would otherwise
+    # keep them apart under ``allOf`` below, and a decoded nullable enum
+    # (``Maybe(All(enum, type))``) would come back in a larger form every trip.
+    if any(_shuts_out_null(part) for part in parts):
+        parts = [_without_null(part) for part in parts]
+
     merged: dict[str, Any] = {}
     all_of: list[dict[str, Any]] = []
     fallback = False
@@ -1720,6 +1734,39 @@ def _oa_merge_parts(
 
     settled = settle_bounds(merged, all_of)
     return _widen_for_ensure_list(settled, version, leading=leading)
+
+
+def _shuts_out_null(part: dict[str, Any]) -> bool:
+    """Whether a rendered part turns null away, whatever its siblings say.
+
+    A named type other than null does, unless the part is ``nullable``.
+    """
+    part_type = part.get("type")
+    return (
+        isinstance(part_type, str)
+        and part_type != "null"
+        and part.get("nullable") is not True
+    )
+
+
+def _without_null(part: dict[str, Any]) -> dict[str, Any]:
+    """Drop what a rendered part does to admit null, keeping the rest as it is.
+
+    Only for an ``All`` that turns null away elsewhere, so the part keeps every
+    value it took apart from null. A part that took null alone (an enum of null,
+    or the nullable object 3.0 spells null with) is left taking nothing.
+    """
+    if part.get("nullable") is not True:
+        return part
+
+    if part == _NULL_ON_3_0 or part.get("enum") == [None]:
+        return dict(_NOTHING)
+
+    stripped = {key: value for key, value in part.items() if key != "nullable"}
+    enum = stripped.get("enum")
+    if isinstance(enum, list):
+        stripped["enum"] = [member for member in enum if member is not None]
+    return stripped
 
 
 def _with_type_scoped(
@@ -2038,7 +2085,7 @@ def _oa_null(version: str) -> dict[str, Any]:
         return {"type": "null"}
 
     note_widening()
-    return {"type": "object", "nullable": True, "description": "Must be null"}
+    return dict(_NULL_ON_3_0)
 
 
 def _oa_any(
