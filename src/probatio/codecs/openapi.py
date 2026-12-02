@@ -183,13 +183,6 @@ _OPENAPI_FORMATS: dict[Any, str] = {
 _OPEN_OBJECT: dict[str, Any] = {"type": "object", "additionalProperties": True}
 # The schema no value satisfies, spelled with the keywords OpenAPI 3.0 has.
 _NOTHING: dict[str, Any] = {"not": {}}
-# OpenAPI 3.0 has no null type. The closest it comes is a nullable object, which
-# lets every object through as well (see ``_oa_null``).
-_NULL_ON_3_0: dict[str, Any] = {
-    "type": "object",
-    "nullable": True,
-    "description": "Must be null",
-}
 _OA_PORT_MIN = 1
 _OA_PORT_MAX = 65535
 _OA_PERCENT_MIN = 0
@@ -1750,22 +1743,29 @@ def _shuts_out_null(part: dict[str, Any]) -> bool:
 
 
 def _without_null(part: dict[str, Any]) -> dict[str, Any]:
-    """Drop what a rendered part does to admit null, keeping the rest as it is.
+    """Drop what a nullable enum part does to admit null, keeping its other members.
 
     Only for an ``All`` that turns null away elsewhere, so the part keeps every
-    value it took apart from null. A part that took null alone (an enum of null,
-    or the nullable object 3.0 spells null with) is left taking nothing.
+    value it took apart from null. An enum of null alone, or the nullable object
+    3.0 spells null with, is left taking nothing.
+
+    Any other nullable part stays as it is and keeps its own ``allOf`` branch:
+    without its flag, an open nullable object would drop out of the merge
+    altogether, and the object it asked for with it.
     """
-    if part.get("nullable") is not True:
+    if isinstance(part, _NullOn30):
+        return dict(_NOTHING)
+
+    enum = part.get("enum")
+    if part.get("nullable") is not True or not isinstance(enum, list):
         return part
 
-    if part == _NULL_ON_3_0 or part.get("enum") == [None]:
+    members = [member for member in enum if member is not None]
+    if not members:
         return dict(_NOTHING)
 
     stripped = {key: value for key, value in part.items() if key != "nullable"}
-    enum = stripped.get("enum")
-    if isinstance(enum, list):
-        stripped["enum"] = [member for member in enum if member is not None]
+    stripped["enum"] = members
     return stripped
 
 
@@ -2074,6 +2074,15 @@ def _oa_enum(values: list[Any]) -> dict[str, Any]:
     return result
 
 
+class _NullOn30(dict[str, Any]):
+    """The nullable object ``_oa_null`` spells null with on OpenAPI 3.0.
+
+    A type of its own, so an ``All`` merge knows this part stands for null alone.
+    A ``custom_serializer`` can return the same keywords for a nullable object,
+    and that one takes every object as well, so the contents cannot tell.
+    """
+
+
 def _oa_null(version: str) -> dict[str, Any]:
     """Render ``None`` per the OpenAPI version.
 
@@ -2085,7 +2094,9 @@ def _oa_null(version: str) -> dict[str, Any]:
         return {"type": "null"}
 
     note_widening()
-    return dict(_NULL_ON_3_0)
+    return _NullOn30(
+        {"type": "object", "nullable": True, "description": "Must be null"}
+    )
 
 
 def _oa_any(

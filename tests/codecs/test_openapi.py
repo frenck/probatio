@@ -3689,6 +3689,32 @@ def test_a_sibling_that_shuts_null_out_merges_a_nullable_part(
         assert _validates(document, "3.0", value) is _accepts(schema, value), value
 
 
+def test_a_serializer_answer_shaped_like_the_null_spelling_keeps_its_objects() -> None:
+    """A nullable object from a serializer is not mistaken for the 3.0 null spelling."""
+
+    def serializer(node: Any) -> Any:
+        if isinstance(node, probatio.Maybe):
+            return {"type": "object", "nullable": True, "description": "Must be null"}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.All(probatio.Maybe(dict), dict))
+    document = to_openapi(schema, custom_serializer=serializer)
+
+    assert _accepts(schema, {})
+    assert _validates(document, "3.0", {})
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_nullable_object_beside_a_string_still_takes_nothing(version: str) -> None:
+    """A nullable object keeps its own branch, so its object still clashes with a string."""
+    schema = Schema(probatio.All(probatio.Maybe(dict), str))
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in (None, "a", {}, 1):
+        assert not _accepts(schema, value), value
+        assert not _validates(document, version, value), value
+
+
 def test_a_decoded_nullable_enum_comes_back_as_it_went_in_on_3_0() -> None:
     """A nullable enum read back in renders the same 3.0 document every trip."""
     document = to_openapi(probatio.from_openapi({"enum": [1, None]}))
