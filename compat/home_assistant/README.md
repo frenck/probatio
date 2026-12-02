@@ -81,8 +81,8 @@ The outcomes do not come from pytest's terminal output. `differential_report.py`
 is a small pytest plugin, loaded with `-p differential_report` from this
 directory (nothing is installed), that writes every test's exact node id, phase
 and outcome (passed, failed, error, skipped, xfailed, xpassed) as JSON lines,
-plus every module that failed to collect, plus a closing line with pytest's exit
-status. A test's outcome is its worst phase: a call that passed with a teardown
+plus every module that failed to collect or was skipped whole, plus a closing
+line with pytest's exit status. A test's outcome is its worst phase: a call that passed with a teardown
 that errored is an error.
 
 How a test that broke on HEAD (failed, errored, or its module failed to collect)
@@ -144,27 +144,63 @@ new one per run, keeps the place to look (and the CI artifact path) fixed.
 | ------------------------------ | ------------------------------------------------------------ |
 | `summary.md`                   | The outcome counts per side and every list described above   |
 | `pinned.failed`, `head.failed` | Every broken test or module per side, `OUTCOME node`         |
-| `new-failures.txt`             | The new failures, one node id per line                       |
+| `new-failures.txt`             | The new failures not in the known differences, one per line  |
+| `stale-known-differences.txt`  | The stale known differences, one node id per line            |
 | `pinned.log`, `head.log`       | The full pytest output per side, written as the run goes     |
 | `pinned.jsonl`, `head.jsonl`   | The plugin's outcome lines per side, written as the run goes |
 | `*.rerun.log`, `*.rerun.jsonl` | The same for the candidate reruns, when there were any       |
 
 The exit status:
 
-- **0:** no new failures. Inconclusive and not-reproduced tests do not change
-  that.
-- **1:** at least one new failure, or more than 100 candidates.
+- **0:** no new failures outside the known differences. Known differences,
+  stale entries, inconclusive and not-reproduced tests do not change that.
+- **1:** at least one new failure that is not listed, or more than 100
+  candidates that are not all listed.
 - **2:** the comparison means nothing. Setup failed (no exact `probatio==` pin
   in Core, the pinned install failed, a side imports Probatio from the wrong
-  place), or a slice run or a rerun did not complete (an interrupted session,
-  an internal error, a timeout), or a slice run had no test that actually ran,
-  like when every module fails to collect. The reason goes to stderr.
+  place, the known differences do not load), or a slice run or a rerun did
+  not complete (an interrupted session, an internal error, a timeout), or a
+  slice run had no test that actually ran, like when every module fails to
+  collect. The reason goes to stderr.
 
 A new failure is a lead, not a verdict. Reproduce it in the Core checkout with
 `PYTHONPATH=/path/to/probatio/src .venv/bin/python -m pytest <node id>`, and
 decide whether Probatio regressed or Core's test pins behavior Probatio changed
 on purpose. The second kind needs a Core change alongside the next Probatio bump,
-not a revert.
+not a revert, and an entry in `known_differences.txt` until then.
+
+### Known differences
+
+Sometimes Probatio changes on purpose, and a Core test still pins the old
+behavior (a snapshot of `to_openapi` output, an exact error message). That test
+breaks on HEAD and passes on the pinned release, so it is a new failure, and it
+stays one every night until Core bumps its Probatio pin and updates the test.
+
+`known_differences.txt`, next to the script, lists those tests so they do not
+keep the nightly red. One entry per line, the exact pytest node id, then a `#`
+after whitespace, then the reason:
+
+```text
+tests/helpers/test_llm.py::test_selector_serializer  # to_openapi output changed; Core's snapshot pins the older output.
+```
+
+Blank lines and lines starting with `#` are comments. The reason is required,
+and a node listed twice is a mistake: either one stops the run with exit 2
+before anything runs. `--known-differences PATH` reads another file.
+
+A new failure that is listed moves to its own section of the summary, with its
+reason, and does not count. A listed test that passes on HEAD is stale, and so
+is one the whole slice ran without (Core renamed or dropped it). Stale entries
+get their own section too, and under GitHub Actions a warning each on the run
+page, so a green run still shows them. They do not fail the run. A listed test
+that still breaks on HEAD without being a confirmed new failure, or was
+skipped, or sits in a module that failed to collect or was skipped whole, or
+(with `--only`) was not run, is left alone: none of those says the difference
+is gone.
+
+The list is meant to be short-lived. Clear the entries when Core bumps its
+Probatio pin: by then Core's tests match the new behavior, and every entry
+still listed shows up as stale.
 
 ### In CI
 

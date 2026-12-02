@@ -12,6 +12,8 @@ phase that matters:
   pass: ``{"nodeid", "phase", "outcome"}`` with the outcome one of ``passed``,
   ``failed``, ``error``, ``skipped``, ``xfailed`` or ``xpassed``;
 - every module that failed to collect: phase ``collect``, outcome ``error``;
+- every module skipped whole at collection (a module-level ``pytest.skip`` or
+  ``importorskip``): phase ``collect``, outcome ``skipped``;
 - one closing line: ``{"session": true, "exitstatus": ..., "counts": ...}``,
   the counts being the lines above by outcome (a test whose call fails and
   whose teardown errors counts once for each).
@@ -68,10 +70,17 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collectreport(report: pytest.CollectReport) -> None:
-    """Record a module (or other collector) that failed to collect."""
+    """Record a module (or other collector) that failed to collect or skipped.
+
+    A skipped module leaves no test behind, so without this line its tests
+    would look like they are gone from the slice.
+    """
     if report.failed:
         _counts["collection errors"] += 1
         _write({"nodeid": report.nodeid, "phase": "collect", "outcome": "error"})
+    elif report.skipped:
+        _counts["collection skips"] += 1
+        _write({"nodeid": report.nodeid, "phase": "collect", "outcome": "skipped"})
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:

@@ -21,10 +21,14 @@ from core_differential import (
     EXIT_CLEAN,
     EXIT_INCOMPLETE,
     EXIT_NEW_FAILURES,
+    KNOWN_DIFFERENCES,
     Runner,
     RunResult,
+    SetupError,
     Side,
     compare,
+    hold_against_known,
+    load_known_differences,
     parse_report,
     resolve_pinned_version,
     settle,
@@ -151,6 +155,124 @@ def test_settle_sorts_the_rerun() -> None:
     assert verdict.inconclusive == ["t.py::skipped"]
 
 
+def test_load_known_differences_skips_comments_and_blank_lines(
+    tmp_path: Path,
+) -> None:
+    """Comments and blank lines are skipped; each entry keeps its exact node id."""
+    path = tmp_path / "known.txt"
+    path.write_text(
+        "# A header.\n"
+        "\n"
+        "   # An indented comment.\n"
+        "t.py::a  # changed on purpose, # and the reason may hold a hash\n"
+        f"{_BRACKET_NODE}\t#\tthe tab works too\n"
+    )
+
+    assert load_known_differences(path) == {
+        "t.py::a": "changed on purpose, # and the reason may hold a hash",
+        _BRACKET_NODE: "the tab works too",
+    }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["t.py::a", "t.py::a  #", "t.py::a  #   ", "t.py::a# glued to the node"],
+    ids=["no-hash", "empty-reason", "blank-reason", "no-space-before-hash"],
+)
+def test_load_known_differences_requires_a_reason(tmp_path: Path, entry: str) -> None:
+    """An entry without a reason after whitespace and ``#`` is a setup error."""
+    path = tmp_path / "known.txt"
+    path.write_text(f"# Header.\n{entry}\n")
+
+    with pytest.raises(SetupError, match=r"known\.txt:2: expected"):
+        load_known_differences(path)
+
+
+def test_load_known_differences_rejects_a_duplicate(tmp_path: Path) -> None:
+    """A node listed twice is a setup error naming the second line."""
+    path = tmp_path / "known.txt"
+    path.write_text("t.py::a  # one reason\nt.py::a  # another reason\n")
+
+    with pytest.raises(SetupError, match=r"known\.txt:2: `t\.py::a` is listed twice"):
+        load_known_differences(path)
+
+
+def test_load_known_differences_missing_file(tmp_path: Path) -> None:
+    """A path that does not exist is a setup error, not an empty list."""
+    with pytest.raises(SetupError, match="Cannot read the known differences"):
+        load_known_differences(tmp_path / "missing.txt")
+
+
+def test_load_known_differences_undecodable_file(tmp_path: Path) -> None:
+    """A list that is not valid UTF-8 is a setup error, not a crash."""
+    path = tmp_path / "known.txt"
+    path.write_bytes(b"t.py::a  # \xff\xfe\n")
+
+    with pytest.raises(SetupError, match="Cannot read the known differences"):
+        load_known_differences(path)
+
+
+def test_shipped_known_differences_load() -> None:
+    """The checked-in list parses, so a typo in it fails here, not after an hour."""
+    known = load_known_differences(KNOWN_DIFFERENCES)
+
+    assert all(node.startswith("tests/") for node in known)
+
+
+def test_hold_against_known_splits_and_finds_stale() -> None:
+    """Listed new failures are known, the rest unlisted, listed passes stale."""
+    known = {"t.py::a": "reason a", "t.py::c": "reason c", "t.py::gone": "reason"}
+    head = _result(a="failed", b="failed", c="passed")
+
+    listing = hold_against_known(["t.py::a", "t.py::b"], known, head, whole_slice=True)
+
+    assert listing.known == ["t.py::a"]
+    assert listing.unlisted == ["t.py::b"]
+    assert listing.stale == ["t.py::c", "t.py::gone"]
+
+
+def test_hold_against_known_leaves_entries_without_evidence() -> None:
+    """Still broken on HEAD without being new, or skipped: not stale."""
+    known = {"t.py::broken": "reason", "t.py::skipped": "reason"}
+    head = _result(broken="failed", skipped="skipped")
+
+    listing = hold_against_known([], known, head, whole_slice=True)
+
+    assert listing.stale == []
+
+
+def test_hold_against_known_entries_under_a_collector_that_did_not_run() -> None:
+    """A listed test whose module failed to collect, or was skipped, is not gone."""
+    known = {"bad.py::a": "reason", "skip.py::b": "reason", "t.py::gone": "reason"}
+    head = RunResult(
+        1,
+        {"t.py::other": "passed"},
+        frozenset({"bad.py"}),
+        frozenset({"skip.py"}),
+    )
+
+    listing = hold_against_known([], known, head, whole_slice=True)
+
+    assert listing.stale == ["t.py::gone"]
+
+
+def test_hold_against_known_part_of_the_slice() -> None:
+    """With ``--only``, only entries that pass on HEAD can be stale."""
+    known = {
+        "t.py::c": "reason c",
+        "t.py::gone": "reason",
+        "t.py::skipped": "reason",
+        "m.py": "module",
+    }
+    head = RunResult(
+        1, {"t.py::c": "passed", "t.py::skipped": "skipped", "m.py::test_x": "passed"}
+    )
+
+    listing = hold_against_known([], known, head, whole_slice=False)
+
+    assert listing.stale == ["m.py", "t.py::c"]
+
+
 def test_resolve_pinned_version_prefers_the_constraints(tmp_path: Path) -> None:
     """The constraint file wins over the pyproject dependency."""
     (tmp_path / "homeassistant").mkdir()
@@ -199,19 +321,28 @@ class _StubRunner:
         return self.results[label]
 
 
-def _main_with(
+def _main_with(  # noqa: PLR0913
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     results: dict[str, RunResult],
-) -> tuple[int, str]:
+    known: str = "",
+    *,
+    github_actions: bool = False,
+) -> tuple[int, pytest.CaptureResult[str]]:
     """Run main against a stand-in runner, with setup reduced to nothing."""
     core = tmp_path / "core"
     (core / "tests").mkdir(parents=True)
+    known_differences = tmp_path / "known_differences.txt"
+    known_differences.write_text(known)
     monkeypatch.setattr(core_differential, "install_pinned", lambda *_: None)
     monkeypatch.setattr(core_differential, "check_import", lambda *_: None)
     monkeypatch.setattr(core_differential, "Runner", lambda **_: _StubRunner(results))
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    if github_actions:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    else:
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
     status = core_differential.main(
         [
@@ -220,11 +351,13 @@ def _main_with(
             "0.13.0",
             "--output",
             str(tmp_path / "out"),
+            "--known-differences",
+            str(known_differences),
             "--only",
             "tests",
         ]
     )
-    return status, capsys.readouterr().err
+    return status, capsys.readouterr()
 
 
 def test_main_reports_a_confirmed_new_failure(
@@ -270,7 +403,7 @@ def test_main_incomplete_rerun_exits_2(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A rerun that does not complete makes the comparison mean nothing."""
-    status, error = _main_with(
+    status, captured = _main_with(
         monkeypatch,
         tmp_path,
         capsys,
@@ -283,7 +416,7 @@ def test_main_incomplete_rerun_exits_2(
     )
 
     assert status == EXIT_INCOMPLETE
-    assert "head.rerun did not complete" in error
+    assert "head.rerun did not complete" in captured.err
 
 
 def test_main_no_tests_ran_exits_2(
@@ -291,7 +424,7 @@ def test_main_no_tests_ran_exits_2(
 ) -> None:
     """Only collection errors, the same on both sides, is not a clean run."""
     collection_only = RunResult(1, {}, frozenset({"tests/m.py"}))
-    status, error = _main_with(
+    status, captured = _main_with(
         monkeypatch,
         tmp_path,
         capsys,
@@ -299,7 +432,7 @@ def test_main_no_tests_ran_exits_2(
     )
 
     assert status == EXIT_INCOMPLETE
-    assert "no test ran" in error
+    assert "no test ran" in captured.err
 
 
 def test_main_clears_an_earlier_run(
@@ -324,6 +457,128 @@ def test_main_clears_an_earlier_run(
         "other.failed",
         "pinned-probatio",
     ]
+
+
+_KNOWN_A = "t.py::a  # intended, Core's snapshot pins the old output\n"
+
+# Rerun results for a run where t.py::a and t.py::b are both new failures.
+_A_AND_B_BREAK = {
+    "pinned": _result(a="passed", b="passed"),
+    "head": _result(a="failed", b="failed"),
+    "head.rerun": _result(a="failed", b="failed"),
+    "pinned.rerun": _result(a="passed", b="passed"),
+}
+
+
+def test_main_known_differences_only_exits_0(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A new failure that is listed is reported apart and does not fail the run."""
+    status, _ = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {
+            "pinned": _result(a="passed"),
+            "head": _result(a="failed"),
+            "head.rerun": _result(a="failed"),
+            "pinned.rerun": _result(a="passed"),
+        },
+        known=_KNOWN_A,
+    )
+
+    assert status == EXIT_CLEAN
+    assert (tmp_path / "out" / "new-failures.txt").read_text() == ""
+    summary = (tmp_path / "out" / "summary.md").read_text()
+    assert "## New failures (break on HEAD, pass on the pinned release): 0" in summary
+    assert "## Known differences (listed, not counted): 1" in summary
+    assert "- `t.py::a`: intended, Core's snapshot pins the old output" in summary
+
+
+def test_main_known_and_unlisted_exits_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A listed failure does not excuse an unlisted one beside it."""
+    status, _ = _main_with(
+        monkeypatch, tmp_path, capsys, _A_AND_B_BREAK, known=_KNOWN_A
+    )
+
+    assert status == EXIT_NEW_FAILURES
+    assert (tmp_path / "out" / "new-failures.txt").read_text() == "t.py::b\n"
+    summary = (tmp_path / "out" / "summary.md").read_text()
+    assert "## New failures (break on HEAD, pass on the pinned release): 1" in summary
+    assert "## Known differences (listed, not counted): 1" in summary
+
+
+def test_main_reports_stale_entries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A listed test that passes on HEAD is stale: reported, not failing."""
+    status, _ = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {"pinned": _result(a="passed"), "head": _result(a="passed")},
+        known=_KNOWN_A,
+    )
+
+    assert status == EXIT_CLEAN
+    output = tmp_path / "out"
+    assert (output / "stale-known-differences.txt").read_text() == "t.py::a\n"
+    summary = (output / "summary.md").read_text()
+    assert "## Stale known differences (listed, passing on HEAD or gone): 1" in summary
+    assert "- `t.py::a`: intended, Core's snapshot pins the old output" in summary
+
+
+def test_main_ignores_entries_the_run_did_not_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Under ``--only``, an entry for a test HEAD never ran is not stale."""
+    status, _ = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {"pinned": _result(b="passed"), "head": _result(b="passed")},
+        known=_KNOWN_A,
+    )
+
+    assert status == EXIT_CLEAN
+    assert (tmp_path / "out" / "stale-known-differences.txt").read_text() == ""
+
+
+@pytest.mark.parametrize("github_actions", [True, False])
+def test_main_warns_about_stale_entries_under_github_actions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    github_actions: bool,  # noqa: FBT001
+) -> None:
+    """A stale entry is a workflow warning under GitHub Actions, only there."""
+    status, captured = _main_with(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        {"pinned": _result(a="passed"), "head": _result(a="passed")},
+        known=_KNOWN_A,
+        github_actions=github_actions,
+    )
+
+    assert status == EXIT_CLEAN
+    warning = (
+        "::warning::Stale known difference, passing on HEAD or gone: t.py::a "
+        "(intended, Core's snapshot pins the old output)"
+    )
+    assert (warning in captured.out) is github_actions
+
+
+def test_main_rejects_a_broken_known_differences_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry without a reason stops the run with exit 2 before anything runs."""
+    status, captured = _main_with(monkeypatch, tmp_path, capsys, {}, known="t.py::a\n")
+
+    assert status == EXIT_INCOMPLETE
+    assert "expected `<node id>  # <reason>`" in captured.err
 
 
 def test_main_setup_failure_exits_2(
@@ -378,6 +633,7 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
             pass
         """,
         test_unimportable="import not_a_module_anywhere\n",
+        test_skipped_whole="import pytest\npytest.skip(allow_module_level=True)\n",
     )
     report = pytester.path / "report.jsonl"
     pytester.syspathinsert(Path(core_differential.__file__).parent)
@@ -391,6 +647,8 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
 
     assert result.exit_status == 1
     assert result.collection_errors == {"test_unimportable.py"}
+    assert result.collection_skips == {"test_skipped_whole.py"}
+    assert "1 skipped at collection" in result.summary()
     assert result.outcomes == {
         "test_sample.py::test_pass": "passed",
         "test_sample.py::test_fail": "failed",
