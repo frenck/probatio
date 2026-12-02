@@ -2317,13 +2317,15 @@ def _contains_count(
 
 
 @dataclass
-class _SelfFrame:
-    """One scope a ``Self`` can be bound to, and the definition it was given.
+class _ScopeFrame:
+    """One scope still being rendered that a reference may point into.
 
-    ``name`` stays empty until a ``Self`` below the scope asks for a reference,
-    which is how a scope nobody refers to renders inline, untouched. ``pending``
-    counts those references, each reported as a possible widening until the
-    scope is finished (see ``render_self``).
+    A scope a ``Self`` can be bound to, or the target of a decoded ``$ref``.
+    ``name`` stays empty until something refers to the scope, which is how a
+    ``Self`` scope nobody refers to renders inline, untouched; a decoded
+    reference names its definition up front. ``pending`` counts the references
+    met while the scope was still open, each reported as a possible widening
+    until it is finished (see ``_render_scope``).
     """
 
     name: str | None = None
@@ -2332,23 +2334,32 @@ class _SelfFrame:
 
 @dataclass
 class _EncodingState:
-    """What one encoding call tracks about the schemas a ``Self`` refers to.
+    """What one encoding call tracks about the definitions it hoists into ``$defs``.
 
     ``root_wrappers`` are the objects around the document's schema that add no
     scope of their own (see ``root_wrappers``). ``frames`` is the stack of scopes
-    entered since, innermost last, so a ``Self`` is only the document root while
-    the stack is empty. The remaining fields serve the ``$defs`` rendering: the
-    hoisted ``definitions`` by name, what a ``Schema`` instance was given
-    (``by_schema``, keyed on identity so one instance is one definition: its name,
-    whether rendering it widened, and whether it narrowed in a way a ``not``
-    flips), and how many names were handed out.
+    a ``Self`` can be bound to, innermost last, so a ``Self`` is only the
+    document root while the stack is empty. ``open_references`` are the decoded
+    references whose target is being rendered, keyed on identity: they are no
+    scope for a ``Self``, so they stay off that stack.
+
+    The remaining fields serve the ``$defs`` rendering: the hoisted
+    ``definitions`` by name, what a finished definition was given (``hoisted``,
+    keyed on the identity of the ``Schema`` or decoded reference, so one
+    instance is one definition: its name, whether rendering it widened, and
+    whether it narrowed in a way a ``not`` flips), every name handed out, how
+    many generated names were, and how many references to a scope still open
+    are counted as widenings (``pending``).
     """
 
     root_wrappers: frozenset[int] = frozenset()
-    frames: list[_SelfFrame] = field(default_factory=list)
+    frames: list[_ScopeFrame] = field(default_factory=list)
+    open_references: dict[int, _ScopeFrame] = field(default_factory=dict)
     definitions: dict[str, dict[str, Any]] = field(default_factory=dict)
-    by_schema: dict[int, tuple[str, bool, bool]] = field(default_factory=dict)
+    hoisted: dict[int, tuple[str, bool, bool]] = field(default_factory=dict)
+    names: set[str] = field(default_factory=set)
     issued: int = 0
+    pending: int = 0
 
 
 # ``None`` outside an encoding call, which reads as the document root.
@@ -2357,8 +2368,19 @@ _SELF_SCOPE: contextvars.ContextVar[_EncodingState | None] = contextvars.Context
 )
 
 # The prefix of the generated definition names: ``schema1``, ``schema2``, in the
-# order a ``Self`` first asked for one.
+# order a definition without a name of its own was first asked for.
 _DEFINITION_PREFIX = "schema"
+
+# Where a decoded reference that keeps its name comes from: one definition right
+# under one of these. Anything deeper, or elsewhere in the document, has no name
+# worth keeping.
+_NAMED_POINTER_PREFIXES = ("#/$defs/", "#/definitions/", "#/components/schemas/")
+
+# A name kept from the decoded document has to come back the same way once it is
+# written into a reference. These characters need no percent-encoding in a URI
+# fragment, which the decoder would not undo, and ``~`` and ``/`` only need the
+# escaping a JSON pointer gives them. Any other name gets a generated one.
+_KEPT_NAME = re.compile(r"[A-Za-z0-9._~/-]+")
 
 
 def root_wrappers(schema: Any) -> frozenset[int]:
@@ -2420,7 +2442,7 @@ def nested_self_scope(node: Any) -> Generator[None]:
         yield
         return
 
-    state.frames.append(_SelfFrame())
+    state.frames.append(_ScopeFrame())
     try:
         yield
     finally:
@@ -2433,10 +2455,51 @@ def self_is_document_root() -> bool:
     return state is None or not state.frames
 
 
-def _definition_name(state: _EncodingState) -> str:
-    """Hand out the next definition name."""
-    state.issued += 1
-    return f"{_DEFINITION_PREFIX}{state.issued}"
+def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
+    """Hand out a definition name no other definition in this document has.
+
+    ``wanted`` is taken when it is free, and otherwise gets the first numeric
+    suffix that is. Without one, the next generated name that is free. One pool
+    for both, since a decoded document may call its own definition ``schema1``.
+    """
+    if wanted is None:
+        state.issued += 1
+        name = f"{_DEFINITION_PREFIX}{state.issued}"
+        while name in state.names:
+            state.issued += 1
+            name = f"{_DEFINITION_PREFIX}{state.issued}"
+    else:
+        name = wanted
+        suffix = 1
+        while name in state.names:
+            suffix += 1
+            name = f"{wanted}_{suffix}"
+
+    state.names.add(name)
+    return name
+
+
+def kept_definition_name(pointer: str) -> str | None:
+    """Return the name a decoded reference keeps for its definition, if any.
+
+    A reference to one definition under ``$defs``, ``definitions`` or
+    ``components/schemas`` keeps that definition's name, so a round trip keeps
+    the names it started with. Anything else, the document root or a pointer
+    into a property, has no name of its own, and neither has one that would not
+    read back the same once written into a reference (see ``_KEPT_NAME``).
+    """
+    for prefix in _NAMED_POINTER_PREFIXES:
+        if not pointer.startswith(prefix):
+            continue
+
+        token = pointer[len(prefix) :]
+        if "/" in token:
+            return None
+
+        name = token.replace("~1", "/").replace("~0", "~")
+        return name if _KEPT_NAME.fullmatch(name) else None
+
+    return None
 
 
 def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
@@ -2455,12 +2518,91 @@ def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
     if not ref.startswith(prefix):
         return None
 
-    return state.definitions.get(ref[len(prefix) :])
+    name = ref[len(prefix) :].replace("~1", "/").replace("~0", "~")
+    return state.definitions.get(name)
 
 
 def definition_reference(name: str) -> dict[str, Any]:
-    """Return the reference to a hoisted definition."""
-    return {"$ref": f"#/$defs/{name}"}
+    """Return the reference to a hoisted definition, its name escaped as a pointer."""
+    return {"$ref": f"#/$defs/{name.replace('~', '~0').replace('/', '~1')}"}
+
+
+def _refer_to_open_scope(state: _EncodingState, frame: _ScopeFrame) -> dict[str, Any]:
+    """Refer to a scope that is still being rendered, naming it if it has no name.
+
+    Whether that scope comes out exact is not known here: something later in it
+    may widen. A construct that needs exact branches, an exactly-one ``SomeOf``,
+    has to decide now, so the reference is reported as a possible widening.
+    ``_render_scope`` takes that back once the scope is finished and its real
+    answer is known.
+    """
+    note_widening()
+    frame.pending += 1
+    state.pending += 1
+    if frame.name is None:
+        frame.name = _definition_name(state)
+
+    return definition_reference(frame.name)
+
+
+def _replay_definition(state: _EncodingState, key: int) -> dict[str, Any] | None:
+    """Refer to a finished definition again, or None if ``key`` has none yet.
+
+    The definition is not rendered again, so what its rendering reported is: a
+    construct around this use has to learn that it widened, or that it narrowed
+    in a way a ``not`` flips.
+    """
+    if key not in state.hoisted:
+        return None
+
+    name, widened, narrowed = state.hoisted[key]
+    if widened:
+        note_widening()
+    if narrowed:
+        count_polarity_narrowing()
+
+    return definition_reference(name)
+
+
+def _render_scope(
+    state: _EncodingState,
+    frame: _ScopeFrame,
+    render: Callable[[], dict[str, Any]],
+    key: int | None,
+) -> dict[str, Any]:
+    """Render a scope's body, and hoist it into its definition when it has a name.
+
+    The one place a definition is finished, for a ``Self`` scope and a decoded
+    reference alike. ``key`` is what a later use finds the definition by, or
+    None when each occurrence of the scope gets a definition of its own.
+    """
+    widened_before = widenings()
+    narrowed_before = _POLARITY_NARROWINGS.get()
+    pending_before = state.pending
+    body = render()
+    if frame.name is None:
+        return body
+
+    # The references made inside the body to a scope still open were each counted
+    # as a widening. Those to this scope are settled now it is finished, so what
+    # is left once all of them are set aside is what really widened. Those to a
+    # scope around this one (a decoded reference can point back past it) stay
+    # counted until that scope finishes and settles them itself.
+    unsettled = state.pending - pending_before
+    outer = unsettled - frame.pending
+    widened = widenings() - widened_before - unsettled > 0
+    state.pending -= frame.pending
+    _WIDENINGS.set(widened_before + int(widened) + outer)
+
+    state.definitions[frame.name] = body
+    if key is not None:
+        # A definition that refers to a scope around it, still open, is only as
+        # exact as that scope, which nobody knows yet. A later use counts it as
+        # widened, the side that never makes a construct around it narrower.
+        narrowed = _POLARITY_NARROWINGS.get() != narrowed_before
+        state.hoisted[key] = (frame.name, widened or outer > 0, narrowed)
+
+    return definition_reference(frame.name)
 
 
 def render_self() -> dict[str, Any]:
@@ -2469,25 +2611,16 @@ def render_self() -> dict[str, Any]:
     At the document root that is ``#``. Inside a scope it is the definition that
     scope is hoisted into, which the scope gets the first time a ``Self`` asks.
 
-    The schema referred to is still being rendered, so whether it comes out exact
-    is not known here: something later in it may widen. A construct that needs
-    exact branches, an exactly-one ``SomeOf``, has to decide now, so the reference
-    is reported as a possible widening. ``hoisted_scope`` takes that back for
-    everything outside the scope once the scope is finished and its real answer
-    is known. The root is never finished while anything is rendered, so there
-    the report stands.
+    The schema referred to is still being rendered, so the reference is reported
+    as a possible widening (see ``_refer_to_open_scope``). The root is never
+    finished while anything is rendered, so there the report stands.
     """
-    note_widening()
     state = _SELF_SCOPE.get()
     if state is None or not state.frames:
+        note_widening()
         return {"$ref": "#"}
 
-    frame = state.frames[-1]
-    frame.pending += 1
-    if frame.name is None:
-        frame.name = _definition_name(state)
-
-    return definition_reference(frame.name)
+    return _refer_to_open_scope(state, state.frames[-1])
 
 
 def hoisted_scope(
@@ -2506,42 +2639,52 @@ def hoisted_scope(
     if node is not None and _is_root_wrapper(state, node):
         return render()
 
-    if isinstance(node, Schema) and id(node) in state.by_schema:
-        name, widened, narrowed = state.by_schema[id(node)]
-        # The definition is not rendered again, so what its rendering reported
-        # is: a construct around this use has to learn that it widened, or that
-        # it narrowed in a way a ``not`` flips.
-        if widened:
-            note_widening()
-        if narrowed:
-            count_polarity_narrowing()
+    key = id(node) if isinstance(node, Schema) else None
+    if key is not None:
+        replayed = _replay_definition(state, key)
+        if replayed is not None:
+            return replayed
 
-        return definition_reference(name)
-
-    before = widenings()
-    narrowings_before = _POLARITY_NARROWINGS.get()
-    frame = _SelfFrame()
+    frame = _ScopeFrame()
     state.frames.append(frame)
     try:
-        body = render()
+        return _render_scope(state, frame, render, key)
     finally:
         state.frames.pop()
 
-    if frame.name is None:
-        return body
 
-    # The references to this scope were counted as possible widenings while it
-    # was open. It is finished, so what is left once they are set aside is what
-    # really widened, and that is what anything around the scope gets to see.
-    widened = widenings() - before > frame.pending
-    _WIDENINGS.set(before + int(widened))
+def hoisted_reference(
+    target: object, pointer: str, render: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Render a decoded ``$ref`` as a reference to its target, hoisted into ``$defs``.
 
-    state.definitions[frame.name] = body
-    if isinstance(node, Schema):
-        narrowed = _POLARITY_NARROWINGS.get() != narrowings_before
-        state.by_schema[id(node)] = (frame.name, widened, narrowed)
+    Always hoisted, never inlined, recursive or not: a chain of references each
+    used twice would double with every link, and a decoded document may be
+    untrusted. ``target`` is the decoder's placeholder for the reference, and one
+    placeholder is one definition, so a later use only refers to it again. A use
+    met while the target is still being rendered is a recursion, and counts as a
+    possible widening the way a ``Self`` does. The definition keeps the name it
+    had in the decoded document where ``pointer`` gives one.
 
-    return definition_reference(frame.name)
+    The target is no scope for a ``Self``: the decoder never builds one, and one
+    around the reference keeps its binding.
+    """
+    state = _SELF_SCOPE.get() or _EncodingState()
+    key = id(target)
+    replayed = _replay_definition(state, key)
+    if replayed is not None:
+        return replayed
+
+    frame = state.open_references.get(key)
+    if frame is not None:
+        return _refer_to_open_scope(state, frame)
+
+    frame = _ScopeFrame(name=_definition_name(state, kept_definition_name(pointer)))
+    state.open_references[key] = frame
+    try:
+        return _render_scope(state, frame, render, key)
+    finally:
+        del state.open_references[key]
 
 
 def membership_normalizes_strings(node: In, members: list[Any]) -> bool:
