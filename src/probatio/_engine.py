@@ -686,7 +686,7 @@ class _MappingValidator:
             keys = [self._candidates[index].key_schema for index in members]
             errors.append(
                 RequiredFieldInvalid(
-                    path=[VirtualPathComponent(group)],
+                    path=[VirtualPathComponent(plain_string(group))],
                     translation_key="required_one_of",
                     placeholders={"keys": plain_strings(keys)},
                 ),
@@ -717,7 +717,7 @@ class _MappingValidator:
                 errors.append(
                     ExclusiveInvalid(
                         self._group_msg(members),
-                        path=[VirtualPathComponent(group)],
+                        path=[VirtualPathComponent(plain_string(group))],
                         translation_key="exclusive_group",
                         placeholders={"group": plain_string(group)},
                     ),
@@ -735,7 +735,7 @@ class _MappingValidator:
                 errors.append(
                     InclusiveInvalid(
                         self._group_msg(members),
-                        path=[VirtualPathComponent(group)],
+                        path=[VirtualPathComponent(plain_string(group))],
                         translation_key="inclusive_group",
                         placeholders={"group": plain_string(group)},
                     ),

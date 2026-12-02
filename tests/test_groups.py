@@ -15,8 +15,14 @@ from probatio import (
     MultipleInvalid,
     Required,
     Schema,
+    VirtualPathComponent,
 )
-from probatio.error import ExclusiveInvalid, InclusiveInvalid, RequiredFieldInvalid
+from probatio.error import (
+    ExclusiveInvalid,
+    InclusiveInvalid,
+    RequiredFieldInvalid,
+    render_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -406,3 +412,83 @@ def test_str_enum_group_and_its_value_are_the_same_group(
         inclusive({"a": 1})
     assert len(caught.value.errors) == 1
     assert isinstance(caught.value.errors[0], InclusiveInvalid)
+
+
+_GROUP_FAILURES = [
+    pytest.param(
+        lambda group: {Exclusive("a", group): int, Exclusive("b", group): int},
+        {"a": 1, "b": 2},
+        id="exclusive",
+    ),
+    pytest.param(
+        lambda group: {Inclusive("a", group): int, Inclusive("b", group): int},
+        {"a": 1},
+        id="inclusive",
+    ),
+    pytest.param(
+        lambda group: {
+            Exclusive("a", group, required=True): int,
+            Exclusive("b", group, required=True): int,
+        },
+        {},
+        id="exclusive_required",
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "data"), _GROUP_FAILURES)
+@pytest.mark.parametrize(
+    "group",
+    [
+        pytest.param("a", id="str"),
+        pytest.param(_Field.A, id="str_enum"),
+        pytest.param(_LegacyField.A, id="str_mixin_enum"),
+    ],
+)
+def test_group_path_names_a_string_group_by_value(
+    build: Callable[[object], dict[object, object]],
+    data: dict[str, int],
+    group: str,
+) -> None:
+    """A string enum group's path segment holds its value, like a plain string."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(build(group))(data)
+
+    error = caught.value.errors[0]
+    (segment,) = error.path
+    assert type(segment) is VirtualPathComponent
+    assert segment == group
+    assert error.path == ["a"]
+    assert str.__str__(segment) == "a"
+    assert render_path(error.path) == "<a>"
+    assert str(error).endswith(" at '<a>'")
+    assert error.as_dict()["path"] == ["a"]
+    assert str(error.as_dict()["path"][0]) == "<a>"
+
+
+@pytest.mark.parametrize(("build", "data"), _GROUP_FAILURES)
+@pytest.mark.parametrize(
+    ("group", "segment", "rendered"),
+    [
+        pytest.param(_IntGroup.G, "1", "[<1>]", id="int_enum"),
+        pytest.param(1, "1", "[<1>]", id="int"),
+        pytest.param(("a", 1), "('a', 1)", "[<('a', 1)>]", id="tuple"),
+    ],
+)
+def test_group_path_keeps_a_non_string_group_as_given(
+    build: Callable[[object], dict[object, object]],
+    data: dict[str, int],
+    group: object,
+    segment: str,
+    rendered: str,
+) -> None:
+    """A group name that is not a string keeps the ``str()`` of it as its segment."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(build(group))(data)
+
+    error = caught.value.errors[0]
+    assert error.path == [segment]
+    assert type(error.path[0]) is VirtualPathComponent
+    assert render_path(error.path) == rendered
+    assert str(error).endswith(f" at '{rendered}'")
+    assert error.as_dict()["path"] == [segment]
