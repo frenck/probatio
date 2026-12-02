@@ -65,6 +65,28 @@ that type's keyword, because
 sized type, as in `All(str, Length(min=1))`, the bounds land on that type's keyword
 directly; beside anything else the branches stay and the rest is intersected with
 them. An unbounded `Length()` accepts every value and renders as `{}`.
+`NonEmpty` is `Length(min=1)` here, in both places.
+
+A few more constructs render the way `to_json_schema` renders them, where
+voluptuous-openapi leaves them open or says more than the validator does.
+`Email()`, `Url()` and `FqdnUrl()` are strings with `format: email`, `uri` and
+`uri`; the bare names, never called, keep voluptuous-openapi's untyped `format`.
+`Datetime`, `Date`, `Time` and their `As*` parsers carry a `format` only in their
+ISO form: a custom `strptime` format reads strings like `"2024"`, which no
+`date-time` is, so it renders as a plain string. A `DefaultTo` accepts any value,
+so all it carries is its default, as a `default` annotation, or nothing when the
+default has no JSON form:
+
+```python
+from probatio import Datetime, DefaultTo, Email, Schema, to_openapi
+
+to_openapi(Schema(Email()))
+# {'type': 'string', 'format': 'email'}
+to_openapi(Schema(Datetime("%d/%m/%Y")))
+# {'type': 'string'}
+to_openapi(Schema(DefaultTo(5)))
+# {'default': 5}
+```
 
 Going the other way, an OpenAPI Schema object becomes a working validator.
 `nullable` is read back too, so a nullable field accepts both `None` and a real

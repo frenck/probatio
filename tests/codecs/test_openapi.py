@@ -33,6 +33,7 @@ import probatio
 from probatio import (
     UNSUPPORTED,
     UUID,
+    All,
     Alpha,
     AsDate,
     AsDatetime,
@@ -40,20 +41,27 @@ from probatio import (
     Base64,
     Contains,
     Date,
+    Datetime,
+    DefaultTo,
+    Email,
     ExactSequence,
     Fqdn,
+    FqdnUrl,
     FromEpoch,
     Hostname,
     IPAddress,
     IPv4Address,
     IPv6Address,
+    Maybe,
     MultipleOf,
+    NonEmpty,
     Percentage,
     Port,
     Schema,
     Secret,
     Slug,
     Time,
+    Url,
     to_openapi,
 )
 from tests.codecs import call_overrides
@@ -663,6 +671,126 @@ def test_secret_layer_description_to_openapi_is_kept() -> None:
 def test_date_is_not_exported_as_datetime() -> None:
     """Date (a Datetime subclass) exports format date, not date-time."""
     assert to_openapi(Schema(Date())) == {"type": "string", "format": "date"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "validator",
+    [
+        Datetime("%Y"),
+        Date("%d/%m/%Y"),
+        Time("%H"),
+        AsDatetime("%Y"),
+        AsDate("%d/%m/%Y"),
+        AsTime("%H"),
+    ],
+)
+def test_custom_temporal_format_renders_a_plain_string(
+    validator: object, version: str, *, strict: bool
+) -> None:
+    """A custom strptime format is no ISO form, so it carries no format keyword."""
+    document = to_openapi(Schema(validator), openapi_version=version, strict=strict)
+
+    assert document == {"type": "string"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "json_format"),
+    [(Email(), "email"), (Url(), "uri"), (FqdnUrl(), "uri")],
+)
+def test_called_format_factory_renders_a_formatted_string(
+    validator: object, json_format: str, version: str, *, strict: bool
+) -> None:
+    """Email(), Url() and FqdnUrl() render the string format they are tagged with."""
+    document = to_openapi(Schema(validator), openapi_version=version, strict=strict)
+
+    assert document == {"type": "string", "format": json_format}
+
+
+_NON_EMPTY_BRANCHES = [
+    {"type": "string", "minLength": 1},
+    {"type": "array", "minItems": 1},
+    {"type": "object", "minProperties": 1},
+]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_non_empty_renders_one_branch_per_sized_type(
+    version: str, *, strict: bool
+) -> None:
+    """NonEmpty alone is a non-empty string, array or object, and nothing else."""
+    document = to_openapi(Schema(NonEmpty()), openapi_version=version, strict=strict)
+
+    # OpenAPI 3.0 demands ``items`` on every array, and any item will do here.
+    array_items = {"items": {}} if version == "3.0" else {}
+    string, array, mapping = _NON_EMPTY_BRANCHES
+    assert document == {"anyOf": [string, array | array_items, mapping]}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (All(str, NonEmpty()), {"type": "string", "minLength": 1}),
+        (
+            All([int], NonEmpty()),
+            {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        ),
+    ],
+)
+def test_non_empty_in_all_lands_on_the_typed_sibling(
+    schema: object, expected: dict[str, Any], version: str, *, strict: bool
+) -> None:
+    """Beside a typed sibling, NonEmpty becomes that type's length keyword."""
+    document = to_openapi(Schema(schema), openapi_version=version, strict=strict)
+
+    assert document == expected
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("default", "expected"),
+    [
+        (5, {"default": 5}),
+        (None, {"default": None}),
+        (list, {"default": []}),
+        ({1}, {"default": [1]}),
+        ({"nullable": True}, {"default": {"nullable": True}}),
+        (float("nan"), {}),
+        (object(), {}),
+    ],
+)
+def test_default_to_renders_its_default_when_json_has_one(
+    default: object, expected: dict[str, Any], version: str, *, strict: bool
+) -> None:
+    """DefaultTo carries its default as an annotation, or nothing with no JSON form."""
+    document = to_openapi(
+        Schema(DefaultTo(default)), openapi_version=version, strict=strict
+    )
+
+    assert document == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("3.0", {"default": {"nullable": True}, "nullable": True}),
+        ("3.1.0", {"anyOf": [{"type": "null"}, {"default": {"nullable": True}}]}),
+    ],
+)
+def test_default_to_under_maybe_keeps_its_default_as_written(
+    version: str, expected: dict[str, Any]
+) -> None:
+    """Admitting null leaves a default alone, even one that looks like a schema."""
+    schema = Schema(Maybe(DefaultTo({"nullable": True})))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == expected
 
 
 def test_new_string_validators_to_openapi() -> None:

@@ -32,27 +32,27 @@ if TYPE_CHECKING:
 from probatio._compile import recursion_guard
 from probatio.codecs._regex_safety import is_catastrophic
 from probatio.codecs._shared import (
+    BOUNDS_VALIDATORS,
     FORMAT_BY_TYPE,
     STRING_TYPES,
     UNIQUE_REASON,
     UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
-    RawLength,
-    RawNumber,
     TypeScoped,
     UniqueChain,
     abandoned_group_names,
+    bare_bounds,
     claimed_canonical_name,
     claimed_canonical_names,
     compared_members,
-    compares_numbers,
     compile_ecma_pattern,
     conditional_required_constraint,
     contested_names,
     covers_every_property_name,
     custom_field,
     decoded_renderer,
+    default_to_schema,
     demands_presence,
     ecma_pattern,
     either,
@@ -69,7 +69,6 @@ from probatio.codecs._shared import (
     is_one_of,
     is_shape_key,
     key_presence_constraint,
-    length_bounds,
     let_removed_properties_pass_on,
     literal_any_names,
     literal_key_names,
@@ -91,6 +90,8 @@ from probatio.codecs._shared import (
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
+    tagged_format,
+    temporal_format,
     with_cross_type_twins,
 )
 from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
@@ -127,9 +128,6 @@ from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     UUID,
     All,
-    AsDate,
-    AsDatetime,
-    AsTime,
     AsTimedelta,
     Base64,
     Boolean,
@@ -138,8 +136,6 @@ from probatio.validators import (
     Coerce,
     Contains,
     Date,
-    Datetime,
-    DefaultTo,
     Duration,
     Email,
     EnsureList,
@@ -159,14 +155,12 @@ from probatio.validators import (
     Maybe,
     Msg,
     MultipleOf,
-    NonEmpty,
     NotIn,
     Percentage,
     Port,
     Range,
     SomeOf,
     Strip,
-    Time,
     Title,
     Union,
     Unique,
@@ -979,10 +973,9 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
     if renderer is not None:
         return renderer(node, _JSON_SCHEMA_DIALECT)
 
-    json_format = getattr(node, "__probatio_json_format__", None)
-
-    if json_format is not None:
-        return {"type": "string", "format": json_format}
+    formatted = tagged_format(node)
+    if formatted is not None:
+        return formatted
 
     generic = _convert_generic(node)
     if generic is not None:
@@ -1317,9 +1310,9 @@ def _all_part(
 ) -> dict[str, Any]:
     """Render one part of an All for the merge, following it in the chain.
 
-    A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
-    may supply the type, and ``settle_bounds`` types whatever it leaves. A
-    ``Unique`` is judged by what the parts before it did to the items (see
+    A ``Length``, ``NonEmpty``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in
+    bare: a sibling may supply the type, and ``settle_bounds`` types whatever it
+    leaves. A ``Unique`` is judged by what the parts before it did to the items (see
     ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
     is the same pipeline as its parts in place. A ``custom_serializer`` still
     gets the first say, as in ``_convert``. A subclass with its own ``__call__``
@@ -1327,9 +1320,7 @@ def _all_part(
     """
     chain = chain if chain is not None else UniqueChain()
     custom = _options().custom
-    if not isinstance(
-        node, Length | NonEmpty | Range | Clamp | MultipleOf | Unique | All
-    ):
+    if not isinstance(node, BOUNDS_VALIDATORS | Unique | All):
         rendered = _branch(node, extra=extra)
         chain.follow(node)
         return rendered
@@ -1347,24 +1338,7 @@ def _all_part(
         return {"type": "array", "uniqueItems": True}
 
     chain.follow(node)
-    return cast("dict[str, Any]", _bare_bounds(node))
-
-
-def _bare_bounds(node: Any) -> RawLength | RawNumber | None:
-    """Render the keywords of a bounds validator with no type, or None if not one."""
-    if isinstance(node, Range | Clamp):
-        return RawNumber(
-            _convert_range(node), compares=compares_numbers(node.min, node.max)
-        )
-    if isinstance(node, MultipleOf):
-        return RawNumber({"multipleOf": node.factor}, compares=True)
-    if isinstance(node, Length):
-        return length_bounds(node)
-    if isinstance(node, NonEmpty):
-        # A non-empty string, list or dict, and nothing else: ``Length(min=1)``.
-        return RawLength({"minLength": 1})
-
-    return None
+    return cast("dict[str, Any]", bare_bounds(node, _convert_range))
 
 
 def _widen_for_ensure_list(merged: dict[str, Any], *, leading: bool) -> dict[str, Any]:
@@ -1498,14 +1472,14 @@ def _convert_constraint(node: Any) -> dict[str, Any] | None:
     if equality is not None:
         return equality
 
-    bare = _bare_bounds(node)
+    bare = bare_bounds(node, _convert_range)
     if bare is not None:
         return standalone(bare)
 
     if isinstance(node, Match):
         return _convert_match(node)
 
-    temporal = _convert_temporal_node(node)
+    temporal = temporal_format(node)
     if temporal is not None:
         return temporal
 
@@ -1545,13 +1519,7 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
         # (draft 2019-09 onward), the string these validators accept.
         return {"type": "string", "format": "duration"}
 
-    if isinstance(node, DefaultTo):
-        # ``DefaultTo`` accepts any value and substitutes its default for a missing
-        # one, so the only JSON Schema it carries is the ``default`` annotation.
-        default = _json_safe(node.default())
-        return {} if default is _UNREPRESENTABLE else {"default": default}
-
-    return None
+    return default_to_schema(node)
 
 
 def _convert_typed(node: Any) -> dict[str, Any] | None:
@@ -1633,42 +1601,6 @@ def _convert_range(node: Range | Clamp) -> dict[str, Any]:
     if lost:
         _imprecise(f"a bound with no JSON number form in {node!r}")
 
-    return result
-
-
-def _convert_temporal_node(node: Any) -> dict[str, Any] | None:
-    """Render any date/time validator (string or As* parser), or None if not one.
-
-    Date and Time subclass Datetime, so they are matched first. The As* parsers
-    are not subclasses, but describe the same string on the wire, so they map to
-    the same ``format``.
-    """
-    if isinstance(node, Date | AsDate):
-        return _convert_temporal(node, "date")
-
-    if isinstance(node, Time | AsTime):
-        return _convert_temporal(node, "time")
-
-    if isinstance(node, Datetime | AsDatetime):
-        return _convert_temporal(node, "date-time")
-
-    return None
-
-
-def _convert_temporal(node: Any, json_format: str) -> dict[str, Any]:
-    """Render a Date/Datetime (or its As* parser) as a string, format when ISO.
-
-    The ``format`` keyword only carries meaning for the ISO form; a custom
-    ``strptime`` pattern has no JSON Schema equivalent, so the result is a plain
-    string in that case. This makes ``Datetime()`` round-trip with the decoder,
-    which reads ``format: date-time`` back into a ``Datetime``. The string
-    validators mark ISO with their ``DEFAULT_FORMAT``; the ``As*`` parsers use
-    ``format=None``, so comparing against ``DEFAULT_FORMAT`` (absent, so ``None``)
-    covers both.
-    """
-    result: dict[str, Any] = {"type": "string"}
-    if node.format == getattr(node, "DEFAULT_FORMAT", None):
-        result["format"] = json_format
     return result
 
 

@@ -42,12 +42,19 @@ from probatio.validators import (
     AllOrNone,
     Alpha,
     Alphanumeric,
+    AsDate,
+    AsDatetime,
+    AsTime,
     AsTimezone,
     AtLeastOne,
     AtMostOne,
     ByteLength,
+    Clamp,
     CreditCard,
     DataURI,
+    Date,
+    Datetime,
+    DefaultTo,
     EndsWith,
     ExactlyOne,
     ExactSequence,
@@ -65,16 +72,19 @@ from probatio.validators import (
     MacAddress,
     Maybe,
     Msg,
+    MultipleOf,
     NonEmpty,
     NormalizeMacAddress,
     NoWhitespace,
     PrintableASCII,
+    Range,
     RequiredIf,
     RequiredWith,
     RequiredWithout,
     Slug,
     SomeOf,
     StartsWith,
+    Time,
     TimeZone,
     TimeZoneInfo,
     Union,
@@ -2140,6 +2150,35 @@ def length_bounds(node: Length) -> RawLength:
     return bounds
 
 
+# The validators ``bare_bounds`` renders. As a part of an ``All`` each goes in
+# bare, so a sibling may still supply the type.
+BOUNDS_VALIDATORS = Length | NonEmpty | Range | Clamp | MultipleOf
+
+
+def bare_bounds(
+    node: Any, range_bounds: Callable[[Range | Clamp], dict[str, Any]]
+) -> RawLength | RawNumber | None:
+    """Render the keywords of a bounds validator with no type, or None if not one.
+
+    ``range_bounds`` renders the keywords of a ``Range`` or ``Clamp``, the one
+    part the dialects spell differently (OpenAPI 3.0 writes an exclusive bound
+    as a flag beside the inclusive one).
+    """
+    if isinstance(node, Range | Clamp):
+        return RawNumber(
+            range_bounds(node), compares=compares_numbers(node.min, node.max)
+        )
+    if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor}, compares=True)
+    if isinstance(node, Length):
+        return length_bounds(node)
+    if isinstance(node, NonEmpty):
+        # A non-empty string, list or dict, and nothing else: ``Length(min=1)``.
+        return RawLength({"minLength": 1})
+
+    return None
+
+
 def standalone(part: dict[str, Any]) -> dict[str, Any]:
     """Render a bare ``All`` part as it stands when nothing beside it types it.
 
@@ -3473,3 +3512,67 @@ STRING_TYPES = (
     DataURI,
     E164,
 )
+
+
+def tagged_format(node: Any) -> dict[str, Any] | None:
+    """Render a validator that names its string ``format``, or None if it names none.
+
+    ``Email()``, ``Url()`` and ``FqdnUrl()`` build a new closure on every call, so
+    no identity check finds them. Each tags its closure with
+    ``__probatio_json_format__`` instead, and a validator of the caller's own may
+    do the same. The bare factories carry no tag, and each encoder keeps its own
+    rendering for those.
+    """
+    json_format = getattr(node, "__probatio_json_format__", None)
+    if json_format is None:
+        return None
+
+    return {"type": "string", "format": json_format}
+
+
+# The date and time validators, string and ``As*`` parser alike, with the
+# ``format`` each is in ISO form. Date and Time subclass Datetime, so they come
+# first. The ``As*`` parsers are no subclasses, but read the same string.
+_TEMPORAL_FORMATS: tuple[tuple[Any, str], ...] = (
+    (Date | AsDate, "date"),
+    (Time | AsTime, "time"),
+    (Datetime | AsDatetime, "date-time"),
+)
+
+
+def temporal_format(node: Any) -> dict[str, Any] | None:
+    """Render a date or time validator as a string, or None if not one.
+
+    The ``format`` only goes on for the ISO form. A custom ``strptime`` pattern
+    (``Datetime("%Y")``) reads strings the format rejects, like ``"2024"``, so
+    a consumer that asserts the format would turn away what the schema takes.
+    The string validators mark ISO with their ``DEFAULT_FORMAT``; the ``As*``
+    parsers use ``format=None``, so comparing against ``DEFAULT_FORMAT`` (absent,
+    so ``None``) covers both.
+    """
+    for validator_types, json_format in _TEMPORAL_FORMATS:
+        if not isinstance(node, validator_types):
+            continue
+
+        if node.format != getattr(node, "DEFAULT_FORMAT", None):
+            return {"type": "string"}
+
+        return {"type": "string", "format": json_format}
+
+    return None
+
+
+def default_to_schema(node: Any) -> dict[str, Any] | None:
+    """Render a ``DefaultTo``, or None if not one.
+
+    ``DefaultTo`` accepts any value and substitutes its default for a missing
+    one, so the only keyword it carries is the ``default`` annotation, and none
+    when the default has no JSON form. A callable default is called, as the
+    validator does. On its own it sits beside no ``type``, which keeps it valid
+    OpenAPI 3.0 too, where a ``default`` has to satisfy the schema it sits in.
+    """
+    if not isinstance(node, DefaultTo):
+        return None
+
+    default = json_safe(node.default())
+    return {} if default is UNREPRESENTABLE else {"default": default}

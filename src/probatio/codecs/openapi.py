@@ -24,21 +24,21 @@ from types import UnionType
 from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
 from probatio.codecs._shared import (
+    BOUNDS_VALIDATORS,
     FORMAT_BY_TYPE,
     STRING_TYPES,
     UNIQUE_REASON,
     UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
-    RawLength,
     RawNumber,
     TypeScoped,
     UniqueChain,
     abandoned_group_names,
+    bare_bounds,
     claimed_canonical_name,
     claimed_canonical_names,
     compared_members,
-    compares_numbers,
     conditional_required_constraint,
     constraint_names,
     contested_names,
@@ -46,6 +46,7 @@ from probatio.codecs._shared import (
     covers_every_property_name,
     custom_field,
     decoded_renderer,
+    default_to_schema,
     demands_presence,
     ecma_pattern,
     either,
@@ -60,7 +61,6 @@ from probatio.codecs._shared import (
     is_one_of,
     is_shape_key,
     key_presence_constraint,
-    length_bounds,
     let_removed_properties_pass_on,
     literal_any_names,
     literal_key_names,
@@ -83,6 +83,8 @@ from probatio.codecs._shared import (
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
+    tagged_format,
+    temporal_format,
     widenings,
     with_cross_type_twins,
 )
@@ -110,17 +112,12 @@ from probatio.markers import (
 from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     All,
-    AsDate,
-    AsDatetime,
-    AsTime,
     AsTimedelta,
     Base64,
     Capitalize,
     Clamp,
     Coerce,
     Contains,
-    Date,
-    Datetime,
     Duration,
     Email,
     EnsureList,
@@ -130,20 +127,17 @@ from probatio.validators import (
     FromEpoch,
     FromPercentage,
     In,
-    Length,
     Literal,
     Lower,
     Match,
     Maybe,
     Msg,
-    MultipleOf,
     NotIn,
     Percentage,
     Port,
     Range,
     SomeOf,
     Strip,
-    Time,
     Title,
     Unique,
     Upper,
@@ -1266,6 +1260,10 @@ def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, A
     if decoded is not None:
         return decoded
 
+    formatted = tagged_format(node)
+    if formatted is not None:
+        return formatted
+
     combinator = _oa_combinator(node, custom, version, extra=extra)
     if combinator is not None:
         return combinator
@@ -1345,23 +1343,23 @@ def _oa_combinator(
     """
     if isinstance(node, All):
         return _oa_all(node, custom, version, extra=extra)
-    bare = _oa_bare_bounds(node, version)
+    bare = bare_bounds(node, partial(_oa_range, version=version))
     if bare is not None:
         return standalone(bare)
 
-    # Date and Time subclass Datetime, so they must be matched before it. The As*
-    # parsers are not subclasses, but describe the same string on the wire.
-    if isinstance(node, Time | AsTime):
-        return {"type": "string", "format": "time"}
-    if isinstance(node, Date | AsDate):
-        return {"type": "string", "format": "date"}
-    if isinstance(node, Datetime | AsDatetime):
-        return {"type": "string", "format": "date-time"}
+    temporal = temporal_format(node)
+    if temporal is not None:
+        return temporal
 
     if isinstance(node, FromEpoch):
         # A Unix timestamp on the wire is a number (``FromEpoch`` takes an int or a
         # fractional-second float); the datetime is internal.
         return {"type": "number"}
+
+    default = default_to_schema(node)
+    if default is not None:
+        return default
+
     if isinstance(node, Match):
         # The same ECMA-262 dialect as JSON Schema, and an unanchored search too,
         # so the start anchor ``Match`` implies has to be written out. ``Match``
@@ -1898,16 +1896,16 @@ def _oa_all_part(
 ) -> dict[str, Any]:
     """Render one part of an All for the merge, following it in the chain.
 
-    A ``Length``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in bare: a sibling
-    may supply the type, and ``settle_bounds`` types whatever it leaves. A
-    ``Unique`` is judged by what the parts before it did to the items (see
+    A ``Length``, ``NonEmpty``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in
+    bare: a sibling may supply the type, and ``settle_bounds`` types whatever it
+    leaves. A ``Unique`` is judged by what the parts before it did to the items (see
     ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
     is the same pipeline as its parts in place. A ``custom_serializer`` still
     gets the first say, as in ``_oa``. A subclass with its own ``__call__``
     never gets here: ``pipeline_parts`` widens it.
     """
     chain = chain if chain is not None else UniqueChain()
-    if not isinstance(validator, Length | Range | Clamp | MultipleOf | Unique | All):
+    if not isinstance(validator, BOUNDS_VALIDATORS | Unique | All):
         rendered = _oa(validator, custom, version, extra=extra)
         chain.follow(validator)
         return rendered
@@ -1925,21 +1923,9 @@ def _oa_all_part(
         return {"type": "array", "uniqueItems": True}
 
     chain.follow(validator)
-    return cast("dict[str, Any]", _oa_bare_bounds(validator, version))
-
-
-def _oa_bare_bounds(node: Any, version: str) -> RawLength | RawNumber | None:
-    """Render the keywords of a bounds validator with no type, or None if not one."""
-    if isinstance(node, Clamp | Range):
-        return RawNumber(
-            _oa_range(node, version), compares=compares_numbers(node.min, node.max)
-        )
-    if isinstance(node, MultipleOf):
-        return RawNumber({"multipleOf": node.factor}, compares=True)
-    if isinstance(node, Length):
-        return length_bounds(node)
-
-    return None
+    return cast(
+        "dict[str, Any]", bare_bounds(validator, partial(_oa_range, version=version))
+    )
 
 
 def _oa_in(node: In, version: str) -> dict[str, Any]:
