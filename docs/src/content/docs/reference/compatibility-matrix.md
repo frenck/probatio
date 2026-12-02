@@ -481,7 +481,8 @@ Probatio does.
   item (inside a nested mapping or list), so `[{"a": "s"}]` is rejected with
   `expected int` at `[0, 'a']` and `{"a": str}` is never tried. Probatio tries every
   candidate and accepts it. A candidate that fails at the item itself (`[int, str]`
-  against `["s"]`) moves on to the next one in both. A strict widening.
+  against `["s"]`) moves on to the next one in both. A strict widening, and what
+  [issue #142](https://github.com/alecthomas/voluptuous/issues/142) asks for.
 - **A failing `Any` (or `Union`) whose branches are lists
   (`Any([int], [{"a": int}])` against `[1, {"a": "x"}]`).** Both reject, but they
   can report a different branch. `Any` reports the branch whose first error is

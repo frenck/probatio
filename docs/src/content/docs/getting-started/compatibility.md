@@ -105,6 +105,84 @@ internal:
 
 Where Probatio diverges, it tells you with a normal error, not a crash.
 
+## Long-standing voluptuous issues
+
+Some voluptuous issues have been open for years. Probatio already handles the
+ones below. Each is still open upstream, and voluptuous 0.16.0 behaves as the
+report describes. The deviations above cover three more: issues #171, #400,
+and #412.
+
+- **A list of nested element schemas
+  ([issue #142](https://github.com/alecthomas/voluptuous/issues/142)).**
+  `Schema([{1: str}, {2: str}])` rejects `[{1: "one"}, {2: "two"}]` in
+  voluptuous: the second item fails inside the first candidate, and the second
+  candidate is never tried. Upstream calls this documented behavior. Probatio
+  tries every candidate, so the list validates. The
+  [compatibility matrix](/reference/compatibility-matrix/#intentional-deviations)
+  has the details.
+- **An exclusive group that must hold a key
+  ([issue #115](https://github.com/alecthomas/voluptuous/issues/115)).**
+  voluptuous has no way to say "exactly one of these keys".
+  `Exclusive("project_id", "project", required=True)` makes an empty group an
+  error.
+- **A default for an exclusive group
+  ([issue #245](https://github.com/alecthomas/voluptuous/issues/245)).**
+  `Exclusive("foo", "group", default=42)` fills `foo` when no key of the group
+  is present. The upstream workaround wraps the marker in an `Optional` with a
+  default, which puts the marker object in the output as the key. Probatio
+  rejects that nesting with a `SchemaError` when the schema is built.
+- **A key that must be absent
+  ([issue #193](https://github.com/alecthomas/voluptuous/issues/193)).**
+  `{Forbidden("password"): object}` rejects the key when it is present, also
+  in a schema with `extra=ALLOW_EXTRA` that accepts every other unknown key.
+- **At least one key of a group
+  ([issue #126](https://github.com/alecthomas/voluptuous/issues/126)).**
+  `AtLeastOne("onetwo", "threefour")`, placed in an `All` beside the mapping
+  schema, requires one of the keys. `AtMostOne`, `ExactlyOne`, and `AllOrNone`
+  cover the other combinations from that thread. They are validators on the
+  whole mapping, not key markers as the issue sketched.
+- **The failing validator's arguments on the error
+  ([issue #301](https://github.com/alecthomas/voluptuous/issues/301)).**
+  Every built-in error carries a stable `translation_key` and the
+  `placeholders` its message uses. `Range(min=0, max=10)` against `42` gives
+  `range_max` and `{"max": 10}`. You get the bound that failed, not every
+  argument the validator was built with. The
+  [errors reference](/reference/errors/#the-fields-on-invalid) lists the fields.
+- **Rules across several keys
+  ([issue #281](https://github.com/alecthomas/voluptuous/issues/281)), partly.**
+  `Check(predicate, msg)` and `RequiredIf`, `RequiredWith`, and
+  `RequiredWithout` cover the common cases as validators on the whole mapping,
+  with your message and without leaking an exception from the predicate. The
+  `RequiredIf` family reports the missing key's path; a failed `Check` points at
+  the mapping. A validator on one key still cannot read the other keys.
+
+The order of the output and the errors does not depend on the hash seed either.
+In voluptuous 0.16.0, the order of "required key not provided" errors, and the
+key order of a mapping filled with defaults, change with `PYTHONHASHSEED`: with
+five missing required keys, seed 1 reports `charlie` first and seed 2 reports
+`echo` first. That was [issue #484](https://github.com/alecthomas/voluptuous/issues/484),
+fixed on the upstream main branch in
+[PR #545](https://github.com/alecthomas/voluptuous/pull/545) but not in a
+release yet. In Probatio the order is the same on every run: errors and plain
+`Required`/`Optional` defaults follow the schema's declaration order (an
+`Exclusive` group's default is filled after them):
+
+```python
+from probatio import MultipleInvalid, Optional, Required, Schema
+
+schema = Schema(
+    {Required("alpha"): int, Required("bravo"): int, Required("charlie"): int}
+)
+
+try:
+    schema({})
+except MultipleInvalid as err:
+    print([error.path for error in err.errors])  # [['alpha'], ['bravo'], ['charlie']]
+
+Schema({Optional("bravo", default=1): int, Optional("alpha", default=2): int})({})
+# {'bravo': 1, 'alpha': 2}
+```
+
 ## How compatibility is checked
 
 The drop-in claim is tested, not asserted. voluptuous 0.16.0 is pinned as a
