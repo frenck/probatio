@@ -1705,7 +1705,7 @@ def test_key_extra_pins_a_loose_subtree_inside_a_strict_schema() -> None:
     assert result == _XLoosenedOuter(loose=_XInner(a=5))
 
 
-# --- a coercer runs before a nullable/union base (ADR-008 for unions) ----------
+# --- a coercer runs before a nullable/union base -------------------------------
 
 
 def _opt_int(value: object) -> int | None:
@@ -1765,7 +1765,7 @@ def test_coerce_runs_before_a_wider_union_base() -> None:
 
 
 def test_non_union_coerce_is_unchanged() -> None:
-    """A bare-type base still coerces first, then confirms (ADR-008, no regression)."""
+    """A bare-type base still coerces first, then confirms (no regression)."""
 
     @dataclass
     class Plain:

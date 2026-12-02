@@ -1,9 +1,14 @@
-"""Generate a flat, specialized validator for a simple mapping schema.
+"""Generate flat, specialized validators for simple mapping and sequence schemas.
 
-This is the first cut of the compiled variant (the ``compile`` flag and
-:meth:`Schema.compile`). It unrolls the generic per-key loop of
-``_MappingValidator`` into straight-line code specialized to one schema's keys,
-inlining type-value checks and reusing the already-compiled value validators.
+This is the compiled variant (the ``compile`` flag, :meth:`Schema.compile`, and the
+``AUTO`` policy that compiles a schema once it proves hot). ``compile_mapping``
+unrolls the generic per-key loop of ``_MappingValidator`` into straight-line code
+specialized to one schema's keys, inlining the common value checks and reusing the
+already-compiled value validators for the rest. A mapping nested inline as a value
+is generated along with it, and for a dataclass the same function also builds the
+instance. ``compile_sequence`` does the same for a single-element list schema.
+Every piece of generated code, the trusted dataclass constructor included, runs
+through ``define_function``.
 
 It is deliberately *safe by construction*. The generated function is a fast
 **success** path only: on the first sign of any failure (a missing required key
@@ -24,9 +29,18 @@ only when the fast path bails. Probatio's own validators are pure, so this is
 invisible for them; a user validator or default factory that mutates state should
 be pure too, the same expectation the interpreted engine already leans on.
 
-Anything it does not yet handle (type or callable keys, groups, aliases,
-``Remove``/``Forbidden``, complex keys, recursion) makes ``compile_mapping``
-return ``None``, and the schema stays interpreted.
+A failure deep in inline nested mappings runs the interpreted engine once, from the
+outermost function. A nested ``Schema`` object is different: the enclosing function
+calls it as an opaque validator, so through a chain of separately compiled schemas
+each level bails and re-validates the subtree below it, a failure cost that doubles
+with every level.
+
+Anything it does not handle makes ``compile_mapping`` or ``compile_sequence``
+return ``None``, and the schema stays interpreted: a key that is not an exact
+``str`` (a type, a callable, an ``int``, a ``StrEnum`` member), ``Exclusive`` and
+``Inclusive`` groups, aliases, ``Remove``/``Forbidden``, complex keys, ``Self``
+recursion or a value that can reach a recursive ``$ref``, an ``ALLOW_EXTRA``
+dataclass, and a sequence whose schema is not a single element that inlines.
 """
 
 from __future__ import annotations
@@ -207,7 +221,7 @@ def _reaches_recursive_ref(values: list[Any]) -> bool:
 
 
 def _is_generatable(validator: _MappingValidator) -> bool:
-    """Report whether ``validator`` is the simple mapping shape this cut handles."""
+    """Report whether ``validator`` is the simple mapping shape the generator handles."""
     if validator._has_groups or validator._alias_lookup or validator._validators:  # noqa: SLF001
         return False
     if validator._extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):  # noqa: SLF001
@@ -637,7 +651,7 @@ def _inline_value(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
     The lines leave the validated (and for ``Coerce``, transformed) value in the
     local ``_v`` and raise ``_Bail`` on anything they cannot handle, so the caller
     falls back to the interpreted validator. ``None`` means the schema is not one
-    this cut inlines, and the caller calls the compiled closure instead.
+    the generator inlines, and the caller calls the compiled closure instead.
     """
     if isinstance(schema, type):
         return _inline_type(schema, namespace, tag)
@@ -822,7 +836,7 @@ def compile_mapping(
     """Generate a fast success-path validator for ``validator``, or ``None``.
 
     Returns ``None`` (the schema stays interpreted) unless the mapping is the
-    simple shape this cut handles. With ``construct`` set (a dataclass type), each
+    simple shape the generator handles. With ``construct`` set (a dataclass type), each
     field is validated into a local and splatted straight into the constructor
     (``Type(name=_a0, age=_a1, ...)``), with no intermediate dict, fusing the
     mapping validation and the object construction; ``fallback`` is then the

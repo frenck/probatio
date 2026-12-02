@@ -1,11 +1,13 @@
 """The schema compile walk: turn a declarative schema into a validating callable.
 
 This is the construction hot path, split out of ``schema.py`` as free functions so
-it can be accelerated as its own unit (mypyc, ADR-010) without ``Schema`` itself,
-which must stay a plain Python class because user code and the dataclass/TypedDict
-builders subclass it. ``Schema.__init__`` threads its ``extra``/``required`` into a
-small :class:`CompileCtx` and calls :func:`compile_node`; the ``Self`` recursion and
-the leaf-validator factories live here too, since the walk produces them.
+it can be optimized as its own unit without touching ``Schema`` itself, which must
+stay a plain Python class because user code and the dataclass/TypedDict builders
+subclass it. (A mypyc build of the package was explored and never adopted:
+probatio stays pure Python, ADR-005.) ``Schema.__init__`` threads its
+``extra``/``required`` into a small :class:`CompileCtx` and calls
+:func:`compile_node`; the ``Self`` recursion and the leaf-validator factories live
+here too, since the walk produces them.
 
 ``Schema`` is referenced only for one ``isinstance`` check (a nested ``Schema`` reused
 as a value); it is registered by ``schema.py`` at import through
