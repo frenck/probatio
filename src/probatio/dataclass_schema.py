@@ -166,7 +166,8 @@ def _base_asserts_the_result(base_schema: TypingAny) -> bool:
     the result, extending the plain-type rule (see the module docstring) from a bare
     type to a nullable or union base (``Annotated[int | None, Coerce(...)]``). A
     ``Maybe``/union that wraps a producer (a nested dataclass, a container) is itself
-    a producer and keeps running first.
+    a producer and keeps running first, unless the metadata itself coerces (see
+    ``_metadata_coerces``).
     """
     if isinstance(base_schema, type):
         if issubclass(base_schema, enum.Enum):

@@ -8,8 +8,9 @@ the code as it is today:
 
 - **No registered type conversions.** The `Consequences` mention "registered type
   conversions". The type-to-validator registry was reversed before release
-  ([ADR-008](008-type-to-validator-registry.md)), so `Coerce` is the conversion
-  `construct` skips.
+  ([ADR-008](008-type-to-validator-registry.md)). The contract is unchanged:
+  `construct` runs no annotation validator at all, so `Coerce`, `Map`, enum
+  conversion and a `__probatio_validate__` hook are all skipped.
 - **Where the constructor lives.** A `DataclassSchema` builds its constructor on the
   first `construct` call and keeps it on the schema, one per schema. Since
   [#654](https://github.com/frenck/probatio/pull/654) the source runs through
@@ -20,8 +21,11 @@ the code as it is today:
 - **What falls back.** Besides the shapes the `Decision` names, a field whose `Key`
   facet renames it or adds a presence rule (`alias`, `remove`, `forbidden`,
   `inclusive`, `exclusive`, `required`;
-  [ADR-013](013-markers-on-annotated-fields.md)) and a union with a dict-shaped
-  alternative (a `dict`, a `Mapping`, a TypedDict) fall back to validating.
+  [ADR-013](013-markers-on-annotated-fields.md)) falls back to validating. So does
+  a union of two or more non-`None` members, unless it is one dataclass among
+  alternatives that cannot arrive as a dict (a `dict`, a `Mapping`, a TypedDict
+  can). An `X | None` builds `X` and passes a `None` through, so a
+  `dict[str, int] | None` passes its dict through unvalidated.
 - **TypedDicts.** `TypedDictSchema.construct` reads nothing field by field. A
   TypedDict is a plain dict at runtime, so it returns the trusted input unchanged.
 

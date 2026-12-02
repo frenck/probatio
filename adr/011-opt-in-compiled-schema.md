@@ -17,8 +17,10 @@ these claims below as historical:
   shares ([#654](https://github.com/frenck/probatio/pull/654)). Each generated
   source gets a filename of its own, and under `python -X dev` its lines go into
   `linecache`, so tracebacks and `inspect.getsource` show the generated code. The
-  "every reader must vet `exec`" caution is answered by that one entry point and by
-  `set_compile_policy(OFF)`, not by opt-in.
+  "every reader must vet `exec`" caution is answered by that one entry point, not by
+  opt-in. `set_compile_policy(OFF)` turns off automatic compilation only: an
+  explicit `compile=True`, `Schema.compile()` and the trusted constructor still
+  generate code.
 - **Memory.** `AUTO` does not bound memory by construction. It keeps a cold schema
   from paying, and same-shape schemas share one code object through a bounded
   cache, but every schema that compiles keeps its own function and namespace. A
