@@ -83,8 +83,10 @@ lines, run in Python's development mode (`python -X dev`, or
 `linecache`: tracebacks show the real lines, and
 `inspect.getsource(schema.compile()._compiled)` returns the code a schema runs.
 That is a private attribute, fine for debugging and nothing to build on. A shape
-that does not generate keeps its interpreted engine there instead, and
-`inspect.getsource` raises a `TypeError` on it. Registration is off otherwise
+that does not generate keeps its interpreted validator there instead: an engine
+object, on which `inspect.getsource` raises a `TypeError`, or a plain Probatio
+function, whose source it shows from the package. Generated code is the function
+whose `__code__.co_filename` starts with `<probatio-generated-`. Registration is off otherwise
 because the lines cost about twice the memory of the compiled code, for every
 distinct source, and a large application generates thousands.
 
