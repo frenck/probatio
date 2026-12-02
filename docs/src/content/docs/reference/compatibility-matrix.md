@@ -361,8 +361,7 @@ Probatio does.
   a string" (voluptuous: "Value must be a number enclosed with string"). `Contains`
   names what was missing ("value must contain 3") instead of "value is not
   allowed". `In` and `NotIn` over a container that cannot be sorted list it in
-  iteration order (insertion order for a `dict` or `list`, no fixed order for a
-  `set`): `In({"a": 1, 2: "b"})` reads "value must be one of ['a', 2]",
+  iteration order (no fixed order for a `set`): `In({"a": 1, 2: "b"})` reads "value must be one of ['a', 2]",
   where voluptuous puts `2` first. Classes, paths, and translation keys are
   unaffected; only the sentence changed. One exception class differs: `SomeOf`
   with neither `min_valid` nor `max_valid` raises `ValueError` where voluptuous

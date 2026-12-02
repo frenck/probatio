@@ -153,7 +153,7 @@ interpreted engine, a validator or a `default` factory that already ran before t
 point runs a second time in the interpreted re-run. That happens on every failing
 validation, and on the few valid inputs the generated code does not settle itself,
 like a float for `Coerce(int)`, anywhere in the schema, nested mappings included. With
-pure validators the returned value and the raised error are always identical; only
+pure validators and default factories the returned value and the raised error are always identical; only
 the number of calls differs. So a validator or default factory that mutates state (a counter, a
 log line, an external call) can fire more than once for a single validation. The
 order differs too: generated code calls the validators in schema order, the

@@ -367,8 +367,10 @@ class Schema:
         rather than input order ("Life of a validation" in the docs walks through
         both). Generation is lazy: with ``compile=True`` a schema builds its
         specialized validator on first use, under the default ``AUTO`` policy once it
-        has been called enough to be worth it, and :meth:`compile` builds it now. Any
-        shape the generator does not handle stays on the interpreted engine.
+        has been called enough to be worth it. :meth:`compile` builds it now on a
+        schema that has not validated yet; on one already counting under ``AUTO`` it
+        leaves the counter to reach its threshold. Any shape the generator does not
+        handle stays on the interpreted engine.
         """
         self.schema = schema
         self.required = required
