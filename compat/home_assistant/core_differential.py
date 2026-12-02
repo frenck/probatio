@@ -260,9 +260,9 @@ class RunResult:
 
         counts = Counter(self.outcomes.values())
         if self.collection_errors:
-            counts["collection errors"] = len(self.collection_errors)
+            counts["failed to collect"] = len(self.collection_errors)
         if self.collection_skips:
-            counts["skipped modules"] = len(self.collection_skips)
+            counts["skipped at collection"] = len(self.collection_skips)
         parts = [f"{count} {outcome}" for outcome, count in sorted(counts.items())]
         return f"{', '.join(parts) or 'no tests ran'} (exit {self.exit_status})"
 
@@ -647,7 +647,7 @@ class Runner:
         # a process that dies after it (an exit status of 3 from a plugin's
         # teardown, say) still left a report that looks finished. Only a
         # process that ended the way its own report says counts as completed.
-        result = parse_report(report.read_text())
+        result = parse_report(report.read_text(encoding="utf-8"))
         if process.returncode != result.exit_status:
             _say(
                 f"The {label} run exited {process.returncode} after reporting "
@@ -703,12 +703,15 @@ def clear_run_files(output: Path) -> None:
 def write_failures(path: Path, result: RunResult) -> None:
     """Write a side's broken nodes, one ``OUTCOME node`` line each, sorted."""
     broken = result.broken_nodes()
-    path.write_text("".join(f"{broken[node]} {node}\n" for node in sorted(broken)))
+    path.write_text(
+        "".join(f"{broken[node]} {node}\n" for node in sorted(broken)),
+        encoding="utf-8",
+    )
 
 
 def write_nodes(path: Path, nodes: list[str]) -> None:
     """Write node ids, one per line."""
-    path.write_text("".join(f"{node}\n" for node in nodes))
+    path.write_text("".join(f"{node}\n" for node in nodes), encoding="utf-8")
 
 
 def _list_items(
@@ -943,12 +946,12 @@ def main(arguments: list[str] | None = None) -> int:
         known=known,
         skipped=skipped,
     )
-    (output / "summary.md").write_text(report)
+    (output / "summary.md").write_text(report, encoding="utf-8")
     _say(report)
     annotate_stale(listing.stale, known)
 
     if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(step_summary).open("a") as summary_file:
+        with Path(step_summary).open("a", encoding="utf-8") as summary_file:
             summary_file.write(report)
 
     return EXIT_NEW_FAILURES if listing.unlisted else EXIT_CLEAN

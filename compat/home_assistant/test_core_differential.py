@@ -648,7 +648,7 @@ def test_plugin_reports_every_outcome(pytester: pytest.Pytester) -> None:
     assert result.exit_status == 1
     assert result.collection_errors == {"test_unimportable.py"}
     assert result.collection_skips == {"test_skipped_whole.py"}
-    assert "1 skipped modules" in result.summary()
+    assert "1 skipped at collection" in result.summary()
     assert result.outcomes == {
         "test_sample.py::test_pass": "passed",
         "test_sample.py::test_fail": "failed",
