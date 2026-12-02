@@ -192,8 +192,8 @@ schema("42")  # 42
 
 ## Validators keep their types
 
-A validator called on its own is typed, not `Any`. Three patterns carry the type
-through:
+Most validators called on their own are typed, not `Any`. Three patterns carry
+the type through:
 
 - A validator that inspects its input and hands it back unchanged is generic in
   the caller's type: its `__call__` is `[T](value: T) -> T`. So
@@ -237,7 +237,8 @@ What static typing gives you here:
   are checked against real signatures.
 - A validator called directly returns a typed value: pass-through validators
   return what went in, `Coerce`, `Maybe`, `Msg`, `Literal`, and short `All`
-  chains are generic in what they produce.
+  chains are generic in what they produce. A few still return `Any`, like `Any`
+  itself and `ExactSequence`.
 - Probatio's own code is checked under strict mypy and under ty in CI. The
   `pytest-probatio` plugin package is checked under mypy too.
 

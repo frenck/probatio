@@ -361,7 +361,8 @@ Probatio does.
   a string" (voluptuous: "Value must be a number enclosed with string"). `Contains`
   names what was missing ("value must contain 3") instead of "value is not
   allowed". `In` and `NotIn` over a container that cannot be sorted list it in
-  insertion order: `In({"a": 1, 2: "b"})` reads "value must be one of ['a', 2]",
+  iteration order (insertion order for a `dict` or `list`, no fixed order for a
+  `set`): `In({"a": 1, 2: "b"})` reads "value must be one of ['a', 2]",
   where voluptuous puts `2` first. Classes, paths, and translation keys are
   unaffected; only the sentence changed. One exception class differs: `SomeOf`
   with neither `min_valid` nor `max_valid` raises `ValueError` where voluptuous
@@ -523,9 +524,12 @@ Probatio does.
   is an `Any`: `isinstance` says `True`, it has `.validators`, and it reprs as
   `Any(None, <class 'int'>, msg=None)`. Probatio's `Maybe` is a validator class of
   its own: `isinstance(Maybe(int), Any)` is `False`, there is no `.validators`,
-  and it reprs as `Maybe(<class 'int'>, msg=None)`. What it accepts is the same.
-  A rejected value reports the wrapped schema's error (`expected int`, a
-  `TypeInvalid`), where voluptuous reports "not a valid value". Code that
+  and it reprs as `Maybe(<class 'int'>, msg=None)`. What it accepts is the same,
+  with one corner: Probatio lets through only `None` itself (`value is None`),
+  where voluptuous also lets through an object that compares equal to `None`. A
+  rejected value raises `MultipleInvalid` whose error is the wrapped schema's
+  (`expected int`, a `TypeInvalid`), where voluptuous reports "not a valid
+  value". Code that
   inspects a schema tree for `Any` nodes sees a `Maybe` instead.
 - **An unknown key under `PREVENT_EXTRA` (`{"name": str}` given `{"nmae": ...}`).**
   voluptuous raises a bare `Invalid("extra keys not allowed")`. Probatio raises

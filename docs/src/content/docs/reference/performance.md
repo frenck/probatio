@@ -42,7 +42,8 @@ itself into a flat function generated for its exact shape, with the per-key work
 unrolled and the common validators inlined. By default this is automatic: a hot
 schema compiles itself once it has been called enough to be worth it, and a one-shot
 schema stays interpreted. Anything off the happy path bails to the interpreted
-engine, so for pure validators the value and the error are identical. A validator
+engine, so for pure validators and default factories the value and the error
+are identical. A validator
 with side effects can run twice on a bail, and runs in schema order rather than
 input order; [the seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)
 has the details.

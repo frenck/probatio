@@ -30,9 +30,11 @@ with another mapping's keys merged in (nested mappings merge recursively). Two
 schemas compare equal when their definitions match, regardless of dict key order.
 
 Two keyword-only arguments are Probatio additions. `compile` opts one schema into
-a generated, faster validator: `True` always, `False` never, `None` (the default)
-follows the process-wide [compile policy](#compile-policy). `.compile()` does the
-same eagerly and returns the schema. `context` hands per-call state to validators
+a generated, faster validator: `True` on first use, `False` not unless `.compile()`
+is called, `None` (the default) follows the process-wide
+[compile policy](#compile-policy). `.compile()` generates it now and returns the
+schema. A shape the generator does not handle, like a bare `Schema(int)`, stays
+interpreted either way. `context` hands per-call state to validators
 that read `current_context()`; leaving it out inherits the context of an
 enclosing call, and an explicit `None` clears it.
 
@@ -89,7 +91,8 @@ The extra-key policy is set with the `extra` argument to `Schema`:
 ## Constants and sentinels
 
 - `UNDEFINED`: the "no value" sentinel for marker defaults.
-- `PASSTHROUGH`: the `default` for `Map` that returns an unmapped value unchanged.
+- `PASSTHROUGH`: pass it as `Map`'s `default` to return an unmapped value
+  unchanged. Without a `default`, a miss fails.
 - `Undefined`: the type of `UNDEFINED`, for `isinstance` checks.
 - `default_factory(value)`: normalize a marker default into a zero-argument
   factory (the voluptuous helper).
@@ -206,8 +209,8 @@ mean ...?`) and records them on the error's `candidates`.
   a new list.
 - `First(msg=None)`, `Last(msg=None)`: the first or last item of a sequence; an
   empty one fails.
-- `EmptyToNone(msg=None)`: turn an empty string or container into `None`, leaving
-  every other value alone.
+- `EmptyToNone(msg=None)`: turn an empty `str`, `bytes`, `list`, `tuple`, `dict`,
+  `set` or `frozenset` into `None`, leaving every other value alone.
 - `Map(mapping, *, default=UNDEFINED, msg=None)`: translate a value through
   `mapping`, like a status code to a name. A miss fails unless a `default` is
   given; `default=PASSTHROUGH` returns the value unchanged.
@@ -243,7 +246,8 @@ The transforms are plain functions; use them bare (`Lower`, not `Lower()`).
   characters.
 - `Split(sep=",", *, strip=True, drop_empty=True, msg=None)`: split a delimited
   string into a list, stripping items and dropping empty ones by default.
-  `Join(sep=",", *, msg=None)` is the inverse.
+  `Join(sep=",", *, msg=None)` joins a sequence of strings with `sep`. It is not
+  an exact inverse: the items `Split` dropped or stripped do not come back.
 - `Email(msg=None, clsoverride=None)`, `Url(msg=None, clsoverride=None)`,
   `FqdnUrl(msg=None, clsoverride=None)`: format validators that avoid
   backtracking regular expressions. Call them: `Email()`.

@@ -9,8 +9,8 @@ schema, with the common per-key work unrolled and the common validators inlined.
 It is faster, and it is the same result: on a representative config schema,
 compiling takes a validation from roughly 2 µs to under 1 µs, about seven times
 faster than the same schema in voluptuous (see [Numbers](#numbers)). With pure
-validators, compiling only changes speed, never what a schema accepts, rejects, or
-how it reports an error. A validator with side effects can see the difference:
+validators and default factories, compiling only changes speed, never what a schema accepts, rejects, or
+how it reports an error. One with side effects can see the difference:
 the "Keep validators pure" caution under
 [What compiles](#what-compiles-and-what-does-not) and
 [the seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)

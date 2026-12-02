@@ -107,8 +107,10 @@ default. If you rely on construction-time schema errors, stay eager.
 
 A schema reads its `extra` and `required` settings when it builds. Under `EAGER`
 that is construction, so reassigning `schema.extra` afterwards changes nothing.
-Under `LAZY` the build waits for the first validation, and a reassignment made
-before it still takes effect; one made after it does not. That window is not
+Under `LAZY` a plain top-level `Schema` waits for its first validation to build,
+and a reassignment made before it still takes effect; one made after it does
+not. A `Schema` subclass and the branches inside a combinator build at
+construction even under `LAZY`, so for them a reassignment never takes effect. That window is not
 something to plan around (an explicit `compile=` and `.compile()` close it
 early), so build a new schema with the settings you want instead. voluptuous
 reads `extra` on every validation, so this is a documented
