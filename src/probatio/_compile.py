@@ -64,8 +64,9 @@ if TYPE_CHECKING:
 
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
 # compile runs). Held as a plain reference so this module needs no import of
-# ``schema``, breaking what would otherwise be an import cycle. Only ``compile_node``
-# reads it, to recognize a nested ``Schema`` reused as a mapping value.
+# ``schema``, breaking what would otherwise be an import cycle. ``compile_node`` reads
+# it to recognize a nested ``Schema`` reused as a mapping value, and the code
+# generator to follow one when it looks for a recursive ``$ref``.
 _SCHEMA_CLS: Any = None
 
 

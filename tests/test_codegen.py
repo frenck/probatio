@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
 from types import MappingProxyType
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -28,6 +28,7 @@ from probatio import (
     Coerce,
     CompilePolicy,
     DataclassSchema,
+    ExactSequence,
     Exclusive,
     Forbidden,
     In,
@@ -37,6 +38,7 @@ from probatio import (
     Longitude,
     Match,
     Maybe,
+    Msg,
     MultipleInvalid,
     Negative,
     NonNegative,
@@ -48,15 +50,30 @@ from probatio import (
     Schema,
     Self,
     SmallFloat,
+    SomeOf,
+    TaggedUnion,
     TypedDictSchema,
+    Union,
+    Unordered,
     from_json_schema,
+    from_openapi,
     set_compile_policy,
 )
 from probatio._codegen import _emitters, compile_mapping
 from probatio._engine import _MappingValidator
-from probatio.codecs.jsonschema import _DeferredRef
+from probatio.codecs.jsonschema import (
+    _ContainsCount,
+    _DeferredRef,
+    _JsonNumberType,
+    _JsonPrefixItems,
+    _Not,
+    _WhenType,
+)
 from probatio.schema import _AUTO_COMPILE_THRESHOLD
 from tests import strategies
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _is_compiled(schema: Schema) -> bool:
@@ -472,27 +489,63 @@ def test_recursive_ref_mapping_is_not_generatable() -> None:
     assert compile_mapping(mapping._compiled) is None
 
 
-def test_recursive_ref_inside_a_combinator_is_not_generatable() -> None:
-    """A recursive $ref nested in an Any value is found by the combinator walk."""
+def _ref() -> _DeferredRef:
+    """A resolved ``$ref`` placeholder, the way the JSON Schema decoder builds one."""
     ref = _DeferredRef()
     ref.schema = Schema({"v": int})
-    mapping = Schema({"next": Any(int, ref)})
+    return ref
+
+
+# Every way a value can wrap a ``$ref`` so the mapping calls it opaquely. The
+# generator has to see through each of them, or a deep failure cascades.
+_HIDDEN_REF = {
+    "Any": lambda ref: Any(int, ref),
+    "All": All,
+    "list": lambda ref: [ref],
+    "tuple": lambda ref: (ref,),
+    "Maybe": Maybe,
+    "Msg": lambda ref: Msg(ref, "bad"),
+    "SomeOf": lambda ref: SomeOf([ref, None], min_valid=1, max_valid=1),
+    "Union": lambda ref: Union(ref, None),
+    "TaggedUnion": lambda ref: TaggedUnion("t", {"a": ref}),
+    "ExactSequence": lambda ref: ExactSequence([ref]),
+    "Unordered": lambda ref: Unordered([ref]),
+    "nested mapping": lambda ref: {"m": ref},
+    "nested mapping key": lambda ref: {Required("m"): int, ref: int},
+    "nested Schema": lambda ref: Schema({"m": ref}),
+    "Maybe of a nested Schema": lambda ref: Maybe(Schema({"m": [ref]})),
+    "decoder not": _Not,
+    "decoder type scope": lambda ref: _WhenType(list, [ref]),
+    "decoder contains": lambda ref: _ContainsCount(ref, 1, None),
+    "decoder prefixItems": lambda ref: _JsonPrefixItems([ref], 1, 1),
+}
+
+
+@pytest.mark.parametrize("wrap", _HIDDEN_REF.values(), ids=_HIDDEN_REF.keys())
+def test_a_recursive_ref_hidden_in_a_wrapper_is_not_generatable(wrap: Callable) -> None:
+    """A $ref anywhere a mapping value can call into keeps the mapping interpreted."""
+    mapping = Schema({"next": wrap(_ref()), "v": int})
     assert isinstance(mapping._compiled, _MappingValidator)
     assert compile_mapping(mapping._compiled) is None
 
 
-def test_recursive_ref_inside_a_list_is_not_generatable() -> None:
-    """A recursive $ref wrapped in a list value is found by the sequence walk.
-
-    The list is inlined into this same mapping, so a back-reference in its element
-    would compile and reintroduce the exponential bail cascade. The guard descends
-    into the list the way it descends into a combinator.
-    """
-    ref = _DeferredRef()
-    ref.schema = Schema({"v": int})
-    mapping = Schema({"children": [ref]})
-    assert isinstance(mapping._compiled, _MappingValidator)
-    assert compile_mapping(mapping._compiled) is None
+@pytest.mark.parametrize(
+    "value",
+    [
+        Maybe(int),
+        Msg(int, "x"),
+        All(Coerce(int), Range(1, 10)),
+        Any(int, None),
+        Schema({"m": int}),
+        {"m": Maybe({"k": str})},
+        [Msg(str, "x")],
+    ],
+    ids=["Maybe", "Msg", "All", "Any", "nested Schema", "nested mapping", "list"],
+)
+def test_a_wrapper_without_a_ref_still_generates(value: object) -> None:
+    """Seeing through wrappers keeps every ordinary mapping generatable."""
+    schema = Schema({"a": value, "b": int, "c": value}, compile=True).compile()
+    assert _is_compiled(schema)
 
 
 def test_recursive_ref_schema_validates_deep_data_cheaply() -> None:
@@ -519,6 +572,123 @@ def test_recursive_ref_schema_validates_deep_data_cheaply() -> None:
 
     with pytest.raises(MultipleInvalid, match="nested too deeply"):
         schema(deep)
+
+
+# Recursive documents whose ``$ref`` hides behind a wrapper the decoder builds,
+# each with how one level of data nests inside the next. Every shape cascaded
+# exponentially before the generator learned to see through its wrapper.
+_RECURSIVE_SHAPES = {
+    "nullable": (lambda ref: {**ref, "nullable": True}, lambda inner: inner),
+    "not not": (lambda ref: {"not": {"not": ref}}, lambda inner: inner),
+    "typeless items": (lambda ref: {"items": ref}, lambda inner: [inner]),
+    "nullable array": (
+        lambda ref: {"type": "array", "nullable": True, "items": ref},
+        lambda inner: [inner],
+    ),
+    "contains": (lambda ref: {"type": "array", "contains": ref}, lambda inner: [inner]),
+    "additionalProperties": (
+        lambda ref: {"type": "object", "additionalProperties": ref},
+        lambda inner: {"k": inner},
+    ),
+    "nested object": (
+        lambda ref: {"type": "object", "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "typeless nested object": (
+        lambda ref: {"properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "nullable nested object": (
+        lambda ref: {"type": "object", "nullable": True, "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "type list nested object": (
+        lambda ref: {"type": ["object", "null"], "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "nested object with minProperties": (
+        lambda ref: {"type": "object", "minProperties": 1, "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+}
+
+
+def _integer_checks(
+    monkeypatch: pytest.MonkeyPatch, document: dict, wrap: Callable, depth: int
+) -> int:
+    """Count the integer checks one deep failing validation of ``document`` runs."""
+    calls = 0
+    check = _JsonNumberType.__call__
+
+    def counting(self: _JsonNumberType, value: object) -> object:
+        """Count the call, then check as usual."""
+        nonlocal calls
+        calls += 1
+        return check(self, value)
+
+    monkeypatch.setattr(_JsonNumberType, "__call__", counting)
+    schema = from_openapi(document)
+
+    data: object = {"v": "x"}
+    for _ in range(depth):
+        data = {"n": wrap(data), "v": 1}
+    with pytest.raises(MultipleInvalid):
+        schema(data)
+
+    monkeypatch.setattr(_JsonNumberType, "__call__", check)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "wrap"), _RECURSIVE_SHAPES.values(), ids=_RECURSIVE_SHAPES.keys()
+)
+@pytest.mark.parametrize("pointer", ["#", "#/$defs/node"])
+def test_a_deep_failure_through_a_decoded_recursive_ref_stays_linear(
+    monkeypatch: pytest.MonkeyPatch,
+    value_schema: Callable,
+    wrap: Callable,
+    pointer: str,
+) -> None:
+    """A recursive $ref behind any decoder wrapper costs work linear in the depth."""
+    set_compile_policy(CompilePolicy.ON)
+    node = {
+        "type": "object",
+        "properties": {"n": value_schema({"$ref": pointer}), "v": {"type": "integer"}},
+    }
+    document = node if pointer == "#" else {"$ref": pointer, "$defs": {"node": node}}
+
+    shallow = _integer_checks(monkeypatch, document, wrap, 5)
+    deep = _integer_checks(monkeypatch, document, wrap, 10)
+    # Twice the depth: about twice the checks. A cascade doubles them per level,
+    # 32 times as many here.
+    assert deep <= 3 * shallow
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_a_deep_failure_through_a_chain_of_refs_stays_linear(
+    monkeypatch: pytest.MonkeyPatch, *, nullable: bool
+) -> None:
+    """A chain of non-recursive $refs nests as deep as a loop, and must not cascade."""
+    set_compile_policy(CompilePolicy.ON)
+
+    def chain(length: int) -> dict:
+        """A ``$defs`` chain ``length`` objects long, each one holding the next."""
+        defs: dict = {
+            f"d{length}": {"type": "object", "properties": {"v": {"type": "integer"}}}
+        }
+        for index in reversed(range(length)):
+            ref: dict = {"$ref": f"#/$defs/d{index + 1}"}
+            if nullable:
+                ref["nullable"] = True
+            defs[f"d{index}"] = {
+                "type": "object",
+                "properties": {"n": ref, "v": {"type": "integer"}},
+            }
+        return {"$ref": "#/$defs/d0", "$defs": defs}
+
+    shallow = _integer_checks(monkeypatch, chain(5), lambda inner: inner, 5)
+    deep = _integer_checks(monkeypatch, chain(10), lambda inner: inner, 10)
+    assert deep <= 3 * shallow
 
 
 @dataclass

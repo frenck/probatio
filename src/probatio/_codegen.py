@@ -42,6 +42,7 @@ from math import isfinite
 from types import CodeType
 from typing import TYPE_CHECKING, Any
 
+from probatio import _compile
 from probatio._engine import (
     ALLOW_EXTRA,
     PREVENT_EXTRA,
@@ -152,25 +153,58 @@ def define_function(
     return namespace[name]  # type: ignore[no-any-return]
 
 
-def _holds_recursive_ref(value: Any) -> bool:
-    """Report whether a value schema is (or inlines) a recursive ``$ref``.
+# The containers a schema declaration nests its children in. A tuple of types, not
+# ``list | tuple | ...``: building that union on every visit costs more than the
+# rest of the visit put together.
+_COLLECTIONS = (list, tuple, set, frozenset)
 
-    A recursive reference validates by re-entering the same schema. Compiling a
-    mapping that holds one is unsafe: on a deep failure the generated function bails
-    to the interpreted engine, which re-validates the whole nested subtree, and at
-    every level up the stack, an exponential cascade. So the generator leaves such a
-    mapping interpreted, the same way it leaves ``Self`` recursion interpreted. The
-    walk descends the combinators it would otherwise inline (``All``/``Any`` expose
-    ``validators``) and the elements of a sequence value schema (``[ref]``), which is
-    inlined into this same mapping; a nested mapping value is a separate compilation
-    that guards itself, so it is not walked here.
+
+def _reaches_recursive_ref(values: list[Any]) -> bool:
+    """Report whether any of a mapping's value schemas can reach a recursive ``$ref``.
+
+    A recursive reference validates by re-entering a schema it sits inside. A mapping
+    on that loop must stay interpreted, the way ``Self`` recursion does. Generated,
+    it calls the loop as an opaque validator, so a failure deep in the data bails at
+    every level and each bail re-validates the whole subtree below it: twice the work
+    per level of nesting, which is exponential in a depth the data chooses.
+
+    So the walk follows everything a value can call into, not just the values the
+    generator would inline: nested mappings and sequences, a nested ``Schema``, and
+    the children any wrapper exposes through ``__probatio_child_schemas__`` (a
+    combinator, ``Maybe``, ``Msg``, the JSON Schema decoder's own wrappers). Missing
+    one hides the reference again. It stops at the reference itself, so it never
+    walks around the loop. The decoder marks every reference, not only one that
+    closes a loop (see ``_DeferredRef``).
+
+    Iterative, with a seen set, so a long or shared declaration costs one visit per
+    node and never the Python stack.
     """
-    if getattr(value, "_probatio_recursive_ref", False):
-        return True
-    if isinstance(value, (list, tuple)):
-        return any(_holds_recursive_ref(member) for member in value)
-    sub = getattr(value, "validators", None)
-    return sub is not None and any(_holds_recursive_ref(member) for member in sub)
+    schema_cls = _compile._SCHEMA_CLS  # noqa: SLF001
+    pending = list(values)
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        # A type is a leaf, and by far the most common one: a type check holds no
+        # reference (a validator class used as a schema has an unbound hook, too).
+        if isinstance(node, type) or id(node) in seen:
+            continue
+        seen.add(id(node))
+
+        if isinstance(node, dict):
+            pending.extend(node.keys())
+            pending.extend(node.values())
+        elif isinstance(node, _COLLECTIONS):
+            pending.extend(node)
+        elif getattr(node, "_probatio_recursive_ref", False):
+            return True
+        elif isinstance(node, schema_cls):
+            pending.append(node.schema)
+        else:
+            child_schemas = getattr(node, "__probatio_child_schemas__", None)
+            if child_schemas is not None:
+                pending.extend(child_schemas())
+
+    return False
 
 
 def _is_generatable(validator: _MappingValidator) -> bool:
@@ -191,8 +225,9 @@ def _is_generatable(validator: _MappingValidator) -> bool:
         # ``repr`` (``<Svc.TURN_ON: 'turn_on'>``) is not valid source to emit, so it
         # stays interpreted (the engine handles it).
         and type(candidate.key_schema) is str
-        and not _holds_recursive_ref(candidate.value_schema)
         for candidate in validator._candidates  # noqa: SLF001
+    ) and not _reaches_recursive_ref(
+        [candidate.value_schema for candidate in validator._candidates]  # noqa: SLF001
     )
 
 

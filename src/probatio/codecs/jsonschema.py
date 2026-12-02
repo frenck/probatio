@@ -1897,16 +1897,19 @@ _JSON_NUMBER = _JsonNumberType(integer=False)
 class _DeferredRef:
     """A placeholder for a ``$ref``, resolved once its target schema is built.
 
-    Returned for a recursive reference (a ``$ref`` met while its own target is
-    still being built) so the recursion binds to the *referenced node*, not the
+    Every ``$ref`` decodes to one, so a recursive reference (a ``$ref`` met while
+    its own target is still being built) binds to the *referenced node*, not the
     document root. Its ``schema`` is always set before any validation runs.
     """
 
-    # Validating a ``$ref`` re-enters the same schema, so the code generator must
-    # not compile a mapping holding one: a deep failure would make every level bail
-    # to the interpreted engine and re-validate its whole subtree, an exponential
-    # cascade. This marks the value so ``probatio._codegen`` leaves such a mapping
-    # interpreted, the same way ``Self`` recursion is left interpreted.
+    # Validating a ``$ref`` can re-enter the same schema, so the code generator must
+    # not compile a mapping that can reach one: a deep failure would make every
+    # level bail to the interpreted engine and re-validate its whole subtree, an
+    # exponential cascade. This marks the value so ``probatio._codegen`` leaves such
+    # a mapping interpreted, the same way ``Self`` recursion is left interpreted.
+    # Every reference carries it, not only one that closes a loop: a chain of
+    # references nests one schema in the next just as deeply, and cascades the same
+    # way on a failure at its far end.
     _probatio_recursive_ref = True
 
     def __init__(self) -> None:
@@ -2331,6 +2334,10 @@ class _Not:
         """Render readably for error paths."""
         return f"Not({self._schema.schema!r})"
 
+    def __probatio_child_schemas__(self) -> tuple[Any, ...]:
+        """Return the raw child schema, so the code generator can see a ``$ref`` in it."""
+        return (self.subschema,)
+
     def __call__(self, value: Any) -> Any:
         """Return the value if the subschema rejects it, else raise Invalid."""
         try:
@@ -2470,6 +2477,10 @@ class _JsonPrefixItems:
             f"JsonPrefixItems({self.validators!r}, "
             f"shortest={self.shortest}, longest={self.longest})"
         )
+
+    def __probatio_child_schemas__(self) -> tuple[Any, ...]:
+        """Return the raw position schemas, so the code generator can see a ``$ref``."""
+        return tuple(self.validators)
 
     def __call__(self, value: Any) -> Any:
         """Return the list if its length is in range and each position is valid."""
@@ -2740,6 +2751,10 @@ class _WhenType:
             else "|".join(base.__name__ for base in self.base)
         )
         return f"WhenType({names}, {self._schema.schema!r})"
+
+    def __probatio_child_schemas__(self) -> tuple[Any, ...]:
+        """Return the raw child schema, so the code generator can see a ``$ref`` in it."""
+        return (self.subschema,)
 
     def __call__(self, value: Any) -> Any:
         """Validate instances of the type; pass every other value through."""
@@ -3638,6 +3653,10 @@ class _ContainsCount:
     def __repr__(self) -> str:
         """Render readably for error paths."""
         return f"ContainsCount(min={self.minimum}, max={self.maximum})"
+
+    def __probatio_child_schemas__(self) -> tuple[Any, ...]:
+        """Return the raw item schema, so the code generator can see a ``$ref`` in it."""
+        return (self.item,)
 
     def __call__(self, value: Any) -> Any:
         """Return the value if the matching-item count is in range, else raise."""
