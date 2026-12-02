@@ -88,6 +88,9 @@ from probatio.schema import (
 )
 from probatio.validators import All, Any, Coerce, ExactSequence, In, Map, Maybe, Union
 
+if TYPE_CHECKING:
+    from probatio._protocols import SelfValidateHook
+
 __all__ = [
     "DataclassSchema",
     "TypedDictSchema",
@@ -166,9 +169,13 @@ def _base_asserts_the_result(base_schema: TypingAny) -> bool:
     running first.
     """
     if isinstance(base_schema, type):
-        return not issubclass(base_schema, enum.Enum) and not callable(
-            getattr(base_schema, "__probatio_validate__", None)
+        if issubclass(base_schema, enum.Enum):
+            return False
+
+        validate: SelfValidateHook | None = getattr(
+            base_schema, "__probatio_validate__", None
         )
+        return not callable(validate)
     if isinstance(base_schema, Maybe):
         return _base_asserts_the_result(base_schema.validator)
     if isinstance(base_schema, (Any, Union)):
