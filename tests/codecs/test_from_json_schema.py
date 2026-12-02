@@ -27,7 +27,7 @@ from probatio import (
     to_json_schema,
     to_openapi,
 )
-from probatio.codecs._shared import compile_ecma_pattern
+from probatio.codecs._shared import _opens_a_class_on_a_bracket, compile_ecma_pattern
 from probatio.codecs.jsonschema import _JsonPrefixItems
 from probatio.error import LengthInvalid, SchemaError, SequenceTypeInvalid
 from probatio.markers import Forbidden
@@ -1982,7 +1982,15 @@ def test_a_decoded_not_pattern_lets_a_unicode_digit_through() -> None:
 
 @pytest.mark.parametrize(
     "pattern",
-    [r"^\d+$", r"[\s\S]", r"^\D.$", r"[^a\S]\b", r"^[a-z-\s]+$", r"^[a-z-\S]+$"],
+    [
+        r"^\d+$",
+        r"[\s\S]",
+        r"^\D.$",
+        r"[^a\S]\b",
+        r"^[a-z-\s]+$",
+        r"^[a-z-\S]+$",
+        r"^[\]]$",
+    ],
 )
 def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
     """The decoder reads ECMA escapes its own way, but encodes the source unchanged."""
@@ -2002,6 +2010,18 @@ def test_a_decoded_python_only_pattern_does_not_go_back_out() -> None:
         to_json_schema(from_json_schema(document), strict=True)
     with pytest.raises(SchemaError):
         to_openapi(from_openapi(document), strict=True)
+
+
+@pytest.mark.parametrize("source", ["[]a]", "[^]", "a[]"])
+def test_a_class_opening_on_a_bracket_is_found(source: str) -> None:
+    """A class that opens on ``]`` is found, wherever it stands."""
+    assert _opens_a_class_on_a_bracket(source)
+
+
+@pytest.mark.parametrize("source", ["[[]]", "[a[]", r"[\]]", r"\[]"])
+def test_a_bracket_inside_a_class_is_not_an_opening(source: str) -> None:
+    """``[]`` inside a class (a member ``[``, then the close) is not an opening."""
+    assert not _opens_a_class_on_a_bracket(source)
 
 
 def test_a_decoded_octal_escape_keeps_its_length_beside_non_space() -> None:

@@ -2537,7 +2537,6 @@ _PYTHON_ONLY_REGEX = re.compile(
     # ``[]`` as a class that matches nothing and ``[^]`` as one that matches all
     r"|(?<!\\)(?:\\\\)*\[\^?\]",
 )
-_EMPTY_CLASS_OPENING = re.compile(r"(?<!\\)(?:\\\\)*\[\^?\]")
 
 
 def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
@@ -2922,6 +2921,22 @@ def _class_with_whitespace(
     return f"(?:[^{whitespace}]|(?=[{body}])[{whitespace}])"
 
 
+def _opens_a_class_on_a_bracket(source: str) -> bool:
+    """Whether a class opens on ``]``, which Python reads as its first member.
+
+    Read by tokens, not text: in ``[[]]`` the ``[]`` is a member ``[`` and the
+    ``]`` that closes the class, the same in both dialects.
+    """
+    previous = None
+    for token in _regex_tokens(source):
+        if previous in {"[", "[^"} and token.in_class and token.text == "]":
+            return True
+
+        previous = token.text
+
+    return False
+
+
 def compile_ecma_pattern(source: str) -> re.Pattern[str]:
     r"""Compile an ECMA-262 ``pattern`` into a Python pattern that matches the same.
 
@@ -2941,7 +2956,7 @@ def compile_ecma_pattern(source: str) -> re.Pattern[str]:
     # ECMA reads a class that opens on ``]`` as empty (``[]`` matches nothing,
     # ``[^]`` anything), Python as a literal ``]`` member: ``[]a]`` would take
     # ``"a"``, which ECMA never matches. Refused rather than guessed.
-    if _EMPTY_CLASS_OPENING.search(source):
+    if _opens_a_class_on_a_bracket(source):
         message = "a class that opens on ']' reads otherwise in ECMA-262"
         raise re.error(message, source)
 
