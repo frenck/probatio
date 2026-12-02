@@ -152,9 +152,9 @@ and #412.
   ([issue #281](https://github.com/alecthomas/voluptuous/issues/281)), partly.**
   `Check(predicate, msg)` and `RequiredIf`, `RequiredWith`, and
   `RequiredWithout` cover the common cases as validators on the whole mapping,
-  with your message and without leaking an exception from the predicate. A
-  validator on one key still cannot read the other keys, and the error points
-  at the mapping, not at a key.
+  with your message and without leaking an exception from the predicate. The
+  `RequiredIf` family reports the missing key's path; a failed `Check` points at
+  the mapping. A validator on one key still cannot read the other keys.
 
 The order of the output and the errors does not depend on the hash seed either.
 In voluptuous 0.16.0, the order of "required key not provided" errors, and the
@@ -163,7 +163,9 @@ five missing required keys, seed 1 reports `charlie` first and seed 2 reports
 `echo` first. That was [issue #484](https://github.com/alecthomas/voluptuous/issues/484),
 fixed on the upstream main branch in
 [PR #545](https://github.com/alecthomas/voluptuous/pull/545) but not in a
-release yet. Probatio follows the schema's declaration order on every run:
+release yet. In Probatio the order is the same on every run: errors and plain
+`Required`/`Optional` defaults follow the schema's declaration order (an
+`Exclusive` group's default is filled after them):
 
 ```python
 from probatio import MultipleInvalid, Optional, Required, Schema
