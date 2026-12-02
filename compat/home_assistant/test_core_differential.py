@@ -206,7 +206,7 @@ def test_load_known_differences_missing_file(tmp_path: Path) -> None:
 def test_load_known_differences_undecodable_file(tmp_path: Path) -> None:
     """A list that is not valid UTF-8 is a setup error, not a crash."""
     path = tmp_path / "known.txt"
-    path.write_bytes(b"t.py::a  # caf\xe9\n")
+    path.write_bytes(b"t.py::a  # \xff\xfe\n")
 
     with pytest.raises(SetupError, match="Cannot read the known differences"):
         load_known_differences(path)
