@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
-from probatio._messages import plain_strings
+from probatio._messages import plain_string, plain_strings
 from probatio.error import (
     DictInvalid,
     ExclusiveInvalid,
@@ -719,7 +719,7 @@ class _MappingValidator:
                         self._group_msg(members),
                         path=[VirtualPathComponent(group)],
                         translation_key="exclusive_group",
-                        placeholders={"group": group},
+                        placeholders={"group": plain_string(group)},
                     ),
                 )
             elif present == 0:
@@ -737,7 +737,7 @@ class _MappingValidator:
                         self._group_msg(members),
                         path=[VirtualPathComponent(group)],
                         translation_key="inclusive_group",
-                        placeholders={"group": group},
+                        placeholders={"group": plain_string(group)},
                     ),
                 )
 
