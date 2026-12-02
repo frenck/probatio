@@ -1683,6 +1683,13 @@ def _oa_merge_parts(
     ``enum: [1]`` and ``enum: [true]`` are different there, however Python
     compares them, so they keep their own branches.
     """
+    # A part that turns null away decides null for the whole ``All``, so the
+    # other parts no longer need to admit it. Their ``nullable`` would otherwise
+    # keep them apart under ``allOf`` below, and a decoded nullable enum
+    # (``Maybe(All(enum, type))``) would come back in a larger form every trip.
+    if any(_shuts_out_null(part) for part in parts):
+        parts = [_without_null(part) for part in parts]
+
     merged: dict[str, Any] = {}
     all_of: list[dict[str, Any]] = []
     fallback = False
@@ -1720,6 +1727,46 @@ def _oa_merge_parts(
 
     settled = settle_bounds(merged, all_of)
     return _widen_for_ensure_list(settled, version, leading=leading)
+
+
+def _shuts_out_null(part: dict[str, Any]) -> bool:
+    """Whether a rendered part turns null away, whatever its siblings say.
+
+    A named type other than null does, unless the part is ``nullable``.
+    """
+    part_type = part.get("type")
+    return (
+        isinstance(part_type, str)
+        and part_type != "null"
+        and part.get("nullable") is not True
+    )
+
+
+def _without_null(part: dict[str, Any]) -> dict[str, Any]:
+    """Drop what a nullable enum part does to admit null, keeping its other members.
+
+    Only for an ``All`` that turns null away elsewhere, so the part keeps every
+    value it took apart from null. An enum of null alone, or the nullable object
+    3.0 spells null with, is left taking nothing.
+
+    Any other nullable part stays as it is and keeps its own ``allOf`` branch:
+    without its flag, an open nullable object would drop out of the merge
+    altogether, and the object it asked for with it.
+    """
+    if isinstance(part, _NullOn30):
+        return dict(_NOTHING)
+
+    enum = part.get("enum")
+    if part.get("nullable") is not True or not isinstance(enum, list):
+        return part
+
+    members = [member for member in enum if member is not None]
+    if not members:
+        return dict(_NOTHING)
+
+    stripped = {key: value for key, value in part.items() if key != "nullable"}
+    stripped["enum"] = members
+    return stripped
 
 
 def _with_type_scoped(
@@ -2027,6 +2074,15 @@ def _oa_enum(values: list[Any]) -> dict[str, Any]:
     return result
 
 
+class _NullOn30(dict[str, Any]):
+    """The nullable object ``_oa_null`` spells null with on OpenAPI 3.0.
+
+    A type of its own, so an ``All`` merge knows this part stands for null alone.
+    A ``custom_serializer`` can return the same keywords for a nullable object,
+    and that one takes every object as well, so the contents cannot tell.
+    """
+
+
 def _oa_null(version: str) -> dict[str, Any]:
     """Render ``None`` per the OpenAPI version.
 
@@ -2038,7 +2094,9 @@ def _oa_null(version: str) -> dict[str, Any]:
         return {"type": "null"}
 
     note_widening()
-    return {"type": "object", "nullable": True, "description": "Must be null"}
+    return _NullOn30(
+        {"type": "object", "nullable": True, "description": "Must be null"}
+    )
 
 
 def _oa_any(

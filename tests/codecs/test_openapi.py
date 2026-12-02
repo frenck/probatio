@@ -3606,6 +3606,7 @@ _NULLABLE_PARTS = {
     "maybe_any": lambda: probatio.Maybe(probatio.Any(str, int)),
     "none": lambda: None,
     "length": lambda: probatio.Length(max=3),
+    "str": lambda: str,
 }
 
 
@@ -3655,6 +3656,114 @@ def test_all_of_one_nullable_part_stays_merged(version: str) -> None:
     )
 
     assert "allOf" not in document
+
+
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        pytest.param(
+            lambda: probatio.Maybe(probatio.In(["a"])),
+            {"type": "string", "enum": ["a"]},
+            id="maybe_in",
+        ),
+        pytest.param(
+            lambda: probatio.In(["a", None]),
+            {"type": "string", "enum": ["a"]},
+            id="in_with_none",
+        ),
+        pytest.param(
+            lambda: probatio.In([None]), {"not": {}, "type": "string"}, id="null_alone"
+        ),
+        pytest.param(lambda: None, {"not": {}, "type": "string"}, id="none"),
+    ],
+)
+def test_a_sibling_that_shuts_null_out_merges_a_nullable_part(
+    part: Any, expected: dict[str, Any]
+) -> None:
+    """A typed sibling decides null for the ``All``, so a nullable part merges on 3.0."""
+    schema = Schema(probatio.All(part(), str))
+    document = to_openapi(schema)
+
+    assert document == expected
+    for value in (None, "a", "b", {}):
+        assert _validates(document, "3.0", value) is _accepts(schema, value), value
+
+
+def test_a_serializer_answer_shaped_like_the_null_spelling_keeps_its_objects() -> None:
+    """A nullable object from a serializer is not mistaken for the 3.0 null spelling."""
+
+    def serializer(node: Any) -> Any:
+        if isinstance(node, probatio.Maybe):
+            return {"type": "object", "nullable": True, "description": "Must be null"}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.All(probatio.Maybe(dict), dict))
+    document = to_openapi(schema, custom_serializer=serializer)
+
+    assert _accepts(schema, {})
+    assert _validates(document, "3.0", {})
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_nullable_object_beside_a_string_still_takes_nothing(version: str) -> None:
+    """A nullable object keeps its own branch, so its object still clashes with a string."""
+    schema = Schema(probatio.All(probatio.Maybe(dict), str))
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in (None, "a", {}, 1):
+        assert not _accepts(schema, value), value
+        assert not _validates(document, version, value), value
+
+
+def test_a_decoded_nullable_enum_comes_back_as_it_went_in_on_3_0() -> None:
+    """A nullable enum read back in renders the same 3.0 document every trip."""
+    document = to_openapi(probatio.from_openapi({"enum": [1, None]}))
+
+    assert document == {"type": "integer", "enum": [1, None], "nullable": True}
+    assert to_openapi(probatio.from_openapi(document)) == document
+
+
+_NULLABLE_ENUM_DOCUMENTS = [
+    {"enum": [1, None]},
+    {"enum": ["x", None]},
+    {"enum": [1, "a", None]},
+    {"enum": [None]},
+    {"enum": [True, None]},
+    {"enum": [1.5, None]},
+    {"const": None},
+    {"const": "x", "nullable": True},
+    {"type": "integer", "enum": [1], "nullable": True},
+    {"type": "number", "enum": [1, None], "nullable": True},
+    {"type": "string", "enum": ["x", None], "nullable": True},
+    {"anyOf": [{"type": "null"}, {"const": "x"}]},
+    {"anyOf": [{"enum": [None], "nullable": True}, {"enum": [1, "a"]}]},
+    {"type": "array", "items": {"enum": [1, None]}},
+    {"type": "object", "properties": {"a": {"enum": ["a", None]}}},
+    {"type": "object", "additionalProperties": {"enum": [0, None], "nullable": True}},
+]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(document, id=json.dumps(document))
+        for document in _NULLABLE_ENUM_DOCUMENTS
+    ],
+)
+def test_nullable_enums_reach_a_fixed_point_on_3_0(document: dict[str, Any]) -> None:
+    """A nullable enum or const settles within two 3.0 trips and stays put after."""
+    trips = [document]
+    for _ in range(4):
+        trips.append(to_openapi(probatio.from_openapi(trips[-1])))
+
+    assert trips[2] == trips[3] == trips[4]
+
+    # Settling must not cost a value: each trip still takes what the input took.
+    schema = probatio.from_openapi(document)
+    for value in (None, 0, 1, 1.5, True, "a", "x", {}, [], [1], [None], {"a": None}):
+        if _accepts(schema, value):
+            for trip in trips[1:]:
+                assert _validates(trip, "3.0", value), (trip, value)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
