@@ -1994,6 +1994,9 @@ def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
     [
         pytest.param("(?u)a", id="unicode_flag_beside_ascii"),
         pytest.param("a[bc", id="unterminated_class"),
+        pytest.param(r"[\x00-\s]", id="range_ending_on_whitespace"),
+        pytest.param(r"[\s-z]", id="range_starting_on_whitespace"),
+        pytest.param(r"[\x00-\Sz]", id="range_ending_on_non_whitespace"),
         pytest.param("a)", id="unbalanced_group"),
     ],
 )

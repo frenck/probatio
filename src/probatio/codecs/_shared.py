@@ -2805,10 +2805,12 @@ def _spell_whitespace(
     outside |= outside_a_class or {}
     parts: list[str] = []
     members: list[str] = []
+    written: list[str] = []
     in_class = negated = excludes_whitespace = False
     for token in _regex_tokens(source):
         text = token.text
         if token.in_class:
+            written.append(text)
             if text == r"\s":
                 members.append(whitespace)
             elif text == r"\S":
@@ -2817,6 +2819,7 @@ def _spell_whitespace(
                 members.append(text)
         elif in_class:
             # The token after the members is the ``]`` that closes the class.
+            _refuse_a_range_on_whitespace(written, source)
             body = "".join(members)
             parts.append(
                 _class_with_whitespace(
@@ -2825,7 +2828,7 @@ def _spell_whitespace(
             )
             in_class = False
         elif text in {"[", "[^"}:
-            members, in_class, excludes_whitespace = [], True, False
+            members, written, in_class, excludes_whitespace = [], [], True, False
             negated = token.negated
         else:
             parts.append(outside.get(text, text))
@@ -2837,6 +2840,26 @@ def _spell_whitespace(
         raise re.error(message, source)
 
     return "".join(parts)
+
+
+def _refuse_a_range_on_whitespace(written: list[str], source: str) -> None:
+    r"""Refuse a class where ``\s`` or ``\S`` stands at one end of a ``-``.
+
+    Python refuses such a range outright. ECMA-262 (without the ``u`` flag)
+    reads the ``-`` beside a class escape as a literal, but the spelled-out list
+    put in its place would end a range there: ``[\x00-\s]`` would take ``\x05``
+    and turn ``-`` away. Refusing is the reading Python already has.
+    """
+    for index, text in enumerate(written):
+        if text not in {r"\s", r"\S"}:
+            continue
+
+        # A ``-`` first or last in the class is a literal, not a range.
+        closes_a_range = index >= 2 and written[index - 1] == "-"
+        opens_a_range = index + 2 < len(written) and written[index + 1] == "-"
+        if closes_a_range or opens_a_range:
+            message = f"bad character range next to {text}"
+            raise re.error(message, source)
 
 
 def _class_with_whitespace(
