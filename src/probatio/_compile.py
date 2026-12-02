@@ -981,9 +981,7 @@ def _compile_nested_schema(schema: Any) -> CompiledSchema | None:
     schema._ensure_built()  # noqa: SLF001
     if _COMPILING_FOR_COMBINATOR.get() or schema._uses_self:  # noqa: SLF001
         return None
-    # An armed schema parks its engine in ``_interpreted`` (``_compiled`` is the
-    # bootstrap); an unarmed one holds it in ``_compiled``.
-    engine = schema.__dict__.get("_interpreted", schema._compiled)  # noqa: SLF001
+    engine = schema._interpreted_validator()  # noqa: SLF001
     if not isinstance(engine, (_MappingValidator, _SequenceValidator)):
         return None
 
