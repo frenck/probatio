@@ -74,9 +74,10 @@ export default defineConfig({
             {
               label: "Project",
               description:
-                "About the project: why it exists, the architecture, the security " +
-                "model, the comparison to alternatives, who uses it, the stability " +
-                "and 1.0 policy, credits, and the license.",
+                "About the project: why it exists, the architecture and the life of " +
+                "one validation through it, the security model, the comparison to " +
+                "alternatives, who uses it, the stability and 1.0 policy, credits, " +
+                "and the license.",
               paths: ["project/**"],
             },
           ],
@@ -235,6 +236,10 @@ export default defineConfig({
           items: [
             { label: "About", slug: "project/about" },
             { label: "Architecture", slug: "project/architecture" },
+            {
+              label: "Life of a validation",
+              slug: "project/life-of-a-validation",
+            },
             { label: "Security", slug: "project/security" },
             { label: "Comparison to alternatives", slug: "project/comparison" },
             { label: "Projects using Probatio", slug: "project/projects" },
