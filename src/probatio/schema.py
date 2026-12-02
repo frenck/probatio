@@ -361,10 +361,13 @@ class Schema:
 
         ``compile`` opts this schema into a specialized, faster validator: ``True``
         always, ``False`` never, ``None`` (the default) defers to the process-wide
-        :func:`set_compile_policy`. Compiled and interpreted schemas validate
-        identically; the flag only affects speed. Generation is lazy: a schema builds
-        its specialized validator on first use (or eagerly through :meth:`compile`),
-        and any shape the generator does not handle stays on the interpreted engine.
+        :func:`set_compile_policy`. With pure validators, compiled and interpreted
+        schemas return the same value and raise the same error; a validator with side
+        effects can run twice when the generated code bails, and runs in schema order
+        rather than input order ("Life of a validation" in the docs walks through
+        both). Generation is lazy: a schema builds its specialized validator on first
+        use (or eagerly through :meth:`compile`), and any shape the generator does
+        not handle stays on the interpreted engine.
         """
         self.schema = schema
         self.required = required

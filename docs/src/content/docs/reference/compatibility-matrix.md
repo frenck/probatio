@@ -357,8 +357,15 @@ Probatio does.
   `FqdnUrl` reads "expected a URL" for a value that is no URL at all and "expected
   a URL with a fully-qualified domain name" for one whose host is not fully
   qualified, instead of "expected a fully qualified domain name URL" for both.
-  Classes, paths, and translation keys are unaffected; only the sentence
-  changed.
+  `Number` messages start lower-case and read "value must be a number enclosed in
+  a string" (voluptuous: "Value must be a number enclosed with string"). `Contains`
+  names what was missing ("value must contain 3") instead of "value is not
+  allowed". `In` and `NotIn` over a container that cannot be sorted list it in
+  insertion order: `In({"a": 1, 2: "b"})` reads "value must be one of ['a', 2]",
+  where voluptuous puts `2` first. Classes, paths, and translation keys are
+  unaffected; only the sentence changed. One exception class differs: `SomeOf`
+  with neither `min_valid` nor `max_valid` raises `ValueError` where voluptuous
+  raises `AssertionError`.
 - **Recursive `Self` on cyclic or very deep data.** voluptuous crashes with
   `RecursionError`. Probatio raises a clean `Invalid` with a path, caught with the
   rest of your errors. The depth limit tracks a fraction of the interpreter's
@@ -411,9 +418,11 @@ Probatio does.
   mapping).** voluptuous rejects it with "expected a dictionary". Probatio
   validates any object implementing the `Mapping` protocol and returns a plain
   `dict`. A genuine `dict` subclass, on the other hand, is preserved as its own
-  class, the same as voluptuous, so a `NodeDictClass` and similar metadata-carrying
-  subclasses survive validation. A strict superset, so existing dict code is
-  unaffected.
+  class, the same as voluptuous, so a `NodeDictClass` comes back as a
+  `NodeDictClass`. A mapping schema builds a new instance, so attributes the
+  input carried (the `__config_file__` and `__line__` slots of a
+  `NodeDictClass`) are not copied over, in either library. A strict superset, so
+  existing dict code is unaffected.
 - **A callable validator raising `ValueError("reason")`.** voluptuous reports a
   bare "not a valid value", dropping the reason. Probatio appends it: "not a valid
   value: reason". A `ValueError` with no message stays bare.
@@ -509,6 +518,15 @@ Probatio does.
   (open request, [issue #412](https://github.com/alecthomas/voluptuous/issues/412)). Probatio lists every expected branch ("expected int
   or str or None") as `AnyInvalid`. A branch that is an arbitrary validator has no
   label, so `Any` still surfaces that branch's error.
+- **`Maybe` is not an `Any` (`isinstance(Maybe(int), Any)`).** voluptuous
+  implements `Maybe(x)` as a function that returns `Any(None, x)`, so the result
+  is an `Any`: `isinstance` says `True`, it has `.validators`, and it reprs as
+  `Any(None, <class 'int'>, msg=None)`. Probatio's `Maybe` is a validator class of
+  its own: `isinstance(Maybe(int), Any)` is `False`, there is no `.validators`,
+  and it reprs as `Maybe(<class 'int'>, msg=None)`. What it accepts is the same.
+  A rejected value reports the wrapped schema's error (`expected int`, a
+  `TypeInvalid`), where voluptuous reports "not a valid value". Code that
+  inspects a schema tree for `Any` nodes sees a `Maybe` instead.
 - **An unknown key under `PREVENT_EXTRA` (`{"name": str}` given `{"nmae": ...}`).**
   voluptuous raises a bare `Invalid("extra keys not allowed")`. Probatio raises
   `ExtraKeysInvalid("not a valid option, did you mean 'name'?")`, carrying the

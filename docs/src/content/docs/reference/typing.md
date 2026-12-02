@@ -190,6 +190,43 @@ schema = Schema(All(Coerce(int), Range(min=0)))  # all checked at the call site
 schema("42")  # 42
 ```
 
+## Validators keep their types
+
+A validator called on its own is typed, not `Any`. Three patterns carry the type
+through:
+
+- A validator that inspects its input and hands it back unchanged is generic in
+  the caller's type: its `__call__` is `[T](value: T) -> T`. So
+  `Length(min=1)(names)` with a `list[str]` comes back as a `list[str]`, and
+  `Range(min=0)(5)` as an `int`. A test in the suite reads every built-in
+  validator's `__call__` and fails if a pass-through ever promises `Any` instead.
+- A validator that produces a value is generic in what it produces. `Coerce(int)`
+  is a `Coerce[int]` and returns an `int`. `Maybe(Coerce(int))` is a `Maybe[int]`
+  and returns `int | None`. `Msg` and `Literal` are generic the same way.
+- `All` is generic in what its chain ends with, for chains of one, two, or three
+  validators: `All(Coerce(int), Range(min=1))` is an `All[int]`. A longer chain
+  is an `All[Any]`. The result type is what is tracked; the checker does not
+  reject a step whose input does not fit the previous step's output.
+
+```python
+from probatio import All, Coerce, Length, Maybe, Range
+
+names: list[str] = ["a", "b"]
+
+Length(min=1)(names)  # typed as list[str]
+Coerce(int)("8080")  # typed as int
+Maybe(Coerce(int))(None)  # typed as int | None
+All(Coerce(int), Range(min=1))("3")  # typed as int
+```
+
+The `@probatio` decorator keeps the signature of the function it wraps, so a
+decorated function is checked at its call sites like the undecorated one.
+
+The type stops at `Schema`. `Schema(Coerce(int))` still returns `Any` when you
+call it, because `Schema` accepts any schemable value and is not generic. Call
+the validator directly, or use `DataclassSchema` or `TypedDictSchema`, when you
+want the type.
+
 ## What you get, and what you do not
 
 What static typing gives you here:
@@ -198,7 +235,11 @@ What static typing gives you here:
   type checker see it.
 - Calls into Probatio (building schemas, calling validators, catching errors)
   are checked against real signatures.
-- Probatio's own code is checked under strict mypy and under ty in CI.
+- A validator called directly returns a typed value: pass-through validators
+  return what went in, `Coerce`, `Maybe`, `Msg`, `Literal`, and short `All`
+  chains are generic in what they produce.
+- Probatio's own code is checked under strict mypy and under ty in CI. The
+  `pytest-probatio` plugin package is checked under mypy too.
 
 What it does not give you:
 

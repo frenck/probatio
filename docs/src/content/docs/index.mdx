@@ -43,7 +43,7 @@ change before 1.0 while the project gathers production feedback.
     The public API mirrors voluptuous: `Schema`, `Required`, `Optional`, `All`,
     `Any`, `Coerce`, `Invalid`, and the rest. Change the import, keep your
     schemas. voluptuous's own 0.16.0 test suite runs against it, and every
-    divergence is a deliberate, documented deviation.
+    test that differs is marked with its reason.
   </Card>
   <Card title="More than a replacement" icon="rocket">
     It also clears voluptuous's backlog: cross-field rules, dataclass and
@@ -105,11 +105,14 @@ except Invalid as err:
 It validates untrusted input, config, an API body, a device response, so the bar
 is whether you would hand it exactly that. The evidence, not the adjectives:
 
-- **voluptuous 0.16.0 test suite:** runs against Probatio, with every divergence
-  a deliberate, documented deviation. voluptuous's own authors' notion of the
-  contract, checked.
-- **Home Assistant `config_validation`:** the full suite passes, with voluptuous
-  swapped out for Probatio.
+- **voluptuous 0.16.0 test suite:** runs against Probatio in CI. 115 of its 167
+  tests pass. The other 52 are strict expected failures, each with its reason:
+  51 are documented deviations (25 of them the rendered error string), and one
+  tests a voluptuous internal. voluptuous's own authors' notion of the contract,
+  checked.
+- **Home Assistant `config_validation`:** Home Assistant Core has validated
+  with Probatio since 2026.9, and its `config_validation` suite passes against it,
+  apart from 4 cases Core itself marks as expected failures.
 - **100% line and branch coverage**, type-checked under both mypy and ty, in CI.
 - **Fuzzed on every untrusted-input surface.** The first fuzzing pass found
   hundreds of exception leaks on hostile input. All fixed; none since.

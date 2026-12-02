@@ -11,8 +11,9 @@ fresh, MIT licensed, and actively developed.
 
 ## voluptuous runs a lot of Python
 
-Home Assistant validates every integration's configuration with voluptuous. So
-does a long tail of libraries and tools across the ecosystem. The premise that
+Home Assistant validated every integration's configuration with voluptuous
+until Core 2026.9, when it switched to Probatio. A long tail of libraries and
+tools across the ecosystem still does. The premise that
 made it popular is genuinely good: a schema is just data describing data, built
 from plain Python types, dicts, lists, and small helpers, then called with a
 value to validate it. You already know the language; the schema is just more of
@@ -79,8 +80,9 @@ faster than voluptuous interpreted, and more once a hot schema compiles itself.
 The [performance page](/reference/performance/) has the honest numbers.
 
 The compatibility is measured, not asserted: Home Assistant's own
-`config_validation` test suite runs against Probatio (the full suite passing), and
-so does voluptuous's own 0.16.0 test suite, with every divergence documented. The
+`config_validation` test suite runs against Probatio, and so does voluptuous's
+own 0.16.0 test suite: 115 of its 167 tests pass, and the other 52 are expected
+failures, each marked with its reason. The
 [voluptuous compatibility](/reference/compatibility-matrix/) reference lists those
 documented deviations name by name.
 

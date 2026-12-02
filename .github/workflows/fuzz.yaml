@@ -60,7 +60,7 @@ jobs:
           MAX_TIME: ${{ github.event_name == 'pull_request' && 60 || 600 }}
         run: >
           uv run --no-project --isolated --python 3.13
-          --with 'atheris==3.1.0' --with-editable '.[fast,yaml,toml]'
+          --with 'atheris==3.1.0' --with-editable .
           python "fuzz/${HARNESS}.py"
           -max_total_time="${MAX_TIME}"
           -artifact_prefix=./
