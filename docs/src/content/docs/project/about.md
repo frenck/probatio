@@ -75,6 +75,9 @@ On top of the drop-in promise, Probatio fixes the rough edges (clean errors on
 deep or cyclic data, no leaked exceptions from built-ins, a richer error model),
 adds tooling voluptuous never had (JSON Schema, OpenAPI, dataclass and
 field-list codecs), and is pure Python with zero required runtime dependencies.
+Several long-standing voluptuous issues are already handled; the
+[compatibility page](/getting-started/compatibility/#long-standing-voluptuous-issues)
+lists them.
 It is also fast: on a representative config schema, roughly two to three times
 faster than voluptuous interpreted, and more once a hot schema compiles itself.
 The [performance page](/reference/performance/) has the honest numbers.
