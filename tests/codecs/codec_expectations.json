@@ -1369,7 +1369,7 @@
     "openapi_3.1_reason": "regex-dialect",
     "openapi_3.1_strict": "ok"
   },
-  "Match:ecma-classes :: Match(re.compile(r'^\\d+$', re.A))": {
+  "Match:ecma-classes :: Match(re.compile(r'^\\d+', re.A))": {
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",

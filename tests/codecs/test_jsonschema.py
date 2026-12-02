@@ -3056,6 +3056,28 @@ def test_match_spells_out_its_whitespace_exactly(source: str, flags: int) -> Non
         )
 
 
+def test_match_drops_a_narrowed_pattern_with_a_backreference() -> None:
+    r"""A lookahead capture repeated by ``\1`` can turn ECMA's narrower ``\w`` wider."""
+    schema = Schema(Match(r"^(?=(\w+))\1\u00e9$"))
+
+    # ECMA's \w stops at "a", so the lookahead takes "a" and "\u00e9" follows;
+    # Python's takes "a\u00e9" whole, and the "\u00e9" after it is missing.
+    with pytest.raises(Invalid):
+        schema("a\u00e9")
+    assert to_json_schema(schema) == {"type": "string"}
+    with pytest.raises(SchemaError):
+        to_json_schema(schema, strict=True)
+
+
+def test_match_ascii_non_boundary_on_the_empty_string() -> None:
+    r"""An ASCII ``\B`` reads as ECMA's only where Python's takes ``""`` too (3.14)."""
+    pattern = re.compile(r"\B", re.ASCII)
+
+    document = to_json_schema(Schema(Match(pattern)))
+
+    assert ("pattern" in document) == bool(pattern.match(""))
+
+
 def test_match_keeps_an_ascii_pattern_that_reads_no_whitespace() -> None:
     r"""ASCII mode agrees with ECMA for ``\w``, so the pattern is kept."""
     assert to_json_schema(Schema(Match(re.compile(r"\w+", re.ASCII)))) == {

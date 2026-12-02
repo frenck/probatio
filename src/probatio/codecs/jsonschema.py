@@ -52,6 +52,7 @@ from probatio.codecs._shared import (
     custom_field,
     demands_presence,
     ecma_pattern,
+    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -1625,10 +1626,15 @@ def _convert_match(node: Match | _JsonPattern) -> dict[str, Any]:
     document, but wider than the schema, which strict mode refuses.
 
     A ``_JsonPattern`` came *from* a JSON Schema ``pattern``: it already searches
-    and reads the ECMA way, so it goes back out as it came in.
+    and reads the ECMA way, so it goes back out as it came in, unless it holds
+    syntax only Python reads (``(?i)``), which no consumer could compile.
     """
     if isinstance(node, _JsonPattern):
-        return {"type": "string", "pattern": node.source}
+        if ecma_spells(node.source):
+            return {"type": "string", "pattern": node.source}
+
+        _imprecise(f"the pattern of {node!r}")
+        return {"type": "string"}
 
     source = ecma_pattern(node.pattern, anchor=True)
     if source is None:

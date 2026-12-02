@@ -47,6 +47,7 @@ from probatio.codecs._shared import (
     custom_field,
     demands_presence,
     ecma_pattern,
+    ecma_spells,
     either,
     encoding_root,
     ensure_list_branches,
@@ -1559,8 +1560,12 @@ def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
 
     if isinstance(node, _JsonPattern):
         # OpenAPI ``pattern`` is an unanchored search too, so it goes back out
-        # exactly as it came in.
-        return {"pattern": node.source}
+        # exactly as it came in, unless only Python can read it.
+        if ecma_spells(node.source):
+            return {"pattern": node.source}
+
+        _imprecise(f"the pattern of {node!r}")
+        return {}
 
     if isinstance(node, _JsonEnum):
         return _integer_stamp_noted(_oa_enum(node.values), version)

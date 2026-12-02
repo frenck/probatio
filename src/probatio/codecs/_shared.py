@@ -2498,6 +2498,16 @@ _MEANING_CHANGING_FLAGS = (
 )
 
 
+def ecma_spells(source: str) -> bool:
+    """Whether a decoded ``pattern`` uses only syntax ECMA-262 reads.
+
+    The decoder compiles a ``pattern`` with Python's ``re``, which takes syntax
+    no ECMA consumer can compile, like ``(?i)``. Such a pattern cannot go back
+    out as it came in.
+    """
+    return not _PYTHON_ONLY_REGEX.search(source)
+
+
 def regex_flags_change_meaning(pattern: re.Pattern[Any]) -> bool:
     """Whether the flags on a compiled pattern make it match differently as ECMA.
 
@@ -2559,7 +2569,7 @@ def ecma_pattern(pattern: re.Pattern[Any], *, anchor: bool) -> str | None:
 
     ascii_only = bool(pattern.flags & re.ASCII)
     drift = _ecma_drift(source, ascii_only=ascii_only)
-    if drift is _Drift.WIDER:
+    if drift is _Drift.WIDER or _empty_string_reads_otherwise(pattern):
         return None
 
     if drift is _Drift.NARROWER:
@@ -2692,20 +2702,50 @@ class _Drift(Enum):
 #   \s          both: Python adds \x1c-\x1f and \x85,  less (six ASCII spaces)
 #               ECMA adds \ufeff
 #   \S          both                                   more
-#   \b  \B      both (a boundary next to "٣")          the same
+#   \b  \B      both (a boundary next to "٣")          the same (but see below)
 #   .           more (ECMA also stops at \r, \u2028, \u2029)
 #   $           more (Python also matches before a final \n)
 #   [\b]        the same (a backspace in both)
 #
 # A ``[^...]`` class flips more and less for its members, and so does a negative
-# lookaround. With the ``u`` flag ECMA reads the same sets; only astral code
-# points, one character instead of two, change. ``\s`` and ``\S`` never drift:
+# lookaround. With the ``u`` flag ECMA reads the same sets. Without it ECMA
+# counts an astral code point as two characters where Python counts one, which
+# shifts any pattern that counts characters, not just these constructs; astral
+# characters are read the ``u`` way here, as Python and ajv's default do.
+#
+# Before Python 3.14 a ``\B`` never matched the empty string, where ECMA's
+# does: the one string an ASCII ``\B`` can read otherwise on (see
+# ``_empty_string_reads_otherwise``). ``\s`` and ``\S`` never drift:
 # the encoder spells them out as Python's whitespace (see ``_spell_whitespace``).
 _PYTHON_READS_MORE = frozenset({r"\d", r"\w"})
 _PYTHON_READS_LESS = frozenset({r"\D", r"\W"})
 _PYTHON_READS_OTHERWISE = frozenset({r"\b", r"\B"})
 _PYTHON_READS_MORE_OUTSIDE_A_CLASS = frozenset({".", "$"})
 _ASCII_READS_THE_SAME = frozenset({r"\d", r"\w", r"\D", r"\W", r"\b", r"\B"})
+
+# A numeric backreference, which repeats what a group took. Where a group's
+# construct reads narrower as ECMA, the text it takes can differ, and a
+# lookahead (which does not give back what it took) can turn that into a match
+# Python never makes: ``^(?=(\w+))\1é$`` takes ``"aé"`` as ECMA only.
+_BACKREFERENCE = re.compile(r"\\[1-9]")
+
+
+def _empty_string_reads_otherwise(pattern: re.Pattern[str]) -> bool:
+    r"""Whether an ASCII ``\B`` makes ECMA-262 take ``""`` where this Python does not.
+
+    Before Python 3.14 a ``\B`` never matched the empty string, ECMA's always
+    does. That is the only string they disagree on, so trying ``""`` against
+    the ECMA reading, the empty string allowed, settles it: ``^a\B`` agrees,
+    ``\B`` alone does not. From 3.14 on the two always agree.
+    """
+    if not pattern.flags & re.ASCII or r"\B" not in pattern.pattern:
+        return False
+
+    ecma_reading = _spell_whitespace(
+        pattern.pattern, _PYTHON_ASCII_WHITESPACE, {r"\B": r"(?:\B|\A\Z)"}
+    )
+    takes_empty = re.compile(ecma_reading, pattern.flags).match("") is not None
+    return takes_empty != (pattern.match("") is not None)
 
 
 def _ecma_drift(source: str, *, ascii_only: bool) -> _Drift:
@@ -2739,6 +2779,11 @@ def _ecma_drift(source: str, *, ascii_only: bool) -> _Drift:
             return _Drift.WIDER
 
         narrower = True
+
+    if narrower and any(
+        _BACKREFERENCE.fullmatch(token.text) for token in _regex_tokens(source)
+    ):
+        return _Drift.WIDER
 
     return _Drift.NARROWER if narrower else _Drift.EXACT
 
@@ -2786,8 +2831,13 @@ _ECMA_WHITESPACE = (
 # ECMA spellings outside a class that Python reads otherwise, and the Python
 # that reads them the ECMA way: a ``.`` that stops at every line terminator, not
 # at ``\n`` alone, and a ``$`` that is the very end (``\Z``), where Python's also
-# matches before a final line break.
-_ECMA_OUTSIDE_A_CLASS = {".": r"[^\n\r\u2028\u2029]", "$": r"\Z"}
+# matches before a final line break. A ``\B`` takes the empty string too, which
+# Python's only does from 3.14 on.
+_ECMA_OUTSIDE_A_CLASS = {
+    ".": r"[^\n\r\u2028\u2029]",
+    "$": r"\Z",
+    r"\B": r"(?:\B|\A\Z)",
+}
 
 
 def _spell_whitespace(

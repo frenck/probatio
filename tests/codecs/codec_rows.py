@@ -896,8 +896,8 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         (r"Match(r'^[^\d]+$')  (negated class)", lambda: Match(r"^[^\d]+$")),
         (r"Match(r'^\S+')  (spelled out)", lambda: Match(r"^\S+")),
         (
-            r"Match(re.compile(r'^\d+$', re.A))",
-            lambda: Match(re.compile(r"^\d+$", re.ASCII)),
+            r"Match(re.compile(r'^\d+', re.A))",
+            lambda: Match(re.compile(r"^\d+", re.ASCII)),
         ),
         (
             r"SomeOf([Match(r'^\d+$'), str], min_valid=1, max_valid=1)",

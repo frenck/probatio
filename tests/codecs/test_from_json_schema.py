@@ -1989,6 +1989,27 @@ def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
     assert to_openapi(from_openapi(document), strict=True) == document
 
 
+def test_a_decoded_python_only_pattern_does_not_go_back_out() -> None:
+    """A decoded ``(?i)`` loads, but no ECMA consumer could compile it as written."""
+    document = {"type": "string", "pattern": "(?i)a"}
+
+    assert to_json_schema(from_json_schema(document)) == {"type": "string"}
+    assert to_openapi(from_openapi(document)) == {"type": "string"}
+    with pytest.raises(SchemaError):
+        to_json_schema(from_json_schema(document), strict=True)
+    with pytest.raises(SchemaError):
+        to_openapi(from_openapi(document), strict=True)
+
+
+def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
+    r"""ECMA's ``\B`` matches ``""``, which Python's only does from 3.14 on."""
+    schema = from_json_schema({"type": "string", "pattern": r"^\B$"})
+
+    assert schema("") == ""
+    with pytest.raises(Invalid):
+        schema("a")
+
+
 @pytest.mark.parametrize(
     "pattern",
     [
