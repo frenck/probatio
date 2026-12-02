@@ -78,20 +78,26 @@ miss; "unenforced" means only review does, so check those twice.
    fuzzes every subclass, and `test_every_safe_validator_subclass_is_covered`
    fails until a validator that needs constructor arguments has an entry in
    `_NEEDS_ARGS`.
-1. **Keep a pass-through generic.** A validator that hands its input back
-   types `__call__` as `[T](self, value: T) -> T`. Enforced:
+1. **Keep a pass-through typed.** A validator that hands its input back types
+   `__call__` as `[T](self, value: T) -> T`, or as the narrower type it
+   guarantees (a check that only lets a `str` through can return `str`), never
+   as `Any`. Enforced:
    `test_a_pass_through_validator_promises_more_than_any` in
    `tests/validators/test_passthrough_typing.py`.
-1. **Name a translation key** on every error it raises. Enforced:
-   `test_every_error_the_library_builds_names_a_key` in `tests/test_messages.py`.
+1. **Name a translation key** on every error it raises. Partly enforced:
+   `test_every_error_the_library_builds_names_a_key` in `tests/test_messages.py`
+   reads the source, and skips a call that passes `**kwargs`, so review those.
 1. **Add a new message** to the catalog in `src/probatio/_messages.py` and to
    `docs/src/content/docs/reference/translation-keys.md`. Enforced:
    `test_docs_reference_mirrors_the_catalog` in `tests/test_messages.py`.
 1. **Give it a `__repr__`** that reads like the constructor call. Unenforced:
    `tests/validators/test_repr.py` is written by hand.
 1. **Expose its sub-schemas** through `__probatio_child_schemas__`, if it holds
-   any (`_Combinator` brings it). Enforced:
-   `test_every_holder_exposes_its_child_schemas` in `tests/test_protocols.py`.
+   any (`_Combinator` brings it). Partly enforced:
+   `test_every_holder_exposes_its_child_schemas` in `tests/test_protocols.py`
+   checks the hook exists, not what it returns. A hook returning `()` passes and
+   hides a `Self` inside, so add a case to
+   `test_child_schemas_returns_the_raw_children` in the same file.
 1. **Export it from the validators package**: import it in
    `src/probatio/validators/__init__.py` and list it in `__all__`. Partly
    enforced: ruff's `F401` flags an import left out of `__all__`, but nothing

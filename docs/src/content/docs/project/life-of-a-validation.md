@@ -279,10 +279,19 @@ except MultipleInvalid:
 calls  # [8080, 8080]
 ```
 
-The value and the error are the same either way; only the number of calls
-differs, and only when the fast path bails. A `default` factory has the same
-seam. Probatio's own validators are pure, so this never shows for them. A user
-validator that counts, logs, or writes somewhere sees it. The `_codegen` module
+For a pure validator the value and the error are the same either way; only the
+number of calls differs, and only when the fast path bails. A `default` factory
+has the same seam. A validator that keeps state can see more than an extra call:
+if `check_port` returned `len(calls)`, the bail would make it return `2` where
+an interpreted schema returns `1`.
+
+The order differs too, bail or no bail. The generated code reads the fields in
+schema order, and the engine walks the input in its own order. With
+`{"host": "a", "port": 8080}`, a compiled schema calls the `port` validator
+first, an interpreted one the `host` validator.
+
+Probatio's own validators are pure, so neither shows for them. A user validator
+that counts, logs, or writes somewhere sees both. The `_codegen` module
 docstring and the 2026-12-02 amendment to
 [ADR-011](https://github.com/frenck/probatio/blob/main/adr/011-opt-in-compiled-schema.md)
 spell this out, together with the failure cost of nested compiled schemas.
