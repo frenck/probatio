@@ -73,7 +73,9 @@ the happy path. On any failure (a missing key, a type mismatch, a validator
 raising) it bails to the interpreted engine, which produces every error, path,
 and ordering. So compiling changes speed, never behavior, and the semantics
 still live in one place. The knobs are in the
-[compiled schemas guide](/guides/compiled-schemas/).
+[compiled schemas guide](/guides/compiled-schemas/). To watch one schema go
+through all of this, from construction to the generated source to a failing
+call, read [Life of a validation](/project/life-of-a-validation/).
 
 Generated code is not a black box. Every `exec` of it lives in `_codegen.py`,
 and each generated source gets a name of its own, like
@@ -167,6 +169,8 @@ was copied ([ADR-001](https://github.com/frenck/probatio/blob/main/adr/001-clean
 
 ## Where to read next
 
+- [Life of a validation](/project/life-of-a-validation/): one schema traced
+  through these layers, with the code that runs at each step.
 - [`adr/README.md`](https://github.com/frenck/probatio/blob/main/adr/README.md):
   the index of architecture decision records, with the why behind each major
   decision.

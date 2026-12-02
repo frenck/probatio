@@ -87,5 +87,10 @@ PRs, issues, docs). When writing any of those, avoid:
 
 ## Where to read next
 
+- `docs/src/content/docs/project/architecture.md`: the layer map, and where a
+  given piece of behavior lives. `life-of-a-validation.md` next to it traces one
+  schema through construction, code generation, and a failing call.
+- `.github/CONTRIBUTING.md`: the checklist for adding a validator, with which
+  steps a test enforces and which only review catches.
 - `adr/` (start at `adr/README.md`): architecture decision records.
 - `docs/`: the full user-facing documentation (Astro Starlight).
