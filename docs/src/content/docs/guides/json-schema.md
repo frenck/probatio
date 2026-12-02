@@ -408,6 +408,43 @@ and a `Self` refers to a schema that is still being rendered at that point. Such
 a value the schema accepts. It is a loss all the same, so `strict=True` refuses
 it.
 
+A decoded `$ref` goes back out the same way. `to_json_schema` renders its target
+once, under `$defs` at the root, and every use as a reference to it, recursive or
+not. A reference that pointed at one definition under `$defs`, `definitions` or
+OpenAPI's `components/schemas` keeps that definition's name, so a round trip
+gives the names back:
+
+```python
+from probatio import from_json_schema, to_json_schema
+
+schema = from_json_schema(
+    {
+        "type": "object",
+        "properties": {
+            "home": {"$ref": "#/$defs/address"},
+            "work": {"$ref": "#/$defs/address"},
+        },
+        "$defs": {"address": {"type": "string", "minLength": 2}},
+    },
+)
+to_json_schema(schema)["properties"]
+# {'home': {'$ref': '#/$defs/address'}, 'work': {'$ref': '#/$defs/address'}}
+to_json_schema(schema)["$defs"]
+# {'address': {'type': 'string', 'minLength': 2}}
+```
+
+Any other target, the document root (`#`) or a pointer into a property, gets a
+generated name, as does a name a reference would have to percent-encode (a space,
+a `%`, anything outside plain ASCII letters, digits, `.`, `_`, `-`, `~` and `/`).
+The generated names come from the same pool as those of a nested `Self`, so the
+two never collide, and a name that is taken gets a numeric suffix (`address_2`).
+That happens when the decoder built one target twice: inside `allOf`, `anyOf`,
+`oneOf` or `not` objects decode open, so the same `$ref` there and outside is two
+definitions. Inside its own definition a reference refers to a schema still being
+rendered, so an exactly-one `oneOf` around it renders as `anyOf`, as beside a
+`Self`. `to_openapi` still renders a decoded `$ref` open (`{}`), which
+`strict=True` refuses.
+
 `prefixItems` is honored in its closed form (`items: false`) and refused with an
 open tail. As in JSON Schema it validates the positions that are present, so a
 shorter array is valid and only `minItems` makes positions mandatory. When

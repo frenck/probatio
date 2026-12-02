@@ -482,7 +482,7 @@ def test_recursive_ref_mapping_is_not_generatable() -> None:
     trigger an exponential bail-to-interpreted cascade. The node holding the
     back-reference stays interpreted, the way Self recursion does.
     """
-    ref = _DeferredRef()
+    ref = _DeferredRef("#/$defs/node")
     ref.schema = Schema({"v": int})
     mapping = Schema({"next": ref})
     assert isinstance(mapping._compiled, _MappingValidator)
@@ -491,7 +491,7 @@ def test_recursive_ref_mapping_is_not_generatable() -> None:
 
 def _ref() -> _DeferredRef:
     """A resolved ``$ref`` placeholder, the way the JSON Schema decoder builds one."""
-    ref = _DeferredRef()
+    ref = _DeferredRef("#/$defs/node")
     ref.schema = Schema({"v": int})
     return ref
 

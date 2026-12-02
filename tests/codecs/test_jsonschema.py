@@ -4855,6 +4855,420 @@ def test_an_export_made_inside_a_custom_serializer_reports_nothing_outward() -> 
     assert document == {"oneOf": [{"type": "integer"}, {"type": "string"}]}
 
 
+# A decoded ``$ref`` goes back out as a reference to a definition under ``$defs``.
+_TREE = {
+    "$defs": {
+        "node": {
+            "type": "object",
+            "properties": {
+                "v": {"type": "integer"},
+                "kids": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+            },
+            "required": ["v"],
+        }
+    },
+    "$ref": "#/$defs/node",
+}
+_SHARED = {
+    "type": "object",
+    "properties": {"a": {"$ref": "#/$defs/p"}, "b": {"$ref": "#/$defs/p"}},
+    "$defs": {"p": {"type": "string", "minLength": 2}},
+}
+_CHAIN = {
+    "$defs": {
+        "c0": {"$ref": "#/$defs/c1"},
+        "c1": {"$ref": "#/$defs/c2"},
+        "c2": {"type": "string"},
+    },
+    "type": "object",
+    "properties": {"a": {"$ref": "#/$defs/c0"}, "b": {"$ref": "#/$defs/c0"}},
+}
+_ROOT = {
+    "type": "object",
+    "properties": {"n": {"$ref": "#"}, "v": {"type": "integer"}},
+}
+_ESCAPED = {
+    "$defs": {"a/b": {"type": "string"}, "c~d": {"type": "integer"}},
+    "type": "object",
+    "properties": {"p": {"$ref": "#/$defs/a~1b"}, "q": {"$ref": "#/$defs/c~0d"}},
+}
+_BOTH_MODES = {
+    "$defs": {"p": {"type": "object", "properties": {"v": {"type": "integer"}}}},
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/p"},
+        "b": {"anyOf": [{"$ref": "#/$defs/p"}, {"type": "null"}]},
+    },
+}
+_BESIDE_KEYWORDS = {
+    "$defs": {"s": {"type": "string"}, "arr": {"type": "array"}},
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/s", "minLength": 2},
+        "b": {"$ref": "#/$defs/arr", "minLength": 2},
+    },
+}
+_EXACTLY_ONE_AROUND = {
+    "$defs": {
+        "e": {
+            "anyOf": [
+                {"type": "integer"},
+                {"type": "object", "properties": {"l": {"$ref": "#/$defs/e"}}},
+            ]
+        }
+    },
+    "oneOf": [{"$ref": "#/$defs/e"}, {"type": "string"}],
+}
+_EXACTLY_ONE_INSIDE = {
+    "$defs": {
+        "t": {
+            "type": "object",
+            "properties": {
+                "n": {"oneOf": [{"$ref": "#/$defs/t"}, {"type": "integer"}]}
+            },
+        }
+    },
+    "$ref": "#/$defs/t",
+}
+
+_DECODED_REFERENCES = {
+    "tree": _TREE,
+    "shared": _SHARED,
+    "chain": _CHAIN,
+    "root": _ROOT,
+    "escaped": _ESCAPED,
+    "both_modes": _BOTH_MODES,
+    "beside_keywords": _BESIDE_KEYWORDS,
+    "exactly_one_around": _EXACTLY_ONE_AROUND,
+    "exactly_one_inside": _EXACTLY_ONE_INSIDE,
+}
+
+_REFERENCE_VALUES = [
+    None,
+    1,
+    2.5,
+    "a",
+    "ab",
+    [],
+    [1],
+    ["ab"],
+    {},
+    {"v": 1},
+    {"v": "x"},
+    {"v": 1, "kids": [{"v": 2, "kids": []}]},
+    {"v": 1, "kids": [{"v": "x"}]},
+    {"v": 1, "kids": [{}]},
+    {"a": "ab", "b": "abc"},
+    {"a": "a"},
+    {"a": "ab", "b": "a"},
+    {"a": 1},
+    {"a": {"v": 1}, "b": {"v": 1, "w": 2}},
+    {"a": {"v": 1, "w": 2}},
+    {"b": None},
+    {"b": [1]},
+    {"b": ["a", "b", "c"]},
+    {"n": {"v": 1}, "v": 1},
+    {"n": {"n": {"v": "x"}}},
+    {"p": "s", "q": 1},
+    {"p": 1},
+    {"l": {"l": 1}},
+    {"l": {"l": "x"}},
+    {"n": 1},
+    {"n": {"n": 1}},
+    {"n": {"n": "x"}},
+]
+
+
+def _round_trip(document: dict[str, object]) -> dict[str, object]:
+    """Decode a JSON Schema document and render it again."""
+    return to_json_schema(from_json_schema(document))
+
+
+def test_a_decoded_recursive_reference_keeps_its_definition() -> None:
+    """A tree reads back as the reference to its definition, under the same name."""
+    assert _round_trip(_TREE) == {
+        "$ref": "#/$defs/node",
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {
+                    "v": {"type": "integer"},
+                    "kids": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+                },
+                "additionalProperties": False,
+                "required": ["v"],
+            }
+        },
+    }
+
+
+def test_a_shared_reference_is_one_definition() -> None:
+    """Two uses of the same definition render it once and refer to it twice."""
+    document = _round_trip(_SHARED)
+
+    assert document["properties"] == {
+        "a": {"$ref": "#/$defs/p"},
+        "b": {"$ref": "#/$defs/p"},
+    }
+    assert document["$defs"] == {"p": {"type": "string", "minLength": 2}}
+
+
+def test_a_chain_of_references_keeps_every_link() -> None:
+    """Each link is its own definition, rendered once, never inlined into the next."""
+    document = _round_trip(_CHAIN)
+
+    assert document["$defs"] == {
+        "c0": {"$ref": "#/$defs/c1"},
+        "c1": {"$ref": "#/$defs/c2"},
+        "c2": {"type": "string"},
+    }
+
+
+def test_a_reference_to_the_document_root_gets_a_generated_name() -> None:
+    """A ``$ref: "#"`` is a definition of its own, never written back as ``#``."""
+    document = _round_trip(_ROOT)
+
+    assert document["properties"]["n"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"]["schema1"]["properties"]["n"] == {
+        "$ref": "#/$defs/schema1"
+    }
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    ["#/properties/y", "#/$defs/p/properties/v"],
+    ids=["outside_defs", "inside_a_definition"],
+)
+def test_a_pointer_that_names_no_definition_gets_a_generated_name(
+    pointer: str,
+) -> None:
+    """Only a pointer to one whole definition has a name worth keeping."""
+    document = _round_trip(
+        {
+            "$defs": {"p": {"properties": {"v": {"type": "string"}}}},
+            "type": "object",
+            "properties": {"x": {"$ref": pointer}, "y": {"type": "string"}},
+        }
+    )
+
+    assert document["properties"]["x"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"] == {"schema1": {"type": "string"}}
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["#/definitions/", "#/components/schemas/"],
+    ids=["definitions", "openapi"],
+)
+def test_a_definition_keeps_its_name_from_any_definitions_section(prefix: str) -> None:
+    """``definitions`` and an OpenAPI ``components/schemas`` keep their names too."""
+    section = {"Pet": {"type": "string"}}
+    nested = (
+        {"definitions": section}
+        if prefix == "#/definitions/"
+        else {"components": {"schemas": section}}
+    )
+    document = _round_trip(
+        {**nested, "type": "array", "items": {"$ref": f"{prefix}Pet"}}
+    )
+
+    assert document["items"] == {"$ref": "#/$defs/Pet"}
+    assert document["$defs"] == {"Pet": {"type": "string"}}
+
+
+def test_a_name_with_a_slash_or_tilde_is_escaped_in_the_reference() -> None:
+    """The definition keeps its name, and the reference escapes it as a JSON pointer."""
+    document = _round_trip(_ESCAPED)
+
+    assert document["properties"] == {
+        "p": {"$ref": "#/$defs/a~1b"},
+        "q": {"$ref": "#/$defs/c~0d"},
+    }
+    assert set(document["$defs"]) == {"a/b", "c~d"}
+    assert _document_validates(document, {"p": "s", "q": 1})
+    assert not _document_validates(document, {"p": 1})
+
+
+@pytest.mark.parametrize("name", ["has space", "50%", "naïve", 'q"uote', "a#b"])
+def test_a_name_a_reference_would_have_to_percent_encode_is_not_kept(
+    name: str,
+) -> None:
+    """The decoder reads a pointer as written, so such a name gets a generated one."""
+    escaped = name.replace("~", "~0").replace("/", "~1")
+    document = _round_trip(
+        {
+            "$defs": {name: {"type": "string"}},
+            "type": "object",
+            "properties": {"p": {"$ref": f"#/$defs/{escaped}"}},
+        }
+    )
+
+    assert document["properties"]["p"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"] == {"schema1": {"type": "string"}}
+
+
+def test_a_pointer_decoded_inside_and_outside_a_combinator_is_two_definitions() -> None:
+    """The decoder builds the target twice, open and closed, so each keeps its own."""
+    document = _round_trip(_BOTH_MODES)
+
+    assert document["properties"]["a"] == {"$ref": "#/$defs/p"}
+    assert document["properties"]["b"]["anyOf"][0] == {"$ref": "#/$defs/p_2"}
+    assert document["$defs"]["p"]["additionalProperties"] is False
+    assert document["$defs"]["p_2"]["additionalProperties"] is True
+
+
+_DEFINED_AS_SCHEMA1 = {
+    "$defs": {"schema1": {"type": "string"}},
+    "type": "object",
+    "properties": {"p": {"$ref": "#/$defs/schema1"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("first", "decoded_name", "self_name"),
+    [("d", "schema1", "schema2"), ("s", "schema1_2", "schema1")],
+    ids=["decoded_first", "self_first"],
+)
+def test_a_decoded_name_and_a_nested_self_never_share_a_definition(
+    first: str, decoded_name: str, self_name: str
+) -> None:
+    """A decoded ``schema1`` and a nested ``Self`` get a name each, whichever comes first."""
+    parts = {
+        "d": from_json_schema(_DEFINED_AS_SCHEMA1),
+        "s": Schema({Optional("n"): [Self]}),
+    }
+    order = sorted(parts, key=lambda key: key != first)
+    schema = Schema({key: parts[key] for key in order})
+
+    document = to_json_schema(schema, strict=True)
+
+    assert document["properties"]["d"]["properties"]["p"] == {
+        "$ref": f"#/$defs/{decoded_name}"
+    }
+    assert document["properties"]["s"] == {"$ref": f"#/$defs/{self_name}"}
+    assert document["$defs"][decoded_name] == {"type": "string"}
+    assert document["$defs"][self_name]["properties"]["n"]["items"] == {
+        "$ref": f"#/$defs/{self_name}"
+    }
+
+
+def test_a_decoded_schema_inside_a_self_scope_leaves_the_binding_alone() -> None:
+    """A ``Self`` around a decoded reference still refers to its own scope."""
+    decoded = from_json_schema(_SHARED)
+    schema = Schema({"k": Schema({Optional("n"): [Self], Optional("d"): decoded})})
+
+    document = to_json_schema(schema, strict=True)
+
+    assert document["properties"]["k"] == {"$ref": "#/$defs/schema1"}
+    scope = document["$defs"]["schema1"]["properties"]
+    assert scope["n"]["items"] == {"$ref": "#/$defs/schema1"}
+    assert scope["d"]["properties"]["a"] == {"$ref": "#/$defs/p"}
+
+
+def test_an_exactly_one_inside_a_recursive_definition_falls_back_as_beside_a_self() -> (
+    None
+):
+    """A branch that refers back to the definition still open makes ``oneOf`` an ``anyOf``."""
+    document = _round_trip(_EXACTLY_ONE_INSIDE)
+
+    assert "oneOf" not in json.dumps(document)
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(from_json_schema(_EXACTLY_ONE_INSIDE), strict=True)
+
+
+def test_an_exactly_one_around_a_finished_recursive_definition_keeps_one_of() -> None:
+    """The definition is complete and exact by then, so ``oneOf`` can rely on it."""
+    document = to_json_schema(from_json_schema(_EXACTLY_ONE_AROUND), strict=True)
+
+    assert document["oneOf"] == [{"$ref": "#/$defs/e"}, {"type": "string"}]
+
+
+def test_a_definition_settles_what_another_one_refers_back_to_it() -> None:
+    """The references from inside a nested definition count until the outer one is done.
+
+    ``b`` is rendered inside ``a`` and refers back to it, so the ``oneOf`` around
+    ``b``'s first use still keeps its form once ``b`` is done. ``a``, used again
+    later in an exactly-one, was only ever as exact as the open ``b`` around it,
+    which is counted as widened: the safe side.
+    """
+    document = _round_trip(
+        {
+            "$defs": {
+                "a": {"type": "object", "properties": {"b": {"$ref": "#/$defs/b"}}},
+                "b": {"type": "object", "properties": {"a": {"$ref": "#/$defs/a"}}},
+            },
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [{"$ref": "#/$defs/b"}, {"type": "integer"}]},
+                "y": {"oneOf": [{"$ref": "#/$defs/a"}, {"type": "integer"}]},
+            },
+        }
+    )
+
+    assert "oneOf" in document["properties"]["x"]
+    assert "anyOf" in document["properties"]["y"]
+
+
+def test_keywords_beside_a_reference_stay_where_they_were() -> None:
+    """A ``minLength`` beside a reference to an array is not read as ``minItems``."""
+    document = _round_trip(_BESIDE_KEYWORDS)
+
+    assert document["properties"] == {
+        "a": {"$ref": "#/$defs/s", "minLength": 2},
+        "b": {"$ref": "#/$defs/arr", "minLength": 2},
+    }
+    assert _document_validates(document, {"b": [1]})
+    assert not _document_validates(document, {"a": "x"})
+
+
+@pytest.mark.parametrize(
+    "document", _DECODED_REFERENCES.values(), ids=_DECODED_REFERENCES
+)
+def test_a_decoded_reference_document_is_never_narrower(
+    document: dict[str, object],
+) -> None:
+    """Every value the decoded schema takes is valid against its rendering."""
+    schema = from_json_schema(document)
+    rendered = to_json_schema(schema)
+
+    jsonschema.Draft202012Validator.check_schema(rendered)
+    for value in _REFERENCE_VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(rendered, value), value
+
+
+@pytest.mark.parametrize(
+    "document", _DECODED_REFERENCES.values(), ids=_DECODED_REFERENCES
+)
+def test_a_decoded_reference_document_settles_after_one_trip(
+    document: dict[str, object],
+) -> None:
+    """A second trip gives the first one back, definition names included."""
+    once = _round_trip(document)
+
+    assert _round_trip(once) == once
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_to_openapi_still_renders_a_decoded_reference_open(version: str) -> None:
+    """OpenAPI has no place for the definitions yet, so the reference stays open."""
+    schema = from_json_schema(_SHARED)
+
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document["properties"] == {"a": {}, "b": {}}
+    with pytest.raises(SchemaError, match="would widen to an open schema"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_a_decoded_name_the_document_already_uses_is_refused() -> None:
+    """A clash with a ``$defs`` a serializer returned is an error, as for a ``Self``."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_SHARED)))
+
+    with pytest.raises(SchemaError, match="decoded \\$ref p, which"):
+        to_json_schema(schema, custom_serializer=_claims_defs({"p": {}}))
+
+
 # The wrappers the engine hands an enclosing extra-key policy on through, each
 # holding a mapping that policy reaches. The exactly-one ``SomeOf`` pairs the
 # mapping with a scalar branch, so its ``oneOf`` has only one branch to match,

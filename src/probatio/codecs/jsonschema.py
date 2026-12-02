@@ -9,7 +9,9 @@ decoder with the OpenAPI 3.0 extras (the ``nullable`` keyword).
 The decoder resolves ``$ref`` against ``$defs``/``definitions`` (JSON pointers),
 memoizing each target so a reference that cycles back into a node still being
 built ties the knot on that node, turning a recursive schema into a recursive
-validator instead of looping.
+validator instead of looping. ``to_json_schema`` writes such a decoded reference
+back as a ``$ref`` to a definition under ``$defs``, keeping the definition's name
+where it had one.
 """
 
 from __future__ import annotations
@@ -60,6 +62,7 @@ from probatio.codecs._shared import (
     first_part_dropping_keys,
     forbid_listed_names,
     forbids_every_other_name,
+    hoisted_reference,
     hoisted_scope,
     inclusive_constraints,
     inexact_renderings,
@@ -266,14 +269,14 @@ def to_json_schema(
 
 
 def _convert_document(schema: Any) -> dict[str, Any]:
-    """Render the whole document, with the definitions a nested ``Self`` needs.
+    """Render the whole document, with the definitions its references need.
 
-    A scope a ``Self`` refers to is rendered once, into ``$defs`` at the root, and
-    referenced from where it stands. The names are generated. A document that
-    already carries a ``$defs`` of its own (a custom serializer can return one) is
-    merged into; one that already uses a generated name is refused, since the
-    references to it are written by then and rendering again would read every
-    container in the schema a second time.
+    A scope a nested ``Self`` refers to, and the target of a decoded ``$ref``,
+    are rendered once, into ``$defs`` at the root, and referenced from where they
+    stand. A document that already carries a ``$defs`` of its own (a custom
+    serializer can return one) is merged into; one that already uses one of the
+    names is refused, since the references to it are written by then and
+    rendering again would read every container in the schema a second time.
     """
     with encoding_root(schema) as state:
         document = _convert(schema, required_default=False, extra=PREVENT_EXTRA)
@@ -284,16 +287,16 @@ def _convert_document(schema: Any) -> dict[str, Any]:
     existing = document.get("$defs", {})
     if not isinstance(existing, dict):
         message = (
-            "to_json_schema cannot add the definitions of a nested Self to "
-            "a document whose $defs is not an object"
+            "to_json_schema cannot add the definitions of a nested Self or a "
+            "decoded $ref to a document whose $defs is not an object"
         )
         raise SchemaError(message)
 
     taken = sorted(existing.keys() & state.definitions.keys())
     if taken:
         message = (
-            "to_json_schema names the definitions of a nested Self "
-            f"{', '.join(taken)}, which the document's own $defs already uses"
+            "to_json_schema names the definitions of a nested Self or a decoded "
+            f"$ref {', '.join(taken)}, which the document's own $defs already uses"
         )
         raise SchemaError(message)
 
@@ -964,6 +967,11 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
         # reference to the root would get wrong in both directions, so the scope
         # is hoisted into ``$defs`` and referenced by name.
         return render_self()
+
+    if isinstance(node, _DeferredRef):
+        # A decoded ``$ref`` goes back out as one, to its target under ``$defs``.
+        # ``to_openapi`` has no such place yet and still renders it open.
+        return hoisted_reference(node, node.pointer, partial(_child, node.schema))
 
     # The validators ``from_json_schema`` builds re-emit the keyword they were
     # decoded from, so a decoded schema round-trips.
@@ -1852,6 +1860,8 @@ class _DeferredRef:
     Every ``$ref`` decodes to one, so a recursive reference (a ``$ref`` met while
     its own target is still being built) binds to the *referenced node*, not the
     document root. Its ``schema`` is always set before any validation runs.
+    ``pointer`` is the ``$ref`` it was decoded from, which ``to_json_schema``
+    names the definition it writes back after.
     """
 
     # Validating a ``$ref`` can re-enter the same schema, so the code generator must
@@ -1864,8 +1874,9 @@ class _DeferredRef:
     # way on a failure at its far end.
     _probatio_recursive_ref = True
 
-    def __init__(self) -> None:
+    def __init__(self, pointer: str) -> None:
         """Start unresolved; ``schema`` is filled in when the target finishes."""
+        self.pointer = pointer
         self.schema: Schema | None = None
 
     def __call__(self, data: Any) -> Any:
@@ -2537,7 +2548,7 @@ def _from_ref(ref: str, ctx: _Decode) -> Any:
     if existing is not None:
         return existing
 
-    deferred = _DeferredRef()
+    deferred = _DeferredRef(ref)
     ctx.refs[key] = deferred
     deferred.schema = Schema(_from_node(target, ctx))
 

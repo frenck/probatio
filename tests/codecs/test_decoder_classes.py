@@ -226,8 +226,9 @@ _CASES: dict[str, Case] = {
 # A decoder class no case covers, and why. Keep this short: a new decoder class
 # belongs in ``_CASES``.
 _NOT_COVERED = {
-    # A recursive ``$ref`` renders open in every encoder until references are
-    # re-emitted as ``$ref`` (plan item 6.2).
+    # A ``$ref`` is no keyword of its own: ``to_json_schema`` writes it back as a
+    # reference to a definition under ``$defs`` (see ``hoisted_reference``), and
+    # ``to_openapi`` still renders it open, so no shared renderer has it.
     _DeferredRef,
 }
 
@@ -296,7 +297,7 @@ def test_every_decoder_class_renders_through_one_shared_renderer() -> None:
     for decoder_class in _decoder_classes() - _NOT_COVERED:
         assert decoded_renderer(object.__new__(decoder_class)) is not None
 
-    assert decoded_renderer(_DeferredRef()) is None
+    assert decoded_renderer(_DeferredRef("#")) is None
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
