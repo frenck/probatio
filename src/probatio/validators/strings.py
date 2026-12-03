@@ -231,7 +231,9 @@ class HexColor(_SafeValidator):
 class Match(_SafeValidator):
     """Require a string to match a regular expression."""
 
-    def __init__(self, pattern: typing.Any, msg: str | None = None) -> None:
+    def __init__(
+        self, pattern: re.Pattern[typing.Any] | str | bytes, msg: str | None = None
+    ) -> None:
         """Compile ``pattern`` (read its source as ``.pattern.pattern``).
 
         A ``str`` or ``bytes`` pattern is compiled now, so an invalid regular
@@ -277,27 +279,27 @@ class Match(_SafeValidator):
         return value
 
 
-def Lower(value: typing.Any) -> str:
+def Lower(value: str) -> str:
     """Lower-case the value (coercing to a string first)."""
     return str(value).lower()
 
 
-def Upper(value: typing.Any) -> str:
+def Upper(value: str) -> str:
     """Upper-case the value (coercing to a string first)."""
     return str(value).upper()
 
 
-def Capitalize(value: typing.Any) -> str:
+def Capitalize(value: str) -> str:
     """Capitalize the value (coercing to a string first)."""
     return str(value).capitalize()
 
 
-def Title(value: typing.Any) -> str:
+def Title(value: str) -> str:
     """Title-case the value (coercing to a string first)."""
     return str(value).title()
 
 
-def Strip(value: typing.Any) -> str:
+def Strip(value: str) -> str:
     """Strip surrounding whitespace (coercing to a string first)."""
     return str(value).strip()
 
@@ -523,7 +525,7 @@ class Replace(_SafeValidator):
 
     def __init__(
         self,
-        pattern: typing.Any,
+        pattern: re.Pattern[str] | str,
         substitution: str,
         msg: str | None = None,
     ) -> None:

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import copy
 import typing
+
+# Imported at runtime, not under TYPE_CHECKING: ``ExactSequence`` and ``Unordered``
+# are public, so ``get_type_hints`` on their constructors must resolve it.
+from collections.abc import Iterable  # noqa: TC003
 from typing import TYPE_CHECKING
 
 from probatio.error import (
@@ -14,12 +18,12 @@ from probatio.error import (
     TypeInvalid,
     ValueInvalid,
 )
-from probatio.schema import Schema
+from probatio.schema import Schema, Schemable
 from probatio.validators._base import _SafeValidator
 from probatio.validators.combinators import _branch_holds_mapping
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterator
 
 
 class Sorted(_SafeValidator):
@@ -57,7 +61,7 @@ class Sorted(_SafeValidator):
 class ExactSequence(_SafeValidator):
     """Validate a fixed-length sequence, each position by its own schema."""
 
-    def __init__(self, validators: typing.Any, msg: str | None = None) -> None:
+    def __init__(self, validators: Iterable[Schemable], msg: str | None = None) -> None:
         """Compile one schema per position and remember the count."""
         self.validators = list(validators)
         self.msg = msg
@@ -226,7 +230,7 @@ class Unordered(_SafeValidator):
 
     def __init__(
         self,
-        validators: typing.Any,
+        validators: Iterable[Schemable],
         msg: str | None = None,
         **kwargs: typing.Any,
     ) -> None:

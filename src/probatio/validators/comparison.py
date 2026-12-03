@@ -6,6 +6,10 @@ import math
 import re
 import typing
 
+# Imported at runtime, not under TYPE_CHECKING: ``In`` and ``NotIn`` are public, so
+# ``get_type_hints`` on their constructors must resolve these names.
+from collections.abc import Container, Iterable  # noqa: TC003
+
 from probatio._messages import plain_strings
 from probatio.error import (
     ContainsInvalid,
@@ -32,6 +36,31 @@ _MAX_BYTE = 255
 # Geographic coordinate bounds.
 _MAX_LATITUDE = 90
 _MAX_LONGITUDE = 180
+
+
+class _SupportsAllComparisons(typing.Protocol):
+    """A bound that ``Range``, ``Clamp``, and ``Length`` order a value against.
+
+    The four ordering operators, the same contract voluptuous annotates its bounds
+    with (typeshed's ``SupportsAllComparisons``). Defined here, not imported under
+    ``TYPE_CHECKING``, so ``get_type_hints`` resolves the constructors at runtime.
+    """
+
+    def __lt__(self, other: typing.Any, /) -> bool:
+        """Whether this is less than ``other``."""
+        ...
+
+    def __le__(self, other: typing.Any, /) -> bool:
+        """Whether this is less than or equal to ``other``."""
+        ...
+
+    def __gt__(self, other: typing.Any, /) -> bool:
+        """Whether this is greater than ``other``."""
+        ...
+
+    def __ge__(self, other: typing.Any, /) -> bool:
+        """Whether this is greater than or equal to ``other``."""
+        ...
 
 
 def _sorted_for_message(container: typing.Any) -> list[typing.Any]:
@@ -157,8 +186,8 @@ class Range(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         min_included: bool = True,
         max_included: bool = True,
         msg: str | None = None,
@@ -225,8 +254,8 @@ class Clamp(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         msg: str | None = None,
     ) -> None:
         """Store the lower and upper limits."""
@@ -840,8 +869,8 @@ class Length(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         msg: str | None = None,
     ) -> None:
         """Store the minimum and maximum allowed lengths."""
@@ -912,14 +941,17 @@ class In(_SafeValidator):
 
     def __init__(
         self,
-        container: typing.Any,
+        container: Container[typing.Any] | Iterable[typing.Any],
         msg: str | None = None,
         *,
         fold_case: bool = False,
         space: str | None = None,
     ) -> None:
         """Store the container (read as ``.container``), message, and normalization."""
-        self.container = container
+        # Kept as Any: membership needs only ``in``, but a miss lists the members, so
+        # the same object is iterated too. Narrowing the attribute to the union would
+        # make every reader prove it iterable first.
+        self.container: typing.Any = container
         self.msg = msg
         self.fold_case = fold_case
         self.space = space
@@ -982,7 +1014,7 @@ class In(_SafeValidator):
 class NotIn(_SafeValidator):
     """Require the value to be absent from a container."""
 
-    def __init__(self, container: typing.Any, msg: str | None = None) -> None:
+    def __init__(self, container: Iterable[typing.Any], msg: str | None = None) -> None:
         """Store the disallowed container and an optional message."""
         self.container = container
         self.msg = msg
