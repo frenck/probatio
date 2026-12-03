@@ -6,19 +6,25 @@ an untrusted schema (a JSON Schema document) or recurses through ``Self``.
 
 from __future__ import annotations
 
+import gc
+import sys
 import time
+import tracemalloc
+import weakref
 
 import pytest
 
 import probatio as p
+from probatio.codecs import _regex_safety
 from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
     _MAX_NULLABLE_DEPTH,
+    _Body,
     _body_charset,
     _group_is_nullable,
     _leading_chars,
     _leading_run,
-    _quantifier_is_variable,
+    _Reader,
     is_catastrophic,
 )
 from probatio.error import SchemaError
@@ -118,6 +124,19 @@ CATASTROPHIC = [
     "(a+|bc)a+",
     # Nesting past the analysis depth cap fails closed.
     "(" * 25 + "a+" + ")" * 25,
+    # The whole-pattern scan skips a lookaround, so a repeated one is scanned
+    # for the first time by the repeat-boundary check.
+    "(?=(a+a+))+",
+    # A stray ")" takes the depth below zero; a "(" brings it back, and the
+    # "|" inside that group then splits the top level.
+    "a)(b|c+c+",
+    # An anchor in an alternative compares as the literal it is spelled with.
+    "(^a|^a)+",
+    # A stray "{" read as a literal makes the overlap comparison bail.
+    "(a|{)+",
+    # An escaped "]" ends the class for the atom reader, so the "(" after it
+    # opens a group there, while the structural walk still sees one class.
+    r"[\](](b+)+",
 ]
 
 SAFE = [
@@ -168,6 +187,13 @@ SAFE = [
     "(a{3})+",  # a fixed count is one length, so no ambiguous split
     "(a{1,3}(b))+",  # a nested group in the body is left to the other checks
     "(a{x,y})+",  # a non-numeric brace is a literal, not a variable repeat
+    "(a{1-2})+",  # a brace int() cannot read is no repeat
+    "(a{.})+",  # nor is one that does not even look like a number
+    "(a{²})+",  # a digit int() refuses (a superscript) does not raise
+    "(^a|^b)+",  # anchored alternatives that diverge on the next atom
+    "(a\\",  # an unterminated group ending in a lone backslash
+    r"[\](](b)",  # the group the atom reader finds was matched already
+    r"[\](](b",  # and one that never closes
     # A repeated body with an unbounded quantifier is fine when a mandatory
     # disjoint atom guards every iteration seam.
     "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",  # the slug idiom
@@ -194,6 +220,11 @@ def test_detector_passes_safe_patterns(pattern: str) -> None:
     assert is_catastrophic(pattern) is False
 
 
+def _body(pattern: str) -> _Body:
+    """Read ``pattern`` into its top-level alternatives."""
+    return _Reader(pattern).body(0, len(pattern))
+
+
 @pytest.mark.parametrize(
     "quantifier",
     # ``{2,}`` varies too, though the run check rarely reaches an unbounded brace.
@@ -201,7 +232,7 @@ def test_detector_passes_safe_patterns(pattern: str) -> None:
 )
 def test_quantifier_is_variable_for_varying_repeats(quantifier: str) -> None:
     """A quantifier spanning more than one count is reported as variable."""
-    assert _quantifier_is_variable("a" + quantifier, 1) is True
+    assert _body("a" + quantifier)[0][0].repeat.variable is True
 
 
 @pytest.mark.parametrize(
@@ -215,7 +246,7 @@ def test_quantifier_is_variable_for_varying_repeats(quantifier: str) -> None:
 )
 def test_quantifier_is_variable_for_fixed_repeats(quantifier: str) -> None:
     """A fixed or non-quantifier shape is not reported as variable."""
-    assert _quantifier_is_variable("a" + quantifier, 1) is False
+    assert _body("a" + quantifier)[0][0].repeat.variable is False
 
 
 def test_detector_caps_huge_alternations_without_quadratic_cost() -> None:
@@ -260,6 +291,115 @@ def test_detector_bounds_deeply_nested_nullable_groups() -> None:
     start = time.perf_counter()
     assert is_catastrophic(pattern) is True
     assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython",
+    reason="relies on reference counting freeing an object without the collector",
+)
+@pytest.mark.parametrize("pattern", ["(ab)", "(a+)+", "((a)|(b))*c"])
+def test_detector_leaves_no_reader_cycle_behind(
+    pattern: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished check frees its reader without waiting for the cyclic collector."""
+    readers: list[weakref.ref[_Reader]] = []
+
+    class TrackedReader(_Reader):
+        def __init__(self, text: str) -> None:
+            super().__init__(text)
+            readers.append(weakref.ref(self))
+
+    monkeypatch.setattr(_regex_safety, "_Reader", TrackedReader)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        is_catastrophic(pattern)
+        assert readers
+        assert all(reader() is None for reader in readers)
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _wide_classes(count: int) -> str:
+    """Return ``count`` distinct classes of a thousand characters each."""
+    return "".join(f"[{chr(0x100 + i)}-{chr(0x100 + i + 999)}]" for i in range(count))
+
+
+def test_detector_bounds_memory_across_many_wide_classes() -> None:
+    """Thousands of wide classes stay within a few megabytes, not hundreds."""
+    tracemalloc.start()
+    try:
+        is_catastrophic("[\u0100-\u04fe]" * 4096)
+        is_catastrophic(_wide_classes(2000))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 16_000_000
+
+
+def test_detector_reads_classes_past_the_budget_as_any() -> None:
+    """Once the expansion budget is spent, a further class overlaps everything."""
+    assert is_catastrophic(_wide_classes(16) + "a+[b]+") is False
+    assert is_catastrophic(_wide_classes(17) + "a+[b]+") is True
+
+
+def test_detector_refuses_patterns_too_costly_to_read() -> None:
+    """A brace spanning nested groups is refused fast, not read quadratically."""
+    nesting = 1000
+    pattern = "(a{" * nesting + "}" + "x" * nesting + "){2}" * nesting
+
+    # Timed on its own: tracing allocations slows the guard several times over.
+    start = time.perf_counter()
+    assert is_catastrophic(pattern) is True
+    assert time.perf_counter() - start < 2.0
+
+    tracemalloc.start()
+    try:
+        is_catastrophic(pattern)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 32_000_000
+
+
+def test_detector_reads_deep_nesting_without_recursion() -> None:
+    """A hundred thousand open groups are refused fast, not with a RecursionError."""
+    start = time.perf_counter()
+    assert is_catastrophic("(" * 100_000) is True
+    assert is_catastrophic("(" * 50_000 + ")" * 50_000) is True
+    assert time.perf_counter() - start < 1.0
+
+
+def test_detector_indexes_long_patterns() -> None:
+    """A long pattern searches through an index, so unclosed classes stay linear."""
+    start = time.perf_counter()
+    assert is_catastrophic("[" * 100_000) is False
+    assert time.perf_counter() - start < 1.0
+
+    padding = "x" * 1000
+    assert is_catastrophic(padding + "[ab]+[ab]+") is True
+    assert is_catastrophic(padding + "[ab") is False
+
+
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        # Past the digit limit of int(): zeros still read as a zero lower
+        # bound, so the body is nullable; nines read as no number at all.
+        ("0" * 5000, True),
+        ("9" * 5000, False),
+        ("9" * 5000 + ",", True),
+    ],
+)
+def test_detector_reads_huge_brace_bounds_without_raising(
+    bound: str,
+    expected: bool,  # noqa: FBT001
+) -> None:
+    """A brace bound too long for int() is judged, never raised out of the guard."""
+    assert is_catastrophic("(a{" + bound + "})+") is expected
 
 
 def test_from_json_schema_rejects_catastrophic_pattern() -> None:
@@ -384,33 +524,34 @@ def test_self_rejects_cyclic_data() -> None:
 def test_exposure_helpers_fail_closed_past_the_depth_cap() -> None:
     """Each recursive exposure helper degrades to ANY (or blocks) at its cap."""
 
-    assert _leading_run("a+", _MAX_GROUP_DEPTH) is None
-    assert _leading_chars("a", _MAX_GROUP_DEPTH) is None
-    assert _body_charset("a", _MAX_GROUP_DEPTH) is None
+    assert _leading_run(_body("a+")[0], _MAX_GROUP_DEPTH) is None
+    assert _leading_chars(_body("a"), _MAX_GROUP_DEPTH) is None
+    assert _body_charset(_body("a"), _MAX_GROUP_DEPTH) is None
 
 
 def test_group_nullability_assumes_nullable_past_the_depth_cap() -> None:
     """Nullability analysis past its cap assumes nullable (conservative)."""
 
-    assert _group_is_nullable("a", _MAX_NULLABLE_DEPTH) is True
+    group = _body("(a)")[0][0]
+    assert _group_is_nullable(group, _MAX_NULLABLE_DEPTH) is True
 
 
 def test_body_charset_skips_lookarounds() -> None:
     """A lookaround inside a body contributes no characters to its charset."""
 
-    assert _body_charset("(?=x)b", 0) == frozenset("b")
+    assert _body_charset(_body("(?=x)b"), 0) == frozenset("b")
 
 
 def test_leading_run_walks_anchors_lookarounds_and_groups() -> None:
     """The leading-run walk sees through anchors, lookarounds, and groups."""
 
-    assert _leading_run("^b?a+", 0) == frozenset("a")
-    assert _leading_run("(?=x)a+", 0) == frozenset("a")
-    assert _leading_run("(a+)b", 0) == frozenset("a")
-    assert _leading_run("(a?)b+", 0) == frozenset("b")
+    assert _leading_run(_body("^b?a+")[0], 0) == frozenset("a")
+    assert _leading_run(_body("(?=x)a+")[0], 0) == frozenset("a")
+    assert _leading_run(_body("(a+)b")[0], 0) == frozenset("a")
+    assert _leading_run(_body("(a?)b+")[0], 0) == frozenset("b")
 
 
 def test_leading_chars_walks_lookarounds() -> None:
     """The leading-chars walk skips a lookaround and reads the real first atom."""
 
-    assert _leading_chars("(?=x)ab", 0) == frozenset("a")
+    assert _leading_chars(_body("(?=x)ab"), 0) == frozenset("a")
