@@ -107,8 +107,10 @@ miss; "unenforced" means only review does, so check those twice.
    `test_public_surface_snapshot` in `tests/test_public_surface.py` fails until
    you run `pytest --snapshot-update` and commit the snapshot diff.
 1. **Add a codec matrix row** in `tests/codecs/codec_rows.py`, then run
-   `just codec-matrix`. Enforced: `test_every_public_building_block_has_a_row`,
-   `test_matrix_matches_expectations` and `test_narrower_cells_name_a_reason` in
+   `just codec-matrix`, which also regenerates the codec coverage reference
+   page. Enforced: `test_every_public_building_block_has_a_row`,
+   `test_matrix_matches_expectations`, `test_narrower_cells_name_a_reason` and
+   `test_coverage_page_mirrors_the_expectations` in
    `tests/codecs/test_codec_completeness.py`.
 1. **Teach the encoders to render it**: `_convert_validator` and friends in
    `src/probatio/codecs/jsonschema/_encode.py`, the same in `openapi.py` and
@@ -124,7 +126,9 @@ miss; "unenforced" means only review does, so check those twice.
 1. **Document it** in `docs/src/content/docs/reference/index.md`,
    `reference/builtins-by-role.md` and `guides/validators.md`, plus
    `reference/compatibility-matrix.md` for a voluptuous name. Unenforced: only
-   the examples you write get checked, by `just examples`.
+   the examples you write get checked, by `just examples`. The codec coverage
+   page groups its rows by `builtins-by-role.md`, so run `just codec-matrix`
+   again after editing that page.
 1. **Test it** in `tests/validators/test_<group>.py`, and against voluptuous in
    `tests/test_conformance.py` for a voluptuous name. The 100% coverage gate
    catches untested lines; the voluptuous comparison is unenforced.
@@ -150,8 +154,10 @@ uv run --no-sync just codec-matrix
 ```
 
 A document that rejects a value the schema accepts needs a named reason in
-`tests/codecs/codec_expectations.json`, from the closed set in
-`tests/codecs/test_codec_completeness.py`. If none fits, the encoder has a bug.
+`tests/codecs/codec_expectations.json`, from the closed set `REASONS` in
+`tests/codecs/codec_matrix.py`. If none fits, the encoder has a bug. The same
+recipe regenerates `docs/src/content/docs/reference/codec-coverage.md` from the
+expectations; do not edit that page by hand.
 
 ## Pull request process
 

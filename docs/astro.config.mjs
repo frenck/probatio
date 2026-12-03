@@ -68,7 +68,7 @@ export default defineConfig({
               description:
                 "Reference material: the API surface, built-ins by role, the error " +
                 "classes and their translation keys, voluptuous compatibility, " +
-                "typing, and performance.",
+                "codec coverage, typing, and performance.",
               paths: ["reference/**"],
             },
             {
@@ -227,6 +227,7 @@ export default defineConfig({
               label: "voluptuous compatibility",
               slug: "reference/compatibility-matrix",
             },
+            { label: "Codec coverage", slug: "reference/codec-coverage" },
             { label: "Typing", slug: "reference/typing" },
             { label: "Performance", slug: "reference/performance" },
           ],
