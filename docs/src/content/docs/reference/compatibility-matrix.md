@@ -24,16 +24,16 @@ voluptuous](/getting-started/migrating-from-voluptuous/) and
 
 ## Schema and constants
 
-| Name              | Status    | Notes                                                             |
-| ----------------- | --------- | ----------------------------------------------------------------- |
-| `Schema`          | Supported | Same calling convention, including positional `required`/`extra`. |
-| `Schemable`       | Supported | The type alias for anything `Schema` accepts.                     |
-| `ALLOW_EXTRA`     | Supported | Extra-key policy constant.                                        |
-| `PREVENT_EXTRA`   | Supported | The default extra-key policy.                                     |
-| `REMOVE_EXTRA`    | Supported | Extra-key policy constant.                                        |
-| `UNDEFINED`       | Supported | The "no value" sentinel for marker defaults.                      |
-| `Undefined`       | Supported | The type of `UNDEFINED`.                                          |
-| `default_factory` | Supported | Wraps a callable as a marker default factory.                     |
+| Name              | Status                    | Notes                                                                           |
+| ----------------- | ------------------------- | ------------------------------------------------------------------------------- |
+| `Schema`          | Supported                 | Same calling convention, including positional `required`/`extra`.               |
+| `Schemable`       | Supported                 | The type alias for anything `Schema` accepts.                                   |
+| `ALLOW_EXTRA`     | Supported                 | Extra-key policy constant.                                                      |
+| `PREVENT_EXTRA`   | Supported                 | The default extra-key policy.                                                   |
+| `REMOVE_EXTRA`    | Supported                 | Extra-key policy constant.                                                      |
+| `UNDEFINED`       | Supported                 | The "no value" sentinel for marker defaults.                                    |
+| `Undefined`       | Supported, with deviation | The type of `UNDEFINED`. See [Intentional deviations](#intentional-deviations). |
+| `default_factory` | Supported                 | Wraps a callable as a marker default factory.                                   |
 
 ## Markers
 
@@ -394,6 +394,15 @@ Probatio does.
   Schema behavior is unaffected: a `Remove` still replaces the key it shadows when
   merged with `extend`, and several `Remove` markers still coexist in one schema.
   Every other marker compares to its underlying key the way voluptuous does.
+- **The `Undefined` sentinel type (`Undefined()`, `copy.deepcopy(UNDEFINED)`).**
+  voluptuous's `Undefined` is a plain class: calling it makes a new object each
+  time, and a copied or pickled `UNDEFINED` is a different object, so
+  `copy.deepcopy(UNDEFINED) is UNDEFINED` is `False`. Probatio makes `Undefined` a
+  one-member enum, so type checkers narrow `marker.default is not UNDEFINED` to the
+  default factory. `Undefined()` returns `UNDEFINED` itself, and a copied or
+  pickled `UNDEFINED` stays identical to it, so an identity check also holds on a
+  deep-copied marker. `isinstance(UNDEFINED, Undefined)` and truthiness are
+  unchanged.
 - **Missing complex required key (`Required(Any("a", "b"))`).** voluptuous reports
   it twice (the "at least one of [...]" error plus a redundant "required key not
   provided"). Probatio reports the single meaningful error; the first error matches

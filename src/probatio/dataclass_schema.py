@@ -51,6 +51,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Literal,
+    NoReturn,
     NotRequired,
     cast,
     get_args,
@@ -1129,7 +1130,7 @@ class DataclassSchema[DataclassT](Schema):
         # itself.
         _install_fused_interpreted(self)
 
-    def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> Schema:
+    def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
         """Refuse to extend: a ``DataclassSchema`` is built from a type, not a mapping.
 
         ``extend`` merges keys into a mapping schema and rebuilds the same class, but
@@ -1360,7 +1361,7 @@ class TypedDictSchema[TypedDictT](Schema):
         # the ``extra`` is baked into an inner Schema wrapped in ``All``.
         super().__init__(built.schema, extra=extra, compile=compile)
 
-    def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> Schema:
+    def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
         """Refuse to extend: a ``TypedDictSchema`` is built from a type, not a mapping.
 
         ``extend`` merges keys and rebuilds the same class, but a ``TypedDictSchema``

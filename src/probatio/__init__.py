@@ -300,6 +300,13 @@ _LAZY_NAMES = dict.fromkeys(
 # (~20 ms). The resolved value is cached as a real module global afterwards. It
 # falls back to "0.0.0" for a bare source-tree import (no install); the release
 # workflow stamps the real version at publish time.
+#
+# The bare annotation tells type checkers it is a ``str`` (they would otherwise
+# take ``__getattr__``'s ``object``). It assigns nothing, so the name stays out of
+# the module namespace and the first access still falls through to ``__getattr__``.
+__version__: str
+
+
 def __getattr__(name: str) -> object:
     """Resolve ``__version__`` and the lazy codec re-exports on first access."""
     if name == "__version__":

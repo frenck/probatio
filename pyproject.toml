@@ -267,16 +267,17 @@ addopts = "-q --cov -p no:probatio"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src/probatio"]
+files = ["src/probatio", "tests/test_typing.py"]
 
 [tool.ty.environment]
 python-version = "3.12"
 
-# The typed, enforced surface is the package itself. Scope a bare `ty check` to
-# the same surface (mirroring mypy's `files = ["src/probatio"]`) so an unscoped
-# run does not crawl the test tree and report noise that is never enforced.
+# The typed, enforced surface is the package itself, plus the `assert_type`
+# regressions in tests/test_typing.py. Scope a bare `ty check` to the same surface
+# (mirroring mypy's `files`) so an unscoped run does not crawl the rest of the test
+# tree and report noise that is never enforced.
 [tool.ty.src]
-include = ["src/probatio"]
+include = ["src/probatio", "tests/test_typing.py"]
 
 [tool.codespell]
 skip = "*.lock,*package-lock.json,./docs/node_modules,./docs/dist,./.git,./compat/json-schema-suite/suite"
