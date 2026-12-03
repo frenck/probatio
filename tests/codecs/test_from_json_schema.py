@@ -2103,6 +2103,22 @@ def test_an_anchor_that_cannot_be_resolved_is_refused(
         from_json_schema(document)
 
 
+def test_a_shared_reference_under_a_nested_id_is_still_refused() -> None:
+    """One $ref dict used inside and outside a nested $id is refused, whichever is walked first."""
+    shared = {"$ref": "#x"}
+    for properties in (
+        {"a": shared, "b": {"$id": "child.json", "items": shared}},
+        {"b": {"$id": "child.json", "items": shared}, "a": shared},
+    ):
+        document = {
+            "$defs": {"d": {"$anchor": "x", "type": "integer"}},
+            "type": "object",
+            "properties": properties,
+        }
+        with pytest.raises(SchemaError, match="from under a nested"):
+            from_json_schema(document)
+
+
 def test_the_anchor_index_survives_a_cyclic_document() -> None:
     """A Python document that holds itself is walked once per container."""
     document: dict[str, Any] = {"$defs": {"a": {"$anchor": "x", "type": "integer"}}}

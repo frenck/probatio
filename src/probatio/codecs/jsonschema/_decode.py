@@ -622,7 +622,10 @@ def _anchor_index(
     a fragment-only ``#foo`` included: validators disagree on whether that
     starts a resource, so the decoder does not pick a side. The walk is
     iterative, so a deep document cannot exhaust the stack, and visits each
-    container once.
+    container at most twice: once in the document's own resource and once under
+    a nested ``$id``. A Python document can share one dict between both places,
+    and the visit inside the nested resource must not be skipped because the
+    other one came first.
 
     A keyword the decoder does not know (a vendor ``x-`` extension, say) is
     walked like any other: the specification leaves open whether a subschema
@@ -633,14 +636,14 @@ def _anchor_index(
     """
     index: dict[str, list[tuple[Any, bool]]] = {}
     nested_refs: set[str] = set()
-    seen: set[int] = set()
+    seen: set[tuple[int, bool]] = set()
     pending: list[tuple[Any, bool]] = [(root, False)]
     while pending:
         node, embedded = pending.pop()
-        if not isinstance(node, dict | list) or id(node) in seen:
+        if not isinstance(node, dict | list) or (id(node), embedded) in seen:
             continue
 
-        seen.add(id(node))
+        seen.add((id(node), embedded))
         if isinstance(node, list):
             pending.extend((item, embedded) for item in node)
             continue
