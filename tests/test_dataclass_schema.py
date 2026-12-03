@@ -1680,6 +1680,14 @@ class _XL1:
 
 
 @dataclass
+class _XLooseNode:
+    """A self-referential dataclass whose recursive edge drops unknown keys."""
+
+    name: str = ""
+    child: Annotated[_XLooseNode | None, Key(extra=REMOVE_EXTRA)] = None
+
+
+@dataclass
 class _XNode:
     """A self-referential dataclass, for the policy on a recursive edge."""
 
@@ -1759,6 +1767,16 @@ def test_extra_recurses_across_a_recursive_edge() -> None:
     data = {"name": "a", "junk": 1, "child": {"name": "b", "junk": 2, "child": None}}
     result = DataclassSchema(_XNode, extra=REMOVE_EXTRA)(data)
     assert result == _XNode(name="a", child=_XNode(name="b", child=None))
+
+
+def test_key_extra_on_a_recursive_field_is_not_the_outer_policy() -> None:
+    """A recursive field pinned by Key(extra=...) builds under that policy."""
+    data = {"name": "a", "child": {"name": "b", "junk": 1, "child": None}}
+    result = DataclassSchema(_XLooseNode)(data)
+    assert result == _XLooseNode(name="a", child=_XLooseNode(name="b", child=None))
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(_XLooseNode)({"name": "a", "junk": 1})
+    assert caught.value.errors[0].path == ["junk"]
 
 
 def test_key_extra_pins_a_strict_subtree_inside_a_loose_schema() -> None:

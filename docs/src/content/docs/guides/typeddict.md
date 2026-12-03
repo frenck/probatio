@@ -186,7 +186,11 @@ from `typing_extensions` today, and from `typing` once it lands there:
   anyway, so it changes nothing here.
 - `extra_items=X`: any other key is allowed, and its value is validated as `X`,
   with errors reported at that key. A declared field still validates against its
-  own type, never against `X`.
+  own type, never against `X`. `X` is read like a field annotation: a string
+  (`extra_items="Node"`, even naming the class itself) resolves in the class's
+  module, `extra_items=None` means every extra value must be None, and an `X`
+  that comes down to `Never` (under `ReadOnly`, or as a type argument) closes the
+  class.
 - `closed=False`: any other key is allowed, as it is.
 
 A class that declares nothing takes its base's declaration, as the PEP says.

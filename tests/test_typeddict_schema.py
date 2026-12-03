@@ -452,6 +452,81 @@ class _GenericItems[T](typing_extensions.TypedDict, extra_items=list[T]):
     name: T
 
 
+class _NoneItems(typing_extensions.TypedDict, extra_items=None):
+    """``extra_items=None``: every extra value must be None."""
+
+    name: str
+
+
+class _ReadOnlyNeverItems(
+    typing_extensions.TypedDict, extra_items=typing_extensions.ReadOnly[Never]
+):
+    """``Never`` under ``ReadOnly`` still admits no extra key."""
+
+    name: str
+
+
+class _ItemsOf[T](typing_extensions.TypedDict, extra_items=T):
+    """Extra keys hold the type argument itself, ``Never`` included."""
+
+    name: str
+
+
+class _NamedItems(typing_extensions.TypedDict, extra_items="int"):
+    """``extra_items`` written as a string, resolved like a field annotation."""
+
+    name: str
+
+
+class _ParamItems[T](typing_extensions.TypedDict, extra_items="list[T]"):
+    """A string ``extra_items`` naming the class's own type parameter."""
+
+    name: str
+
+
+class _TreeItems(typing_extensions.TypedDict, extra_items="_TreeItems"):
+    """Every extra key holds another ``_TreeItems``: a recursive declaration."""
+
+    name: str
+
+
+class _ForwardItems(typing_extensions.TypedDict, extra_items="_LaterItems"):
+    """``extra_items`` naming a class defined further down."""
+
+    name: str
+
+
+class _LaterItems(typing_extensions.TypedDict):
+    """The value type ``_ForwardItems`` refers to before it exists."""
+
+    size: int
+
+
+class _MissingItems(typing_extensions.TypedDict, extra_items="_NoSuchItems"):  # noqa: F821 - never defined, on purpose
+    """``extra_items`` naming something that never exists."""
+
+    name: str
+
+
+class _PolicyNode(typing_extensions.TypedDict, extra_items=int):
+    """Open itself, but its child is pinned strict by ``Key(extra=...)``."""
+
+    name: str
+    child: NotRequired[Annotated[_PolicyNode, Key(extra=PREVENT_EXTRA)]]
+
+
+class _RedeclaredParent[T](typing_extensions.TypedDict):
+    """Declares ``value`` over its own parameter, read-only."""
+
+    value: typing_extensions.ReadOnly[T]
+
+
+class _RedeclaredChild[U](_RedeclaredParent[object]):
+    """Narrows the inherited ``value`` to its own parameter."""
+
+    value: U
+
+
 @dataclass
 class _HoldsOpen:
     """A dataclass with a PEP 728 TypedDict field."""
@@ -536,15 +611,103 @@ def test_extra_items_of_a_generic_typeddict_takes_the_argument() -> None:
 
 
 @pytest.mark.parametrize(
-    "typeddict", [_Closed, _ClosedChild, _NeverItems, _Undeclared, _UndeclaredChild]
+    "typeddict",
+    [
+        _Closed,
+        _ClosedChild,
+        _NeverItems,
+        _ReadOnlyNeverItems,
+        _ItemsOf[Never],
+        _Undeclared,
+        _UndeclaredChild,
+    ],
 )
 def test_closed_and_undeclared_typeddicts_reject_extra_keys(typeddict: type) -> None:
-    """``closed=True``, ``extra_items=Never``, and no declaration all reject extras."""
+    """``closed=True``, an ``extra_items`` of ``Never``, and no declaration reject extras."""
     schema = TypedDictSchema(typeddict)
     assert schema({"name": "a"}) == {"name": "a"}
     with pytest.raises(MultipleInvalid) as caught:
         schema({"name": "a", "x": 1})
     assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+def test_extra_items_none_admits_only_none() -> None:
+    """``extra_items=None`` keeps an extra key holding None and rejects any other."""
+    schema = TypedDictSchema(_NoneItems)
+    assert schema({"name": "a", "x": None}) == {"name": "a", "x": None}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": 1})
+    assert caught.value.errors[0].path == ["x"]
+
+
+def test_extra_items_of_a_generic_typeddict_can_be_the_argument_itself() -> None:
+    """``extra_items=T`` on ``_ItemsOf[int]`` checks each extra value is an int."""
+    schema = TypedDictSchema(_ItemsOf[int])
+    assert schema({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", "x": "one"})
+
+
+@pytest.mark.parametrize(
+    ("typeddict", "good", "bad"),
+    [
+        (_NamedItems, 1, "one"),
+        (_ParamItems[int], [1], ["one"]),
+        (_ForwardItems, {"size": 1}, {"size": "one"}),
+    ],
+)
+def test_string_extra_items_resolves_like_a_field(
+    typeddict: type, good: object, bad: object
+) -> None:
+    """A string ``extra_items`` resolves in the class's module and type parameters."""
+    schema = TypedDictSchema(typeddict)
+    assert schema({"name": "a", "x": good}) == {"name": "a", "x": good}
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", "x": bad})
+
+
+def test_recursive_string_extra_items_refers_back_to_the_class() -> None:
+    """``extra_items="_TreeItems"`` validates each extra value as a nested tree."""
+    schema = TypedDictSchema(_TreeItems)
+    tree = {"name": "a", "x": {"name": "b", "y": {"name": "c"}}}
+    assert schema(tree) == tree
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": {"name": "b", "y": {"name": 1}}})
+    assert caught.value.errors[0].path == ["x", "y", "name"]
+
+
+def test_extra_items_that_does_not_resolve_is_refused() -> None:
+    """A string ``extra_items`` naming nothing is a SchemaError naming the class."""
+    with pytest.raises(
+        SchemaError, match=r"extra_items of '_MissingItems': .*resolved"
+    ):
+        TypedDictSchema(_MissingItems)
+
+
+def test_key_extra_on_a_recursive_field_builds_under_its_own_policy() -> None:
+    """A recursive field pinned by ``Key(extra=...)`` does not reuse the open schema."""
+    schema = TypedDictSchema(_PolicyNode)
+    assert schema({"name": "a", "x": 1, "child": {"name": "b"}}) == {
+        "name": "a",
+        "x": 1,
+        "child": {"name": "b"},
+    }
+    for nested in (
+        {"name": "b", "x": 1},
+        {"name": "b", "child": {"name": "c", "x": 1}},
+    ):
+        with pytest.raises(MultipleInvalid) as caught:
+            schema({"name": "a", "child": nested})
+        assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+def test_redeclared_generic_field_takes_the_subclass_bindings() -> None:
+    """A field a generic subclass declares again is filled in with its own argument."""
+    schema = TypedDictSchema(_RedeclaredChild[int])
+    assert schema({"value": 1}) == {"value": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": "one"})
+    assert "expected int" in str(caught.value)
 
 
 def test_explicitly_open_typeddict_keeps_extra_keys() -> None:

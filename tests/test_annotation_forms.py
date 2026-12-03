@@ -1339,6 +1339,26 @@ def test_generic_dataclass_field_redeclared_in_a_subclass() -> None:
     assert DataclassSchema(Narrowed)({"item": "x"}).item == "x"
 
 
+def test_generic_dataclass_field_from_two_bases_takes_the_first() -> None:
+    """A field both generic bases declare takes the bindings of the first in the MRO."""
+
+    @dataclass
+    class Left[T]:
+        item: T
+
+    @dataclass
+    class Right[U]:
+        item: U
+
+    @dataclass
+    class Both(Left[int], Right[str]):
+        pass
+
+    assert DataclassSchema(Both)({"item": 1}) == Both(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(Both)({"item": "x"})
+
+
 def test_generic_dataclass_initvar_takes_the_argument() -> None:
     """An ``InitVar[T]`` field is checked against the argument too."""
 

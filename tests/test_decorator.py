@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
+import typing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Annotated, NewType
 
@@ -18,6 +21,7 @@ from probatio import (
     Remove,
     Schema,
     SchemaError,
+    decorator,
     probatio,
 )
 
@@ -372,6 +376,69 @@ def test_forward_reference_on_a_coroutine_function() -> None:
 def test_forward_reference_in_the_validated_return() -> None:
     """``returns=True`` with a return class defined later validates on the first call."""
     assert _returns_a_later_class(2) == LaterPoint(2, 2)
+
+
+class _WatchedAnnotations:
+    """A callable whose ``__annotations__`` records every write to it."""
+
+    def __init__(self) -> None:
+        """Start with no writes recorded."""
+        self.writes: list[object] = []
+
+    @property
+    def __annotations__(self) -> dict[str, object]:  # type: ignore[override]
+        """Annotate ``value`` as an int, with a return annotation left unvalidated."""
+        return {"value": "int", "return": "int"}
+
+    @__annotations__.setter
+    def __annotations__(self, value: object) -> None:
+        """Record the write instead of making it."""
+        self.writes.append(value)
+
+    def __call__(self, value: object) -> object:
+        """Return the value."""
+        return value
+
+
+def test_decorating_never_writes_the_annotations() -> None:
+    """Resolving the annotations reads them only, so no call can see them narrowed."""
+    target = _WatchedAnnotations()
+    checked = probatio(target)
+
+    with pytest.raises(MultipleInvalid, match="expected int at 'value'"):
+        checked("x")
+    assert target.writes == []
+
+
+@probatio
+def _reads_a_raced_point(point: _RacedPoint) -> int:
+    """Name a class defined below, so the first call builds the validators."""
+    return point.x
+
+
+def test_concurrent_first_calls_build_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """First calls racing on a deferred wrapper build its validators only once."""
+    builds: list[object] = []
+    build = decorator._build
+
+    def slow_build(*args: typing.Any) -> typing.Any:
+        builds.append(args)
+        time.sleep(0.01)
+        return build(*args)
+
+    monkeypatch.setattr(decorator, "_build", slow_build)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_reads_a_raced_point, [{"x": n} for n in range(8)]))
+
+    assert results == list(range(8))
+    assert len(builds) == 1
+
+
+@dataclass
+class _RacedPoint:
+    """Defined after the function in the race test names it."""
+
+    x: int
 
 
 def test_return_annotation_that_never_resolves_names_the_return() -> None:

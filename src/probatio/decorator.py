@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import sys
+import threading
 import typing
 from functools import wraps
 
@@ -124,13 +126,12 @@ class _UnresolvedError(SchemaError):
     """
 
 
-class _AnnotationsOf:  # pragma: >=3.14 cover
+class _AnnotationsOf:
     """Carry some of a callable's annotations into ``get_type_hints``.
 
     ``get_type_hints`` reads ``__annotations__`` and finds the globals (and type
     parameters) to evaluate them in through ``__wrapped__``, so this resolves the
-    chosen annotations as the callable's own, without touching the callable. Only
-    the lazy path (``_resolve_lazy_hints``, Python 3.14) needs it.
+    chosen annotations as the callable's own, without touching the callable.
     """
 
     def __init__(
@@ -190,80 +191,97 @@ def _resolve_hints(
 
     An unrelated annotation (a skipped ``*args``, or the return when return
     validation is off) is never resolved, so a forward reference there cannot break
-    decoration. Only ``needed`` names are resolved, by narrowing the callable's
-    ``__annotations__`` around a single ``get_type_hints`` call and restoring it.
-    A failure names the annotation behind it (see ``_unresolved``).
+    decoration. A failure names the annotation behind it (see ``_unresolved``).
+
+    The callable itself is never touched: the chosen annotations are resolved
+    through a stand-in (``_hints_of``). Narrowing ``func.__annotations__`` in place
+    would let a call racing the first build see the narrowed dict.
     """
     try:
         annotations = getattr(func, "__annotations__", None) or {}
     except NameError:  # pragma: >=3.14 cover
-        return _resolve_lazy_hints(func, needed)
+        # Python 3.14 evaluates annotations when first read (PEP 649), so one
+        # naming something not defined yet raises, even an unrelated one. Read as
+        # forward references, only a validated one can then fail below.
+        annotationlib = importlib.import_module("annotationlib")
+        annotations = annotationlib.get_annotations(
+            func, format=annotationlib.Format.FORWARDREF
+        )
 
     wanted = {name: value for name, value in annotations.items() if name in needed}
     if not wanted:
         return {}
     try:
-        func.__annotations__ = wanted
-        return typing.get_type_hints(func, include_extras=True)
+        return _hints_of(func, wanted)
     except Exception as exc:
-        name = _first_unresolved(func, wanted)
+        name = next(name for name in wanted if _fails(func, name, wanted[name]))
         raise _unresolved(func, name, exc) from exc
-    finally:
-        func.__annotations__ = annotations
 
 
-def _first_unresolved(
-    func: typing.Callable[..., typing.Any], wanted: dict[str, typing.Any]
-) -> str:
-    """Return the first of ``wanted`` that fails to resolve on its own.
-
-    Runs inside ``_resolve_hints``, which restores the callable's annotations.
-    """
-
-    def fails(name: str) -> bool:
-        """Whether resolving ``name`` alone raises."""
-        func.__annotations__ = {name: wanted[name]}
-        try:
-            typing.get_type_hints(func, include_extras=True)
-        except Exception:  # noqa: BLE001 - any failure points at this annotation
-            return True
-        return False
-
-    return next(name for name in wanted if fails(name))
+def _fails(
+    func: typing.Callable[..., typing.Any], name: str, value: typing.Any
+) -> bool:
+    """Whether the annotation of ``name`` fails to resolve on its own."""
+    try:
+        _hints_of(func, {name: value})
+    except Exception:  # noqa: BLE001 - any failure points at this annotation
+        return True
+    return False
 
 
-def _resolve_lazy_hints(  # pragma: >=3.14 cover
-    func: typing.Callable[..., typing.Any],
-    needed: set[str],
+def _hints_of(
+    func: typing.Callable[..., typing.Any], annotations: dict[str, typing.Any]
 ) -> dict[str, typing.Any]:
-    """Resolve the ``needed`` annotations when reading them all raised NameError.
+    """Resolve ``annotations`` as ``get_type_hints(func)`` would resolve them.
 
-    That only happens from Python 3.14, where annotations are evaluated when first
-    read: one of them names something not defined (yet), possibly one that is not
-    even validated. Read as forward references, each annotation is resolved on its
-    own, so only a ``needed`` one can fail. The callable is left untouched: its
-    annotations stay lazy, to be read for real once the name exists.
+    For a function, method, or other callable, a stand-in carries them with
+    ``func`` as its ``__wrapped__``, so they are evaluated in its globals and type
+    parameters. A class is resolved through its MRO, each class in its own
+    namespace (``_class_hints``).
     """
-    annotationlib = importlib.import_module("annotationlib")
-    annotations = annotationlib.get_annotations(
-        func, format=annotationlib.Format.FORWARDREF
-    )
+    if isinstance(func, type):
+        return _class_hints(func, annotations)
+    return typing.get_type_hints(_AnnotationsOf(func, annotations), include_extras=True)
 
+
+def _class_hints(
+    cls: type, annotations: dict[str, typing.Any]
+) -> dict[str, typing.Any]:
+    """Resolve a class's hints, with ``annotations`` standing in for its own.
+
+    The annotations its bases declare are resolved too, as ``get_type_hints``
+    does: a dataclass's inherited fields are parameters of its ``__init__``.
+    """
     hints: dict[str, typing.Any] = {}
-    for name, value in annotations.items():
-        if name not in needed:
-            continue
-
-        try:
-            hints.update(
-                typing.get_type_hints(
-                    _AnnotationsOf(func, {name: value}), include_extras=True
-                )
-            )
-        except Exception as exc:
-            raise _unresolved(func, name, exc) from exc
-
+    for owner in reversed(cls.__mro__):
+        own = annotations if owner is cls else inspect.get_annotations(owner)
+        if own:
+            hints.update(_owner_hints(owner, own))
     return hints
+
+
+def _owner_hints(
+    owner: type, annotations: dict[str, typing.Any]
+) -> dict[str, typing.Any]:
+    """Resolve ``annotations`` in the namespace of the class ``owner`` declares them in.
+
+    A bare stand-in class carries them. Handed the namespaces ``get_type_hints``
+    would pick for ``owner`` (its module and its class body, the module winning a
+    clash) and the type parameters of ``owner``, they evaluate as declared there.
+    """
+    stand_in = type(
+        owner.__name__,
+        (),
+        {"__annotations__": annotations, "__module__": owner.__module__},
+    )
+    stand_in.__type_params__ = getattr(owner, "__type_params__", ())
+    module = sys.modules.get(owner.__module__)
+    return typing.get_type_hints(
+        stand_in,
+        globalns=dict(vars(owner)),
+        localns=dict(vars(module)) if module is not None else {},
+        include_extras=True,
+    )
 
 
 def _parameter_schema(
@@ -459,17 +477,21 @@ def _deferred[**P, R](
     two calls is picked up. Once built, calls go straight to the built wrapper.
     """
     built: list[typing.Callable[..., typing.Any]] = []
+    # Concurrent first calls build once; the lock is held for the check and the
+    # build only, never while the wrapped function runs.
+    lock = threading.Lock()
 
     def wrapper_for_call() -> typing.Callable[..., typing.Any]:
         """Return the built wrapper, building it on the first call."""
-        if not built:
-            try:
-                built.append(_build(func, constraints, returns, error))
-            except _UnresolvedError as exc:
-                # Raised fresh from the cause, so the caller sees a plain
-                # SchemaError rather than the private marker class.
-                raise SchemaError(str(exc)) from exc.__cause__
-        return built[0]
+        with lock:
+            if not built:
+                try:
+                    built.append(_build(func, constraints, returns, error))
+                except _UnresolvedError as exc:
+                    # Raised fresh from the cause, so the caller sees a plain
+                    # SchemaError rather than the private marker class.
+                    raise SchemaError(str(exc)) from exc.__cause__
+            return built[0]
 
     if inspect.iscoroutinefunction(func):
 
