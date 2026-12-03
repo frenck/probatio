@@ -40,6 +40,7 @@ from probatio import (
     Contains,
     Date,
     Datetime,
+    DefaultTo,
     Email,
     EnsureList,
     Equal,
@@ -2613,6 +2614,37 @@ def test_default_to_exports_a_callable_default() -> None:
     assert to_json_schema(Schema(DefaultTo(list))) == {"default": []}
 
 
+@pytest.mark.parametrize(
+    ("validator", "expected"),
+    [
+        pytest.param(All(str, DefaultTo(5)), {"type": "string"}, id="after"),
+        pytest.param(All(DefaultTo(5), str), {"type": "string"}, id="before"),
+        pytest.param(
+            Maybe(All(str, DefaultTo(5))),
+            {"anyOf": [{"type": "null"}, {"type": "string"}]},
+            id="maybe",
+        ),
+        pytest.param(All(int, DefaultTo(True)), {"type": "integer"}, id="bool"),
+        pytest.param(All(int, DefaultTo(2.5)), {"type": "integer"}, id="fraction"),
+        pytest.param(All(str, DefaultTo(dict)), {"type": "string"}, id="object"),
+        pytest.param(
+            All(DefaultTo(5), int), {"default": 5, "type": "integer"}, id="fits"
+        ),
+        pytest.param(
+            All(float, DefaultTo(5)), {"type": "number", "default": 5}, id="number"
+        ),
+        pytest.param(
+            All(list, DefaultTo(list)), {"type": "array", "default": []}, id="array"
+        ),
+    ],
+)
+def test_an_all_drops_a_default_its_type_turns_away(
+    validator: object, expected: dict[str, object]
+) -> None:
+    """A merged ``default`` of another JSON type than ``type`` can never apply."""
+    assert to_json_schema(Schema(validator)) == expected
+
+
 def test_strict_raises_on_an_unrepresentable_validator() -> None:
     """strict=True refuses a construct that would silently widen to an open schema."""
     from probatio.error import SchemaError  # noqa: PLC0415
@@ -3179,6 +3211,51 @@ def test_an_exactly_one_some_of_over_an_ascii_digit_pattern_falls_back() -> None
     }
     with pytest.raises(SchemaError, match="exactly-one SomeOf"):
         to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("branches", "value"),
+    [
+        pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
+        pytest.param([Email(), str], "abc", id="email"),
+        pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Datetime("%Y"), str], "abc", id="custom_datetime"),
+        pytest.param([Date(), str], "abc", id="date"),
+        pytest.param([IPv4Address(), str], "abc", id="ipv4"),
+        pytest.param([UUID(), str], "abc", id="uuid"),
+        pytest.param([Base64(), str], "!", id="base64"),
+    ],
+)
+def test_an_exactly_one_some_of_over_a_format_falls_back(
+    branches: list[object], value: str
+) -> None:
+    """A ``format`` is an annotation, so ``oneOf`` would see two branches match."""
+    schema = Schema(SomeOf(branches, min_valid=1, max_valid=1))
+    document = to_json_schema(schema)
+
+    schema(value)
+    assert "oneOf" not in document
+    assert jsonschema.Draft202012Validator(document).is_valid(value)
+
+
+def test_a_decoded_format_under_one_of_falls_back() -> None:
+    """A decoded ``format`` re-renders wider than its validator, as a built one does."""
+    schema = from_json_schema(
+        {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "string"}]}
+    )
+
+    schema("abc")
+    assert to_json_schema(schema) == {
+        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "string"}]
+    }
+
+
+def test_a_decoded_not_over_a_format_opens() -> None:
+    """Negating an unasserted ``format`` would turn away what the validator takes."""
+    schema = from_json_schema({"not": {"type": "string", "format": "date-time"}})
+
+    schema("abc")
+    assert to_json_schema(schema) == {}
 
 
 def test_a_not_over_an_ascii_digit_pattern_opens() -> None:

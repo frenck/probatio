@@ -302,7 +302,9 @@ so they do not round-trip:
 The known widener: JSON Schema has a single `hostname` format, so both
 `Hostname` and `Fqdn` export to it and decode back as `Hostname`, meaning a
 round-tripped `Fqdn` accepts a dotless host the original would reject. Pin it
-with a `pattern` or an explicit check if the distinction matters.
+with a `pattern` or an explicit check if the distinction matters. A `format` is
+an annotation unless the consumer asserts it, so an exactly-one `SomeOf` over one
+renders `anyOf`, where `oneOf` would turn away a value both branches match.
 
 An `Inclusive` group round-trips through `dependentRequired`. `to_json_schema`
 emits the symmetric all-or-none map (every member requires every other), and

@@ -42,12 +42,19 @@ from probatio.validators import (
     AllOrNone,
     Alpha,
     Alphanumeric,
+    AsDate,
+    AsDatetime,
+    AsTime,
     AsTimezone,
     AtLeastOne,
     AtMostOne,
     ByteLength,
+    Clamp,
     CreditCard,
     DataURI,
+    Date,
+    Datetime,
+    DefaultTo,
     EndsWith,
     ExactlyOne,
     ExactSequence,
@@ -65,16 +72,19 @@ from probatio.validators import (
     MacAddress,
     Maybe,
     Msg,
+    MultipleOf,
     NonEmpty,
     NormalizeMacAddress,
     NoWhitespace,
     PrintableASCII,
+    Range,
     RequiredIf,
     RequiredWith,
     RequiredWithout,
     Slug,
     SomeOf,
     StartsWith,
+    Time,
     TimeZone,
     TimeZoneInfo,
     Union,
@@ -1880,7 +1890,7 @@ def render_type_scoped(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
 
 def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
     """Render a decoded ``date-time`` or ``time`` back to its format."""
-    return {"type": "string", "format": node.__probatio_json_format__}
+    return string_format(node.__probatio_json_format__)
 
 
 def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
@@ -2138,6 +2148,35 @@ def length_bounds(node: Length) -> RawLength:
         bounds["maxLength"] = node.max
 
     return bounds
+
+
+# The validators ``bare_bounds`` renders. As a part of an ``All`` each goes in
+# bare, so a sibling may still supply the type.
+BOUNDS_VALIDATORS = Length | NonEmpty | Range | Clamp | MultipleOf
+
+
+def bare_bounds(
+    node: Any, range_bounds: Callable[[Range | Clamp], dict[str, Any]]
+) -> RawLength | RawNumber | None:
+    """Render the keywords of a bounds validator with no type, or None if not one.
+
+    ``range_bounds`` renders the keywords of a ``Range`` or ``Clamp``, the one
+    part the dialects spell differently (OpenAPI 3.0 writes an exclusive bound
+    as a flag beside the inclusive one).
+    """
+    if isinstance(node, Range | Clamp):
+        return RawNumber(
+            range_bounds(node), compares=compares_numbers(node.min, node.max)
+        )
+    if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor}, compares=True)
+    if isinstance(node, Length):
+        return length_bounds(node)
+    if isinstance(node, NonEmpty):
+        # A non-empty string, list or dict, and nothing else: ``Length(min=1)``.
+        return RawLength({"minLength": 1})
+
+    return None
 
 
 def standalone(part: dict[str, Any]) -> dict[str, Any]:
@@ -3473,3 +3512,146 @@ STRING_TYPES = (
     DataURI,
     E164,
 )
+
+
+def string_format(json_format: str) -> dict[str, Any]:
+    """Render a string with a ``format``, and record it as a widening.
+
+    A ``format`` is an annotation unless the consumer asserts formats, and even
+    asserted, its reading and the validator's part ways at the edges. So the
+    rendering accepts more than its validator. On its own that is the allowed
+    direction, but an exactly-one ``oneOf`` around it has to know (see
+    ``note_widening``): ``SomeOf([Email(), str], 1, 1)`` takes ``"abc"``, which
+    both branches of a ``oneOf`` match when nobody asserts ``email``.
+    """
+    note_widening()
+    return {"type": "string", "format": json_format}
+
+
+def base64_string() -> dict[str, Any]:
+    """Render a ``Base64`` string, and record it as a widening.
+
+    ``contentEncoding`` is an annotation too, never asserted, so it widens the
+    way a ``format`` does (see ``string_format``).
+    """
+    note_widening()
+    return {"type": "string", "contentEncoding": "base64"}
+
+
+def tagged_format(node: Any) -> dict[str, Any] | None:
+    """Render a validator that names its string ``format``, or None if it names none.
+
+    ``Email()``, ``Url()`` and ``FqdnUrl()`` build a new closure on every call, so
+    no identity check finds them. Each tags its closure with
+    ``__probatio_json_format__`` instead, and a validator of the caller's own may
+    do the same. The bare factories carry no tag, and each encoder keeps its own
+    rendering for those.
+    """
+    json_format = getattr(node, "__probatio_json_format__", None)
+    if json_format is None:
+        return None
+
+    return string_format(json_format)
+
+
+# The date and time validators, string and ``As*`` parser alike, with the
+# ``format`` each is in ISO form. Date and Time subclass Datetime, so they come
+# first. The ``As*`` parsers are no subclasses, but read the same string.
+_TEMPORAL_FORMATS: tuple[tuple[Any, str], ...] = (
+    (Date | AsDate, "date"),
+    (Time | AsTime, "time"),
+    (Datetime | AsDatetime, "date-time"),
+)
+
+
+def temporal_format(node: Any) -> dict[str, Any] | None:
+    """Render a date or time validator as a string, or None if not one.
+
+    The ``format`` only goes on for the ISO form. A custom ``strptime`` pattern
+    (``Datetime("%Y")``) reads strings the format rejects, like ``"2024"``, so
+    a consumer that asserts the format would turn away what the schema takes.
+    The string validators mark ISO with their ``DEFAULT_FORMAT``; the ``As*``
+    parsers use ``format=None``, so comparing against ``DEFAULT_FORMAT`` (absent,
+    so ``None``) covers both.
+    """
+    for validator_types, json_format in _TEMPORAL_FORMATS:
+        if not isinstance(node, validator_types):
+            continue
+
+        if node.format != getattr(node, "DEFAULT_FORMAT", None):
+            # Any string passes the document, where the validator reads only
+            # the strings its pattern parses: a widening an exactly-one
+            # ``oneOf`` around it has to hear.
+            note_widening()
+            return {"type": "string"}
+
+        return string_format(json_format)
+
+    return None
+
+
+def default_to_schema(node: Any) -> dict[str, Any] | None:
+    """Render a ``DefaultTo``, or None if not one.
+
+    ``DefaultTo`` accepts any value and substitutes its default for a missing
+    one, so the only keyword it carries is the ``default`` annotation, and none
+    when the default has no JSON form. A callable default is called, as the
+    validator does. On its own it sits beside no ``type``, which keeps it valid
+    OpenAPI 3.0 too, where a ``default`` has to satisfy the schema it sits in.
+    """
+    if not isinstance(node, DefaultTo):
+        return None
+
+    default = json_safe(node.default())
+    return {} if default is UNREPRESENTABLE else {"default": default}
+
+
+def drop_unfit_default(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop a merged ``default`` the ``type`` beside it turns away.
+
+    ``All(str, DefaultTo(5))`` merges to ``{"type": "string", "default": 5}``.
+    OpenAPI 3.0 requires a ``default`` to satisfy the schema it sits in, and the
+    default can never apply anyway: ``str`` turns ``None`` away before
+    ``DefaultTo`` would replace it. Only the JSON type is compared, with an
+    OpenAPI 3.0 ``nullable`` admitting null, and dropping an annotation never
+    changes what the document accepts.
+    """
+    declared = schema.get("type")
+    if "default" not in schema or not isinstance(declared, str):
+        return schema
+
+    allowed = {declared, "null"} if schema.get("nullable") is True else {declared}
+    if allowed & _json_types(schema["default"]):
+        return schema
+
+    return {key: value for key, value in schema.items() if key != "default"}
+
+
+# The JSON type of each JSON-safe Python type but the numbers, which
+# ``_json_types`` reads on their own.
+_JSON_TYPE_BY_PYTHON_TYPE: tuple[tuple[type, str], ...] = (
+    (type(None), "null"),
+    (bool, "boolean"),
+    (float, "number"),
+    (str, "string"),
+    (list, "array"),
+    (dict, "object"),
+)
+
+
+def _json_types(value: Any) -> set[str]:
+    """Return the JSON types a JSON-safe value has.
+
+    An ``int`` is an ``integer`` and a ``number`` both, and a ``bool`` is a
+    ``boolean`` only, however Python compares it. A ``float`` is a ``number``
+    only, even ``5.0``: JSON Schema 2020-12 calls it an integer, but OpenAPI
+    3.0 does not, and dropping the annotation is harmless where it would fit.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return {"integer", "number"}
+
+    return {
+        json_type
+        for python_type, json_type in _JSON_TYPE_BY_PYTHON_TYPE
+        if isinstance(value, python_type)
+    }
