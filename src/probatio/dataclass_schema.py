@@ -504,12 +504,15 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
         # Parameters fill in left to right, so a default may name an earlier
         # parameter: ``type Pair[T = int, U = T]`` used bare is ``tuple[int, int]``.
         for position, param in enumerate(params):
+            # A given argument can be the parameter itself: the body of
+            # ``type Tree[T] = list[Tree[T]] | T`` passes ``T`` back in.
+            explicit = position < len(given)
             argument = (
                 given[position]
-                if position < len(given)
+                if explicit
                 else _substitute(_parameter_default(param), substitution)
             )
-            if argument is not param:
+            if explicit or argument is not param:
                 substitution[param] = argument
             elif applied:
                 # Applied, a parameter without a default is a missing argument.

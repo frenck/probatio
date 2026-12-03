@@ -99,6 +99,7 @@ type Empty = Literal[Empty]
 type IntRecord = GenericRecord[int]
 type IntBox = GenericBox[int]
 type BoundedList[T: int] = list[T]
+type BoundedTree[T: int] = list[BoundedTree[T]] | T
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
 
 Bounded = TypeVar("Bounded", bound=int)
@@ -1124,6 +1125,14 @@ def test_alias_of_a_generic_dataclass_matches_inline() -> None:
 def test_bare_generic_alias_keeps_its_bound() -> None:
     """A bare generic alias leaves its parameter unbound, but the bound applies."""
     _assert_same_as_inline(BoundedList, list[int], [{"value": [1]}, {"value": ["x"]}])
+
+
+def test_bare_recursive_generic_alias_keeps_its_bound() -> None:
+    """A bare ``type Tree[T: int] = list[Tree[T]] | T`` validates nested ints."""
+    schema = DataclassSchema(_holder(BoundedTree))
+    assert schema({"value": [1, [2]]}).value == [1, [2]]
+    with pytest.raises(MultipleInvalid):
+        schema({"value": ["x"]})
 
 
 @needs_read_only
