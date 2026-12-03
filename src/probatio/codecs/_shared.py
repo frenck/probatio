@@ -19,16 +19,15 @@ from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
 
-from probatio._compile import MRO_OF, NAMESPACE_OF, matching_rank
+    from probatio.codecs._mapping_keys import MappingKey, MappingKeys
+
+from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio.codecs._mapping_keys import KeyKind, literal_any_names
 from probatio.markers import (
-    Alias,
     Extra,
     Forbidden,
-    Optional,
     Remove,
-    Required,
     Self,
-    Undefined,
     resolve_key,
 )
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
@@ -216,127 +215,6 @@ def pipeline_parts(
     return rendered
 
 
-def literal_any_names(key: Any) -> list[str] | None:
-    """Return the names an ``Any`` key lists, or None when it is not such a key.
-
-    Only an ``Any`` made entirely of string literals names a fixed set of
-    properties. One holding a type or validator (``Any(str, int)``) is a variable
-    key like any other callable, and a non-string literal never matches a JSON
-    key. Shared so both codecs agree on which keys expand; stringifying the
-    members without this check emits a property literally named
-    ``"<class 'str'>"``.
-    """
-    if not isinstance(key, AnyValidator) or not key.validators:
-        return None
-    # A subclass with its own ``__call__`` matches whatever that says, which may
-    # be names it does not list, so it is a key that matches by shape.
-    if type(key).__call__ is not AnyValidator.__call__:
-        return None
-    if not all(isinstance(item, str) for item in key.validators):
-        return None
-    # ``Any("a", "a")`` names one property, so dedupe rather than emit the same
-    # property and the same ``required`` branch twice.
-    return list(dict.fromkeys(key.validators))
-
-
-def contested_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Names an ``Any`` key of a mapping cannot be assumed to receive.
-
-    A presence rule is only honest when the key it is written for is the one the
-    engine actually hands the name to, and several things can take it first: a
-    literal key (which wins whatever the declaration order), an ``Alias`` under any
-    of its accepted names, another ``Any`` listing the same name, and a variable
-    key (``{str: ...}``), which matches anything and wins when the engine tries it
-    first. Which key that is depends on the kinds of both keys and on where they
-    are declared, so rather than model the engine's precedence this reports every
-    name it cannot prove is safely owned; the codecs then leave the rule out. ``Extra`` is excluded: it is
-    the catch-all for names nothing else matched, so it never takes one first. A
-    ``Remove(Extra)`` does count, because a ``Remove`` is tried before the rest.
-
-    The properties are unaffected and always emitted. Only the object-level rule,
-    which would otherwise contradict validation in either direction, is dropped.
-    """
-    counts: Counter[str] = Counter()
-    listed_by_any: list[str] = []
-    variable_key = False
-    for key in node:
-        facets = resolve_key(key)
-        name = facets.key
-        if isinstance(facets.marker, Alias):
-            # The canonical name is claimed even when it is not accepted: the key
-            # takes the value under it and then rejects it, so nothing else sees it.
-            counts.update(
-                {
-                    claimed
-                    for claimed in (*facets.marker.input_names, name)
-                    if isinstance(claimed, str)
-                }
-            )
-            continue
-        if isinstance(name, str):
-            counts[name] += 1
-            continue
-        if (names := literal_any_names(name)) is not None:
-            counts.update(names)
-            listed_by_any.extend(names)
-            continue
-        if name is Extra:
-            # The catch-all is tried last, so it takes no name from another key.
-            # Unless it is a ``Remove``, which is tried first like any ``Remove``.
-            variable_key = variable_key or isinstance(facets.marker, Remove)
-            continue
-        if isinstance(name, type) or callable(name):
-            # Only a key matching by shape can take a name it does not spell. A
-            # non-string literal (``{1: ...}``) matches no JSON property name.
-            variable_key = True
-
-    contested = {name for name, count in counts.items() if count > 1}
-    if variable_key:
-        contested.update(listed_by_any)
-    return frozenset(contested)
-
-
-def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
-    """Names an ``Any`` key lists that the engine may hand to another key first.
-
-    A key that matches by shape is tried in the order the engine ranks them, and
-    the first one that takes a name decides what its value has to be. So the value
-    schema of ``Any("a", "b")`` only describes ``a`` when nothing is tried before
-    that key: with ``{Optional(Any("a", "b")): int, Remove(str): str}`` the
-    ``Remove`` goes first and a string under ``a`` is valid.
-
-    Whether an earlier key really matches a name is a question for the key, which
-    may be any callable, so it is not asked: every key tried earlier counts,
-    except another ``Any`` of names, which takes exactly the names it lists.
-    Literal keys are not in this order at all. They are found by lookup, and the
-    codecs already let a literal key keep its own property.
-    """
-    tried: list[tuple[int, int, list[str] | None]] = []
-    for position, key in enumerate(node):
-        name = resolve_key(key).key
-        catches_all = name is Extra
-        if not (catches_all or isinstance(name, type) or callable(name)):
-            continue
-
-        rank = matching_rank(key, catches_all=catches_all)
-        tried.append((rank, position, literal_any_names(name)))
-
-    tried.sort(key=lambda entry: entry[:2])
-
-    handed_elsewhere: set[str] = set()
-    names_seen: set[str] = set()
-    shape_key_seen = False
-    for _, _, names in tried:
-        if names is None:
-            shape_key_seen = True
-            continue
-
-        handed_elsewhere.update(names if shape_key_seen else names_seen & set(names))
-        names_seen.update(names)
-
-    return frozenset(handed_elsewhere)
-
-
 def passing_on_is_exact(
     variable_keys: list[Any], keeping_keys: list[Any], *, open_policy: bool
 ) -> bool:
@@ -365,7 +243,7 @@ _PROPERTY_ANNOTATIONS = frozenset({"description", "title", "default", "writeOnly
 
 
 def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described once
-    node: dict[Any, Any],
+    keys: MappingKeys,
     properties: dict[Any, Any],
     removed: dict[str, dict[str, Any]],
     additional: Any,
@@ -404,17 +282,15 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
     """
     kept_by_any: set[str] = set()
     removed_by_any: Counter[str] = Counter()
-    literal: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.key, str):
-            literal.add(facets.key)
-        elif isinstance(facets.marker, Remove):
-            removed_by_any.update(literal_any_names(facets.key) or ())
+    for entry in keys.entries:
+        if entry.kind is not KeyKind.NAMES:
+            continue
+        if isinstance(entry.marker, Remove):
+            removed_by_any.update(entry.names)
         else:
-            kept_by_any.update(literal_any_names(facets.key) or ())
+            kept_by_any.update(entry.names)
 
-    rejected_when_passed_on = _forbidden_before_any_other_key(node)
+    rejected_when_passed_on = _forbidden_before_any_other_key(keys)
 
     takes_anything = exact and (additional is True or additional == {})
 
@@ -439,7 +315,7 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
         # A literal ``Remove`` wins the property from an ``Any`` key, so every
         # ``Remove`` of names listing it is another key. Otherwise one of them
         # wrote it.
-        written_by_any = name not in literal
+        written_by_any = name not in keys.literal_names
         another_remove = removed_by_any[name] > written_by_any
         if name in kept_by_any or (another_remove and not takes_anything):
             widen("a removed key another Any key also lists")
@@ -456,7 +332,7 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
             properties[name] = {**described, "anyOf": [constraint, additional]}
 
 
-def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
+def _forbidden_before_any_other_key(keys: MappingKeys) -> frozenset[str]:
     """Names a forbidden ``Any`` gets before any other key that matches by shape.
 
     Whatever is passed on under such a name is rejected, so a ``Remove`` property
@@ -464,93 +340,11 @@ def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
     ``__call__`` is not one of names: it may match names it does not list.
     """
     forbidden: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.marker, Forbidden):
-            forbidden.update(literal_any_names(facets.key) or ())
+    for entry in keys.entries:
+        if isinstance(entry.marker, Forbidden) and entry.kind is KeyKind.NAMES:
+            forbidden.update(entry.names)
 
-    return frozenset(forbidden) - names_handed_elsewhere_first(node)
-
-
-def claimed_canonical_name(marker: Alias, name: Any) -> str | None:
-    """Return the canonical name an ``Alias`` claims without accepting, or None.
-
-    With ``accept_canonical=False`` the engine still reserves the canonical name
-    for the alias: input under it is dropped, never validated and never
-    required. So a document has to let that name through with any value, which
-    a closed object only does when the name is declared as an open property.
-
-    An alias that spells the canonical name accepts it after all, so nothing is
-    claimed. Names are compared with ``str``'s own equality, which also reads a
-    ``StrEnum`` member by its value and runs no code of a subclass.
-    """
-    if marker.accept_canonical or not isinstance(name, str):
-        return None
-
-    for alias in marker.input_names:
-        # An alias may be wrapped in a marker, which the engine reads by its key.
-        spelling = resolve_key(alias).key
-        if isinstance(spelling, str) and str.__eq__(spelling, name) is True:
-            return None
-
-    return name
-
-
-def claimed_canonical_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Collect the canonical names the ``Alias`` keys of a mapping claim unaccepted."""
-    claimed: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.marker, Alias):
-            name = claimed_canonical_name(facets.marker, facets.key)
-            if name is not None:
-                claimed.add(name)
-
-    return frozenset(claimed)
-
-
-def constraint_names(key: Any) -> list[str] | None:
-    """Return the names a key claims, or None when it claims no nameable set.
-
-    A literal key claims its name and an ``Any`` over literals claims all of them.
-    A variable key matches by shape rather than by name, so there is nothing for an
-    object-level constraint to be written about. Whether those names are safely
-    *owned* is a separate question (see ``contested_names``).
-    """
-    return [key] if isinstance(key, str) else literal_any_names(key)
-
-
-def abandoned_group_names(
-    node: dict[Any, Any], contested: frozenset[str]
-) -> frozenset[str]:
-    """Group names holding a member whose presence cannot be written down.
-
-    A group means all of its members or none of them, so rendering the rest
-    without one says something different: an ``Inclusive`` group would tie
-    together fewer keys than it governs, and a required ``Exclusive`` group would
-    demand one of the members that remain, rejecting input the mapping accepts.
-    One unrenderable member therefore abandons the whole group.
-
-    A member is unrenderable when it matches by shape rather than by name, or when
-    a name it lists is contested (see ``contested_names``). Inclusive and exclusive
-    group names share one namespace here; using one string for both kinds would
-    abandon both, which drops a rule rather than emitting a wrong one.
-    """
-    abandoned: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        # Read the attribute rather than test its value: "" is a legal group name
-        # and a falsy one would otherwise fall through as no group at all.
-        for attribute in ("group_of_inclusion", "group_of_exclusion"):
-            if hasattr(facets.marker, attribute):
-                group = getattr(facets.marker, attribute)
-                break
-        else:
-            continue
-        names = constraint_names(facets.key)
-        if names is None or not contested.isdisjoint(names):
-            abandoned.add(group)
-    return frozenset(abandoned)
+    return frozenset(forbidden) - keys.handed_elsewhere
 
 
 def member_present(names: list[str]) -> dict[str, Any]:
@@ -1024,70 +818,6 @@ def merge_dependent_required(groups: Iterable[list[str]]) -> dict[str, list[str]
     return dependent
 
 
-def demands_presence(marker: Any, *, required_default: bool) -> bool:
-    """Whether a key demands presence, given its marker and the schema's policy.
-
-    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
-    ``Required`` marker demands presence unless it carries a default: the engine
-    fills a defaulted key in when it is absent, so the mapping accepts input
-    without it, and emitting ``required`` for it would reject what the mapping
-    accepts. Under a schema-wide ``required=True`` every other key is demanded
-    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
-    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
-    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
-    which carries its own ``required`` flag and is handled by its own branch in each encoder.
-
-    Only the *presence* of a factory is consulted, never what it returns. A factory
-    may decline (return an ``Undefined``), and it may decline this time and yield a
-    value the next, so a document built from one sample of it could demand a key the
-    very next validation fills in. Declining is reported under ``strict`` instead,
-    where a false alarm costs nothing and a wrong document costs correctness.
-    """
-    if isinstance(marker, Required):
-        return isinstance(marker.default, Undefined)
-    if isinstance(marker, Optional | Remove | Forbidden | Alias):
-        return False
-    return required_default
-
-
-# The equality of the builtins that never compare equal to a ``str``, and the
-# identity equality of ``object`` that a plain ``Enum`` member keeps.
-_NAMELESS_EQUALITY = frozenset(
-    {
-        object.__eq__,
-        type(None).__eq__,
-        int.__eq__,
-        float.__eq__,
-        complex.__eq__,
-        bytes.__eq__,
-        tuple.__eq__,
-        frozenset.__eq__,
-    },
-)
-
-
-def is_shape_key(key: Any) -> bool:
-    """Whether a mapping key matches property names by shape rather than by name.
-
-    A type or a callable checks each name. So does, for an encoder, a literal
-    that is not a ``str`` but may still equal one: ``UserString("a")`` hashes and
-    compares like ``"a"``, so the engine's literal lookup finds it under that
-    name. Which names such a key equals is its own ``__eq__``'s answer, user code
-    the encoder does not run, so it is read as a key that may take any name, the
-    side that never narrows. Only a literal whose class keeps the equality of a
-    builtin that never equals a ``str`` (an ``int``, ``None``, a tuple, a plain
-    ``Enum`` member) is known to match no name at all.
-    """
-    if isinstance(key, str):
-        return False
-
-    return (
-        isinstance(key, type)
-        or callable(key)
-        or type(key).__eq__ not in _NAMELESS_EQUALITY
-    )
-
-
 def covers_every_property_name(key: Any) -> bool:
     """Whether a mapping's variable key matches every property name it can carry.
 
@@ -1278,12 +1008,10 @@ def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     return understood
 
 
-def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
-    name: Any,
+def forbid_listed_names(
+    entry: MappingKey,
     properties: dict[Any, Any],
-    handed_elsewhere: frozenset[str],
-    claimed_names: frozenset[str],
-    literal_names: frozenset[str],
+    keys: MappingKeys,
     *,
     nothing: Callable[[], Any],
     widen: Callable[[str], dict[str, Any]],
@@ -1299,9 +1027,9 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
     is left to that key, and a name another key may take first stays open, which
     is reported through ``widen``, the encoder's own report of a widening.
 
-    ``claimed_names`` are the canonical names an ``Alias`` claims, and
-    ``literal_names`` the names of the literal keys (``literal_key_names``),
-    wherever they are declared. Both own their name before this key is tried, so
+    The canonical names an ``Alias`` claims and the names of the literal keys,
+    wherever they are declared, are read off ``keys``, the mapping's
+    classification. Both own their name before this key is tried, so
     it is never reported as handed elsewhere. A literal's name still gets the
     rejecting schema here, a placeholder that keeps the property where it was
     declared; the literal key writes its own over it. A ``Remove`` literal is
@@ -1310,34 +1038,25 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
 
     ``nothing`` renders the schema no value satisfies, in the encoder's spelling.
     """
-    if isinstance(name, str):
-        properties[name] = nothing()
+    if entry.kind is KeyKind.NAME:
+        properties[entry.name] = nothing()
         return
 
-    for listed in literal_any_names(name) or ():
-        if listed in claimed_names or listed in properties:
+    if entry.kind is not KeyKind.NAMES:
+        return
+
+    for listed in entry.names:
+        if listed in keys.claimed_names or listed in properties:
             continue
         properties[listed] = (
             widen("a property for a name another key is tried for first")
-            if listed in handed_elsewhere and listed not in literal_names
+            if listed in keys.handed_elsewhere and listed not in keys.literal_names
             else nothing()
         )
 
 
-def literal_key_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Return the names the mapping's literal keys own, whatever their marker.
-
-    The engine finds a literal key by lookup before it tries any other key, so
-    the name is that key's: ``Optional("a")``, ``Required("a")``, ``Remove("a")``
-    and ``Forbidden("a")`` alike.
-    """
-    return frozenset(
-        name for key in node if isinstance(name := resolve_key(key).key, str)
-    )
-
-
 def forbids_every_other_name(
-    node: dict[Any, Any], *, closed: bool, widen: Callable[[str], dict[str, Any]]
+    keys: MappingKeys, *, closed: bool, widen: Callable[[str], dict[str, Any]]
 ) -> bool:
     """Whether the mapping's ``Forbidden`` keys that match by shape reject every name.
 
@@ -1364,10 +1083,14 @@ def forbids_every_other_name(
     partial_keeper = False
     partial_remove = False
     kept_by_a_later_key = False
-    for key in _variable_keys_in_order(node):
-        facets = resolve_key(key)
-        marker = facets.marker
-        every_name = covers_every_property_name(facets.key)
+    # The keys that may match an undeclared name, in the order the engine tries
+    # them.
+    for entry in keys.tried:
+        if not may_match_a_name(entry.name):
+            continue
+
+        marker = entry.marker
+        every_name = covers_every_property_name(entry.name)
         if isinstance(marker, Remove):
             partial_remove = partial_remove or not every_name
             continue
@@ -1398,21 +1121,6 @@ def _rejects_the_rest(
     if partial_remove:
         widen("a Remove key that does not match every name, before a Forbidden key")
     return True
-
-
-def _variable_keys_in_order(node: dict[Any, Any]) -> list[Any]:
-    """List the keys that may match an undeclared JSON name, in the order tried."""
-    tried: list[tuple[int, int, Any]] = []
-    for position, key in enumerate(node):
-        name = resolve_key(key).key
-        if not may_match_a_name(name):
-            continue
-
-        rank = matching_rank(key, catches_all=name is Extra)
-        tried.append((rank, position, key))
-
-    tried.sort(key=lambda entry: entry[:2])
-    return [key for _, _, key in tried]
 
 
 def may_match_a_name(name: Any) -> bool:

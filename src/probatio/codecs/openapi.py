@@ -23,6 +23,7 @@ from inspect import isroutine, signature
 from types import UnionType
 from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
+from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
     BOUNDS_VALIDATORS,
     MIXED_ITEMS,
@@ -34,20 +35,14 @@ from probatio.codecs._shared import (
     RawNumber,
     TypeScoped,
     UniqueChain,
-    abandoned_group_names,
     bare_bounds,
-    claimed_canonical_name,
-    claimed_canonical_names,
     compared_members,
     conditional_required_constraint,
-    constraint_names,
-    contested_names,
     count_polarity_narrowing,
     covers_every_property_name,
     custom_field,
     decoded_renderer,
     default_to_schema,
-    demands_presence,
     drop_unfit_default,
     ecma_pattern,
     either,
@@ -60,17 +55,13 @@ from probatio.codecs._shared import (
     inclusive_constraints,
     inexact_renderings,
     is_one_of,
-    is_shape_key,
     json_safe,
     key_presence_constraint,
     let_removed_properties_pass_on,
-    literal_any_names,
-    literal_key_names,
     may_match_a_name,
     member_present,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
-    names_handed_elsewhere_first,
     nested_self_scope,
     note_cross_type_narrowing,
     note_widening,
@@ -100,7 +91,6 @@ from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
     Exclusive,
-    Extra,
     Forbidden,
     Inclusive,
     Optional,
@@ -108,7 +98,6 @@ from probatio.markers import (
     Required,
     Self,
     Undefined,
-    resolve_key,
 )
 from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
@@ -707,26 +696,14 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     inclusive: dict[str, list[list[str]]] = {}
     exclusive: dict[str, ExclusiveGroup] = {}
 
-    # A name two keys can match belongs to whichever the engine tries first, so a
-    # constraint over it would not agree with validation; collected up front
-    # because precedence does not follow declaration order.
-    contested = contested_names(node)
-    # A name another matching key is tried for first, where an ``Any`` key's value
-    # schema does not describe what that key accepts.
-    handed_elsewhere = names_handed_elsewhere_first(node)
-    # A group with an unrenderable member is not rendered at all: the rest would
-    # say something the mapping does not.
-    abandoned = abandoned_group_names(node, contested)
-    # Canonical names an ``Alias`` claims without accepting, which no other key gets
-    # to declare; collected up front because the alias may come later.
-    claimed_names = claimed_canonical_names(node)
-    # Names a literal key owns before a forbidden ``Any`` is tried, wherever
-    # it is declared.
-    literal_names = literal_key_names(node)
-    for key, value in node.items():
-        facets = resolve_key(key)
-        marker = facets.marker
-        pkey = facets.key
+    # Every key read once, marker chain and all, with the facts that depend on all
+    # of them: precedence does not follow declaration order, so a name two keys
+    # can match, the names an ``Alias`` claims and the groups that cannot be
+    # rendered are known before the first key is.
+    keys = classify_mapping(node, required_default=required_default)
+    for entry in keys.entries:
+        marker = entry.marker
+        pkey = entry.name
         if isinstance(marker, Forbidden):
             # Checked before the value is rendered: the engine never validates it,
             # so it says nothing about what the object accepts, and a value with
@@ -734,21 +711,23 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             # shape names no property; ``forbids_every_other_name`` weighs it once
             # every key is known, since what it rejects depends on the others.
             forbid_listed_names(
-                pkey,
+                entry,
                 properties,
-                handed_elsewhere,
-                claimed_names,
-                literal_names,
+                keys,
                 nothing=partial(_oa_nothing, version),
                 widen=_open,
             )
             continue
 
         pval = _oa(
-            value, custom, version, required_default=required_default, extra=extra
+            entry.value,
+            custom,
+            version,
+            required_default=required_default,
+            extra=extra,
         )
-        if facets.description:
-            pval["description"] = facets.description
+        if entry.description:
+            pval["description"] = entry.description
         # User code, possibly one-shot or stateful: ask it once, read it twice.
         resolved_default = _resolve_default(marker)
         if (
@@ -761,38 +740,31 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             default = json_safe(resolved_default)
             if default is not UNREPRESENTABLE:
                 pval["default"] = default
-        if facets.secret:
+        if entry.secret:
             pval["writeOnly"] = True
         if isinstance(marker, Required) and _declines(resolved_default):
             # A required key may go unfilled and then be reported missing, which
             # no keyword here can express; the document accepts its absence. An
             # optional key's absence never fails, so a decline there loses nothing.
             _open("a default that may decline to fill a required key")
-        # A raw ``Extra`` key is the catch-all for names nothing else matched; the
-        # compiler special-cases exactly that spelling as optional, whatever the
-        # schema-wide policy says. A *wrapped* one (``Required(Extra)``) resolves to
-        # the same key but follows ordinary marker rules, so the test is on the raw
-        # mapping key, not on what it resolves to.
-        demands = key is not Extra and demands_presence(
-            marker, required_default=required_default
-        )
         # Only a concrete string key can be named in ``required``. A key that
         # matches by shape (a type, a callable) has no name to demand.
-        if demands and isinstance(pkey, str):
+        if entry.demands and entry.kind is KeyKind.NAME:
             required.append(pkey)
 
         _record_group_member(
-            marker, pkey, _GroupState(contested, abandoned, inclusive, exclusive)
+            entry,
+            _GroupState(keys.contested, keys.abandoned_groups, inclusive, exclusive),
         )
 
         if isinstance(marker, Alias):
-            _declare_alias(marker, pkey, pval, properties, constraint_groups)
-        elif (any_names := literal_any_names(pkey)) is not None:
+            _declare_alias(marker, entry.claimed, pval, properties, constraint_groups)
+        elif entry.kind is KeyKind.NAMES:
             props, any_group = _expand_any_key(
-                any_names,
+                entry.names,
                 pval,
-                required=demands_presence(marker, required_default=required_default),
-                wildcard=value is object,
+                required=entry.demands,
+                wildcard=entry.value is object,
             )
             # A name an alias claims is dropped before this key could match it,
             # so it stays the open property the alias declares.
@@ -802,11 +774,11 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             written = {
                 name: (
                     _open("a property for a name another key is tried for first")
-                    if name in handed_elsewhere
+                    if name in keys.handed_elsewhere
                     else prop
                 )
                 for name, prop in props.items()
-                if name not in claimed_names and name not in properties
+                if name not in keys.claimed_names and name not in properties
             }
             properties.update(written)
             if isinstance(marker, Remove):
@@ -814,27 +786,27 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             # The properties stand either way; only the at-least-one rule needs
             # this key to own every name it lists.
             if any_group is not None:
-                if contested.isdisjoint(any_group):
+                if keys.contested.isdisjoint(any_group):
                     constraint_groups.append(any_group)
                 else:
                     _open("a presence rule for a name another key can also match")
-        elif isinstance(pkey, str):
+        elif entry.kind is KeyKind.NAME:
             properties[pkey] = pval
             if isinstance(marker, Remove):
                 # A dict of its own, so the property can be told from one a later
                 # key writes, whatever a custom serializer hands back.
                 properties[pkey] = removed[pkey] = pval.copy()
-        elif not is_shape_key(pkey):
+        elif entry.kind is KeyKind.NAMELESS:
             # A non-string literal key (``1``, ``None``) never matches a property
             # name, which is always a string, so it adds nothing to the document.
             # Treating it as a shape key would hand its value schema to every
             # undeclared name. A required one rejects every object, though, and
             # the document cannot say that.
-            if demands:
+            if entry.demands:
                 _open("a required key no property name can be")
         else:
             _record_variable_key(
-                pkey, pval, variable_keys, variable_values, demands=demands
+                pkey, pval, variable_keys, variable_values, demands=entry.demands
             )
             if not covers_every_property_name(pkey):
                 # A universal key is no constraint. It constrains nothing, and
@@ -848,7 +820,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             else:
                 keeping_keys.append(pkey)
 
-    if forbids_every_other_name(node, closed=closed, widen=_open):
+    if forbids_every_other_name(keys, closed=closed, widen=_open):
         # Only the ``Remove`` keys tried before it still let a name through; every
         # other variable key is never reached. No key schema is left for
         # ``propertyNames``: a ``Remove`` that matches every name has none, and one
@@ -863,7 +835,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             variable_values, keeping_keys, additional, closed=closed
         )
     let_removed_properties_pass_on(
-        node,
+        keys,
         properties,
         removed,
         _undeclared_values(variable_values, keeping_keys, additional, closed=closed),
@@ -897,7 +869,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
 
 def _declare_alias(
     marker: Alias,
-    canonical: Any,
+    claimed: str | None,
     value: dict[str, Any],
     properties: dict[str, Any],
     constraint_groups: list[list[str]],
@@ -905,8 +877,8 @@ def _declare_alias(
     """Add the properties and the presence rule an ``Alias`` key stands for.
 
     Each accepted name renders as a property carrying the value schema. A
-    canonical name the alias does not accept is still claimed by it, so the object
-    has to let it through with any value. A required alias with no default demands
+    canonical name the alias does not accept (``claimed``) is still claimed by it,
+    so the object has to let it through with any value. A required alias with no default demands
     at least one of its names, an object-level constraint like a required ``Any``
     key; a default fills the empty case, so with one it demands no name.
     """
@@ -914,7 +886,7 @@ def _declare_alias(
     for name in names:
         properties[name] = value.copy()
 
-    if (claimed := claimed_canonical_name(marker, canonical)) is not None:
+    if claimed is not None:
         properties[claimed] = {}
 
     if marker.required and isinstance(marker.default, Undefined):
@@ -996,7 +968,7 @@ class _GroupState:
     exclusive: dict[str, ExclusiveGroup]
 
 
-def _record_group_member(marker: Any, pkey: Any, state: _GroupState) -> None:
+def _record_group_member(entry: MappingKey, state: _GroupState) -> None:
     """Record a group marker's member, when its names can carry a constraint.
 
     The member is the names that satisfy it: one for a literal key, all of them for
@@ -1004,11 +976,12 @@ def _record_group_member(marker: Any, pkey: Any, state: _GroupState) -> None:
     variable key names nothing renderable, and a name another key can also match
     belongs to whichever the engine tries first, so neither takes a constraint.
     """
+    marker = entry.marker
     if not isinstance(marker, Inclusive | Exclusive):
         return
 
-    names = constraint_names(pkey)
-    if names is None:
+    names = entry.names
+    if not names:
         # A variable key matches by shape, so its group was never expressible.
         return
     if not state.contested.isdisjoint(names):
