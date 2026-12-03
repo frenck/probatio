@@ -15,6 +15,7 @@ from decimal import Decimal
 import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema as codec_package
 import probatio.codecs.jsonschema._encode as encoder_module
 from probatio import (
     ALLOW_EXTRA,
@@ -6244,3 +6245,8 @@ def test_a_shape_key_that_demands_nothing_stays_exact_under_required(
 
     for value in ({}, {"z": 1}, {"z": "s"}):
         assert _document_validates(document, value) is _accepts(schema, value)
+
+
+def test_package_reexports_the_unsupported_sentinel() -> None:
+    """The JSON Schema codec package still exposes the shared UNSUPPORTED sentinel."""
+    assert codec_package.UNSUPPORTED is UNSUPPORTED
