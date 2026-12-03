@@ -55,7 +55,13 @@ TypedDictSchema(Config)({"port": 8080})  # required key not provided at 'host'
 ```
 
 The keys are closed: an unknown key is rejected, the same as the default dict
-schema. Pass `extra=ALLOW_EXTRA` (keyword-only) to keep unknown keys instead.
+schema. Pass `extra=ALLOW_EXTRA` (keyword-only) to keep unknown keys instead, or
+declare them on the class itself (see
+[Extra keys](#extra-keys-closed-and-extra_items)).
+
+A `TypedDict` from `typing_extensions` works the same as one from `typing`, along
+with its `Required`, `NotRequired`, and `ReadOnly`. Probatio does not depend on
+`typing_extensions`; it recognizes its classes when your code uses them.
 
 ## Required and optional keys
 
@@ -98,8 +104,9 @@ class Partial(TypedDict, total=False):
 TypedDictSchema(Partial)({})  # {}
 ```
 
-A `ReadOnly` key (PEP 705, Python 3.13 and later) only forbids mutation, so it
-validates as the type it wraps and leaves presence alone. It combines with
+A `ReadOnly` key (PEP 705, from `typing` on Python 3.13 and later, or from
+`typing_extensions`) only forbids mutation, so it validates as the type it wraps
+and leaves presence alone. It combines with
 `Required` and `NotRequired` in either order: `ReadOnly[NotRequired[int]]` and
 `NotRequired[ReadOnly[int]]` are both an optional `int`.
 
@@ -130,6 +137,10 @@ class Service(TypedDict):
 TypedDictSchema(Service)({"name": "web", "config": {"port": 80, "host": "nas"}})
 # {'name': 'web', 'config': {'port': 80, 'host': 'nas'}}
 ```
+
+A generic `TypedDict` used with its arguments, like `Page[int]` for
+`class Page[T](TypedDict)`, validates its fields with the arguments filled in, the
+same as a [generic dataclass](/guides/dataclasses/#generic-dataclasses-and-typeddicts).
 
 For anything beyond the type check (a length, a range, a pattern), the same two
 options as dataclasses apply: pass `additional_constraints`, a map from key to a
@@ -165,6 +176,49 @@ class Net(TypedDict):
 
 TypedDictSchema(Net)({"port": 8080})  # {'port': 8080}
 ```
+
+## Extra keys: closed and extra_items
+
+PEP 728 lets a `TypedDict` say what may sit beyond its fields. Probatio reads it
+from `typing_extensions` today, and from `typing` once it lands there:
+
+- `closed=True` (or `extra_items=Never`): no other keys. That is the default
+  anyway, so it changes nothing here.
+- `extra_items=X`: any other key is allowed, and its value is validated as `X`,
+  with errors reported at that key. A declared field still validates against its
+  own type, never against `X`.
+- `closed=False`: any other key is allowed, as it is.
+
+A class that declares nothing takes its base's declaration, as the PEP says.
+
+```python
+from typing_extensions import TypedDict
+
+from probatio import TypedDictSchema
+
+
+class Counters(TypedDict, extra_items=int):
+    name: str
+
+
+schema = TypedDictSchema(Counters)
+schema({"name": "web", "hits": 3, "misses": 1})
+# {'name': 'web', 'hits': 3, 'misses': 1}
+```
+
+<!-- verify: raises MultipleInvalid -->
+
+```python
+schema({"name": "web", "hits": "many"})
+# MultipleInvalid: expected int at 'hits'
+```
+
+The declaration replaces the default policy, not one you choose. An `extra` you
+pass to `TypedDictSchema` wins over the class: `extra=PREVENT_EXTRA` rejects the
+extra keys even of an `extra_items` class, and `extra=ALLOW_EXTRA` keeps them
+unchecked. The same holds for a nested `TypedDict`: an `extra` passed to the
+enclosing schema, or a `Key(extra=...)` on the field, wins over its declaration,
+while under the default the nested class keeps its own.
 
 ## The functional form
 

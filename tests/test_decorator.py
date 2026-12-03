@@ -299,13 +299,99 @@ def test_dataclass_parameter_is_constructed() -> None:
     assert move({"x": 1, "y": 2}) == 3
 
 
-def test_annotation_that_cannot_resolve_is_a_schema_error() -> None:
-    """An unresolvable annotation is reported as a schema error at decoration."""
+@dataclass
+class Point3D(Point):
+    """A dataclass with an inherited field, decorated as a whole."""
 
+    z: int
+
+
+def test_decorated_dataclass_validates_inherited_fields() -> None:
+    """Decorating a dataclass validates its init, inherited fields included."""
+    build = probatio(Point3D)
+
+    assert build(x=1, y=2, z=3) == Point3D(1, 2, 3)
+    with pytest.raises(MultipleInvalid, match="expected int at 'x'"):
+        build(x="no", y=2, z=3)
+
+
+def test_annotation_that_cannot_resolve_is_a_schema_error() -> None:
+    """A name that never resolves is a SchemaError naming the parameter on call."""
+
+    @probatio
     def f(value: DoesNotExist) -> int:  # type: ignore[name-defined]  # noqa: F821
         return value  # type: ignore[return-value]
 
-    with pytest.raises(SchemaError, match="cannot resolve"):
+    for _ in range(2):
+        with pytest.raises(SchemaError, match="parameter 'value' of 'f'") as caught:
+            f(1)
+        assert type(caught.value) is SchemaError
+        assert isinstance(caught.value.__cause__, NameError)
+
+
+@probatio
+def _uses_a_later_class(point: LaterPoint, scale: int) -> int:
+    """Use a class defined below this function, resolved on the first call."""
+    return (point.x + point.y) * scale
+
+
+@probatio
+async def _awaits_a_later_class(point: LaterPoint) -> int:
+    """The coroutine form of the forward reference above."""
+    return point.x
+
+
+@probatio(returns=True)
+def _returns_a_later_class(x: int) -> LaterPoint:
+    """Return a class defined below this function, validated on the way out."""
+    return LaterPoint(x, x)
+
+
+@dataclass
+class LaterPoint:
+    """Defined after the functions that name it in their annotations."""
+
+    x: int
+    y: int
+
+
+def test_forward_reference_resolves_on_the_first_call() -> None:
+    """A class defined after the decorated function is picked up when it is called."""
+    assert _uses_a_later_class({"x": 1, "y": 2}, 3) == 9
+    assert _uses_a_later_class({"x": 1, "y": 1}, 1) == 2
+    with pytest.raises(MultipleInvalid) as caught:
+        _uses_a_later_class({"x": "a", "y": 1}, 1)
+    assert caught.value.errors[0].path == ["point", "x"]
+
+
+def test_forward_reference_on_a_coroutine_function() -> None:
+    """A coroutine function defers the same way and is still awaited."""
+    assert asyncio.run(_awaits_a_later_class({"x": 4, "y": 0})) == 4
+
+
+def test_forward_reference_in_the_validated_return() -> None:
+    """``returns=True`` with a return class defined later validates on the first call."""
+    assert _returns_a_later_class(2) == LaterPoint(2, 2)
+
+
+def test_return_annotation_that_never_resolves_names_the_return() -> None:
+    """A return annotation that never resolves is reported as the return."""
+
+    @probatio(returns=True)
+    def f(value: int) -> Missing:  # type: ignore[name-defined]  # noqa: F821
+        return value
+
+    with pytest.raises(SchemaError, match="the return of 'f'"):
+        f(1)
+
+
+def test_annotation_that_is_not_python_fails_at_decoration() -> None:
+    """An annotation that is not a valid expression is still refused right away."""
+
+    def f(value: "int +") -> int:  # noqa: F722
+        return value  # type: ignore[no-any-return]
+
+    with pytest.raises(SchemaError, match="cannot resolve the annotation of parameter"):
         probatio(f)
 
 

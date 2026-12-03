@@ -10,9 +10,10 @@ from __future__ import annotations
 import datetime as dt
 import enum
 import typing
-from collections.abc import (  # noqa: TC003 - resolved at runtime by get_type_hints
+from collections.abc import (
     Callable,
     Mapping,
+    MutableSequence,
     MutableSet,
     Sequence,
 )
@@ -727,6 +728,76 @@ def test_abstract_sequence_validates_element_wise() -> None:
         DataclassSchema(Holder)({"seq": ["x"]})  # wrong element type
     with pytest.raises(MultipleInvalid):
         DataclassSchema(Holder)({"seq": "anything"})  # a str is not a Sequence[int]
+
+
+def test_abstract_sequence_accepts_a_tuple_and_keeps_it() -> None:
+    """``Sequence[int]`` takes a tuple too, and returns the container it was given."""
+
+    @dataclass
+    class Holder:
+        seq: Sequence[int]
+
+    schema = DataclassSchema(Holder)
+    assert schema({"seq": (1, 2)}).seq == (1, 2)
+    assert type(schema({"seq": (1, 2)}).seq) is tuple
+    assert type(schema({"seq": [1, 2]}).seq) is list
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"seq": (1, "x")})
+    assert caught.value.errors[0].path == ["seq", 1]
+
+
+@pytest.mark.parametrize("value", ["ab", b"ab", bytearray(b"ab"), range(2), {1, 2}])
+def test_abstract_sequence_refuses_strings_and_other_sequences(value: Any) -> None:
+    """A str, bytes, bytearray, or range is a Sequence, but not a Sequence[int] here."""
+
+    @dataclass
+    class Holder:
+        seq: Sequence[int]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(Holder)({"seq": value})
+    assert caught.value.errors[0].path == ["seq"]
+    assert "expected a list" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "annotation", [Sequence, typing.Sequence], ids=["abc", "typing"]
+)
+def test_bare_sequence_is_a_sequence_of_anything(annotation: Any) -> None:
+    """A bare ``Sequence`` takes a list or tuple of anything, but not a str."""
+    schema = DataclassSchema(
+        dataclass(type("Holder", (), {"__annotations__": {"seq": annotation}}))
+    )
+    assert schema({"seq": (1, "a")}).seq == (1, "a")
+    assert schema({"seq": [None]}).seq == [None]
+    with pytest.raises(MultipleInvalid):
+        schema({"seq": "ab"})
+
+
+def test_mutable_sequence_takes_only_a_list() -> None:
+    """``MutableSequence[int]`` takes a list; a tuple cannot be mutated, so it is not one."""
+
+    @dataclass
+    class Holder:
+        seq: MutableSequence[int]
+
+    assert DataclassSchema(Holder)({"seq": [1]}).seq == [1]
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Holder)({"seq": (1,)})
+
+
+def test_abstract_sequence_in_a_union_with_a_list() -> None:
+    """``list[str] | Sequence[int]`` takes a list of str, or a tuple of ints."""
+
+    @dataclass
+    class Holder:
+        seq: list[str] | Sequence[int]
+
+    schema = DataclassSchema(Holder)
+    assert schema({"seq": ["a"]}).seq == ["a"]
+    assert schema({"seq": (1, 2)}).seq == (1, 2)
+    with pytest.raises(MultipleInvalid):
+        schema({"seq": ("a",)})
 
 
 def test_abstract_mapping_validates_keys_and_values() -> None:
