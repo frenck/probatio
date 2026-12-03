@@ -1606,8 +1606,9 @@ def _may_accept_dict(annotation: TypingAny) -> bool:
     origin = get_origin(annotation)
     if origin is Literal:
         return False
-    if annotation is TypingAny:
-        # ``Any`` is a class since Python 3.11, so the check below would say no.
+    if annotation is TypingAny or origin is Annotated:
+        # Both can be classes (``Any`` since Python 3.11, the ``Annotated`` origin
+        # on 3.12), so the check below would wrongly say no.
         return True
 
     runtime_type = origin if origin is not None else annotation

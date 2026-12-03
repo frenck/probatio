@@ -1036,8 +1036,13 @@ def test_alias_union_member_still_routes_by_tag() -> None:
 
 @pytest.mark.parametrize(
     "annotation",
-    [Annotated[Child, "doc"] | object, Child | object, Child | typing.Any],
-    ids=["annotated", "plain", "any"],
+    [
+        Annotated[Child, "doc"] | object,
+        Child | object,
+        Child | typing.Any,
+        Child | Annotated[dict[str, int], "doc"],
+    ],
+    ids=["annotated", "plain", "any", "annotated-dict"],
 )
 def test_construct_does_not_dispatch_a_dict_another_member_accepts(
     annotation: typing.Any,
