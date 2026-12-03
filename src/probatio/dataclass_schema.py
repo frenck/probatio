@@ -518,9 +518,32 @@ def _alias_parts(
         ref.used = True
         return ref, []
 
+    _guard_alias_growth(annotation, key, self_refs)
+    ref = _RecursiveSchemaRef()
+    base_schema, extras = _annotated_parts(
+        _alias_value(annotation), {**self_refs, key: ref}, extra
+    )
+    if base_schema is ref:
+        # ``type Loop = Loop``, or ``type W = Annotated[W, f]``: there is no type
+        # under the wrappers at all, only the alias again.
+        raise _refuse_self_alias(annotation)
+
+    if ref.used:
+        ref.bind(Schema(_combine(base_schema, extras), extra=extra))
+    return base_schema, extras
+
+
+def _guard_alias_growth(
+    annotation: TypingAny, key: TypingAny, keys: Iterable[TypingAny]
+) -> None:
+    """Refuse an alias once ``_ALIAS_EXPANSION_LIMIT`` uses of it are expanding.
+
+    ``keys`` are the alias keys already being expanded around this use. Only uses
+    of the same alias count, so a finite chain of distinct aliases always resolves.
+    """
     alias = key[0]
     expanding = sum(
-        1 for other in self_refs if isinstance(other, tuple) and other[0] is alias
+        1 for other in keys if isinstance(other, tuple) and other[0] is alias
     )
     if expanding >= _ALIAS_EXPANSION_LIMIT:
         raise _UnsupportedAnnotationError(
@@ -529,18 +552,12 @@ def _alias_parts(
             "recursion never repeats the same arguments.",
         )
 
-    ref = _RecursiveSchemaRef()
-    base_schema, extras = _annotated_parts(
-        _alias_value(annotation), {**self_refs, key: ref}, extra
-    )
-    if base_schema is ref and not extras:
-        raise _UnsupportedAnnotationError(
-            annotation, "cannot be validated: the type alias only refers to itself."
-        )
 
-    if ref.used:
-        ref.bind(Schema(_combine(base_schema, extras), extra=extra))
-    return base_schema, extras
+def _refuse_self_alias(annotation: TypingAny) -> _UnsupportedAnnotationError:
+    """Refuse an alias that, under its wrappers, only names itself again."""
+    return _UnsupportedAnnotationError(
+        annotation, "cannot be validated: the type alias only refers to itself."
+    )
 
 
 def _peel_step(annotation: TypingAny) -> tuple[TypingAny, list[TypingAny]] | None:
@@ -563,25 +580,46 @@ def _peel_step(annotation: TypingAny) -> tuple[TypingAny, list[TypingAny]] | Non
     return None
 
 
-def _peel_metadata(annotation: TypingAny) -> list[TypingAny]:
-    """Collect every ``Annotated`` metadata item around a type, in applied order.
+@dataclasses.dataclass(slots=True)
+class _Unwrapped:
+    """An annotation with every wrapping layer peeled off (see ``_unwrap``)."""
+
+    base: TypingAny
+    metadata: list[TypingAny]
+    qualifiers: list[TypingAny]
+    aliases: list[TypingAny]
+
+
+def _unwrap(annotation: TypingAny) -> _Unwrapped:
+    """Peel every wrapping layer off an annotation, down to the type it wraps.
 
     Walks ``_peel_step`` through any nesting of ``Annotated``, qualifiers, and type
-    aliases. Inner metadata comes first and outer after, the order nested
-    ``Annotated`` flattens to. Alias expansions are capped, so an alias that only
-    wraps itself in metadata (``type W = Annotated[W, f]``) ends; the translator has
-    already depth-guarded it.
+    aliases, and returns the base type, all metadata (inner first and outer after,
+    the order nested ``Annotated`` flattens to), the qualifiers met (outermost
+    first), and the keys of the aliases expanded on the way. Everything that reads a
+    field's structure apart from the value translator (its ``Key``, its presence,
+    a union tag, the trusted constructor) goes through here, so they all see what
+    the translator sees.
+
+    A chain of distinct aliases always resolves fully. An alias that wraps itself
+    (``type W = Annotated[W, f]``) has no type under it and is refused, as is one
+    that keeps growing its own arguments; nothing is ever silently dropped.
     """
     metadata: list[TypingAny] = []
-    expansions = 0
+    qualifiers: list[TypingAny] = []
+    aliases: list[TypingAny] = []
     while (layer := _peel_step(annotation)) is not None:
         if _is_alias_use(annotation):
-            if expansions == _ALIAS_EXPANSION_LIMIT:
-                break
-            expansions += 1
+            key = _alias_key(annotation)
+            if key in aliases:
+                raise _refuse_self_alias(annotation)
+            _guard_alias_growth(annotation, key, aliases)
+            aliases.append(key)
+        elif get_origin(annotation) in _QUALIFIERS:
+            qualifiers.append(get_origin(annotation))
         annotation, meta = layer
         metadata = [*meta, *metadata]
-    return metadata
+    return _Unwrapped(annotation, metadata, qualifiers, aliases)
 
 
 def _literal_values(
@@ -591,7 +629,8 @@ def _literal_values(
 
     ``Literal[Primary, "green"]`` for ``type Primary = Literal["red", "blue"]`` is
     ``Literal["red", "blue", "green"]``; Python flattens a nested ``Literal`` itself,
-    but not one behind an alias. An alias already being expanded contributes nothing
+    but not one behind an alias (or a chain of them). An alias already being
+    expanded contributes nothing
     new, so a self-referencing one ends. An alias that names anything other than a
     ``Literal`` cannot be a member. A value reached twice is kept once, compared by
     type too, so ``1`` and ``True`` stay distinct, as ``Literal`` keeps them.
@@ -605,13 +644,22 @@ def _literal_values(
         key = _alias_key(arg)
         if key in seen:
             continue
-        value = _alias_value(arg)
-        if get_origin(value) is not Literal:
+        # Resolve the whole alias chain (``type Palette = Primary``). Python only
+        # allows a Literal (or an alias of one) here, so metadata or a qualifier on
+        # the way means the member is not one.
+        resolved = _unwrap(arg)
+        if (
+            resolved.metadata
+            or resolved.qualifiers
+            or get_origin(resolved.base) is not Literal
+        ):
             raise _UnsupportedAnnotationError(
                 arg,
                 "cannot be validated: a Literal member alias must name a Literal.",
             )
-        values.extend(_literal_values(get_args(value), seen | {key}))
+        values.extend(
+            _literal_values(get_args(resolved.base), seen | {key, *resolved.aliases})
+        )
 
     unique: list[TypingAny] = []
     for value in values:
@@ -861,9 +909,13 @@ def _literal_tags(dataclass_type: type) -> dict[str, TypingAny]:
     resolved) before this runs.
     """
     tags: dict[str, TypingAny] = {}
-    for name, annotation in get_type_hints(dataclass_type).items():
-        if get_origin(annotation) is Literal:
-            values = get_args(annotation)
+    hints = get_type_hints(dataclass_type, include_extras=True)
+    for name, annotation in hints.items():
+        base = _unwrap(_field_annotation(annotation)).base
+        if get_origin(base) is Literal:
+            # Flattened like the field's own validator, so ``Literal[Both]`` for
+            # ``type Both = Literal["a", "b"]`` is two values, not one tag.
+            values = _literal_values(get_args(base))
             if len(values) == 1:
                 tags[name] = values[0]
 
@@ -879,10 +931,12 @@ def _build_discriminant(
     single-value ``Literal`` differs across members. The returned discriminant
     reads that field from the input and selects the one matching member.
     """
-    if not all(_is_dataclass_type(member_type) for member_type in member_types):
+    # A member may name its dataclass through an alias or an ``Annotated``.
+    bases = [_unwrap(member_type).base for member_type in member_types]
+    if not all(_is_dataclass_type(base) for base in bases):
         return None
 
-    tag_maps = [_literal_tags(member_type) for member_type in member_types]
+    tag_maps = [_literal_tags(base) for base in bases]
     common = set(tag_maps[0])
     for tags in tag_maps[1:]:
         common &= set(tags)
@@ -985,7 +1039,7 @@ def _field_key_spec(annotation: TypingAny) -> Key | None:
     ``Annotated``, qualifiers, and type aliases in any nesting, so a Key inside an
     alias or under ``Final`` still applies.
     """
-    specs = [item for item in _peel_metadata(annotation) if isinstance(item, Key)]
+    specs = [item for item in _unwrap(annotation).metadata if isinstance(item, Key)]
     if len(specs) > 1:
         message = "a field carries more than one Key spec"
         raise SchemaError(message)
@@ -1434,26 +1488,23 @@ def _install_fused_interpreted(schema: Schema) -> None:
 _UNSET = object()
 
 
-def _is_indirect(annotation: TypingAny) -> bool:
-    """Whether ``annotation`` names its type through an alias, a TypeVar, or a qualifier.
+def _mentions_dataclass(
+    annotation: TypingAny, seen: frozenset[TypingAny] = frozenset()
+) -> bool:
+    """Whether a dataclass type appears (or may hide) anywhere in ``annotation``.
 
-    ``type Kids = list[Child]``, a ``TypeVar`` bound to a dataclass, and
-    ``Final[Child]`` all hide what they hold behind one more step. The fast
-    constructor does not follow it; it treats such a field as possibly holding a
-    dataclass and falls back to validating, which follows it correctly.
+    Wrappers are looked through with ``_unwrap``. A ``TypeVar`` may stand for a
+    dataclass, so it counts. ``seen`` holds the aliases already being explored, so a
+    recursive alias ends instead of looping.
     """
-    return (
-        _is_alias_use(annotation)
-        or isinstance(annotation, TypeVar)
-        or get_origin(annotation) in (Final, _READ_ONLY)
-    )
-
-
-def _mentions_dataclass(annotation: TypingAny) -> bool:
-    """Whether a dataclass type appears (or may hide) anywhere in ``annotation``."""
-    if _is_dataclass_type(annotation) or _is_indirect(annotation):
+    unwrapped = _unwrap(annotation)
+    if any(key in seen for key in unwrapped.aliases):
+        return False
+    base = unwrapped.base
+    if _is_dataclass_type(base) or isinstance(base, TypeVar):
         return True
-    return any(_mentions_dataclass(arg) for arg in get_args(annotation))
+    seen = seen | set(unwrapped.aliases)
+    return any(_mentions_dataclass(arg, seen) for arg in get_args(base))
 
 
 def _is_dict_shaped(annotation: TypingAny) -> bool:
@@ -1466,6 +1517,7 @@ def _is_dict_shaped(annotation: TypingAny) -> bool:
     dict at runtime). Without this, a mapping input would be fed to the dataclass
     constructor instead of passing through as the mapping alternative.
     """
+    annotation = _unwrap(annotation).base
     if is_typeddict(annotation):
         return True
     if isinstance(annotation, type):
@@ -1478,7 +1530,7 @@ def _union_expr(
     annotation: TypingAny,
     var: str,
     namespace: dict[str, TypingAny],
-    building: frozenset[type],
+    building: frozenset[TypingAny],
     tag: str,
 ) -> str | None:
     """Build a value from a ``Union`` (including ``Optional``), or ``None``.
@@ -1502,8 +1554,9 @@ def _union_expr(
             return f"({inner} if {var} is not None else None)"
         return inner
 
-    in_dataclasses = [member for member in non_none if _is_dataclass_type(member)]
-    plain = [member for member in non_none if not _is_dataclass_type(member)]
+    bases = [_unwrap(member).base for member in non_none]
+    in_dataclasses = [base for base in bases if _is_dataclass_type(base)]
+    plain = [base for base in bases if not _is_dataclass_type(base)]
     if len(in_dataclasses) == 1 and not any(
         _mentions_dataclass(member) or _is_dict_shaped(member) for member in plain
     ):
@@ -1521,7 +1574,7 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     annotation: TypingAny,
     var: str,
     namespace: dict[str, TypingAny],
-    building: frozenset[type],
+    building: frozenset[TypingAny],
     tag: str,
 ) -> str | None:
     """Return a source expression building one value of ``annotation`` from ``var``.
@@ -1530,9 +1583,18 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     falls back to validating. A plain value passes straight through (the input is
     trusted); a dataclass recurses into its own constructor; a ``list``, an
     ``Optional``, or a single-dataclass ``Union`` recurses into its element or member.
+
+    Wrappers (``Annotated``, qualifiers, aliases) are looked through: the trusted
+    path skips their validators anyway. ``building`` also holds the aliases being
+    built, so a recursive alias falls back to validating instead of looping.
     """
-    if _is_indirect(annotation):
+    unwrapped = _unwrap(annotation)
+    if any(key in building for key in unwrapped.aliases):
         return None
+    building = building | set(unwrapped.aliases)
+    annotation = unwrapped.base
+    if isinstance(annotation, TypeVar):
+        return None  # it may stand for a dataclass; validating follows the bound
     if _is_dataclass_type(annotation):
         sub = _build_constructor(annotation, building)
         if sub is None:
@@ -1561,7 +1623,7 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
 
 
 def _build_constructor(
-    dataclass_type: type, building: frozenset[type] = frozenset()
+    dataclass_type: type, building: frozenset[TypingAny] = frozenset()
 ) -> TypingAny:
     """Generate a flat constructor that builds ``dataclass_type`` from a trusted dict.
 
@@ -1580,15 +1642,14 @@ def _build_constructor(
         return None  # a recursive dataclass: leave it to the validating path
     building = building | {dataclass_type}
 
-    # Type hints were already resolved while building the schema. The plain hints
-    # drive value construction; the extras-carrying hints only detect a Key facet.
-    hints = get_type_hints(dataclass_type)
-    hints_extras = get_type_hints(dataclass_type, include_extras=True)
+    # Type hints were already resolved while building the schema. ``_value_expr``
+    # and ``_field_key_spec`` both look through the wrappers themselves.
+    hints = get_type_hints(dataclass_type, include_extras=True)
     namespace: dict[str, TypingAny] = {"_Type": dataclass_type}
     parts: list[str] = []
     for index, field in enumerate(_iter_init_fields(dataclass_type)):
         annotation = _field_annotation(hints.get(field.name, TypingAny))
-        spec = _field_key_spec(_field_annotation(hints_extras.get(field.name)))
+        spec = _field_key_spec(annotation)
         if spec is not None and (
             spec.alias is not None
             or spec.remove
@@ -1737,45 +1798,26 @@ class DataclassSchema[DataclassT](Schema):
         return generated if generated is not None else interpreted
 
 
-# The TypedDict qualifiers peeled off a field annotation, and the presence each one
-# sets. ``ReadOnly`` (PEP 705) only forbids mutation, so it leaves presence alone.
-_TYPEDDICT_QUALIFIERS = (RequiredHint, NotRequired, _READ_ONLY)
+# The presence each TypedDict qualifier sets. ``ReadOnly`` (PEP 705) only forbids
+# mutation, so it leaves presence alone.
 _QUALIFIER_PRESENCE = {RequiredHint: True, NotRequired: False}
 
 
-def _typeddict_presence(
-    annotation: TypingAny, *, default_required: bool
-) -> tuple[bool, TypingAny]:
-    """Read a TypedDict field's required-ness and strip its qualifiers.
+def _typeddict_presence(annotation: TypingAny, *, default_required: bool) -> bool:
+    """Read a TypedDict field's required-ness from its ``Required``/``NotRequired``.
 
-    ``Required``, ``NotRequired``, and ``ReadOnly`` may wrap the annotation in any
-    order, and may sit inside an ``Annotated`` (``Annotated[NotRequired[int],
-    Key(...)]``). All of them are peeled off, returning the presence and the bare
-    annotation with any ``Annotated`` metadata (a ``Key``, a value validator) kept,
-    in order, so it is still read. Without a presence qualifier the field keeps
-    ``default_required``, the presence its class and totality already imply.
+    The qualifier is found with ``_unwrap``, so it may sit inside ``Annotated``,
+    under ``ReadOnly``, or behind an alias, in any order. The annotation itself is
+    left alone: the translator and the ``Key`` lookup look through the same
+    qualifiers. Without one the field keeps ``default_required``, the presence its
+    class and totality already imply.
     """
-    required = default_required
-    outer_metadata: list[TypingAny] = []
-    while True:
-        origin = get_origin(annotation)
-        if origin in _TYPEDDICT_QUALIFIERS:
-            required = _QUALIFIER_PRESENCE.get(origin, required)
-            annotation = get_args(annotation)[0]
-        elif (
-            origin is Annotated
-            and get_origin(get_args(annotation)[0]) in _TYPEDDICT_QUALIFIERS
-        ):
-            # Metadata outside a qualifier applies after any metadata inside it.
-            base, *meta = get_args(annotation)
-            outer_metadata = [*meta, *outer_metadata]
-            annotation = base
-        else:
-            break
-
-    if outer_metadata:
-        annotation = Annotated[(annotation, *outer_metadata)]
-    return required, annotation
+    presence = [
+        _QUALIFIER_PRESENCE[qualifier]
+        for qualifier in _unwrap(annotation).qualifiers
+        if qualifier in _QUALIFIER_PRESENCE
+    ]
+    return presence[0] if presence else default_required
 
 
 def _typeddict_mapping(
@@ -1804,12 +1846,12 @@ def _typeddict_mapping(
     _check_constraint_names(typeddict_type.__name__, constraints, hints)
 
     mapping: dict[TypingAny, TypingAny] = {}
-    for name, annotation in hints.items():
-        required, field_type = _typeddict_presence(
-            annotation, default_required=name in required_keys
-        )
+    for name, field_type in hints.items():
         try:
             value_schema = _annotation_to_schema(field_type, self_refs, extra)
+            required = _typeddict_presence(
+                field_type, default_required=name in required_keys
+            )
         except _UnsupportedAnnotationError as exc:
             message = f"field {name!r} of {typeddict_type.__name__!r}: {exc}"
             raise SchemaError(message) from exc

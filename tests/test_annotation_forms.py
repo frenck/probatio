@@ -19,7 +19,7 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import (
     Annotated,
     ClassVar,
@@ -84,6 +84,12 @@ type Primary = Literal["red", "blue"]
 type Color = Literal[Primary, "green"]
 type Echo = Literal[Echo, "a"]
 type NotALiteral = int
+type Palette = Primary
+type Both = Literal["a", "b"]
+type CircleTag = Literal["circle"]
+type Nested = list[Nested]
+type SelfWrappedLiteral = Annotated[SelfWrappedLiteral, "doc"]
+type NodeList = list[TreeNode]
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
 
 Bounded = TypeVar("Bounded", bound=int)
@@ -117,6 +123,66 @@ class Inner:
     """A nested dataclass holding a refused field type."""
 
     items: Iterable[int]
+
+
+class ChildRecord(TypedDict):
+    """A nested TypedDict, for the alias differential."""
+
+    name: str
+
+
+@dataclass
+class Circle:
+    """A tagged union member."""
+
+    kind: Literal["circle"]
+    radius: int
+
+
+@dataclass
+class Square:
+    """The other tagged union member."""
+
+    kind: Literal["square"]
+    side: int
+
+
+@dataclass
+class AliasedCircle:
+    """A tagged union member whose tag is spelled through an alias."""
+
+    kind: CircleTag
+    radius: int
+
+
+@dataclass
+class EitherLetter:
+    """A union member whose tag field allows two values, through an alias."""
+
+    kind: Literal[Both]
+
+
+@dataclass
+class InlineEitherLetter:
+    """The same member with its two tag values written inline."""
+
+    kind: Literal["a", "b"]
+
+
+@dataclass
+class LetterA:
+    """A union member tagged ``"a"`` only, told apart by its extra field."""
+
+    kind: Literal["a"]
+    note: str = "only a"
+
+
+@dataclass
+class TreeNode:
+    """A dataclass that recurses through a type alias of a list of itself."""
+
+    name: str
+    children: NodeList = field(default_factory=list)
 
 
 class Point(NamedTuple):
@@ -372,9 +438,15 @@ def test_type_alias_in_a_decorator() -> None:
         double(-1)
 
 
-def _holder(annotation: typing.Any) -> type:
+_NO_DEFAULT = object()
+
+
+def _holder(annotation: typing.Any, default: typing.Any = _NO_DEFAULT) -> type:
     """Build a dataclass with one field ``value``, annotated with a live object."""
-    return dataclass(type("Holder", (), {"__annotations__": {"value": annotation}}))
+    namespace: dict[str, typing.Any] = {"__annotations__": {"value": annotation}}
+    if default is not _NO_DEFAULT:
+        namespace["value"] = default
+    return dataclass(type("Holder", (), namespace))
 
 
 def test_alias_uses_are_keyed_by_identity_not_repr() -> None:
@@ -530,21 +602,21 @@ def test_key_inside_an_alias_under_read_only() -> None:
     assert TypedDictSchema(Server)({"p": 1}) == {"port": 1}
 
 
-def test_alias_that_wraps_itself_in_metadata_still_builds() -> None:
-    """Looking for a Key through a self-wrapping alias stops, and data is depth-guarded."""
+def test_alias_that_wraps_itself_in_metadata_is_refused() -> None:
+    """``type W = Annotated[W, f]`` has no type under its metadata, so it is refused."""
 
     @dataclass
     class Text:
         value: Wrapped
 
-    with pytest.raises(Invalid):
-        DataclassSchema(Text)({"value": " x "})
+    with pytest.raises(SchemaError, match=r"field 'value' of 'Text': .*only refers to"):
+        DataclassSchema(Text)
 
 
 def _outcome(schema: typing.Any, data: typing.Any) -> typing.Any:
     """Return what validating ``data`` gives: the fields, or the error and its text."""
     try:
-        return ("ok", vars(schema(data)))
+        return ("ok", asdict(schema(data)))
     except Invalid as exc:
         return (type(exc).__name__, str(exc), humanize_error(data, exc))
 
@@ -665,6 +737,209 @@ def test_annotated_around_a_recursive_annotated_alias() -> None:
     for bad in (["a", "b", "c"], ["a", [""]], []):
         with pytest.raises(MultipleInvalid):
             schema({"value": bad})
+
+
+def _alias_chain(annotation: typing.Any, length: int) -> typing.Any:
+    """Wrap ``annotation`` in a chain of ``length`` distinct type aliases."""
+    for index in range(length):
+        annotation = typing.TypeAliasType(f"Link{index}", annotation)
+    return annotation
+
+
+_WRAPPINGS: dict[str, Callable[[typing.Any], typing.Any]] = {
+    "one alias": lambda annotation: _alias_chain(annotation, 1),
+    "nine aliases": lambda annotation: _alias_chain(annotation, 9),
+    "generic alias": lambda annotation: Identity[annotation],
+}
+
+# (annotation, holder kind, field default, inputs). Each input is validated through
+# the inline annotation and through every wrapping; a passing dataclass input is
+# also fed to construct().
+_DIFFERENTIAL_FORMS: dict[str, tuple[typing.Any, str, typing.Any, list[typing.Any]]] = {
+    "literal": (
+        Literal["a", "b"],
+        "dataclass",
+        _NO_DEFAULT,
+        [{"value": "a"}, {"value": "c"}, {}],
+    ),
+    "key secret": (
+        Annotated[str, Key(secret=True)],
+        "dataclass",
+        _NO_DEFAULT,
+        [{"value": "x"}, {"value": 123}],
+    ),
+    "key alias": (
+        Annotated[int, Key(alias="v")],
+        "dataclass",
+        _NO_DEFAULT,
+        [{"v": 1}, {"v": "x"}, {"value": 1}],
+    ),
+    "key forbidden": (
+        Annotated[bool, Key(forbidden=True)],
+        "dataclass",
+        False,
+        [{}, {"value": True}],
+    ),
+    "nested dataclass": (
+        Child,
+        "dataclass",
+        _NO_DEFAULT,
+        [{"value": {"name": "a"}}, {"value": {"name": 1}}, {"value": 1}],
+    ),
+    "nested typeddict": (
+        ChildRecord,
+        "dataclass",
+        _NO_DEFAULT,
+        [{"value": {"name": "a"}}, {"value": {"name": 1}}],
+    ),
+    "tagged union": (
+        Circle | Square,
+        "dataclass",
+        _NO_DEFAULT,
+        [
+            {"value": {"kind": "circle", "radius": 1}},
+            {"value": {"kind": "square", "side": "x"}},
+            {"value": {"kind": "other"}},
+        ],
+    ),
+    "final": (Final[int], "dataclass", _NO_DEFAULT, [{"value": 1}, {"value": "x"}]),
+    "not required": (
+        NotRequired[int],
+        "typeddict",
+        _NO_DEFAULT,
+        [{}, {"value": 1}, {"value": "x"}],
+    ),
+    "not required key": (
+        NotRequired[Annotated[int, Key(alias="v")]],
+        "typeddict",
+        _NO_DEFAULT,
+        [{}, {"v": 1}, {"v": "x"}, {"value": 1}],
+    ),
+}
+if sys.version_info >= (3, 13):
+    _DIFFERENTIAL_FORMS["read only"] = (
+        ReadOnly[NotRequired[int]],
+        "typeddict",
+        _NO_DEFAULT,
+        [{}, {"value": 1}, {"value": "x"}],
+    )
+
+
+def _schema_for(annotation: typing.Any, kind: str, default: typing.Any) -> typing.Any:
+    """Build the schema for a one-field holder of ``annotation``."""
+    if kind == "typeddict":
+        return TypedDictSchema(TypedDict("Record", {"value": annotation}))  # type: ignore[operator]
+    return DataclassSchema(_holder(annotation, default))
+
+
+def _full_outcome(schema: typing.Any, data: typing.Any) -> typing.Any:
+    """Return the validated result (fields for a dataclass), or the error and texts."""
+    try:
+        result = schema(data)
+    except Invalid as exc:
+        return (type(exc).__name__, str(exc), humanize_error(data, exc))
+    return ("ok", result if isinstance(result, dict) else vars(result))
+
+
+@pytest.mark.parametrize("wrapping", list(_WRAPPINGS))
+@pytest.mark.parametrize("form", list(_DIFFERENTIAL_FORMS))
+def test_aliased_annotation_behaves_like_inline(form: str, wrapping: str) -> None:
+    """An annotation behind an alias, a chain of nine, or a generic alias acts inline."""
+    annotation, kind, default, inputs = _DIFFERENTIAL_FORMS[form]
+    inline = _schema_for(annotation, kind, default)
+    aliased = _schema_for(_WRAPPINGS[wrapping](annotation), kind, default)
+
+    for data in inputs:
+        expected = _full_outcome(inline, data)
+        assert _full_outcome(aliased, data) == expected, data
+        if kind == "dataclass" and expected[0] == "ok":
+            assert vars(aliased.construct(data)) == vars(inline.construct(data))
+
+
+def test_secret_key_at_the_end_of_a_nine_alias_chain() -> None:
+    """A secret Key nine distinct aliases deep is found, so the value stays redacted."""
+    schema = DataclassSchema(_holder(_alias_chain(Annotated[str, Key(secret=True)], 9)))
+
+    data = {"value": 123}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    assert "<redacted>" in humanize_error(data, caught.value)
+    assert "123" not in humanize_error(data, caught.value)
+
+
+def test_literal_member_through_an_alias_chain() -> None:
+    """``Literal[Palette, "green"]`` with ``type Palette = Primary`` takes all three."""
+    _assert_same_as_inline(
+        Literal[Palette, "green"],
+        Literal["red", "blue", "green"],
+        [{"value": "red"}, {"value": "blue"}, {"value": "green"}, {"value": "x"}],
+    )
+
+
+def test_literal_member_alias_with_metadata_is_refused() -> None:
+    """A Literal member alias that resolves to an Annotated Literal is refused."""
+    annotated = typing.TypeAliasType("Annotated", Annotated[Literal["a"], "doc"])
+    with pytest.raises(SchemaError, match="must name a Literal"):
+        DataclassSchema(_holder(Literal[annotated, "b"]))
+
+
+def test_union_tag_through_an_alias_still_discriminates() -> None:
+    """A tag spelled ``type CircleTag = Literal["circle"]`` routes like the inline tag."""
+    _assert_same_as_inline(
+        AliasedCircle | Square,
+        Circle | Square,
+        [
+            {"value": {"kind": "circle", "radius": 1}},
+            {"value": {"kind": "circle", "radius": "x"}},
+            {"value": {"kind": "square", "side": "x"}},
+            {"value": {"kind": "other"}},
+        ],
+    )
+
+
+def test_union_tag_alias_with_two_values_is_not_one_tag() -> None:
+    """``Literal[Both]`` holds two values, so "a" is not routed to the "a"-only member."""
+    _assert_same_as_inline(
+        EitherLetter | LetterA,
+        InlineEitherLetter | LetterA,
+        [
+            {"value": {"kind": "a"}},
+            {"value": {"kind": "b"}},
+            {"value": {"kind": "c"}},
+        ],
+    )
+
+
+def test_literal_member_alias_that_wraps_itself_is_refused() -> None:
+    """A Literal member alias that only wraps itself in metadata is refused."""
+    with pytest.raises(SchemaError, match="only refers to itself"):
+        DataclassSchema(_holder(Literal[SelfWrappedLiteral, "a"]))
+
+
+def test_construct_through_a_recursive_alias_of_plain_lists() -> None:
+    """construct() passes a recursive alias of plain lists through, like validating."""
+    schema = DataclassSchema(_holder(Nested))
+    data = {"value": [[], [[]]]}
+    assert schema.construct(data).value == schema(data).value
+
+
+def test_construct_through_an_alias_recursing_via_a_dataclass() -> None:
+    """construct() through ``type NodeList = list[TreeNode]`` builds the whole tree."""
+    schema = DataclassSchema(_holder(NodeList))
+    data = {"value": [{"name": "a", "children": [{"name": "b"}]}]}
+    expected = [TreeNode("a", [TreeNode("b")])]
+    assert schema.construct(data).value == expected
+    assert schema(data).value == expected
+
+
+def test_construct_with_a_typevar_field_validates() -> None:
+    """construct() of a bound TypeVar field falls back to validating, same result."""
+
+    @dataclass
+    class Box:
+        value: Bounded  # type: ignore[valid-type]
+
+    assert DataclassSchema(Box).construct({"value": 1}).value == 1
 
 
 # TypeVars
