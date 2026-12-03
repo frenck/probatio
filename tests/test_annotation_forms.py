@@ -25,6 +25,7 @@ from typing import (
     ClassVar,
     Final,
     Generic,
+    Literal,
     LiteralString,
     NamedTuple,
     Never,
@@ -44,6 +45,7 @@ from probatio import (
     DataclassSchema,
     Invalid,
     Key,
+    Length,
     MultipleInvalid,
     Range,
     SchemaError,
@@ -76,6 +78,12 @@ type Renamed[T] = Annotated[T, Key(alias="v")]
 type Wrapped = Annotated[Wrapped, str.strip]
 type Password = Annotated[str, Key(secret=True)]
 type AdminFlag = Annotated[bool, Key(forbidden=True)]
+type Trimmed = Annotated[str, str.strip]
+type TrimmedTree = Annotated[list[TrimmedTree] | str, Length(min=1)]
+type Primary = Literal["red", "blue"]
+type Color = Literal[Primary, "green"]
+type Echo = Literal[Echo, "a"]
+type NotALiteral = int
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
 
 Bounded = TypeVar("Bounded", bound=int)
@@ -531,6 +539,132 @@ def test_alias_that_wraps_itself_in_metadata_still_builds() -> None:
 
     with pytest.raises(Invalid):
         DataclassSchema(Text)({"value": " x "})
+
+
+def _outcome(schema: typing.Any, data: typing.Any) -> typing.Any:
+    """Return what validating ``data`` gives: the fields, or the error and its text."""
+    try:
+        return ("ok", vars(schema(data)))
+    except Invalid as exc:
+        return (type(exc).__name__, str(exc), humanize_error(data, exc))
+
+
+def _assert_same_as_inline(
+    aliased: typing.Any, inline: typing.Any, inputs: list[typing.Any]
+) -> None:
+    """Assert an annotation behaves exactly like the same annotation written inline."""
+    aliased_schema = DataclassSchema(_holder(aliased))
+    inline_schema = DataclassSchema(_holder(inline))
+    for data in inputs:
+        assert _outcome(aliased_schema, data) == _outcome(inline_schema, data), data
+
+
+def test_key_under_final_inside_annotated() -> None:
+    """A secret Key under Final inside Annotated still redacts the rejected value."""
+    annotation = Annotated[Final[Annotated[str, Key(secret=True)]], "doc"]
+    schema = DataclassSchema(_holder(annotation))
+
+    data = {"value": 123}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    assert "<redacted>" in humanize_error(data, caught.value)
+    assert "123" not in humanize_error(data, caught.value)
+    _assert_same_as_inline(
+        annotation,
+        Annotated[str, Key(secret=True), "doc"],
+        [{"value": "x"}, {"value": 123}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("annotation", "inline"),
+    [
+        (
+            Annotated[Final[Annotated[int, Key(alias="v")]], "doc"],
+            Annotated[int, Key(alias="v")],
+        ),
+        (Annotated[Final[Port], "doc"], Annotated[int, Key(alias="p")]),
+    ],
+    ids=["inline-key", "alias-key"],
+)
+def test_alias_key_under_final_inside_annotated(
+    annotation: typing.Any, inline: typing.Any
+) -> None:
+    """An alias Key behind Final inside Annotated renames the field like inline."""
+    _assert_same_as_inline(
+        annotation,
+        inline,
+        [{"v": 1}, {"p": 1}, {"v": "x"}, {"p": "x"}, {"value": 1}, {}],
+    )
+
+
+def test_forbidden_key_under_final_inside_annotated() -> None:
+    """A forbidden Key under Final inside Annotated still rejects a supplied value."""
+
+    @dataclass
+    class Account:
+        is_admin: Annotated[Final[AdminFlag], "doc"] = False  # type: ignore[misc]
+
+    assert DataclassSchema(Account)({}).is_admin is False
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Account)({"is_admin": True})
+
+
+def test_literal_with_an_alias_member() -> None:
+    """``Literal[Primary, "green"]`` accepts the alias's values, not the alias."""
+    schema = DataclassSchema(_holder(Color))
+    assert schema({"value": "red"}).value == "red"
+    assert schema({"value": "green"}).value == "green"
+    with pytest.raises(MultipleInvalid):
+        schema({"value": Primary})
+    _assert_same_as_inline(
+        Color,
+        Literal["red", "blue", "green"],
+        [{"value": "red"}, {"value": "blue"}, {"value": "green"}, {"value": "x"}],
+    )
+
+
+def test_literal_alias_that_refers_to_itself_ends() -> None:
+    """A Literal alias listing itself contributes its other values once, then stops."""
+    _assert_same_as_inline(Echo, Literal["a"], [{"value": "a"}, {"value": "b"}])
+
+
+def test_literal_member_alias_of_a_non_literal_is_refused() -> None:
+    """A Literal member alias that names a plain type is refused."""
+    with pytest.raises(SchemaError, match="must name a Literal"):
+        DataclassSchema(_holder(Literal[NotALiteral, "a"]))
+
+
+def test_annotated_around_an_annotated_alias() -> None:
+    """Metadata around an Annotated alias joins it, keeping the final type check."""
+    annotation = Annotated[Trimmed, len]
+    schema = DataclassSchema(_holder(annotation))
+    with pytest.raises(MultipleInvalid):
+        schema({"value": " x "})
+    _assert_same_as_inline(
+        annotation,
+        Annotated[str, str.strip, len],
+        [{"value": " x "}, {"value": "x"}, {"value": ""}],
+    )
+
+
+def test_annotated_alias_metadata_runs_before_outer_coercers() -> None:
+    """An alias's own metadata runs before a coercer wrapped around it."""
+    annotation = Annotated[Annotated[Trimmed, Coerce(str)], Length(min=1)]
+    _assert_same_as_inline(
+        annotation,
+        Annotated[str, str.strip, Coerce(str), Length(min=1)],
+        [{"value": " x "}, {"value": "  "}, {"value": "x"}],
+    )
+
+
+def test_annotated_around_a_recursive_annotated_alias() -> None:
+    """A recursive alias with its own metadata, wrapped in more, still builds."""
+    schema = DataclassSchema(_holder(Annotated[TrimmedTree, Length(max=2)]))
+    assert schema({"value": ["a", ["b"]]}).value == ["a", ["b"]]
+    for bad in (["a", "b", "c"], ["a", [""]], []):
+        with pytest.raises(MultipleInvalid):
+            schema({"value": bad})
 
 
 # TypeVars

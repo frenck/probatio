@@ -153,7 +153,11 @@ constructor field, and gets validated like any other.
 An alias carries its `Annotated` metadata along, `Key` included: a field typed
 `Port`, for `type Port = Annotated[int, Key(alias="p")]`, reads its value from
 `"p"`. An outer `Annotated[Port, ...]` adds its metadata after the alias's own,
-and, as anywhere, a field takes at most one `Key`.
+and, as anywhere, a field takes at most one `Key`. The result is the same as
+writing the whole annotation inline, through any mix of aliases, `Annotated`,
+`Final`, and `ReadOnly`. A `Literal` can list an alias of another `Literal` as a
+member: `Literal[Primary, "green"]`, for `type Primary = Literal["red", "blue"]`,
+accepts all three values.
 
 ### Annotations that are refused
 

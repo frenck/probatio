@@ -250,6 +250,11 @@ def _metadata_coerces(item: TypingAny) -> bool:
 _READ_ONLY: TypingAny = getattr(typing, "ReadOnly", object())
 _TYPE_IS: TypingAny = getattr(typing, "TypeIs", object())
 
+# Qualifiers say how a field may be used, not what it holds, so a value validates
+# as the type they wrap. Presence (``Required``/``NotRequired``) is read separately,
+# by ``_typeddict_presence``.
+_QUALIFIERS = (Final, _READ_ONLY, RequiredHint, NotRequired)
+
 # Parameterized containers whose element types a schema cannot check: an iterator or
 # generator is consumed by looking inside it, and the rest have no validator of their
 # own. Checking only the container type would quietly drop the element types, so
@@ -482,19 +487,26 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
     return value[tuple(substitution.get(param, param) for param in free)]
 
 
-def _alias_to_schema(
+def _alias_parts(
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
-) -> TypingAny:
-    """Validate a PEP 695 type alias (``type Positive = int``) as the type it names.
+) -> tuple[TypingAny, list[TypingAny]]:
+    """Translate a PEP 695 type alias (``type Positive = int``) into its parts.
+
+    Returns the same ``(base schema, metadata validators)`` pair as
+    ``_annotated_parts``, so an alias of an ``Annotated`` type joins any metadata
+    around it exactly as if it were written inline: ``Annotated[Trimmed, len]`` for
+    ``type Trimmed = Annotated[str, str.strip]`` is ``Annotated[str, str.strip,
+    len]``, final type check included.
 
     A generic alias used with arguments (``Pair[int]``) has them substituted first.
     A recursive alias (``type Tree = list[Tree] | int``) refers back to itself
     through a deferred reference, the same mechanism a recursive dataclass uses: the
-    build terminates, and the reference is bound to the finished fragment, so deep
-    or cyclic data fails cleanly instead of overflowing the stack. An alias that
-    does not recurse costs nothing extra; its value is translated in place.
+    build terminates, and the reference is bound to the finished alias (its own
+    metadata included, nothing from outside it), so deep or cyclic data fails
+    cleanly instead of overflowing the stack. An alias that does not recurse costs
+    nothing extra; its value is translated in place.
 
     An alias whose recursion changes its own argument at every step never meets
     itself again, so the number of uses of one alias expanding at once is capped
@@ -504,7 +516,7 @@ def _alias_to_schema(
     if key in self_refs:
         ref = self_refs[key]
         ref.used = True
-        return ref
+        return ref, []
 
     alias = key[0]
     expanding = sum(
@@ -518,17 +530,94 @@ def _alias_to_schema(
         )
 
     ref = _RecursiveSchemaRef()
-    fragment = _annotation_to_schema(
+    base_schema, extras = _annotated_parts(
         _alias_value(annotation), {**self_refs, key: ref}, extra
     )
-    if fragment is ref:
+    if base_schema is ref and not extras:
         raise _UnsupportedAnnotationError(
             annotation, "cannot be validated: the type alias only refers to itself."
         )
 
     if ref.used:
-        ref.bind(Schema(fragment, extra=extra))
-    return fragment
+        ref.bind(Schema(_combine(base_schema, extras), extra=extra))
+    return base_schema, extras
+
+
+def _peel_step(annotation: TypingAny) -> tuple[TypingAny, list[TypingAny]] | None:
+    """Peel one wrapping layer off an annotation, or return None when there is none.
+
+    The layers are the ones that wrap a type without changing it: ``Annotated``
+    (its metadata comes back), a qualifier (``Final``, ``ReadOnly``, ``Required``,
+    ``NotRequired``), and a type alias (its value). Value translation and the
+    field's ``Key`` lookup both walk annotations through this one function, so
+    they always agree on where metadata can sit.
+    """
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        base, *meta = get_args(annotation)
+        return base, meta
+    if origin in _QUALIFIERS:
+        return get_args(annotation)[0], []
+    if _is_alias_use(annotation):
+        return _alias_value(annotation), []
+    return None
+
+
+def _peel_metadata(annotation: TypingAny) -> list[TypingAny]:
+    """Collect every ``Annotated`` metadata item around a type, in applied order.
+
+    Walks ``_peel_step`` through any nesting of ``Annotated``, qualifiers, and type
+    aliases. Inner metadata comes first and outer after, the order nested
+    ``Annotated`` flattens to. Alias expansions are capped, so an alias that only
+    wraps itself in metadata (``type W = Annotated[W, f]``) ends; the translator has
+    already depth-guarded it.
+    """
+    metadata: list[TypingAny] = []
+    expansions = 0
+    while (layer := _peel_step(annotation)) is not None:
+        if _is_alias_use(annotation):
+            if expansions == _ALIAS_EXPANSION_LIMIT:
+                break
+            expansions += 1
+        annotation, meta = layer
+        metadata = [*meta, *metadata]
+    return metadata
+
+
+def _literal_values(
+    args: tuple[TypingAny, ...], seen: frozenset[TypingAny] = frozenset()
+) -> list[TypingAny]:
+    """Flatten a ``Literal``'s members, expanding any member that is a type alias.
+
+    ``Literal[Primary, "green"]`` for ``type Primary = Literal["red", "blue"]`` is
+    ``Literal["red", "blue", "green"]``; Python flattens a nested ``Literal`` itself,
+    but not one behind an alias. An alias already being expanded contributes nothing
+    new, so a self-referencing one ends. An alias that names anything other than a
+    ``Literal`` cannot be a member. A value reached twice is kept once, compared by
+    type too, so ``1`` and ``True`` stay distinct, as ``Literal`` keeps them.
+    """
+    values: list[TypingAny] = []
+    for arg in args:
+        if not _is_alias_use(arg):
+            values.append(arg)
+            continue
+
+        key = _alias_key(arg)
+        if key in seen:
+            continue
+        value = _alias_value(arg)
+        if get_origin(value) is not Literal:
+            raise _UnsupportedAnnotationError(
+                arg,
+                "cannot be validated: a Literal member alias must name a Literal.",
+            )
+        values.extend(_literal_values(get_args(value), seen | {key}))
+
+    unique: list[TypingAny] = []
+    for value in values:
+        if not any(type(kept) is type(value) and kept == value for kept in unique):
+            unique.append(value)
+    return unique
 
 
 def _typevar_to_schema(
@@ -558,7 +647,7 @@ def _typevar_to_schema(
     return object
 
 
-def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
+def _annotation_to_schema(
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
@@ -581,6 +670,69 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
     element types would go unchecked (``Iterable[int]``, ``deque[int]``), a
     ``type[X]``, a ``NamedTuple``, or something that is not a type at all.
     """
+    return _combine(*_annotated_parts(annotation, self_refs, extra))
+
+
+def _annotated_parts(
+    annotation: TypingAny,
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
+    extra: int,
+) -> tuple[TypingAny, list[TypingAny]]:
+    """Split an annotation into its base schema and its ``Annotated`` validators.
+
+    Every wrapping layer ``_peel_step`` knows (``Annotated``, a qualifier, a type
+    alias) is looked through, and the callable metadata of all of them is gathered
+    in flattened order, inner first. ``_combine`` then decides the execution order
+    once, against the innermost base, so an annotation behaves the same whether its
+    metadata is written inline or split across aliases and qualifiers. Non-callable
+    metadata is for other tools and ignored here, except a ``Key(extra=...)``, which
+    pins the extra-key policy for its subtree, overriding the inherited one.
+    """
+    if _is_alias_use(annotation):
+        return _alias_parts(annotation, self_refs, extra)
+
+    layer = _peel_step(annotation)
+    if layer is None:
+        return _type_to_schema(annotation, self_refs, extra), []
+
+    inner, meta = layer
+    key = next((item for item in meta if isinstance(item, Key)), None)
+    inner_extra = key.extra if key is not None and key.extra is not None else extra
+    base_schema, inner_extras = _annotated_parts(inner, self_refs, inner_extra)
+    return base_schema, [*inner_extras, *(item for item in meta if callable(item))]
+
+
+def _combine(base_schema: TypingAny, extras: list[TypingAny]) -> TypingAny:
+    """Join a base schema and its ``Annotated`` validators in the right order."""
+    if not extras:
+        return base_schema
+    # A plain type compiles to an ``isinstance`` check: an assertion about what the
+    # field *is*, so it runs on the result, after the metadata. A coercing hint
+    # (``Annotated[int, Coerce(int)]``, ``Annotated[datetime, AsDatetime()]``) then
+    # produces the value the type confirms, keeping the field honestly typed. A base
+    # that *produces* the value runs first, so a constraint layers on top of the
+    # produced value: a nested schema, a container, and also a bare type that
+    # coerces when compiled (an ``Enum`` class, or a type with a
+    # ``__probatio_validate__`` protocol from ADR-007, both turn a raw value into the
+    # validated form).
+    #
+    # The exception: if the metadata itself coerces (a ``Coerce`` or ``Map``), it runs
+    # first even against a producing base, so a raw value can be reshaped before the
+    # base coerces it. That is what lets ``Map`` fold an enum sentinel to ``None``
+    # ahead of the enum. The base then only confirms an already-produced member.
+    if _base_asserts_the_result(base_schema) or any(
+        _metadata_coerces(item) for item in extras
+    ):
+        return All(*extras, base_schema)
+    return All(base_schema, *extras)
+
+
+def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
+    annotation: TypingAny,
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
+    extra: int,
+) -> TypingAny:
+    """Map an annotation with no wrapping layer left to its schema fragment."""
     if annotation is TypingAny:
         return object
     if annotation is None or annotation is type(None):
@@ -590,39 +742,6 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
         # A ``NewType`` is a thin alias; validate against the type it wraps.
         return _annotation_to_schema(annotation.__supertype__, self_refs, extra)
 
-    if get_origin(annotation) is Annotated:
-        # Callable Annotated metadata are extra validators; other metadata is for
-        # other tools and is ignored here. A ``Key(extra=...)`` pins the extra-key
-        # policy for this field's subtree, overriding the inherited one.
-        base, *meta = get_args(annotation)
-        key = next((item for item in meta if isinstance(item, Key)), None)
-        field_extra = key.extra if key is not None and key.extra is not None else extra
-        base_schema = _annotation_to_schema(base, self_refs, field_extra)
-        extras = [item for item in meta if callable(item)]
-        if not extras:
-            return base_schema
-        # A plain type compiles to an ``isinstance`` check: an assertion about what the
-        # field *is*, so it runs on the result, after the metadata. A coercing hint
-        # (``Annotated[int, Coerce(int)]``, ``Annotated[datetime, AsDatetime()]``) then
-        # produces the value the type confirms, keeping the field honestly typed. A base
-        # that *produces* the value runs first, so a constraint layers on top of the
-        # produced value: a nested schema, a container, and also a bare type that
-        # coerces when compiled (an ``Enum`` class, or a type with a
-        # ``__probatio_validate__`` protocol from ADR-007, both turn a raw value into the
-        # validated form).
-        #
-        # The exception: if the metadata itself coerces (a ``Coerce`` or ``Map``), it runs
-        # first even against a producing base, so a raw value can be reshaped before the
-        # base coerces it. That is what lets ``Map`` fold an enum sentinel to ``None``
-        # ahead of the enum. The base then only confirms an already-produced member.
-        if _base_asserts_the_result(base_schema) or any(
-            _metadata_coerces(item) for item in extras
-        ):
-            return All(*extras, base_schema)
-        return All(base_schema, *extras)
-
-    if _is_alias_use(annotation):
-        return _alias_to_schema(annotation, self_refs, extra)
     if isinstance(annotation, TypeVar):
         return _typevar_to_schema(annotation, self_refs, extra)
     if annotation is LiteralString:
@@ -650,16 +769,13 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
         return annotation
 
     args = get_args(annotation)
-    if origin in (Final, _READ_ONLY):
-        # A qualifier says how the field may be used, not what it holds.
-        return _annotation_to_schema(args[0], self_refs, extra)
     if origin in (TypeGuard, _TYPE_IS):
         # A narrowing function returns a plain bool.
         return bool
     if origin in (TypingUnion, types.UnionType):
         return _union_to_schema(args, self_refs, extra)
     if origin is Literal:
-        return In(list(args))
+        return In(_literal_values(args))
     if not args:
         # A bare generic alias (``typing.List``, ``typing.Dict``): no element type
         # to descend into, so validate the container type itself.
@@ -862,39 +978,14 @@ def _field_annotation(hint: TypingAny) -> TypingAny:
     return hint
 
 
-def _expand_to_metadata(annotation: TypingAny) -> TypingAny:
-    """Look through type aliases to the ``Annotated`` metadata a field's Key sits in.
-
-    ``type Port = Annotated[int, Key(alias="p")]`` puts the Key one alias away
-    from the field, so the alias (and an alias of an alias, and the base of an outer
-    ``Annotated[Port, ...]``) is expanded first. An outer ``Annotated`` keeps its
-    metadata after the alias's own, the way nested ``Annotated`` flattens. The
-    expansion is capped, so an alias that only wraps itself in metadata ends; the
-    translator has already refused or depth-guarded such an alias by then.
-    """
-    for _ in range(_ALIAS_EXPANSION_LIMIT):
-        if _is_alias_use(annotation):
-            annotation = _alias_value(annotation)
-        elif get_origin(annotation) is Annotated and _is_alias_use(
-            get_args(annotation)[0]
-        ):
-            base, *meta = get_args(annotation)
-            annotation = Annotated[(_alias_value(base), *meta)]
-        else:
-            break
-    return annotation
-
-
 def _field_key_spec(annotation: TypingAny) -> Key | None:
     """Return the ``Key`` spec in a field annotation's ``Annotated`` metadata, or None.
 
-    Type aliases are looked through first, so a Key inside an alias still applies.
+    The metadata is gathered the same way the value is translated, through
+    ``Annotated``, qualifiers, and type aliases in any nesting, so a Key inside an
+    alias or under ``Final`` still applies.
     """
-    annotation = _expand_to_metadata(annotation)
-    if get_origin(annotation) is not Annotated:
-        return None
-    _, *meta = get_args(annotation)
-    specs = [item for item in meta if isinstance(item, Key)]
+    specs = [item for item in _peel_metadata(annotation) if isinstance(item, Key)]
     if len(specs) > 1:
         message = "a field carries more than one Key spec"
         raise SchemaError(message)
