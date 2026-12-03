@@ -11,7 +11,7 @@ import datetime as dt
 import enum
 import typing
 from collections.abc import (  # noqa: TC003 - resolved at runtime by get_type_hints
-    Iterable,
+    Callable,
     Mapping,
     MutableSet,
     Sequence,
@@ -758,11 +758,11 @@ def test_other_parameterized_generic_validates_the_container_type() -> None:
 
     @dataclass
     class Holder:
-        it: Iterable[int] = ()
+        call: Callable[[int], int] = abs
 
-    assert DataclassSchema(Holder)({"it": [1, 2]}).it == [1, 2]
+    assert DataclassSchema(Holder)({"call": len}).call is len
     with pytest.raises(MultipleInvalid):
-        DataclassSchema(Holder)({"it": 5})  # an int is not Iterable
+        DataclassSchema(Holder)({"call": 5})  # an int is not callable
 
 
 def test_three_element_fixed_tuple() -> None:

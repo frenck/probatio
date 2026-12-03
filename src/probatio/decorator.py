@@ -14,7 +14,11 @@ import inspect
 import typing
 from functools import wraps
 
-from probatio.dataclass_schema import _annotation_to_schema
+from probatio.dataclass_schema import (
+    _annotation_to_schema,
+    _NotATypeError,
+    _UnsupportedAnnotationError,
+)
 from probatio.error import Invalid, SchemaError
 from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, Schema
 from probatio.validators import All
@@ -53,33 +57,36 @@ def _name(func: typing.Callable[..., typing.Any]) -> str:
     return getattr(func, "__name__", repr(func))
 
 
-def _reject_validator_annotation(
-    func: typing.Callable[..., typing.Any],
-    where: str,
-    annotation: typing.Any,
-    inferred: typing.Any,
-) -> None:
-    """Reject a validator used where a *type* annotation is expected.
+def _infer(
+    func: typing.Callable[..., typing.Any], where: str, annotation: typing.Any
+) -> typing.Any:
+    """Translate one annotation into its validator, naming ``where`` on a refusal.
 
-    An annotation is mapped like a dataclass field: a type says what the value is.
-    A validator instance (``Range(min=0)``), a ``Schema``, or a bare function is not
-    a type, so ``_annotation_to_schema`` cannot read it and falls back to ``object``
-    (accept anything), which would silently drop all validation. That is almost
-    never what the writer meant, so name the mistake and point at the two places a
-    validator belongs: the ``constraints`` map, or ``Annotated[type, validator]``.
+    An annotation is mapped like a dataclass field: a type says what the value is,
+    and an annotation that cannot be validated is refused when the decorator is
+    applied, not on the first call.
 
-    Gated on the fallback actually firing (``inferred is object``), so an annotation
-    that is callable yet handled, a ``NewType`` (followed to its supertype), a bare
-    type (constructs, so it *is* a type), is left alone. ``typing.Any`` reaches
-    ``object`` too, but on purpose and not callable, so it is not caught.
+    A validator instance (``Range(min=0)``), a ``Schema``, or a bare function used
+    as the annotation is the common case of that, and almost never what the writer
+    meant, so it gets its own message pointing at the two places a validator
+    belongs: the ``constraints`` map, or ``Annotated[type, validator]``.
     """
-    if inferred is object and callable(annotation) and not isinstance(annotation, type):
-        message = (
-            f"probatio: {where} of {_name(func)!r} is annotated with a validator "
-            f"({annotation!r}), but an annotation must be a type. Put the validator "
-            f"in constraints, or use Annotated[type, validator]."
-        )
-        raise SchemaError(message)
+    try:
+        return _annotation_to_schema(annotation, {}, PREVENT_EXTRA)
+    except _UnsupportedAnnotationError as exc:
+        if (
+            isinstance(exc, _NotATypeError)
+            and exc.annotation is annotation
+            and callable(annotation)
+        ):
+            message = (
+                f"probatio: {where} of {_name(func)!r} is annotated with a validator "
+                f"({annotation!r}), but an annotation must be a type. Put the "
+                f"validator in constraints, or use Annotated[type, validator]."
+            )
+        else:
+            message = f"probatio: {where} of {_name(func)!r}: {exc}"
+        raise SchemaError(message) from exc
 
 
 def _check_constraints(
@@ -149,10 +156,7 @@ def _parameter_schema(
         if parameter.kind not in _VALIDATED_KINDS:
             continue
         if name in hints:
-            inferred = _annotation_to_schema(hints[name], {}, PREVENT_EXTRA)
-            _reject_validator_annotation(
-                func, f"parameter {name!r}", hints[name], inferred
-            )
+            inferred = _infer(func, f"parameter {name!r}", hints[name])
         else:
             inferred = _UNSET
         extra = constraints.get(name, _UNSET)
@@ -199,8 +203,7 @@ def _return_schema(
                 f"probatio: returns=True needs a return annotation on {_name(func)!r}"
             )
             raise SchemaError(message)
-        inferred = _annotation_to_schema(hints[_RETURN], {}, PREVENT_EXTRA)
-        _reject_validator_annotation(func, "the return", hints[_RETURN], inferred)
+        inferred = _infer(func, "the return", hints[_RETURN])
         return Schema(inferred)
     return Schema(returns)
 

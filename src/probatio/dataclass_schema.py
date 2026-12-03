@@ -30,6 +30,11 @@ string and confirms the result is a ``datetime``, keeping the field honestly typ
 ``NewType`` is followed to the type it wraps. Both are
 an alternative to the ``additional_constraints`` side mapping, with the constraint
 living next to the field it guards.
+
+A PEP 695 type alias, a ``TypeVar``, ``Final[X]``, and ``ReadOnly[X]`` are unwrapped
+to what they stand for. An annotation that would validate nothing (``typing.Self``,
+``Iterable[int]`` whose elements would go unchecked, ``type[X]``, a ``NamedTuple``)
+is refused with a ``SchemaError`` naming the field, when the schema is built.
 """
 
 from __future__ import annotations
@@ -37,22 +42,44 @@ from __future__ import annotations
 import dataclasses
 import enum
 import types
+import typing
+from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
 from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
     Callable,
+    Collection,
+    Container,
+    Generator,
+    ItemsView,
     Iterable,
+    Iterator,
+    KeysView,
     Mapping,
+    MappingView,
     MutableMapping,
     MutableSequence,
     MutableSet,
+    Reversible,
     Sequence,
+    ValuesView,
 )
 from collections.abc import Set as AbstractSet
 from typing import (
     TYPE_CHECKING,
     Annotated,
+    Final,
+    ForwardRef,
     Literal,
+    LiteralString,
+    Never,
     NoReturn,
     NotRequired,
+    Self,
+    TypeAliasType,
+    TypeGuard,
+    TypeVar,
     cast,
     get_args,
     get_origin,
@@ -110,18 +137,22 @@ _RECURSION_COST = 4
 class _RecursiveSchemaRef:
     """A deferred reference to a dataclass schema still under construction.
 
-    A self-referential (or mutually recursive) dataclass field cannot name its own
-    schema while that schema is being built, so the field validates through this
-    placeholder, bound to the finished schema once it exists. Each call is
-    depth-guarded, so cyclic or pathologically deep data fails with a clean
-    ``Invalid`` rather than overflowing the stack, exactly like ``Self``.
+    A self-referential (or mutually recursive) dataclass field, or a recursive type
+    alias, cannot name its own schema while that schema is being built, so the
+    field validates through this placeholder, bound to the finished schema once it
+    exists. Each call is depth-guarded, so cyclic or pathologically deep data fails
+    with a clean ``Invalid`` rather than overflowing the stack, exactly like
+    ``Self``.
     """
 
-    __slots__ = ("_validate",)
+    __slots__ = ("_validate", "used")
 
     def __init__(self) -> None:
         """Start unbound; ``bind`` fills in the compiled schema before any call."""
         self._validate: CompiledSchema | None = None
+        # Set when a recursive type alias actually refers back to itself, so an
+        # alias that does not recurse never pays for a bound schema.
+        self.used = False
 
     def bind(self, schema: Schema) -> None:
         """Point the reference at the finished schema's compiled engine."""
@@ -213,9 +244,242 @@ def _metadata_coerces(item: TypingAny) -> bool:
     return False
 
 
-def _annotation_to_schema(  # noqa: PLR0911, PLR0912
+# ``typing.ReadOnly`` (PEP 705) and ``typing.TypeIs`` (PEP 742) arrived in Python
+# 3.13. On 3.12 no annotation can carry them, so a fresh sentinel stands in: no
+# ``get_origin`` ever returns it, and the code below needs no version branch.
+_READ_ONLY: TypingAny = getattr(typing, "ReadOnly", object())
+_TYPE_IS: TypingAny = getattr(typing, "TypeIs", object())
+
+# Parameterized containers whose element types a schema cannot check: an iterator or
+# generator is consumed by looking inside it, and the rest have no validator of their
+# own. Checking only the container type would quietly drop the element types, so
+# these are refused, pointing at the list (or dict) form that does validate.
+_ELEMENT_CONTAINERS = frozenset(
+    {
+        AsyncGenerator,
+        AsyncIterable,
+        AsyncIterator,
+        Collection,
+        Container,
+        Generator,
+        Iterable,
+        Iterator,
+        KeysView,
+        MappingView,
+        Reversible,
+        ValuesView,
+        deque,
+    }
+)
+_MAPPING_CONTAINERS = frozenset(
+    {ChainMap, Counter, ItemsView, OrderedDict, defaultdict}
+)
+
+
+class _UnsupportedAnnotationError(SchemaError):
+    """An annotation the translator refuses, raised before the field is known.
+
+    ``_annotation_to_schema`` only sees the annotation, so it raises this with the
+    offending piece (which may sit deep inside the field's full annotation). The
+    caller that knows the field or parameter catches it and raises a plain
+    ``SchemaError`` naming both.
+    """
+
+    def __init__(self, annotation: TypingAny, reason: str) -> None:
+        """Remember the offending annotation and say why it cannot be validated."""
+        self.annotation = annotation
+        super().__init__(f"{_annotation_text(annotation)} {reason}")
+
+
+class _NotATypeError(_UnsupportedAnnotationError):
+    """The annotation is not a type or typing form at all (a validator, a value).
+
+    Split out so the decorator can tell this common mistake apart and point at the
+    places a validator belongs.
+    """
+
+
+def _annotation_text(annotation: TypingAny) -> str:
+    """Render an annotation the way it is written: ``int``, not ``<class 'int'>``."""
+    if isinstance(annotation, type):
+        return annotation.__qualname__
+    return repr(annotation)
+
+
+def _refuse(annotation: TypingAny) -> _UnsupportedAnnotationError:
+    """Explain why an annotation that is neither a type nor a known form is refused."""
+    if annotation is Self:
+        reason = (
+            "cannot be validated: there is no class here to resolve it against. "
+            "Name the class instead (a string forward reference works)."
+        )
+    elif annotation in (Never, NoReturn):
+        reason = "cannot be validated: no value satisfies it."
+    elif annotation is Final:
+        reason = "carries no type to validate. Spell the type out, like Final[int]."
+    elif isinstance(annotation, ForwardRef):
+        reason = "is a forward reference that cannot be resolved here."
+    elif get_origin(annotation) is not None or type(annotation).__module__ in (
+        "typing",
+        "typing_extensions",
+    ):
+        reason = "cannot be validated: it does not describe a value."
+    else:
+        return _NotATypeError(
+            annotation,
+            "is not a type, so it cannot be validated. An annotation must be a "
+            "type; put a validator in Annotated[type, validator].",
+        )
+    return _UnsupportedAnnotationError(annotation, reason)
+
+
+def _refuse_container(
+    annotation: TypingAny, origin: TypingAny, args: tuple[TypingAny, ...]
+) -> _UnsupportedAnnotationError:
+    """Refuse a container whose element types would go unchecked, naming the fix."""
+    if origin is type:
+        return _UnsupportedAnnotationError(
+            annotation,
+            "cannot be validated: a class is not checked against type[...]. Annotate "
+            "it as type, with a validator in Annotated[type, validator] if needed.",
+        )
+    if origin in _MAPPING_CONTAINERS:
+        key = _annotation_text(args[0])
+        value = _annotation_text(args[1]) if len(args) > 1 else "int"
+        suggestion = f"dict[{key}, {value}]"
+    else:
+        suggestion = f"list[{_annotation_text(args[0])}]"
+    return _UnsupportedAnnotationError(
+        annotation,
+        "cannot be validated: only the container type would be checked, not what "
+        f"it holds. Annotate it as {suggestion} instead.",
+    )
+
+
+def _is_named_tuple(annotation: type) -> bool:
+    """Whether a class is a ``NamedTuple`` (a tuple subclass with named fields)."""
+    return issubclass(annotation, tuple) and hasattr(annotation, "_fields")
+
+
+def _alias_key(annotation: TypingAny) -> TypingAny:
+    """Key a type alias use for recursion tracking, even with unhashable arguments.
+
+    ``Pair[Annotated[int, []]]`` cannot be hashed (its metadata is a list), so it is
+    keyed by its repr instead. Every other alias use keys as itself.
+    """
+    try:
+        hash(annotation)
+    except TypeError:
+        return repr(annotation)
+    return annotation
+
+
+def _alias_value(annotation: TypingAny) -> TypingAny:
+    """Return what a type alias stands for, with a generic alias's arguments filled in.
+
+    ``Pair[int]`` for ``type Pair[T] = tuple[T, T]`` becomes ``tuple[int, int]``. The
+    substitution goes by parameter name, not position, since the value may use the
+    parameters in a different order than the alias declares them.
+    """
+    alias = (
+        annotation if isinstance(annotation, TypeAliasType) else get_origin(annotation)
+    )
+    try:
+        value = alias.__value__
+    except NameError as exc:
+        # An alias value is evaluated lazily, on first access, so an undefined name
+        # in it only surfaces here.
+        raise _UnsupportedAnnotationError(
+            annotation, f"cannot be validated: its value does not resolve ({exc})."
+        ) from exc
+    if alias is annotation:
+        return value
+
+    params = alias.__type_params__
+    args = get_args(annotation)
+    if len(args) != len(params) or not all(
+        isinstance(param, TypeVar) for param in params
+    ):
+        raise _UnsupportedAnnotationError(
+            annotation,
+            "cannot be validated: its arguments do not match the alias's type "
+            "parameters.",
+        )
+
+    substitution = dict(zip(params, args, strict=True))
+    if isinstance(value, TypeVar):
+        return substitution.get(value, value)
+
+    free = getattr(value, "__parameters__", ())
+    if not free:
+        return value
+    return value[tuple(substitution.get(param, param) for param in free)]
+
+
+def _alias_to_schema(
     annotation: TypingAny,
-    self_refs: dict[type, _RecursiveSchemaRef],
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
+    extra: int,
+) -> TypingAny:
+    """Validate a PEP 695 type alias (``type Positive = int``) as the type it names.
+
+    A generic alias used with arguments (``Pair[int]``) has them substituted first.
+    A recursive alias (``type Tree = list[Tree] | int``) refers back to itself
+    through a deferred reference, the same mechanism a recursive dataclass uses: the
+    build terminates, and the reference is bound to the finished fragment, so deep
+    or cyclic data fails cleanly instead of overflowing the stack. An alias that
+    does not recurse costs nothing extra; its value is translated in place.
+    """
+    key = _alias_key(annotation)
+    if key in self_refs:
+        ref = self_refs[key]
+        ref.used = True
+        return ref
+
+    ref = _RecursiveSchemaRef()
+    fragment = _annotation_to_schema(
+        _alias_value(annotation), {**self_refs, key: ref}, extra
+    )
+    if fragment is ref:
+        raise _UnsupportedAnnotationError(
+            annotation, "cannot be validated: the type alias only refers to itself."
+        )
+
+    if ref.used:
+        ref.bind(Schema(fragment, extra=extra))
+    return fragment
+
+
+def _typevar_to_schema(
+    annotation: TypeVar,
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
+    extra: int,
+) -> TypingAny:
+    """Validate a TypeVar by what it may stand for.
+
+    A bound TypeVar validates as its bound, a constrained one as any of its
+    constraints. One with neither accepts anything, and that is correct, not a
+    fallback: any value is a valid ``T`` when ``T`` is unconstrained.
+    """
+    try:
+        bound = annotation.__bound__
+        constraints = annotation.__constraints__
+    except NameError as exc:
+        # A PEP 695 bound (``def f[T: Foo]``) is evaluated lazily, on first access.
+        raise _UnsupportedAnnotationError(
+            annotation, f"cannot be validated: its bound does not resolve ({exc})."
+        ) from exc
+
+    if bound is not None:
+        return _annotation_to_schema(bound, self_refs, extra)
+    if constraints:
+        return _union_to_schema(constraints, self_refs, extra)
+    return object
+
+
+def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
+    annotation: TypingAny,
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
 ) -> TypingAny:
     """Map a single type annotation to a probatio schema fragment.
@@ -223,12 +487,18 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
     ``self_refs`` maps each dataclass type on the current build stack to its
     deferred reference. A field whose type is one of them (a self-referential or
     mutually recursive dataclass) becomes that reference instead of recursing
-    forever, and the reference resolves once its schema is built.
+    forever, and the reference resolves once its schema is built. A type alias
+    being expanded is tracked the same way.
 
     ``extra`` is the enclosing schema's extra-key policy, threaded into every
     nested dataclass, TypedDict, and container so the policy applies all the way
     down. A ``Key(extra=...)`` in a field's ``Annotated`` metadata overrides it for
     that field's subtree.
+
+    An annotation that cannot be validated raises ``_UnsupportedAnnotationError``
+    rather than quietly accepting anything: a ``typing.Self``, a container whose
+    element types would go unchecked (``Iterable[int]``, ``deque[int]``), a
+    ``type[X]``, a ``NamedTuple``, or something that is not a type at all.
     """
     if annotation is TypingAny:
         return object
@@ -270,6 +540,16 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
             return All(*extras, base_schema)
         return All(base_schema, *extras)
 
+    if isinstance(annotation, TypeAliasType) or isinstance(
+        get_origin(annotation), TypeAliasType
+    ):
+        return _alias_to_schema(annotation, self_refs, extra)
+    if isinstance(annotation, TypeVar):
+        return _typevar_to_schema(annotation, self_refs, extra)
+    if annotation is LiteralString:
+        # Whether a string is a literal is a static property; at runtime it is a str.
+        return str
+
     if _is_dataclass_type(annotation):
         if annotation in self_refs:
             return self_refs[annotation]
@@ -284,11 +564,25 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
 
     origin = get_origin(annotation)
     if origin is None:
-        if isinstance(annotation, type):
-            return annotation
-        return object
+        if not isinstance(annotation, type):
+            raise _refuse(annotation)
+        if _is_named_tuple(annotation):
+            # An ``isinstance`` check would pass any instance, whatever its fields
+            # hold, and a NamedTuple has no mapping form to validate field by field.
+            raise _UnsupportedAnnotationError(
+                annotation,
+                "cannot be validated: a NamedTuple's fields are not checked. Use a "
+                "dataclass, or a tuple[...] of its field types.",
+            )
+        return annotation
 
     args = get_args(annotation)
+    if origin in (Final, _READ_ONLY):
+        # A qualifier says how the field may be used, not what it holds.
+        return _annotation_to_schema(args[0], self_refs, extra)
+    if origin in (TypeGuard, _TYPE_IS):
+        # A narrowing function returns a plain bool.
+        return bool
     if origin in (TypingUnion, types.UnionType):
         return _union_to_schema(args, self_refs, extra)
     if origin is Literal:
@@ -297,6 +591,8 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
         # A bare generic alias (``typing.List``, ``typing.Dict``): no element type
         # to descend into, so validate the container type itself.
         return origin
+    if origin is type or origin in _ELEMENT_CONTAINERS or origin in _MAPPING_CONTAINERS:
+        raise _refuse_container(annotation, origin, args)
     if origin is list:
         return [_annotation_to_schema(args[0], self_refs, extra)]
     if origin is set:
@@ -325,14 +621,18 @@ def _annotation_to_schema(  # noqa: PLR0911, PLR0912
                 args[1], self_refs, extra
             ),
         }
-    # For other generics, validate the container type instead of accepting
-    # everything. Some origins are not runtime types, so those stay open.
-    return origin if isinstance(origin, type) else object
+    if isinstance(origin, type):
+        # Any other generic class (a ``Callable[..., T]``, a user-defined generic)
+        # validates as the class: its arguments describe nothing checkable on the
+        # value itself.
+        return origin
+    # A typing construct that is not a type (``ClassVar[int]``, ``Unpack[Ts]``).
+    raise _refuse(annotation)
 
 
 def _union_to_schema(
     args: tuple[TypingAny, ...],
-    self_refs: dict[type, _RecursiveSchemaRef],
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
 ) -> TypingAny:
     """Map a union: ``X | None`` becomes ``Maybe(X)``, a wider union becomes ``Any``.
@@ -425,7 +725,7 @@ def _make_discriminant(
 
 def _tuple_to_schema(
     args: tuple[TypingAny, ...],
-    self_refs: dict[type, _RecursiveSchemaRef],
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
 ) -> TypingAny:
     """Map a tuple: ``tuple[X, ...]`` is homogeneous, ``tuple[X, Y]`` is positional.
@@ -472,8 +772,17 @@ def _iter_init_fields(dataclass_type: type) -> list[TypingAny]:
 
 
 def _field_annotation(hint: TypingAny) -> TypingAny:
-    """Unwrap an ``InitVar[X]`` annotation to ``X``, leaving other hints untouched."""
-    return hint.type if isinstance(hint, dataclasses.InitVar) else hint
+    """Unwrap an ``InitVar[X]`` or ``Final[X]`` annotation to ``X``.
+
+    ``Final`` only says the attribute is not reassigned; a ``Final`` field is still a
+    constructor field, and its ``Annotated`` metadata (a ``Key``) must still be read.
+    Other hints are left untouched.
+    """
+    if isinstance(hint, dataclasses.InitVar):
+        return hint.type
+    if get_origin(hint) is Final:
+        return get_args(hint)[0]
+    return hint
 
 
 def _field_key_spec(annotation: TypingAny) -> Key | None:
@@ -655,7 +964,7 @@ def _guard_absent(
 def _field_mapping(
     dataclass_type: type,
     constraints: dict[str, TypingAny],
-    self_refs: dict[type, _RecursiveSchemaRef],
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
 ) -> dict[TypingAny, TypingAny]:
     """Build the mapping schema for a dataclass's constructor fields."""
@@ -675,7 +984,11 @@ def _field_mapping(
     mapping: dict[TypingAny, TypingAny] = {}
     for field in fields:
         annotation = _field_annotation(hints.get(field.name, TypingAny))
-        value_schema = _annotation_to_schema(annotation, self_refs, extra)
+        try:
+            value_schema = _annotation_to_schema(annotation, self_refs, extra)
+        except _UnsupportedAnnotationError as exc:
+            message = f"field {field.name!r} of {dataclass_type.__name__!r}: {exc}"
+            raise SchemaError(message) from exc
         if field.name in constraints:
             value_schema = All(value_schema, constraints[field.name])
 
@@ -772,7 +1085,7 @@ def create_dataclass_schema(
     *,
     required: bool = False,
     extra: int = PREVENT_EXTRA,
-    _self_refs: dict[type, _RecursiveSchemaRef] | None = None,
+    _self_refs: dict[TypingAny, _RecursiveSchemaRef] | None = None,
 ) -> Schema:
     """Build a ``Schema`` that validates a dict and constructs a dataclass.
 
@@ -926,9 +1239,25 @@ def _install_fused_interpreted(schema: Schema) -> None:
 _UNSET = object()
 
 
+def _is_indirect(annotation: TypingAny) -> bool:
+    """Whether ``annotation`` names its type through an alias, a TypeVar, or a qualifier.
+
+    ``type Kids = list[Child]``, a ``TypeVar`` bound to a dataclass, and
+    ``Final[Child]`` all hide what they hold behind one more step. The fast
+    constructor does not follow it; it treats such a field as possibly holding a
+    dataclass and falls back to validating, which follows it correctly.
+    """
+    origin = get_origin(annotation)
+    return (
+        isinstance(annotation, (TypeAliasType, TypeVar))
+        or isinstance(origin, TypeAliasType)
+        or origin in (Final, _READ_ONLY)
+    )
+
+
 def _mentions_dataclass(annotation: TypingAny) -> bool:
-    """Whether a dataclass type appears anywhere in ``annotation`` (incl. its args)."""
-    if _is_dataclass_type(annotation):
+    """Whether a dataclass type appears (or may hide) anywhere in ``annotation``."""
+    if _is_dataclass_type(annotation) or _is_indirect(annotation):
         return True
     return any(_mentions_dataclass(arg) for arg in get_args(annotation))
 
@@ -1008,6 +1337,8 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     trusted); a dataclass recurses into its own constructor; a ``list``, an
     ``Optional``, or a single-dataclass ``Union`` recurses into its element or member.
     """
+    if _is_indirect(annotation):
+        return None
     if _is_dataclass_type(annotation):
         sub = _build_constructor(annotation, building)
         if sub is None:
@@ -1212,37 +1543,51 @@ class DataclassSchema[DataclassT](Schema):
         return generated if generated is not None else interpreted
 
 
+# The TypedDict qualifiers peeled off a field annotation, and the presence each one
+# sets. ``ReadOnly`` (PEP 705) only forbids mutation, so it leaves presence alone.
+_TYPEDDICT_QUALIFIERS = (RequiredHint, NotRequired, _READ_ONLY)
+_QUALIFIER_PRESENCE = {RequiredHint: True, NotRequired: False}
+
+
 def _typeddict_presence(
     annotation: TypingAny, *, default_required: bool
 ) -> tuple[bool, TypingAny]:
-    """Read a TypedDict field's required-ness and strip its Required/NotRequired.
+    """Read a TypedDict field's required-ness and strip its qualifiers.
 
-    ``Required``/``NotRequired`` may wrap the whole annotation or sit inside an
-    ``Annotated`` (``Annotated[NotRequired[int], Key(...)]``). Handle both, returning
-    the presence and the annotation with the qualifier removed but the ``Annotated``
-    metadata (a ``Key``, a value validator) kept, so it is still read. Without such a
-    wrapper the field keeps ``default_required``, the presence its class and totality
-    already imply.
+    ``Required``, ``NotRequired``, and ``ReadOnly`` may wrap the annotation in any
+    order, and may sit inside an ``Annotated`` (``Annotated[NotRequired[int],
+    Key(...)]``). All of them are peeled off, returning the presence and the bare
+    annotation with any ``Annotated`` metadata (a ``Key``, a value validator) kept,
+    in order, so it is still read. Without a presence qualifier the field keeps
+    ``default_required``, the presence its class and totality already imply.
     """
-    origin = get_origin(annotation)
-    if origin is RequiredHint:
-        return True, get_args(annotation)[0]
-    if origin is NotRequired:
-        return False, get_args(annotation)[0]
-    if origin is Annotated:
-        base, *meta = get_args(annotation)
-        base_origin = get_origin(base)
-        if base_origin is RequiredHint:
-            return True, Annotated[(get_args(base)[0], *meta)]
-        if base_origin is NotRequired:
-            return False, Annotated[(get_args(base)[0], *meta)]
-    return default_required, annotation
+    required = default_required
+    outer_metadata: list[TypingAny] = []
+    while True:
+        origin = get_origin(annotation)
+        if origin in _TYPEDDICT_QUALIFIERS:
+            required = _QUALIFIER_PRESENCE.get(origin, required)
+            annotation = get_args(annotation)[0]
+        elif (
+            origin is Annotated
+            and get_origin(get_args(annotation)[0]) in _TYPEDDICT_QUALIFIERS
+        ):
+            # Metadata outside a qualifier applies after any metadata inside it.
+            base, *meta = get_args(annotation)
+            outer_metadata = [*meta, *outer_metadata]
+            annotation = base
+        else:
+            break
+
+    if outer_metadata:
+        annotation = Annotated[(annotation, *outer_metadata)]
+    return required, annotation
 
 
 def _typeddict_mapping(
     typeddict_type: TypingAny,
     constraints: dict[str, TypingAny],
-    self_refs: dict[type, _RecursiveSchemaRef],
+    self_refs: dict[TypingAny, _RecursiveSchemaRef],
     extra: int,
 ) -> dict[TypingAny, TypingAny]:
     """Build the mapping schema for a TypedDict's fields."""
@@ -1269,7 +1614,11 @@ def _typeddict_mapping(
         required, field_type = _typeddict_presence(
             annotation, default_required=name in required_keys
         )
-        value_schema = _annotation_to_schema(field_type, self_refs, extra)
+        try:
+            value_schema = _annotation_to_schema(field_type, self_refs, extra)
+        except _UnsupportedAnnotationError as exc:
+            message = f"field {name!r} of {typeddict_type.__name__!r}: {exc}"
+            raise SchemaError(message) from exc
         if name in constraints:
             value_schema = All(value_schema, constraints[name])
 
@@ -1293,7 +1642,7 @@ def create_typeddict_schema(
     additional_constraints: dict[str, TypingAny] | None = None,
     *,
     extra: int = PREVENT_EXTRA,
-    _self_refs: dict[type, _RecursiveSchemaRef] | None = None,
+    _self_refs: dict[TypingAny, _RecursiveSchemaRef] | None = None,
 ) -> Schema:
     """Build a ``Schema`` that validates a mapping against a TypedDict.
 
