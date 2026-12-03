@@ -25,9 +25,9 @@ from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hin
 
 from probatio.codecs._shared import (
     BOUNDS_VALIDATORS,
-    FORMAT_BY_TYPE,
-    STRING_TYPES,
+    MIXED_ITEMS,
     UNIQUE_REASON,
+    UNREPRESENTABLE,
     UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
@@ -36,7 +36,6 @@ from probatio.codecs._shared import (
     UniqueChain,
     abandoned_group_names,
     bare_bounds,
-    base64_string,
     claimed_canonical_name,
     claimed_canonical_names,
     compared_members,
@@ -62,6 +61,7 @@ from probatio.codecs._shared import (
     inexact_renderings,
     is_one_of,
     is_shape_key,
+    json_safe,
     key_presence_constraint,
     let_removed_properties_pass_on,
     literal_any_names,
@@ -74,15 +74,19 @@ from probatio.codecs._shared import (
     nested_self_scope,
     note_cross_type_narrowing,
     note_widening,
+    numeric_bounds,
     only_string_members,
+    ordered_values,
     overridden_base,
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
     property_names_for,
+    render_typed,
     report_unpaired_values,
     self_is_document_root,
     settle_bounds,
+    single_item_type,
     some_of_after_dropped_keys,
     standalone,
     string_format,
@@ -91,13 +95,7 @@ from probatio.codecs._shared import (
     widenings,
     with_cross_type_twins,
 )
-from probatio.codecs._shared import MIXED_ITEMS as _MIXED_ITEMS
-from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
-from probatio.codecs._shared import json_safe as _json_safe
-from probatio.codecs._shared import numeric_bounds as _numeric_bounds
-from probatio.codecs._shared import ordered_values as _ordered
-from probatio.codecs._shared import single_item_type as _single_item_type
-from probatio.codecs.jsonschema import _json_equal, _unique_key
+from probatio.codecs.jsonschema._nodes import _json_equal, _unique_key
 from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
@@ -116,7 +114,6 @@ from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     All,
     AsTimedelta,
-    Base64,
     Capitalize,
     Clamp,
     Coerce,
@@ -128,7 +125,6 @@ from probatio.validators import (
     ExactSequence,
     FqdnUrl,
     FromEpoch,
-    FromPercentage,
     In,
     Literal,
     Lower,
@@ -136,8 +132,6 @@ from probatio.validators import (
     Maybe,
     Msg,
     NotIn,
-    Percentage,
-    Port,
     Range,
     SomeOf,
     Strip,
@@ -180,10 +174,6 @@ _OPENAPI_FORMATS: dict[Any, str] = {
 _OPEN_OBJECT: dict[str, Any] = {"type": "object", "additionalProperties": True}
 # The schema no value satisfies, spelled with the keywords OpenAPI 3.0 has.
 _NOTHING: dict[str, Any] = {"not": {}}
-_OA_PORT_MIN = 1
-_OA_PORT_MAX = 65535
-_OA_PERCENT_MIN = 0
-_OA_PERCENT_MAX = 100
 
 
 # Whether the active ``to_openapi`` call raises on a construct with no OpenAPI
@@ -589,8 +579,8 @@ def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     args = get_args(node)
 
     if origin in (list, set, tuple) and args:
-        item_type = _single_item_type(args)
-        if item_type is _MIXED_ITEMS:
+        item_type = single_item_type(args)
+        if item_type is MIXED_ITEMS:
             return _oa_type(list, version)
         return _oa_sequence([item_type], custom, version)
     if origin is dict and len(args) == 2:
@@ -768,8 +758,8 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             # A non-JSON default (a ``datetime``, say) is rendered JSON-safe, or
             # omitted when it has no representation, so the emitted document never
             # crashes ``json.dumps``.
-            default = _json_safe(resolved_default)
-            if default is not _UNREPRESENTABLE:
+            default = json_safe(resolved_default)
+            if default is not UNREPRESENTABLE:
                 pval["default"] = default
         if facets.secret:
             pval["writeOnly"] = True
@@ -1248,7 +1238,7 @@ def _oa_sequence(
     """
     items = [
         _oa(item, custom, version, required_default=required_default, extra=extra)
-        for item in _ordered(node)
+        for item in ordered_values(node)
     ]
     if len(items) == 1:
         return {"type": "array", "items": items[0]}
@@ -1275,7 +1265,7 @@ def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, A
         node = node.type
     if isinstance(node, str | int | float | bool):
         # An infinity or NaN is no JSON number: open, never emitted raw.
-        if _json_safe(node) is _UNREPRESENTABLE:
+        if json_safe(node) is UNREPRESENTABLE:
             return _open("a literal with no JSON form")
         note_cross_type_narrowing([node])
         return _integer_stamp_noted(
@@ -1406,7 +1396,7 @@ def _oa_combinator(
     if collection is not None:
         return collection
 
-    return _oa_typed(node)
+    return render_typed(node)
 
 
 def _oa_some_of(
@@ -1563,33 +1553,11 @@ def _oa_const(value: Any, version: str) -> dict[str, Any]:
     if version != _V3_1:
         return _integer_stamp_noted(_oa_enum([value]), version)
 
-    safe = _json_safe(value)
-    if safe is _UNREPRESENTABLE:
+    safe = json_safe(value)
+    if safe is UNREPRESENTABLE:
         return _open("a const value with no OpenAPI form")
 
     return {"const": safe}
-
-
-def _oa_typed(node: Any) -> dict[str, Any] | None:
-    """Render the network, identifier, and numeric-bound validators."""
-    for validator_type, json_format in FORMAT_BY_TYPE.items():
-        if isinstance(node, validator_type):
-            return string_format(json_format)
-
-    if isinstance(node, STRING_TYPES):
-        return {"type": "string"}
-    if isinstance(node, Port):
-        return {"type": "integer", "minimum": _OA_PORT_MIN, "maximum": _OA_PORT_MAX}
-    if isinstance(node, Percentage | FromPercentage):
-        return {
-            "type": "number",
-            "minimum": _OA_PERCENT_MIN,
-            "maximum": _OA_PERCENT_MAX,
-        }
-    if isinstance(node, Base64):
-        return base64_string()
-
-    return None
 
 
 def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
@@ -1857,7 +1825,7 @@ def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     min_exclusive = isinstance(node, Range) and not node.min_included
     max_exclusive = isinstance(node, Range) and not node.max_included
-    minimum, maximum, lost = _numeric_bounds(node.min, node.max)
+    minimum, maximum, lost = numeric_bounds(node.min, node.max)
     if minimum is not None:
         result.update(
             _oa_bound("minimum", minimum, exclusive=min_exclusive, version=version)
@@ -1944,7 +1912,7 @@ def _oa_in(node: In, version: str) -> dict[str, Any]:
     An ``In`` with no members accepts nothing. OpenAPI 3.0 wants at least one
     member in an enum, so there it takes the version's own spelling of nothing.
     """
-    members = _ordered(node.container)
+    members = ordered_values(node.container)
     if not members and version != _V3_1:
         return cast("dict[str, Any]", _oa_nothing(version))
 
@@ -1975,7 +1943,7 @@ def _oa_not_in(node: NotIn) -> dict[str, Any]:
     what is excluded: ``type: integer`` would let ``1.0`` through on 3.0, which
     does not count it as an integer, where ``NotIn([1])`` rejects it.
     """
-    members = _ordered(node.container)
+    members = ordered_values(node.container)
     excluded = members_a_json_value_can_equal(members)
     if len(excluded) != len(members):
         _open("a NotIn member that no JSON value equals")
@@ -2034,15 +2002,15 @@ def _oa_enum(values: list[Any]) -> dict[str, Any]:
     """
     has_null = False
     cleaned: list[Any] = []
-    for value in _ordered(values):
+    for value in ordered_values(values):
         if value is None or value is _NONE_TYPE:
             has_null = True
             continue
         # An enum member with no JSON form (a ``datetime``, an ``Enum``) is
         # rendered JSON-safe. A member with no representation at all (``bytes``)
         # drops the whole enum to open rather than leak an unserializable value.
-        safe = _json_safe(value)
-        if safe is _UNREPRESENTABLE:
+        safe = json_safe(value)
+        if safe is UNREPRESENTABLE:
             # In strict mode this lossy drop is an error; otherwise keep any
             # nullability the enum still carries.
             _open("an enum member with no OpenAPI form")

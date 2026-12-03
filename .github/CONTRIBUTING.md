@@ -111,9 +111,9 @@ miss; "unenforced" means only review does, so check those twice.
    `test_matrix_matches_expectations` and `test_narrower_cells_name_a_reason` in
    `tests/codecs/test_codec_completeness.py`.
 1. **Teach the encoders to render it**: `_convert_validator` and friends in
-   `src/probatio/codecs/jsonschema.py`, the same in `openapi.py` and `fields.py`,
-   and logic both encoders share in `_shared.py`. Unenforced: an unknown
-   validator renders as `{}` in JSON Schema and OpenAPI and raises in
+   `src/probatio/codecs/jsonschema/_encode.py`, the same in `openapi.py` and
+   `fields.py`, and logic both encoders share in `_shared.py`. Unenforced: an
+   unknown validator renders as `{}` in JSON Schema and OpenAPI and raises in
    `to_field_list`, and the matrix pins that as `open` or `raises:ValueError`
    without objecting. Read the expectations diff.
 1. **Register a voluptuous name with the shim**, and only a voluptuous name, in

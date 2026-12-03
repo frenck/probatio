@@ -48,6 +48,7 @@ from probatio.validators import (
     AsTimezone,
     AtLeastOne,
     AtMostOne,
+    Base64,
     ByteLength,
     Clamp,
     CreditCard,
@@ -59,6 +60,7 @@ from probatio.validators import (
     ExactlyOne,
     ExactSequence,
     Fqdn,
+    FromPercentage,
     Hex,
     HexColor,
     Hostname,
@@ -76,6 +78,8 @@ from probatio.validators import (
     NonEmpty,
     NormalizeMacAddress,
     NoWhitespace,
+    Percentage,
+    Port,
     PrintableASCII,
     Range,
     RequiredIf,
@@ -1844,11 +1848,11 @@ def decoded_renderer(node: Any) -> DecodedRenderer | None:
 def _decoded_renderers() -> tuple[tuple[type, DecodedRenderer], ...]:
     """Map each decoder class to its renderer, built on first use.
 
-    The decoder classes live beside ``from_json_schema``, in a module that
-    imports this one, so importing them here at the top would be circular. By
-    the time an encoder renders anything, both modules are loaded.
+    The decoder classes live in ``jsonschema._nodes``, which imports this one,
+    so importing them here at the top would be circular. By the time an encoder
+    renders anything, both modules are loaded.
     """
-    from probatio.codecs.jsonschema import (  # noqa: PLC0415
+    from probatio.codecs.jsonschema._nodes import (  # noqa: PLC0415
         _ContainsCount,
         _JsonConst,
         _JsonDateTime,
@@ -3536,6 +3540,37 @@ def base64_string() -> dict[str, Any]:
     """
     note_widening()
     return {"type": "string", "contentEncoding": "base64"}
+
+
+# The fixed ranges of ``Port`` and ``Percentage``, as ``render_typed`` writes them.
+_PORT_MIN = 1
+_PORT_MAX = 65535
+_PERCENT_MIN = 0
+_PERCENT_MAX = 100
+
+
+def render_typed(node: Any) -> dict[str, Any] | None:
+    """Render the network, identifier, and numeric-bound validators, or None.
+
+    Both encoders render these the same way, so they share this one.
+    """
+    for validator_type, json_format in FORMAT_BY_TYPE.items():
+        if isinstance(node, validator_type):
+            return string_format(json_format)
+
+    if isinstance(node, STRING_TYPES):
+        return {"type": "string"}
+
+    if isinstance(node, Port):
+        return {"type": "integer", "minimum": _PORT_MIN, "maximum": _PORT_MAX}
+
+    if isinstance(node, Percentage | FromPercentage):
+        return {"type": "number", "minimum": _PERCENT_MIN, "maximum": _PERCENT_MAX}
+
+    if isinstance(node, Base64):
+        return base64_string()
+
+    return None
 
 
 def tagged_format(node: Any) -> dict[str, Any] | None:

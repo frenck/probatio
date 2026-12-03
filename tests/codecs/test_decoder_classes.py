@@ -17,7 +17,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-import probatio.codecs.jsonschema as decoder_module
+import probatio.codecs.jsonschema._nodes as decoder_module
 from probatio import (
     All,
     EnsureList,
@@ -29,13 +29,13 @@ from probatio import (
     from_openapi,
 )
 from probatio.codecs._shared import decoded_renderer
-from probatio.codecs.jsonschema import (
+from probatio.codecs.jsonschema import to_json_schema
+from probatio.codecs.jsonschema._nodes import (
     _ContainsCount,
     _DeferredRef,
     _JsonConst,
     _Not,
     _WhenType,
-    to_json_schema,
 )
 from probatio.codecs.openapi import to_openapi
 

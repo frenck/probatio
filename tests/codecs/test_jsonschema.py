@@ -15,6 +15,7 @@ from decimal import Decimal
 import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema._encode as encoder_module
 from probatio import (
     ALLOW_EXTRA,
     ASCII,
@@ -92,19 +93,13 @@ from probatio import (
     Unique,
     Url,
 )
-from probatio.codecs import jsonschema as jsonschema_codec
 from probatio.codecs._shared import (
     UNIQUE_REASON,
     compile_ecma_pattern,
     overridden_base,
 )
-from probatio.codecs.jsonschema import (
-    _ContainsCount,
-    _Not,
-    _WhenType,
-    from_json_schema,
-    to_json_schema,
-)
+from probatio.codecs.jsonschema import from_json_schema, to_json_schema
+from probatio.codecs.jsonschema._nodes import _ContainsCount, _Not, _WhenType
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
 
@@ -3878,7 +3873,7 @@ def test_unique_after_an_unrenderable_part_is_reported(
 ) -> None:
     """A part nobody can render may hand on anything, ``Unique`` reports its own."""
     reasons: list[str] = []
-    monkeypatch.setattr(jsonschema_codec, "_imprecise", reasons.append)
+    monkeypatch.setattr(encoder_module, "_imprecise", reasons.append)
 
     to_json_schema(Schema(schema))
 
