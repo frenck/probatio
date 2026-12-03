@@ -25,7 +25,6 @@ from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hin
 
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
-    BOUNDS_VALIDATORS,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
@@ -54,6 +53,7 @@ from probatio.codecs._shared import (
     forbids_every_other_name,
     inclusive_constraints,
     inexact_renderings,
+    is_bounds_validator,
     is_one_of,
     json_safe,
     key_presence_constraint,
@@ -1496,6 +1496,10 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
         with nested_self_scope(node):
             return [subschema(validator) for validator in node.validators]
 
+    def tail(node: Any) -> dict[str, Any]:
+        with nested_self_scope(node):
+            return subschema(node.tail)
+
     def enum(values: list[Any]) -> dict[str, Any]:
         return _integer_stamp_noted(_oa_enum(values), version)
 
@@ -1510,6 +1514,7 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
             _oa_all_part, custom=custom, version=version, extra=PREVENT_EXTRA
         ),
         positions=positions,
+        tail=tail,
         enum=enum,
         const=partial(_oa_const, version=version),
         widen=_open,
@@ -1850,7 +1855,7 @@ def _oa_all_part(
     never gets here: ``pipeline_parts`` widens it.
     """
     chain = chain if chain is not None else UniqueChain()
-    if not isinstance(validator, BOUNDS_VALIDATORS | Unique | All):
+    if not (is_bounds_validator(validator) or isinstance(validator, Unique | All)):
         rendered = _oa(validator, custom, version, extra=extra)
         chain.follow(validator)
         return rendered

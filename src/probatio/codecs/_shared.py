@@ -15,11 +15,13 @@ from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable
 
     from probatio.codecs._mapping_keys import MappingKey, MappingKeys
+    from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
 
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._mapping_keys import KeyKind, literal_any_names
@@ -1524,6 +1526,8 @@ class DecodedDialect:
     scoped: Callable[[Any], dict[str, Any]]
     # The positions of a decoded ``prefixItems``, given the node.
     positions: Callable[[Any], list[dict[str, Any]]]
+    # What follows those positions, given the node: its ``items`` schema.
+    tail: Callable[[Any], dict[str, Any]]
     enum: Callable[[list[Any]], dict[str, Any]]
     const: Callable[[Any], dict[str, Any]]
     widen: Callable[[str], dict[str, Any]]
@@ -1565,6 +1569,7 @@ def _decoded_renderers() -> tuple[tuple[type, DecodedRenderer], ...]:
         _JsonConst,
         _JsonDateTime,
         _JsonEnum,
+        _JsonMultipleOf,
         _JsonNumberType,
         _JsonPattern,
         _JsonPrefixItems,
@@ -1579,6 +1584,7 @@ def _decoded_renderers() -> tuple[tuple[type, DecodedRenderer], ...]:
         (_JsonDateTime, _render_format),
         (_JsonTime, _render_format),
         (_JsonNumberType, _render_number_type),
+        (_JsonMultipleOf, _render_multiple_of),
         (_JsonPattern, _render_pattern),
         (_JsonEnum, lambda node, dialect: dialect.enum(node.values)),
         (_JsonConst, lambda node, dialect: dialect.const(node.value)),
@@ -1608,6 +1614,15 @@ def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
 def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
     """Render a decoded JSON-strict ``integer`` or ``number`` back to its type."""
     return {"type": "integer" if node.integer else "number"}
+
+
+def _render_multiple_of(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded fractional ``multipleOf`` on its own, which takes a number only.
+
+    As a part of an ``All`` it goes in bare instead, like a ``MultipleOf`` (see
+    ``bare_bounds``).
+    """
+    return {"type": "number", "multipleOf": node.factor}
 
 
 def _render_unique(_node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
@@ -1655,30 +1670,39 @@ def _render_contains_count(node: Any, dialect: DecodedDialect) -> dict[str, Any]
 
 
 def _render_prefix_items(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
-    """Render a decoded closed ``prefixItems`` with the length range it allows.
+    """Render a decoded ``prefixItems`` with its tail and the length range it allows.
 
-    ``items: false`` closes the array, so ``maxItems`` is only needed below the
-    number of positions, and ``minItems`` only above zero: the document decodes
-    to the same range. ``prefixItems`` must hold a schema, so an empty prefix
-    (only reachable with an impossible range) leaves it out.
+    A closed array (no ``tail``) renders ``items: false``, so ``maxItems`` is
+    only needed below the number of positions, and ``minItems`` only above zero:
+    the document decodes to the same range. ``prefixItems`` must hold a schema,
+    so an empty prefix (only reachable with an impossible range) leaves it out.
+    An open array renders its tail as ``items``, left out when it takes
+    anything, and whatever bounds it has.
 
-    Without ``prefixItems`` only the length range survives, ``maxItems``
-    included, and the per-position types are reported as a loss.
+    Without ``prefixItems`` only the length range survives, a closed array's
+    ``maxItems`` included, and the per-position types and the tail are reported
+    as a loss.
     """
     document: dict[str, Any] = {"type": "array"}
+    closed = node.tail is None
     if dialect.modern_keywords:
-        document["items"] = False
+        if closed:
+            document["items"] = False
+        elif tail := dialect.tail(node):
+            document["items"] = tail
+
         prefix = dialect.positions(node)
         if prefix:
             document["prefixItems"] = prefix
-    elif node.validators:
-        dialect.widen(
-            f"the per-position types of a closed prefixItems on {dialect.name}"
-        )
+    elif node.validators or not closed:
+        form = "closed prefixItems" if closed else "prefixItems and its tail"
+        dialect.widen(f"the per-position types of a {form} on {dialect.name}")
 
     if node.shortest > 0:
         document["minItems"] = node.shortest
-    if node.longest < len(node.validators) or not dialect.modern_keywords:
+    if node.longest is not None and (
+        not closed or node.longest < len(node.validators) or not dialect.modern_keywords
+    ):
         document["maxItems"] = node.longest
 
     return document
@@ -1863,8 +1887,31 @@ def length_bounds(node: Length) -> RawLength:
 
 
 # The validators ``bare_bounds`` renders. As a part of an ``All`` each goes in
-# bare, so a sibling may still supply the type.
+# bare, so a sibling may still supply the type. The decoder's fractional
+# ``multipleOf`` does too (see ``is_bounds_validator``).
 BOUNDS_VALIDATORS = Length | NonEmpty | Range | Clamp | MultipleOf
+
+
+@cache
+def _decoded_multiple_of() -> type[_JsonMultipleOf]:
+    """Return the decoder's fractional ``multipleOf`` class, imported on first use.
+
+    It lives in ``jsonschema._nodes``, which imports this module (see
+    ``_decoded_renderers``).
+    """
+    from probatio.codecs.jsonschema._nodes import _JsonMultipleOf  # noqa: PLC0415
+
+    return _JsonMultipleOf
+
+
+def is_bounds_validator(node: Any) -> bool:
+    """Whether ``bare_bounds`` renders the node, as a part of an ``All`` goes in.
+
+    The ``BOUNDS_VALIDATORS``, and the fractional ``multipleOf`` the decoder
+    builds: it turns away every non-number as a ``MultipleOf`` does, so beside
+    ``type: integer`` it merges the same way instead of conflicting.
+    """
+    return isinstance(node, (BOUNDS_VALIDATORS, _decoded_multiple_of()))
 
 
 def bare_bounds(
@@ -1881,6 +1928,8 @@ def bare_bounds(
             range_bounds(node), compares=compares_numbers(node.min, node.max)
         )
     if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor}, compares=True)
+    if isinstance(node, _decoded_multiple_of()):
         return RawNumber({"multipleOf": node.factor}, compares=True)
     if isinstance(node, Length):
         return length_bounds(node)
@@ -2129,8 +2178,9 @@ _NAMED_POINTER_PREFIXES = ("#/$defs/", "#/definitions/", "#/components/schemas/"
 
 # A name kept from the decoded document has to come back the same way once it is
 # written into a reference. These characters need no percent-encoding in a URI
-# fragment, which the decoder would not undo, and ``~`` and ``/`` only need the
-# escaping a JSON pointer gives them. Any other name gets a generated one.
+# fragment, so the reference is written with the name as it is and reads back
+# the same, and ``~`` and ``/`` only need the escaping a JSON pointer gives
+# them. Any other name gets a generated one.
 _KEPT_NAME = re.compile(r"[A-Za-z0-9._~/-]+")
 
 
@@ -2235,15 +2285,19 @@ def kept_definition_name(pointer: str) -> str | None:
 
     A reference to one definition under ``$defs``, ``definitions`` or
     ``components/schemas`` keeps that definition's name, so a round trip keeps
-    the names it started with. Anything else, the document root or a pointer
-    into a property, has no name of its own, and neither has one that would not
-    read back the same once written into a reference (see ``_KEPT_NAME``).
+    the names it started with. The name is read the way the decoder resolved
+    the pointer: percent-decoded, then unescaped. Anything else, the document
+    root or a pointer into a property, has no name of its own, and neither has
+    one that would not read back the same once written into a reference (see
+    ``_KEPT_NAME``).
     """
     for prefix in _NAMED_POINTER_PREFIXES:
         if not pointer.startswith(prefix):
             continue
 
-        token = pointer[len(prefix) :]
+        # The decoder percent-decodes a reference before it splits it, so a
+        # ``%2F`` separates segments here too.
+        token = unquote(pointer[len(prefix) :])
         if "/" in token:
             return None
 

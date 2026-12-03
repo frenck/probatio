@@ -30,6 +30,7 @@ from probatio import (
 )
 from probatio.codecs._shared import decoded_renderer
 from probatio.codecs.jsonschema import to_json_schema
+from probatio.codecs.jsonschema._encode import _JSON_SCHEMA_DIALECT
 from probatio.codecs.jsonschema._nodes import (
     _ContainsCount,
     _DeferredRef,
@@ -154,6 +155,55 @@ _CASES: dict[str, Case] = {
         {"type": "array", "maxItems": 1, "items": {}},
         {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         lossy_30=True,
+    ),
+    "prefixItems with a tail": Case(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}],
+            "items": {"type": "string"},
+            "maxItems": 3,
+        },
+        decoder_module._JsonPrefixItems,
+        {
+            "type": "array",
+            "items": {"type": "string"},
+            "prefixItems": [{"type": "integer"}],
+            "maxItems": 3,
+        },
+        {"type": "array", "maxItems": 3, "items": {}},
+        {
+            "type": "array",
+            "items": {"type": "string"},
+            "prefixItems": [{"type": "integer"}],
+            "maxItems": 3,
+        },
+        lossy_30=True,
+        probes=[[1, "a", "b"], [1, "a", 2], ["a"], [1, "a", "b", "c"]],
+    ),
+    "prefixItems with an open tail": Case(
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        decoder_module._JsonPrefixItems,
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        {"type": "array", "items": {}},
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        lossy_30=True,
+        probes=[[1, "a", None], ["a", 1]],
+    ),
+    "fractional multipleOf": Case(
+        {"type": "number", "multipleOf": 0.5},
+        decoder_module._JsonMultipleOf,
+        {"type": "number", "multipleOf": 0.5},
+        {"type": "number", "multipleOf": 0.5},
+        {"type": "number", "multipleOf": 0.5},
+        probes=[0.5, 1.5, 0.25, -2.5],
+    ),
+    "typeless fractional multipleOf": Case(
+        {"multipleOf": 0.25},
+        decoder_module._JsonMultipleOf,
+        {"multipleOf": 0.25},
+        {"multipleOf": 0.25},
+        {"multipleOf": 0.25},
+        probes=[0.75, 0.3],
     ),
     "typeless minLength": Case(
         {"minLength": 2},
@@ -298,6 +348,16 @@ def test_every_decoder_class_renders_through_one_shared_renderer() -> None:
         assert decoded_renderer(object.__new__(decoder_class)) is not None
 
     assert decoded_renderer(_DeferredRef("#")) is None
+
+
+def test_the_multiple_of_renderer_says_what_the_bounds_path_does() -> None:
+    """Rendered on its own, a fractional multipleOf reads as the encoders write it."""
+    node = decoder_module._JsonMultipleOf(0.5)
+    renderer = decoded_renderer(node)
+
+    assert renderer is not None
+    assert renderer(node, _JSON_SCHEMA_DIALECT) == to_json_schema(Schema(node))
+    assert renderer(node, _JSON_SCHEMA_DIALECT) == to_openapi(Schema(node))
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

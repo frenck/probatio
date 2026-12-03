@@ -230,8 +230,8 @@ yields a usable validator. A _restrictive_ keyword it cannot honor
 `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`, `$recursiveRef`) is
 refused with a `SchemaError` rather than silently dropped, so an untrusted schema
 is never quietly widened to accept what its author meant to forbid.
-`dependentRequired` is honored only in the symmetric all-or-none form that maps
-to an `Inclusive` group (see below); its asymmetric form is refused the same way.
+`dependentRequired` is honored: an all-or-none group maps to an `Inclusive`
+group, and any other entry to a `RequiredWith` (see below).
 `propertyNames` is honored: a mapping key is itself validated by a schema, so it
 becomes the key validator of the mapping (see below). The object and array
 keywords apply even on a node without a `type` (scoped to instances of their
@@ -240,12 +240,12 @@ direction.
 
 | Area    | Keywords                                                                                                                                                                           |
 | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Objects | `properties`, `required`, `additionalProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired` (symmetric all-or-none only)                              |
+| Objects | `properties`, `required`, `additionalProperties`, `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`                                                           |
 | Arrays  | `items`, `minItems`, `maxItems`, `prefixItems`, `uniqueItems`, `contains`, `minContains`, `maxContains`                                                                            |
 | Strings | `minLength`, `maxLength`, `pattern`, `format` (`date`, `date-time`, `time`, `email`, `uri`, `ipv4`, `ipv6`, `uuid`, `hostname`, `byte`), `writeOnly`, `contentEncoding` (`Base64`) |
-| Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`                                                                                                         |
+| Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` (a fractional factor like `0.1` too)                                                                    |
 | Values  | `enum`, `const`, `not`, `type` (including a type array like `["string", "null"]`)                                                                                                  |
-| Compose | `anyOf`, `oneOf`, `allOf`, `$ref` (resolved against `$defs`/`definitions`)                                                                                                         |
+| Compose | `anyOf`, `oneOf`, `allOf`, `$ref` (a local JSON pointer, or a plain-name `$anchor`)                                                                                                |
 
 The named validators map to JSON Schema like this, and decode back into the
 matching validator (a `writeOnly` property decodes to a `Secret` key), so they
@@ -295,7 +295,7 @@ so they do not round-trip:
 | `Exclusive` group                | at-most-one (`not` over the pairs), or `oneOf` when the group is required                                                                                                                                                                                                                                                                                                                                    |
 | `AtLeastOne` / `ExactlyOne`      | `anyOf` / `oneOf` over the per-key `required`                                                                                                                                                                                                                                                                                                                                                                |
 | `AtMostOne` / `AllOrNone`        | at-most-one (`not` over the pairs) / `dependentRequired`; a key that is not a plain string has no spelling, so the rule widens                                                                                                                                                                                                                                                                               |
-| `RequiredWith`                   | `dependentRequired`, or an `anyOf` implication when every trigger has to fire                                                                                                                                                                                                                                                                                                                                |
+| `RequiredWith`                   | `dependentRequired`, which decodes back to `RequiredWith`, or an `anyOf` implication when every trigger has to fire                                                                                                                                                                                                                                                                                          |
 | `RequiredWithout` / `RequiredIf` | `anyOf: [{not: trigger}, {required: ...}]`; `RequiredIf` compares with `const`, so a value with no JSON form widens                                                                                                                                                                                                                                                                                          |
 | `Duration` / `AsTimedelta`       | `format: duration`, which has no decoder, so it decodes to a plain string                                                                                                                                                                                                                                                                                                                                    |
 
@@ -309,9 +309,30 @@ renders `anyOf`, where `oneOf` would turn away a value both branches match.
 An `Inclusive` group round-trips through `dependentRequired`. `to_json_schema`
 emits the symmetric all-or-none map (every member requires every other), and
 `from_json_schema` reads that shape back into an `Inclusive` group per connected
-set of mutually dependent properties. The general `dependentRequired` is broader:
-an asymmetric dependency (`a` requires `b` but not the reverse) has no `Inclusive`
-equivalent, so it is refused rather than silently widened.
+set of mutually dependent optional properties. Any other entry (`tls` requires
+`cert`, but not the reverse, or a group with a required or undeclared member)
+decodes to a `RequiredWith` with that one trigger, which is exactly what the entry
+says. It judges the instance as it came in, so a `default` filled in for a
+missing name does not satisfy it. A `RequiredWith` goes out as
+`dependentRequired` again, so the round trip settles.
+
+<!-- verify: raises MultipleInvalid -->
+
+```python
+from probatio import from_json_schema
+
+schema = from_json_schema(
+    {
+        "type": "object",
+        "properties": {"tls": {"type": "boolean"}, "cert": {"type": "string"}},
+        "dependentRequired": {"tls": ["cert"]},
+    },
+)
+schema({"cert": "pem"})
+# {'cert': 'pem'}
+schema({"tls": True})
+# MultipleInvalid: 'cert' is required when 'tls' is present at 'cert'
+```
 
 `propertyNames` maps onto the key side of a mapping, where probatio already
 validates keys with a schema. `{"propertyNames": {"enum": ["a", "b"]}}` decodes
@@ -435,9 +456,17 @@ to_json_schema(schema)["$defs"]
 # {'address': {'type': 'string', 'minLength': 2}}
 ```
 
-Any other target, the document root (`#`) or a pointer into a property, gets a
-generated name, as does a name a reference would have to percent-encode (a space,
-a `%`, anything outside plain ASCII letters, digits, `.`, `_`, `-`, `~` and `/`).
+A `$ref` is a URI, so its fragment is percent-decoded before it is read as a
+pointer: `#/$defs/a%20b` names the definition `a b`, and `%2F` separates
+segments. A plain-name fragment (`#item`) names the subschema that declares
+`"$anchor": "item"` (or `$dynamicAnchor`). The decoder reads the document as one
+resource, so an anchor that is missing, declared twice, or sits under a nested
+`$id` (which starts a resource of its own) is refused with a `SchemaError`.
+
+Any other target, the document root (`#`), a pointer into a property or an
+anchor, gets a generated name, as does a name a reference would have to
+percent-encode (a space, a `%`, anything outside plain ASCII letters, digits, `.`,
+`_`, `-`, `~` and `/`).
 The generated names come from the same pool as those of a nested `Self`, so the
 two never collide, and a name that is taken gets a numeric suffix (`address_2`).
 That happens when the decoder built one target twice: inside `allOf`, `anyOf`,
@@ -447,19 +476,30 @@ rendered, so an exactly-one `oneOf` around it renders as `anyOf`, as beside a
 `Self`. `to_openapi` still renders a decoded `$ref` open (`{}`), which
 `strict=True` refuses.
 
-`prefixItems` is honored in its closed form (`items: false`) and refused with an
-open tail. As in JSON Schema it validates the positions that are present, so a
-shorter array is valid and only `minItems` makes positions mandatory. When
-`minItems` and `maxItems` both equal the number of positions it decodes to an
-`ExactSequence`; otherwise it decodes to one validator that checks the length
-range and each position present, in time linear in the number of positions (a
-list only, like a plain array). `to_json_schema` and `to_openapi` for 3.1.0 write
-it back as `prefixItems` with `items: false`, plus `minItems` and `maxItems` where
-they narrow the range. OpenAPI 3.0 has no `prefixItems`, so there only the length
-range is written and the positions are a reported loss, which `strict=True`
-refuses.
+`prefixItems` is honored closed (`items: false`) and with a tail. As in JSON
+Schema it validates the positions that are present, so a shorter array is valid
+and only `minItems` makes positions mandatory. Past the positions, `items` says
+what each further item must be, and without `items` it may be anything. When a
+closed array's `minItems` and `maxItems` both equal the number of positions it
+decodes to an `ExactSequence`; otherwise it decodes to one validator that checks
+the length range, each position present and each item of the tail, in time
+linear in the length of the array (a list only, like a plain array).
+`to_json_schema` and `to_openapi` for 3.1.0 write it back as `prefixItems` with
+its `items` (`false` for a closed array, left out for a tail that takes
+anything), plus `minItems` and `maxItems` where they narrow the range. OpenAPI 3.0
+has no `prefixItems`, so there only the length range is written and the
+positions and the tail are a reported loss, which `strict=True` refuses.
 `uniqueItems`, `contains`, `minContains` and `maxContains` apply beside it as
 they do on a plain array.
+
+A `multipleOf` with a whole factor decodes to `MultipleOf`. A fractional one, like
+`0.1`, decodes to a check of its own, which asks what JSON Schema validators ask:
+does the value divided by the factor, in binary floating point, come out whole?
+That matches the `jsonschema` package and Ajv exactly, including where binary
+floating point surprises: `0.1` has no exact binary form, so `0.3` is not a
+multiple of it there, and not here either. A count keyword (`minItems`,
+`maxLength`, `minContains` and the rest) written as a whole float, like `2.0`,
+reads as the integer it is in JSON.
 
 `const` and `enum` on the same node both apply: a value has to satisfy each.
 `default` is an annotation and never makes an instance invalid. A property's

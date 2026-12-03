@@ -9,6 +9,9 @@ neither the encoder nor the decoder, so both of those can import them.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
+import math
+from fractions import Fraction
 from typing import Any
 
 from probatio._compile import recursion_guard
@@ -19,6 +22,7 @@ from probatio.error import (
     LengthInvalid,
     MatchInvalid,
     MultipleInvalid,
+    MultipleOfInvalid,
     SequenceTypeInvalid,
 )
 from probatio.schema import Schema
@@ -372,37 +376,53 @@ class _JsonUnique:
 
 
 class _JsonPrefixItems:
-    """Decode of a closed ``prefixItems``: the positions present, within a length range.
+    """Decode of ``prefixItems``: the positions present, within a length range.
 
-    ``prefixItems`` validates the positions an array has and ``items: false``
-    forbids any beyond them, so every length from ``shortest`` up to ``longest``
-    (never more than the number of positions) is valid. One validator holds each
-    position's schema, compiled once, so decoding costs time linear in the number
-    of positions however the bounds fall. Like the plain array decode it takes a
-    list only, not a tuple.
+    ``prefixItems`` validates the positions an array has, and says nothing about
+    how many it must have. ``tail`` is what ``items`` says about every item past
+    them: None when ``items: false`` forbids any (the closed form), otherwise the
+    schema each of them must match (``object`` when ``items`` is absent). So any
+    length from ``shortest`` up to ``longest`` is valid, ``longest`` being None
+    when nothing caps an open array. One validator holds each position's schema,
+    compiled once, so decoding costs time linear in the number of positions
+    however the bounds fall. Like the plain array decode it takes a list only,
+    not a tuple.
     """
 
-    def __init__(self, validators: list[Any], shortest: int, longest: int) -> None:
-        """Compile one schema per position and store the allowed length range."""
-        # Kept raw (unwrapped) so the encoder can re-emit ``prefixItems``.
+    def __init__(
+        self,
+        validators: list[Any],
+        shortest: int,
+        longest: int | None,
+        tail: Any = None,
+    ) -> None:
+        """Compile one schema per position, and the tail, and store the length range."""
+        # Kept raw (unwrapped) so the encoder can re-emit ``prefixItems`` and
+        # ``items``.
         self.validators = validators
         self.shortest = shortest
         self.longest = longest
+        self.tail = tail
         self._schemas = [Schema(validator) for validator in validators]
+        self._tail = None if tail is None else Schema(tail)
 
     def __repr__(self) -> str:
         """Render readably for error paths."""
+        tail = "" if self.tail is None else f", tail={self.tail!r}"
         return (
             f"JsonPrefixItems({self.validators!r}, "
-            f"shortest={self.shortest}, longest={self.longest})"
+            f"shortest={self.shortest}, longest={self.longest}{tail})"
         )
 
     def __probatio_child_schemas__(self) -> tuple[Any, ...]:
-        """Return the raw position schemas, so the code generator can see a ``$ref``."""
-        return tuple(self.validators)
+        """Return the raw position and tail schemas, so the code generator can see a ``$ref``."""
+        if self.tail is None:
+            return tuple(self.validators)
+
+        return (*self.validators, self.tail)
 
     def __call__(self, value: Any) -> Any:
-        """Return the list if its length is in range and each position is valid."""
+        """Return the list if its length is in range and each item is valid."""
         if not isinstance(value, list):
             raise SequenceTypeInvalid(
                 translation_key="expected_sequence",
@@ -414,18 +434,19 @@ class _JsonPrefixItems:
                 translation_key="length_min",
                 placeholders={"min": self.shortest},
             )
-        if len(value) > self.longest:
+        if self.longest is not None and len(value) > self.longest:
             raise LengthInvalid(
                 translation_key="length_max",
                 placeholders={"max": self.longest},
             )
 
+        # A closed array never gets past the positions: ``longest`` caps it there.
+        tail = () if self._tail is None else itertools.repeat(self._tail)
+        schemas = itertools.chain(self._schemas, tail)
         result = []
         errors: list[Invalid] = []
         try:
-            for index, (schema, item) in enumerate(
-                zip(self._schemas, value, strict=False)
-            ):
+            for index, (schema, item) in enumerate(zip(schemas, value, strict=False)):
                 try:
                     result.append(schema(item))
                 except MultipleInvalid as exc:
@@ -442,6 +463,75 @@ class _JsonPrefixItems:
         finally:
             # On every way out; see ``Invalid``.
             errors.clear()
+
+
+def _is_multiple(value: float, factor: float) -> bool:
+    """Whether ``value`` divided by a fractional ``factor`` is an integer.
+
+    Asked the way JSON Schema validators ask it (the ``jsonschema`` package, and
+    Ajv by default): divide in binary floating point, and see whether the
+    quotient comes out whole. A quotient too large for a float is settled
+    exactly, on the binary values, as ``jsonschema`` settles it.
+
+    That turns away some values that are multiples as written: ``0.1`` has no
+    exact binary form, so ``0.3 / 0.1`` comes out a hair short of 3. Accepting
+    them would read the keyword more kindly than the validators reading the
+    document do, and the document written back out would then turn away values
+    this check lets through.
+    """
+    try:
+        quotient = value / factor
+    except OverflowError:
+        # An integer too large to become a float.
+        quotient = math.inf
+
+    if math.isinf(quotient):
+        return Fraction(value) % Fraction(factor) == 0
+
+    return quotient.is_integer()
+
+
+class _JsonMultipleOf:
+    """Decode of a fractional ``multipleOf``, like ``0.1``.
+
+    ``MultipleOf`` takes a whole-number factor only. JSON Schema allows any
+    factor above zero, so this one asks the question the keyword does, whether
+    the quotient is an integer, and asks it the way JSON Schema validators do
+    (see ``_is_multiple``). Like ``MultipleOf`` it takes a number only.
+    """
+
+    def __init__(self, factor: float) -> None:
+        """Store the factor, a finite float above zero (read as ``.factor``)."""
+        self.factor = factor
+
+    def __repr__(self) -> str:
+        """Render readably for error paths."""
+        return f"JsonMultipleOf({self.factor!r})"
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value if it is a multiple of the factor, else raise Invalid."""
+        placeholders = {"factor": self.factor}
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise MultipleOfInvalid(
+                translation_key="value_multiple_of", placeholders=placeholders
+            )
+
+        # A subclass may override arithmetic, so the plain number is used: what
+        # is compared is the value, never code the value brings along.
+        number = (
+            int.__int__(value) if isinstance(value, int) else float.__float__(value)
+        )
+        if isinstance(number, float) and not math.isfinite(number):
+            raise MultipleOfInvalid(
+                translation_key="value_multiple_of", placeholders=placeholders
+            )
+
+        if not _is_multiple(number, self.factor):
+            raise MultipleOfInvalid(
+                translation_key="value_multiple_of", placeholders=placeholders
+            )
+
+        return value
 
 
 class _WhenType:
