@@ -13,51 +13,36 @@ and even copying and mutating them.
 
 from __future__ import annotations
 
-from enum import Enum, EnumMeta
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from probatio.error import SchemaError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from enum import Enum
 
+    # Type checkers narrow ``value is not UNDEFINED`` only for an enum member, not
+    # for an instance of a plain class, so they see a one-member enum. At runtime
+    # it stays the plain class voluptuous has: a real enum would be picked up by
+    # every place that treats an enum class as a set of values, and
+    # ``Schema(Undefined)`` would start accepting the string ``"undefined"``.
+    class Undefined(Enum):
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
 
-class _UndefinedMeta(EnumMeta):
-    """Metaclass that makes a bare ``Undefined()`` return the ``UNDEFINED`` member."""
+        UNDEFINED = "undefined"
 
-    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
-        """Return the singleton for ``Undefined()``, else defer to ``Enum``.
+    UNDEFINED: Final = Undefined.UNDEFINED
 
-        voluptuous exposes ``Undefined`` as a class that code may call with no
-        arguments. An enum cannot be instantiated, so the bare call is mapped to the
-        one member. A call with arguments is the enum's own value lookup, which
-        ``pickle`` and ``copy`` rely on.
-        """
-        if not args and not kwargs:
-            return cls["UNDEFINED"]
-        return super().__call__(*args, **kwargs)
+else:
 
+    class Undefined:
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
 
-class Undefined(Enum, metaclass=_UndefinedMeta):
-    """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'.
+        def __repr__(self) -> str:
+            """Render clearly so it is recognizable in debug output."""
+            return "<undefined>"
 
-    A one-member enum rather than a plain class, so type checkers narrow on
-    ``value is not UNDEFINED`` (they cannot narrow on identity with an arbitrary
-    instance). As a bonus, ``copy`` and ``pickle`` keep the singleton identical.
-    """
-
-    UNDEFINED = "undefined"
-
-    def __repr__(self) -> str:
-        """Render clearly so it is recognizable in debug output."""
-        return "<undefined>"
-
-    def __str__(self) -> str:
-        """Render like ``repr``, as the plain-class sentinel did, not ``Undefined.UNDEFINED``."""
-        return "<undefined>"
-
-
-UNDEFINED = Undefined.UNDEFINED
+    UNDEFINED = Undefined()
 
 
 class VirtualPathComponent(str):

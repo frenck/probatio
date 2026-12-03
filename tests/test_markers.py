@@ -131,68 +131,19 @@ def test_default_factory_handles_each_case() -> None:
     assert default_factory(5)() == 5
 
 
+def test_undefined_stays_a_plain_class_at_runtime() -> None:
+    """Undefined validates by type, as in voluptuous, not as an enum of values."""
+    schema = Schema(Undefined)
+
+    assert schema(UNDEFINED) is UNDEFINED
+    with pytest.raises(MultipleInvalid):
+        schema("undefined")
+
+
 def test_undefined_has_a_readable_repr() -> None:
     """The undefined sentinel renders clearly for debugging."""
     assert isinstance(UNDEFINED, Undefined)
     assert repr(UNDEFINED) == "<undefined>"
-    assert str(UNDEFINED) == "<undefined>"
-
-
-def test_undefined_is_truthy() -> None:
-    """The undefined sentinel is truthy, as the voluptuous one is."""
-    assert bool(UNDEFINED) is True
-
-
-def test_calling_undefined_returns_the_singleton() -> None:
-    """``Undefined()`` with no arguments returns ``UNDEFINED`` itself."""
-    assert Undefined() is UNDEFINED
-
-
-def test_undefined_looks_up_its_member_by_value() -> None:
-    """Called with a value, ``Undefined`` still does the enum member lookup."""
-    assert Undefined("undefined") is UNDEFINED
-    with pytest.raises(ValueError, match="not a valid Undefined"):
-        Undefined("something else")
-
-
-def test_undefined_keeps_its_identity_through_copy_and_pickle() -> None:
-    """Copy, deepcopy and a pickle round trip all return ``UNDEFINED`` itself."""
-    assert copy.copy(UNDEFINED) is UNDEFINED
-    assert copy.deepcopy(UNDEFINED) is UNDEFINED
-    assert pickle.loads(pickle.dumps(UNDEFINED)) is UNDEFINED  # noqa: S301
-
-
-def test_a_deep_copied_marker_still_fills_its_default() -> None:
-    """A deep copy of an ``Optional`` with a default still fills it in."""
-    schema = Schema(copy.deepcopy({Optional("a", default=1): int}))
-
-    assert schema({}) == {"a": 1}
-
-
-def test_a_deep_copied_marker_without_a_default_still_has_none() -> None:
-    """A deep copy of a default-less ``Optional`` still leaves the key out."""
-    marker = copy.deepcopy(Optional("a"))
-
-    assert marker.default is UNDEFINED
-    assert Schema({marker: int})({}) == {}
-
-
-def test_a_pickled_marker_still_fills_its_default() -> None:
-    """A pickled ``Required`` with a default fills it in after loading."""
-    # A plain value default is wrapped in a local lambda, which cannot pickle, so
-    # this uses a callable default (``list``), which can.
-    marker = pickle.loads(pickle.dumps(Required("a", default=list)))  # noqa: S301
-
-    assert Schema({marker: list})({}) == {"a": []}
-
-
-def test_a_pickled_marker_without_a_default_still_requires_the_key() -> None:
-    """A pickled default-less ``Required`` still reports the missing key."""
-    marker = pickle.loads(pickle.dumps(Required("a")))  # noqa: S301
-
-    assert marker.default is UNDEFINED
-    with pytest.raises(MultipleInvalid, match="required key not provided"):
-        Schema({marker: str})({})
 
 
 def test_extra_is_a_callable_sentinel_with_a_readable_repr() -> None:

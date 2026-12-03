@@ -1740,7 +1740,6 @@
     'Undefined': dict({
       'kind': 'class',
       'signature': list([
-        'values VAR_POSITIONAL required',
       ]),
     }),
     'Union': dict({
