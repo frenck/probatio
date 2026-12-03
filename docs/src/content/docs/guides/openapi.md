@@ -230,7 +230,10 @@ all_or_none["dependentRequired"]
 The rules that make one key depend on another render too. `RequiredWith` is
 `dependentRequired` where that exists, and the rest are written as an implication,
 `anyOf: [{not: trigger}, {required: ...}]`, rather than `if`/`then`: OpenAPI 3.0
-has the first keyword and not the second, so one shape serves both versions.
+has the first keyword and not the second, so one shape serves both versions. On
+3.1, `from_openapi` reads a `dependentRequired` entry that is no all-or-none
+group back as a `RequiredWith`, so that round trip settles; the 3.0 implication
+round-trips by behavior.
 
 ```python
 from probatio import All, Optional, RequiredWithout, Schema, to_openapi
@@ -289,7 +292,8 @@ the empty schema, and a bare `dict` is an open object.
 
 A version-specific drop is a loss like any other. OpenAPI 3.0 has neither
 `contains` nor `prefixItems` and misreads both, so a `Contains` renders as a
-plain array there and an `ExactSequence` keeps only the length it pins. The
+plain array there and an `ExactSequence` keeps only the length it pins. A
+decoded `prefixItems` with a tail keeps only its `minItems` and `maxItems`. The
 document accepts what the schema rejects either way, so `strict=True` reports it
 rather than handing back the looser array without a word. An empty
 `ExactSequence` is the exception: it has no position to lose (and

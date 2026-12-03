@@ -24,7 +24,6 @@ from probatio.codecs._mapping_keys import (
     classify_mapping,
 )
 from probatio.codecs._shared import (
-    BOUNDS_VALIDATORS,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
@@ -53,6 +52,7 @@ from probatio.codecs._shared import (
     hoisted_scope,
     inclusive_constraints,
     inexact_renderings,
+    is_bounds_validator,
     is_one_of,
     json_safe,
     key_presence_constraint,
@@ -1213,7 +1213,7 @@ def _all_part(
     """
     chain = chain if chain is not None else UniqueChain()
     custom = _options().custom
-    if not isinstance(node, BOUNDS_VALIDATORS | Unique | All):
+    if not (is_bounds_validator(node) or isinstance(node, Unique | All)):
         rendered = _branch(node, extra=extra)
         chain.follow(node)
         return rendered
@@ -1522,6 +1522,8 @@ _JSON_SCHEMA_DIALECT = DecodedDialect(
     negated=_child,
     scoped=partial(_all_part, extra=PREVENT_EXTRA),
     positions=lambda node: _convert_positions(node.validators),
+    # The tail is a schema of its own too, like each position.
+    tail=lambda node: _convert_positions([node.tail])[0],
     enum=_enum,
     const=_const,
     widen=_open,

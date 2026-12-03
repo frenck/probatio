@@ -4,20 +4,22 @@
 constructs that map cleanly. ``from_openapi`` is the same decoder with the
 OpenAPI 3.0 extras (the ``nullable`` keyword).
 
-The decoder resolves ``$ref`` against ``$defs``/``definitions`` (JSON pointers),
-memoizing each target so a reference that cycles back into a node still being
-built ties the knot on that node, turning a recursive schema into a recursive
-validator instead of looping. The validators it builds where probatio has none
-that fits live in ``_nodes``.
+The decoder resolves a local ``$ref`` (a JSON pointer, or a plain-name
+``$anchor``) against the document, memoizing each target so a reference that
+cycles back into a node still being built ties the knot on that node, turning a
+recursive schema into a recursive validator instead of looping. The validators
+it builds where probatio has none that fits live in ``_nodes``.
 """
 
 from __future__ import annotations
 
 import contextlib
 import itertools
+import math
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -32,6 +34,7 @@ from probatio.codecs.jsonschema._nodes import (
     _JsonConst,
     _JsonDateTime,
     _JsonEnum,
+    _JsonMultipleOf,
     _JsonPattern,
     _JsonPrefixItems,
     _JsonTime,
@@ -65,6 +68,7 @@ from probatio.validators import (
     Maybe,
     MultipleOf,
     Range,
+    RequiredWith,
     SomeOf,
     Url,
 )
@@ -127,6 +131,12 @@ class _Decode:
     # same references once per closed object, and resolving costs the length of
     # the pointer; a lookup of a string Python has hashed before costs nothing.
     targets: dict[str, Any] = field(default_factory=dict)
+    # Every ``$anchor`` in the document, indexed on the first reference to one
+    # (see ``_anchor_index``), so each further one is a lookup.
+    anchors: dict[str, list[tuple[Any, bool]]] | None = None
+    # The anchor names a ``$ref`` under a nested ``$id`` points at, built with
+    # ``anchors``. Such a reference means an anchor of that nested resource.
+    nested_anchor_refs: frozenset[str] = frozenset()
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
     # ``oneOf`` or ``not`` subtree (see ``_from_node``).
     open_objects: bool = False
@@ -151,9 +161,10 @@ def from_json_schema(schema: dict[str, Any]) -> Schema:
     (``items``, ``minItems``/``maxItems``), the primitive types, ``enum``,
     ``const``, ``anyOf``, ``allOf``, ``oneOf`` (with its exact "one branch only"
     semantics), a ``type`` array like ``["string", "null"]``, and the string and
-    number constraints. ``$ref`` is resolved against ``$defs``/``definitions``. A
-    permissive keyword probatio does not model is ignored, so a partial schema still
-    yields a usable validator; a *restrictive* one it cannot honor is refused, since
+    number constraints. A local ``$ref`` is resolved within the document, by JSON
+    pointer or by ``$anchor``. A permissive keyword probatio does not model is
+    ignored, so a partial schema still yields a usable validator; a *restrictive*
+    one it cannot honor is refused, since
     silently dropping a constraint would widen an untrusted schema (see
     ``_UNSUPPORTED_KEYWORDS``).
 
@@ -357,9 +368,9 @@ _UNSUPPORTED_KEYWORDS = frozenset(
         # schema, so it decodes to the key side of the mapping (see
         # ``_from_property_names``).
         #
-        # ``dependentRequired`` is not blanket-refused: its symmetric all-or-none
-        # form decodes to an ``Inclusive`` group (see ``_from_object``). The
-        # asymmetric form it cannot honor is refused there instead.
+        # ``dependentRequired`` is not refused either: an all-or-none group
+        # decodes to ``Inclusive`` keys, any other entry to a ``RequiredWith``
+        # (see ``_from_dependent_required``).
         "dependentSchemas",
         "dependencies",
         # Draft 2019-09/2020-12 keywords probatio does not evaluate; ignoring one
@@ -368,8 +379,8 @@ _UNSUPPORTED_KEYWORDS = frozenset(
         "unevaluatedItems",
         # Dynamic references are restrictive (they point at a constraint), so they
         # fail closed too. Their anchors are declarations, not constraints: with
-        # every dynamic reference refused, a leftover anchor is inert, so anchors
-        # are not refused.
+        # every dynamic reference refused, a leftover anchor only names its
+        # subschema for a plain ``$ref``, so anchors are not refused.
         "$dynamicRef",
         "$recursiveRef",
     },
@@ -501,23 +512,34 @@ def _ref_target(ref: Any, ctx: _Decode) -> Any:
     try:
         return ctx.targets[ref]
     except KeyError:
-        target = ctx.targets[ref] = _resolve_pointer(ref, ctx.root)
+        target = ctx.targets[ref] = _resolve_pointer(ref, ctx)
         return target
 
 
-def _resolve_pointer(ref: str, root: dict[str, Any]) -> Any:
-    """Resolve a local JSON pointer (``#``, ``#/a/b``, ``#/a/0``) against the document."""
-    if ref == "#":
-        # A bare ``#`` is the whole document, the common way a recursive schema
-        # references its own root, so there is nothing to traverse.
-        return root
+def _resolve_pointer(ref: str, ctx: _Decode) -> Any:
+    """Resolve a local reference against the document.
 
-    if not ref.startswith("#/"):
+    A JSON pointer (``#``, ``#/a/b``, ``#/a/0``) walks down from the root, and a
+    plain name (``#item``) is the subschema declaring that ``$anchor``. A
+    ``$ref`` is a URI, so its fragment is percent-decoded first: ``a%20b`` is
+    the name ``a b``. The pointer's own escapes (``~1`` for ``/``, ``~0`` for
+    ``~``) come after that, per segment.
+    """
+    if not ref.startswith("#"):
         message = f"only local JSON pointers are supported, got {ref!r}"
         raise SchemaError(message)
 
-    target: Any = root
-    for raw in ref[2:].split("/"):
+    fragment = unquote(ref[1:])
+    if not fragment:
+        # A bare ``#`` is the whole document, the common way a recursive schema
+        # references its own root, so there is nothing to traverse.
+        return ctx.root
+
+    if not fragment.startswith("/"):
+        return _anchor_target(fragment, ref, ctx)
+
+    target: Any = ctx.root
+    for raw in fragment[1:].split("/"):
         token = raw.replace("~1", "/").replace("~0", "~")
         try:
             # A list segment is addressed by an integer index (RFC 6901).
@@ -527,6 +549,156 @@ def _resolve_pointer(ref: str, root: dict[str, Any]) -> Any:
             raise SchemaError(message) from exc
 
     return target
+
+
+def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
+    """Find the one subschema of the document that declares ``$anchor: name``.
+
+    An anchor names a subschema within its resource, and a nested ``$id`` starts
+    a resource of its own, with anchors of its own. The decoder reads one
+    resource, the document, so an anchor under a nested ``$id`` is refused,
+    and so is a name that is missing or declared twice: picking one would be
+    guessing at what the reference means.
+
+    A reference made from under a nested ``$id`` names an anchor of that
+    resource, not of the document, so it is refused as well. Resolved targets
+    are cached by the reference text, which is the same string from either
+    resource, so the name is refused wherever it is referenced from.
+    """
+    if ctx.anchors is None:
+        ctx.anchors, ctx.nested_anchor_refs = _anchor_index(ctx.root)
+
+    if name in ctx.nested_anchor_refs:
+        message = (
+            f"JSON Schema '$ref' {ref!r} is made from under a nested '$id', "
+            f"which resolves it against a resource of its own; not supported"
+        )
+        raise SchemaError(message)
+
+    declarations = ctx.anchors.get(name, [])
+    if not declarations:
+        message = f"JSON Schema '$ref' {ref!r} names no '$anchor' in the document"
+        raise SchemaError(message)
+
+    if len(declarations) > 1:
+        message = (
+            f"JSON Schema '$anchor' {name!r} is declared more than once, so "
+            f"{ref!r} is ambiguous"
+        )
+        raise SchemaError(message)
+
+    target, embedded = declarations[0]
+    if embedded:
+        message = (
+            f"JSON Schema '$anchor' {name!r} sits under a nested '$id', which "
+            f"starts a resource of its own; {ref!r} is not supported"
+        )
+        raise SchemaError(message)
+
+    return target
+
+
+# Keywords whose value is data, not a schema, so an ``$anchor`` inside one
+# declares nothing.
+_DATA_KEYWORDS = frozenset({"const", "enum", "default", "examples", "example"})
+
+# Keywords whose value maps names to subschemas. The names are property or
+# definition names, not keywords: a property called ``default`` or ``$id`` is a
+# schema like any other, so the walk steps straight to the subschemas.
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+
+
+def _anchor_index(
+    root: Any,
+) -> tuple[dict[str, list[tuple[Any, bool]]], frozenset[str]]:
+    """Map each ``$anchor`` (or ``$dynamicAnchor``) name to the subschemas declaring it.
+
+    Also returns the anchor names a ``$ref`` under a nested ``$id`` points at.
+
+    Each declaration carries whether it sits under a nested ``$id`` (the root's
+    own ``$id`` names the document, and changes nothing). Any nested one counts,
+    a fragment-only ``#foo`` included: validators disagree on whether that
+    starts a resource, so the decoder does not pick a side. The walk is
+    iterative, so a deep document cannot exhaust the stack, and visits each
+    container at most twice: once in the document's own resource and once under
+    a nested ``$id``. A Python document can share one dict between both places,
+    and the visit inside the nested resource must not be skipped because the
+    other one came first.
+
+    A keyword the decoder does not know (a vendor ``x-`` extension, say) is
+    walked like any other: the specification leaves open whether a subschema
+    inside one can be referenced, and tools do keep schemas there. So an anchor
+    in one counts, and when it repeats a name declared elsewhere the reference
+    is refused as ambiguous. Resolving it to either side would be guessing, and
+    skipping such keywords would stop their anchors resolving at all.
+    """
+    index: dict[str, list[tuple[Any, bool]]] = {}
+    nested_refs: set[str] = set()
+    seen: set[tuple[int, bool]] = set()
+    pending: list[tuple[Any, bool]] = [(root, False)]
+    while pending:
+        node, embedded = pending.pop()
+        if not isinstance(node, dict | list) or (id(node), embedded) in seen:
+            continue
+
+        seen.add((id(node), embedded))
+        if isinstance(node, list):
+            pending.extend((item, embedded) for item in node)
+            continue
+
+        if node is not root and "$id" in node:
+            embedded = True
+
+        # A ``$dynamicAnchor`` is a plain name too, for an ordinary ``$ref``. One
+        # node naming itself twice the same way still declares it once.
+        names = [node.get("$anchor"), node.get("$dynamicAnchor")]
+        for name in dict.fromkeys(name for name in names if isinstance(name, str)):
+            index.setdefault(name, []).append((node, embedded))
+
+        ref = node.get("$ref")
+        if embedded and isinstance(ref, str) and _names_an_anchor(ref):
+            nested_refs.add(unquote(ref[1:]))
+
+        for keyword, child in node.items():
+            pending.extend(
+                (walked, embedded) for walked in _anchor_walk(keyword, child)
+            )
+
+    return index, frozenset(nested_refs)
+
+
+def _anchor_walk(keyword: str, child: Any) -> list[Any]:
+    """Return what the anchor walk visits next under one keyword of a schema.
+
+    A data keyword holds no schema. A keyword mapping names to subschemas hands
+    over the subschemas themselves, so a name that spells a keyword is not read
+    as one. Anything else is walked as it is.
+    """
+    if keyword in _DATA_KEYWORDS:
+        return []
+
+    if keyword in _SCHEMA_MAP_KEYWORDS and isinstance(child, dict):
+        return list(child.values())
+
+    if keyword == "components" and isinstance(child, dict):
+        # OpenAPI keeps its named schemas one level down, under
+        # ``components.schemas``: those names are not keywords either.
+        walked: list[Any] = []
+        for section, members in child.items():
+            if section == "schemas" and isinstance(members, dict):
+                walked.extend(members.values())
+            else:
+                walked.append(members)
+        return walked
+
+    return [child]
+
+
+def _names_an_anchor(ref: str) -> bool:
+    """Whether a ``$ref`` is a plain-name fragment (``#item``), not a pointer."""
+    return ref.startswith("#") and not unquote(ref[1:]).startswith("/") and ref != "#"
 
 
 def _from_typed(node: dict[str, Any], ctx: _Decode) -> Any:
@@ -657,9 +829,7 @@ def _from_constraints(node: dict[str, Any], ctx: _Decode) -> list[Any]:
     if _NUMERIC_BOUND_KEYS & node.keys():
         constraints.append(_WhenType(_JSON_NUMBER_TYPES, _from_range(node)))
     if "multipleOf" in node:
-        constraints.append(
-            _WhenType(_JSON_NUMBER_TYPES, MultipleOf(_numeric(node, "multipleOf"))),
-        )
+        constraints.append(_WhenType(_JSON_NUMBER_TYPES, _from_multiple_of(node)))
     if "minLength" in node or "maxLength" in node:
         constraints.append(
             _WhenType(
@@ -687,26 +857,41 @@ def _from_constraints(node: dict[str, Any], ctx: _Decode) -> list[Any]:
     return constraints
 
 
-def _apply_inclusive_groups(dependent: Any, mapping: dict[Any, Any]) -> None:
-    """Rebuild the ``Inclusive`` groups a symmetric ``dependentRequired`` encodes.
+def _from_dependent_required(
+    dependent: Any, mapping: dict[Any, Any]
+) -> list[RequiredWith]:
+    """Decode ``dependentRequired``: ``Inclusive`` groups, and ``RequiredWith`` rules.
 
-    ``dependentRequired`` is refused in general: its asymmetric form ("a needs b"
-    without the reverse) has no probatio equivalent. The symmetric all-or-none
-    form is exactly an ``Inclusive`` group, so it is honored here: each connected
-    set of mutually dependent optional properties becomes one group. Anything else
-    (asymmetric, a self-dependency, a member that is not a declared optional
-    property) is refused, so the decoder never silently widens.
+    Each entry says "when this name is present, these must be too", which is
+    exactly a ``RequiredWith`` with one trigger. A set of optional properties
+    that all require each other is all-or-none, though, and that has a marker of
+    its own: each such group becomes ``Inclusive`` keys, the form
+    ``to_json_schema`` emits for one. Everything else (one name requiring
+    another but not the reverse, or a group with a required, secret or
+    undeclared member) becomes one ``RequiredWith`` per entry, returned for the
+    caller to run on the instance.
     """
+    graph = _dependency_graph(dependent)
+    optional = {key.schema: key for key in mapping if type(key) is Optional}
+    ruled: set[str] = set()
+
     # An index makes the group id, not the member names joined: a property name
     # may contain any character, so no join separator is collision-free (``a_b``
     # plus ``c`` and ``a`` plus ``b_c`` would both read ``a_b_c`` and merge two
     # unrelated groups). Components are sorted, so the ids are stable.
-    for index, members in enumerate(_symmetric_groups(dependent)):
+    index = 0
+    for members in _connected_groups(graph):
+        # Only a declared optional property can join an ``Inclusive`` group. A
+        # name that is required, secret, or undeclared cannot.
+        if not _all_or_none(graph, members) or not optional.keys() >= set(members):
+            ruled.update(members)
+            continue
+
         group = f"inclusive_{index}"
-        for name in members:
-            key = _optional_key(mapping, name)
+        index += 1
+        for key in (optional[name] for name in members):
             replacement = Inclusive(
-                name,
+                key.schema,
                 group,
                 msg=key.msg,
                 default=key.default,
@@ -714,15 +899,21 @@ def _apply_inclusive_groups(dependent: Any, mapping: dict[Any, Any]) -> None:
             )
             mapping[replacement] = mapping.pop(key)
 
+    return [
+        RequiredWith(name, *required)
+        for name, required in graph.items()
+        if name in ruled and required
+    ]
 
-def _symmetric_groups(dependent: Any) -> list[list[str]]:
-    """Validate a ``dependentRequired`` map and return its all-or-none groups.
 
-    Returns one member list per connected group of two or more (a lone or empty
-    dependency is a no-op and yields no group). A connected, symmetric group is
-    all-or-none: any member present forces its neighbours present, and by
-    connectivity the whole group. Raises ``SchemaError`` for any shape that is not
-    a clean symmetric all-or-none.
+def _dependency_graph(dependent: Any) -> dict[str, dict[str, None]]:
+    """Validate a ``dependentRequired`` map and return it, each name to its own.
+
+    Each name's requirements come back as the keys of a dict: in the order the
+    document gives them, once each, and quick to look one up in.
+
+    Raises ``SchemaError`` for any shape the keyword does not allow, and for a
+    name that requires itself.
     """
     if not isinstance(dependent, dict):
         message = (
@@ -731,7 +922,7 @@ def _symmetric_groups(dependent: Any) -> list[list[str]]:
         )
         raise SchemaError(message)
 
-    graph: dict[str, set[str]] = {}
+    graph: dict[str, dict[str, None]] = {}
     for name, deps in dependent.items():
         if not isinstance(name, str):
             message = "JSON Schema 'dependentRequired' keys must be property names"
@@ -745,34 +936,39 @@ def _symmetric_groups(dependent: Any) -> list[list[str]]:
         if name in deps:
             message = f"JSON Schema 'dependentRequired[{name}]' cannot depend on itself"
             raise SchemaError(message)
-        graph[name] = {str(dep) for dep in deps}
+        graph[name] = dict.fromkeys(deps)
 
-    _require_symmetric(graph)
-    return _connected_groups(graph)
+    return graph
 
 
-def _require_symmetric(graph: dict[str, set[str]]) -> None:
-    """Refuse an asymmetric ``dependentRequired``: it is not an all-or-none group."""
+def _all_or_none(graph: dict[str, dict[str, None]], members: list[str]) -> bool:
+    """Whether every requirement inside a connected group runs both ways.
+
+    Then any member present forces its neighbours present, and by connectivity
+    the whole group: all or none.
+    """
+    return all(
+        name in graph.get(dep, {}) for name in members for dep in graph.get(name, {})
+    )
+
+
+def _connected_groups(graph: dict[str, dict[str, None]]) -> list[list[str]]:
+    """Return the connected groups of names the requirements link, two or more each.
+
+    A requirement links two names whichever way it points. A name that requires
+    nothing and is required by nothing constrains nothing, so it is left out.
+    Each group and the list of groups are sorted, so the caller's group ids are
+    stable regardless of the input's key order.
+    """
+    links: dict[str, set[str]] = {}
     for name, deps in graph.items():
         for dep in deps:
-            if dep not in graph or name not in graph[dep]:
-                message = (
-                    "asymmetric 'dependentRequired' is not supported (only the "
-                    f"symmetric all-or-none form maps to Inclusive): '{name}' "
-                    f"requires '{dep}' but not the reverse"
-                )
-                raise SchemaError(message)
+            links.setdefault(name, set()).add(dep)
+            links.setdefault(dep, set()).add(name)
 
-
-def _connected_groups(graph: dict[str, set[str]]) -> list[list[str]]:
-    """Return the connected components of a symmetric graph, keeping those of size 2+.
-
-    Each component and the list of components are sorted, so the caller's group
-    ids are stable regardless of the input's key order.
-    """
     seen: set[str] = set()
     groups: list[list[str]] = []
-    for start in graph:
+    for start in links:
         if start in seen:
             continue
         stack = [start]
@@ -783,27 +979,9 @@ def _connected_groups(graph: dict[str, set[str]]) -> list[list[str]]:
                 continue
             seen.add(member)
             component.append(member)
-            stack.extend(graph[member] - seen)
-        if len(component) > 1:
-            groups.append(sorted(component))
+            stack.extend(links[member] - seen)
+        groups.append(sorted(component))
     return sorted(groups)
-
-
-def _optional_key(mapping: dict[Any, Any], name: str) -> Optional:
-    """Find the plain ``Optional`` marker for ``name``, or refuse the group.
-
-    An ``Inclusive`` member must be a declared optional property. A name that is
-    required, secret, or undeclared cannot form an all-or-none group, so it is
-    refused rather than silently dropped.
-    """
-    for key in mapping:
-        if type(key) is Optional and key.schema == name:
-            return key
-    message = (
-        f"JSON Schema 'dependentRequired' names '{name}', which is not a declared "
-        "optional property, so it cannot form an Inclusive group"
-    )
-    raise SchemaError(message)
 
 
 def _from_object(node: dict[str, Any], ctx: _Decode) -> Any:
@@ -889,8 +1067,11 @@ def _from_object(node: dict[str, Any], ctx: _Decode) -> Any:
         # one still has to satisfy the key schema.
         mapping[key_validator] = object
 
-    if "dependentRequired" in node:
-        _apply_inclusive_groups(node["dependentRequired"], mapping)
+    rules = (
+        _from_dependent_required(node["dependentRequired"], mapping)
+        if "dependentRequired" in node
+        else []
+    )
 
     open_object = _base_reads_open(
         node,
@@ -909,12 +1090,16 @@ def _from_object(node: dict[str, Any], ctx: _Decode) -> Any:
         constrained_keys=key_validator is not _NO_KEY_SCHEMA,
         open_object=open_object,
     )
+    # Counted and checked first, on the instance itself: after the base, a
+    # filled-in default would count as a property the instance never had.
+    checks: list[Any] = []
     min_props = _item_count(node, "minProperties")
     max_props = _item_count(node, "maxProperties")
     if min_props is not None or max_props is not None:
-        # Counted first, on the instance itself: after the base, a filled-in
-        # default would count as a property the instance never had.
-        return All(Length(min=min_props, max=max_props), base)
+        checks.append(Length(min=min_props, max=max_props))
+    checks.extend(rules)
+    if checks:
+        return All(*checks, base)
 
     return base
 
@@ -1338,7 +1523,7 @@ def _reference_target(ref: str, ctx: _Decode, targets: dict[str, Any]) -> Any:
     """
     if ref not in targets:
         try:
-            targets[ref] = _resolve_pointer(ref, ctx.root)
+            targets[ref] = _resolve_pointer(ref, ctx)
         except SchemaError:
             targets[ref] = None
 
@@ -1362,21 +1547,21 @@ def _accepts(validator: Any, value: Any) -> bool:
 
 
 def _from_prefix_items(prefix: Any, node: dict[str, Any], ctx: _Decode) -> Any:
-    """Decode a closed positional ``prefixItems`` array into exact sequences.
+    """Decode a positional ``prefixItems`` array, closed or with a tail.
 
-    Only the closed form (``items: false``, what ``to_json_schema`` emits for an
-    ``ExactSequence``) maps cleanly. With ``items`` absent or a schema, JSON Schema
-    allows additional items beyond the prefix, which ``ExactSequence`` (a
-    fixed-length tuple) cannot represent, so the open tail is refused rather than
-    silently rejecting valid arrays that carry extra items.
+    ``prefixItems`` only describes the positions that are present: a shorter
+    array is valid, and ``minItems`` is what makes positions mandatory. What
+    follows the positions is up to ``items``: ``false`` forbids any item past
+    them (the closed form ``to_json_schema`` emits for an ``ExactSequence``), a
+    schema checks each of them, and without one they may be anything.
 
-    ``prefixItems`` only describes the positions that are present: a shorter array
-    is valid, and ``minItems`` is what makes positions mandatory. So the array may
-    have any length that ``minItems``, ``maxItems`` and the number of positions
-    allow. When they pin the length to the full prefix (the form
-    ``to_json_schema`` emits) that is an ``ExactSequence``; otherwise one
+    So a closed array may have any length that ``minItems``, ``maxItems`` and the
+    number of positions allow. When they pin the length to the full prefix (the
+    form ``to_json_schema`` emits) that is an ``ExactSequence``; otherwise one
     ``_JsonPrefixItems`` carries the range, which is empty (no array is valid)
-    when ``minItems`` lies beyond the positions or above ``maxItems``.
+    when ``minItems`` lies beyond the positions or above ``maxItems``. An open
+    array is one ``_JsonPrefixItems`` with the tail, bounded only by
+    ``minItems`` and ``maxItems``.
     """
     if not isinstance(prefix, list):
         message = (
@@ -1384,33 +1569,49 @@ def _from_prefix_items(prefix: Any, node: dict[str, Any], ctx: _Decode) -> Any:
         )
         raise SchemaError(message)
 
-    if node.get("items") is not False:
-        message = (
-            "JSON Schema 'prefixItems' is only supported with 'items': false "
-            "(a closed, fixed-length array); a schema or open tail does not map "
-            "to a probatio sequence"
-        )
-        raise SchemaError(message)
-
     positions = [_from_node(element, ctx) for element in prefix]
+    tail = _prefix_tail(node, ctx)
     min_items = _item_count(node, "minItems")
     max_items = _item_count(node, "maxItems")
     shortest = 0 if min_items is None else min_items
-    longest = len(positions) if max_items is None else min(max_items, len(positions))
 
+    if tail is not None:
+        return _JsonPrefixItems(positions, shortest, max_items, tail)
+
+    longest = len(positions) if max_items is None else min(max_items, len(positions))
     if shortest == longest == len(positions):
         return ExactSequence(positions)
 
     return _JsonPrefixItems(positions, shortest, longest)
 
 
+def _prefix_tail(node: dict[str, Any], ctx: _Decode) -> Any:
+    """Decode what ``items`` says past the ``prefixItems``, or None when it is ``false``."""
+    items = node.get("items", True)
+    if items is False:
+        return None
+
+    if items is not True and not isinstance(items, dict):
+        # The Draft-4 positional form is a list; beside ``prefixItems`` it is
+        # as unsupported as anywhere else.
+        message = (
+            "JSON Schema array 'items' must be an object; the positional list "
+            "form is not supported (use 'prefixItems')"
+        )
+        raise SchemaError(message)
+
+    return _from_node(items, ctx)
+
+
 def _from_array(node: dict[str, Any], ctx: _Decode) -> Any:
     """Render a JSON Schema array as a sequence schema, honoring item-count bounds.
 
     ``prefixItems`` with ``items: false`` (a closed, fixed-length positional array)
-    round-trips an ``ExactSequence``. Without ``prefixItems``, ``items: false``
-    forbids every element (only the empty array validates) and ``items: true``
-    carries no per-item schema, so it reads as an unconstrained list.
+    round-trips an ``ExactSequence``; with a tail it reads as a
+    ``_JsonPrefixItems`` (see ``_from_prefix_items``). Without ``prefixItems``,
+    ``items: false`` forbids every element (only the empty array validates) and
+    ``items: true`` carries no per-item schema, so it reads as an unconstrained
+    list.
     """
     prefix = node.get("prefixItems")
     if prefix is not None:
@@ -1510,11 +1711,15 @@ def _item_count(node: dict[str, Any], key: str) -> int | None:
     A non-integer or negative bound would otherwise leak a TypeError from the
     ``Length`` check or silently validate data under a malformed count, so it is
     refused at decode with a clean ``SchemaError``. The JSON Schema count keywords
-    are non-negative integers.
+    are non-negative integers. JSON has one number type, and ``2.0`` is the
+    integer 2 there, so a whole float reads as that integer.
     """
     value = node.get(key)
     if value is None:
         return None
+
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
 
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         message = f"JSON Schema {key!r} must be a non-negative integer, got {value!r}"
@@ -1611,11 +1816,31 @@ def _from_number(node: dict[str, Any], *, base: Any) -> Any:
     if _NUMERIC_BOUND_KEYS & node.keys():
         constraints.append(_from_range(node))
     if "multipleOf" in node:
-        constraints.append(MultipleOf(_numeric(node, "multipleOf")))
+        constraints.append(_from_multiple_of(node))
     if not constraints:
         return base
 
     return All(base, *constraints)
+
+
+def _from_multiple_of(node: dict[str, Any]) -> Any:
+    """Build the ``multipleOf`` check: ``MultipleOf`` for a whole factor.
+
+    ``MultipleOf`` takes a whole number only. A fractional factor like ``0.1`` is
+    ordinary JSON Schema, and gets the decoder's own check (see
+    ``_JsonMultipleOf``), which the keyword requires to be above zero.
+    """
+    factor = _numeric(node, "multipleOf")
+    if not isinstance(factor, float) or factor.is_integer():
+        return MultipleOf(factor)
+
+    if not (math.isfinite(factor) and factor > 0):
+        message = (
+            f"JSON Schema 'multipleOf' must be a finite number above 0, got {factor!r}"
+        )
+        raise SchemaError(message)
+
+    return _JsonMultipleOf(factor)
 
 
 def _from_range(node: dict[str, Any]) -> Range:

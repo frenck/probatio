@@ -518,6 +518,7 @@ _HIDDEN_REF = {
     "decoder type scope": lambda ref: _WhenType(list, [ref]),
     "decoder contains": lambda ref: _ContainsCount(ref, 1, None),
     "decoder prefixItems": lambda ref: _JsonPrefixItems([ref], 1, 1),
+    "decoder prefixItems tail": lambda ref: _JsonPrefixItems([int], 0, None, ref),
 }
 
 
