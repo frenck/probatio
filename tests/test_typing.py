@@ -8,7 +8,9 @@ returns its argument, so pytest runs the same code and checks the values agree.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, assert_type
+from typing import Any, Self, assert_type, get_type_hints
+
+import pytest
 
 import probatio
 from probatio import UNDEFINED, Optional, Schema
@@ -53,3 +55,9 @@ def test_a_default_narrows_to_its_factory_past_an_undefined_check() -> None:
     assert marker.default is not UNDEFINED
     factory = assert_type(marker.default, Callable[[], Any])
     assert factory() == 1
+
+
+@pytest.mark.parametrize("method", ["compile", "infer", "extend"])
+def test_self_returning_methods_resolve_their_hints(method: str) -> None:
+    """``get_type_hints`` resolves the ``Self`` return at runtime, not a ``NameError``."""
+    assert get_type_hints(getattr(Schema, method))["return"] is Self

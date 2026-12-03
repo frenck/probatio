@@ -15,7 +15,11 @@ from __future__ import annotations
 import threading
 import warnings
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+# Aliased: ``Self`` in this module is the recursive-schema marker. Imported at
+# runtime so ``typing.get_type_hints`` can resolve the methods that return it.
+from typing import Self as TypingSelf
 
 from probatio import _compile as _compile_module
 from probatio._build_policy import BuildPolicy, get_build_policy
@@ -52,10 +56,6 @@ from probatio.markers import (
     Required,
     Self,
 )
-
-if TYPE_CHECKING:
-    # Aliased: ``Self`` in this module is the recursive-schema marker.
-    from typing import Self as TypingSelf
 
 # How a Schema's validator moves: the ``_compiled`` state machine
 #
