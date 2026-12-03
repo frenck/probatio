@@ -95,6 +95,21 @@ ENCODERS: dict[str, tuple[Callable[..., Any], Any, dict[str, str]]] = {
 
 NARROWER_CLASSES = frozenset({"NARROWER", "NARROWER+wider"})
 
+# Why a document may be narrower than its schema. A closed set: a narrower cell
+# that fits none of these is an encoder bug, not a new reason. The codec
+# coverage reference page prints these as its legend, so they are written for
+# a reader of the docs.
+REASONS = {
+    "converts": "The schema converts another type into the rendered one (`Coerce(int)` takes `'8080'`, `Clamp(0, 10)` takes `15`); the document asks for the converted form.",
+    "parses": "The schema parses into a Python object and its parser takes more forms than the one the document describes.",
+    "second-spelling": "The schema takes a spelled-out form next to the plain one (`'75%'` next to `75`); the document renders the plain one.",
+    "json-equality": "Python equality matches across types (`True == 1`); the document compares JSON values, which do not.",
+    "regex-dialect": "Python's `re` reads `\\d`, `\\w`, `.` and `$` more broadly than ECMA-262 (`\\d` takes `'٣'`, `$` a final line break); the document asks for the form senders use.",
+    "parameter-hint": "The schema is a plain callable; the document renders its parameter hint, which the callable does not enforce.",
+    "uncalled-factory": "A validator factory passed uncalled accepts anything; the document renders the validator it would build.",
+    "declared-type": "The document renders a container type as declared; the schema does not check the items, or takes any collection.",
+}
+
 
 def row_id(name: str, label: str) -> str:
     """The id a row is keyed by in the expectations file."""
