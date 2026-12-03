@@ -2077,6 +2077,14 @@ def test_an_anchor_under_a_property_named_like_a_keyword_resolves() -> None:
             },
             "nested '\\$id'",
         ),
+        (
+            {
+                "$defs": {"a": {"$anchor": "x", "type": "integer"}},
+                "x-metadata": {"$anchor": "x"},
+                "$ref": "#x",
+            },
+            "more than once",
+        ),
     ],
 )
 def test_an_anchor_that_cannot_be_resolved_is_refused(

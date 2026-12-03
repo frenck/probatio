@@ -462,6 +462,8 @@ segments. A plain-name fragment (`#item`) names the subschema that declares
 `"$anchor": "item"` (or `$dynamicAnchor`). The decoder reads the document as one
 resource, so an anchor that is missing, declared twice, or sits under a nested
 `$id` (which starts a resource of its own) is refused with a `SchemaError`.
+An anchor inside a keyword the decoder does not know, like an `x-` extension,
+still counts as a declaration.
 
 Any other target, the document root (`#`), a pointer into a property or an
 anchor, gets a generated name, as does a name a reference would have to

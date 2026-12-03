@@ -604,6 +604,13 @@ def _anchor_index(root: Any) -> dict[str, list[tuple[Any, bool]]]:
     starts a resource, so the decoder does not pick a side. The walk is
     iterative, so a deep document cannot exhaust the stack, and visits each
     container once.
+
+    A keyword the decoder does not know (a vendor ``x-`` extension, say) is
+    walked like any other: the specification leaves open whether a subschema
+    inside one can be referenced, and tools do keep schemas there. So an anchor
+    in one counts, and when it repeats a name declared elsewhere the reference
+    is refused as ambiguous. Resolving it to either side would be guessing, and
+    skipping such keywords would stop their anchors resolving at all.
     """
     index: dict[str, list[tuple[Any, bool]]] = {}
     seen: set[int] = set()
