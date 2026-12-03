@@ -475,7 +475,7 @@ def test_type_alias_with_an_unresolvable_value_is_refused() -> None:
     class Broken:
         value: Unresolved
 
-    with pytest.raises(SchemaError, match="its value does not resolve"):
+    with pytest.raises(SchemaError, match="'DoesNotExist' is not defined"):
         DataclassSchema(Broken)
 
 
@@ -1174,7 +1174,7 @@ def test_parameter_default_that_does_not_resolve_is_refused() -> None:
     # module level next to the other aliases.
     exec("type Values[T = Missing] = list[T]", namespace)  # noqa: S102
 
-    with pytest.raises(SchemaError, match="a type parameter default does not resolve"):
+    with pytest.raises(SchemaError, match="'Missing' is not defined"):
         DataclassSchema(_holder(namespace["Values"]))
 
 

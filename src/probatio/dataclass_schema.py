@@ -454,24 +454,15 @@ def _alias_key(annotation: TypingAny) -> tuple[TypeAliasType, tuple[TypingAny, .
     )
 
 
-def _parameter_default(param: TypingAny, annotation: TypingAny) -> TypingAny:
+def _parameter_default(param: TypingAny) -> TypingAny:
     """Return a type parameter's PEP 696 default, or the parameter itself if none.
 
     Defaults arrived in Python 3.13; on 3.12 there is no ``has_default``, so every
-    parameter comes back as itself.
+    parameter comes back as itself. Like an alias value, a default is evaluated
+    lazily, so reading one can raise ``NameError``.
     """
     has_default = getattr(param, "has_default", None)
-    if has_default is None or not has_default():
-        return param
-
-    try:
-        return param.__default__
-    except NameError as exc:
-        # Like an alias value, a default is evaluated lazily, on first access.
-        raise _UnsupportedAnnotationError(
-            annotation,
-            f"cannot be validated: a type parameter default does not resolve ({exc}).",
-        ) from exc
+    return param.__default__ if has_default is not None and has_default() else param
 
 
 def _substitute(form: TypingAny, substitution: dict[TypingAny, TypingAny]) -> TypingAny:
@@ -493,15 +484,6 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
     parameters in a different order than the alias declares them.
     """
     alias = _alias_of(annotation)
-    try:
-        value = alias.__value__
-    except NameError as exc:
-        # An alias value is evaluated lazily, on first access, so an undefined name
-        # in it only surfaces here.
-        raise _UnsupportedAnnotationError(
-            annotation, f"cannot be validated: its value does not resolve ({exc})."
-        ) from exc
-
     params = alias.__type_params__
     applied = alias is not annotation
     given = get_args(annotation) if applied else ()
@@ -515,22 +497,33 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
     ):
         raise mismatch
 
-    # Parameters fill in left to right, so a default may name an earlier parameter:
-    # ``type Pair[T = int, U = T]`` used bare is ``tuple[int, int]``.
     substitution: dict[TypingAny, TypingAny] = {}
-    for position, param in enumerate(params):
-        if position < len(given):
-            substitution[param] = given[position]
-            continue
+    try:
+        value = alias.__value__
 
-        default = _parameter_default(param, annotation)
-        if default is not param:
-            substitution[param] = _substitute(default, substitution)
-        elif applied:
-            # Applied, a parameter without a default is a missing argument. Used
-            # bare, it stays unbound, the way a type checker reads a bare generic
-            # alias (a bound still applies).
-            raise mismatch
+        # Parameters fill in left to right, so a default may name an earlier
+        # parameter: ``type Pair[T = int, U = T]`` used bare is ``tuple[int, int]``.
+        for position, param in enumerate(params):
+            argument = (
+                given[position]
+                if position < len(given)
+                else _substitute(_parameter_default(param), substitution)
+            )
+            if argument is not param:
+                substitution[param] = argument
+            elif applied:
+                # Applied, a parameter without a default is a missing argument.
+                # Used bare, it stays unbound, the way a type checker reads a bare
+                # generic alias (a bound still applies).
+                raise mismatch
+    except NameError as exc:
+        # An alias value and a parameter default are both evaluated lazily, on
+        # first access, so an undefined name in either only surfaces here.
+        raise _UnsupportedAnnotationError(
+            annotation,
+            f"cannot be validated: its value or a type parameter default does not "
+            f"resolve ({exc}).",
+        ) from exc
 
     return _substitute(value, substitution)
 
