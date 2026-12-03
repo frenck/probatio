@@ -493,12 +493,12 @@ Probatio builds a schema from a dataclass or a `TypedDict`, driven by its field
 annotations (see the [dataclasses guide](/guides/dataclasses/) and the [TypedDicts
 guide](/guides/typeddict/)):
 
-- `DataclassSchema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping and constructs an instance of `dataclass_type`.
-- `create_dataclass_schema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.
+- `DataclassSchema(dataclass_type, additional_constraints=None, *, required=False, extra=None)`: a `Schema` that validates a mapping and constructs an instance of `dataclass_type` (a generic one may come with its arguments, like `Box[int]`). `extra=None` is `PREVENT_EXTRA`, except where a nested `TypedDict` declares its own extra keys (PEP 728).
+- `create_dataclass_schema(dataclass_type, additional_constraints=None, *, required=False, extra=None)`: the functional form, returning the same `Schema`.
 - `SchemaMixin`: a dataclass base that adds a cached, validating `from_dict` classmethod. Pass the extra-key policy as a class argument (`class Config(SchemaMixin, extra=REMOVE_EXTRA)`); the `DataclassSchema` is built on the first `from_dict`.
 - `is_dataclass(obj)`: the standard-library check, re-exported.
-- `TypedDictSchema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping against a `TypedDict` and returns it typed as that `TypedDict` (nothing is constructed).
-- `create_typeddict_schema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.
+- `TypedDictSchema(typeddict_type, additional_constraints=None, *, extra=None)`: a `Schema` that validates a mapping against a `TypedDict` (from `typing` or `typing_extensions`, generic ones with their arguments) and returns it typed as that `TypedDict` (nothing is constructed). `extra=None` follows the class's PEP 728 `closed`/`extra_items`, and is `PREVENT_EXTRA` when it declares neither; a policy you pass wins over the class.
+- `create_typeddict_schema(typeddict_type, additional_constraints=None, *, extra=None)`: the functional form, returning the same `Schema`.
 - `Key(secret=False, alias=None, accept_canonical=True, forbidden=False, remove=False, inclusive=None, exclusive=None, required=None, description=None, msg=None)`: configure the marker a builder generates for an `Annotated` field, so a dataclass or `TypedDict` field carries the marker behavior (secret, alias, forbidden, remove, group membership, and the rest) without a hand-written dict schema. See the [dataclasses guide](/guides/dataclasses/).
 
 A field without a default is `Required`, one with a `default`/`default_factory`

@@ -19,7 +19,7 @@ from probatio.dataclass_schema import DataclassSchema
 # ``_probatio_schema`` annotation below rides in the class, so ``get_type_hints``
 # on a subclass (which the dataclass builder calls) must resolve it without a
 # ``NameError``.
-from probatio.schema import PREVENT_EXTRA, Schema
+from probatio.schema import Schema  # noqa: TC001 - see above
 
 if TYPE_CHECKING:
     from typing import Self
@@ -44,7 +44,8 @@ class SchemaMixin:
     does not touch the fields.
     """
 
-    _probatio_extra: ClassVar[int] = PREVENT_EXTRA
+    # None until a class passes ``extra``: the schema's own default then applies.
+    _probatio_extra: ClassVar[int | None] = None
     _probatio_schema: ClassVar[Schema | None] = None
 
     def __init_subclass__(cls, *, extra: int | None = None, **kwargs: Any) -> None:

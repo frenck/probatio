@@ -11,6 +11,7 @@ nest. A form that would otherwise validate nothing (``typing.Self``, an
 from __future__ import annotations
 
 import sys
+import types
 import typing
 from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
 from collections.abc import (
@@ -19,7 +20,7 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from dataclasses import asdict, dataclass, field
+from dataclasses import InitVar, asdict, dataclass, field
 from typing import (
     Annotated,
     ClassVar,
@@ -228,16 +229,41 @@ class TaggedWithCache:
 
 
 class GenericRecord[T](TypedDict):
-    """A generic TypedDict, which is not supported yet."""
+    """A generic TypedDict, validated with its argument filled in."""
 
     value: T
 
 
 @dataclass
 class GenericBox[T]:
-    """A generic dataclass, which stays on its isinstance path for now."""
+    """A generic dataclass, built with its argument filled in."""
 
     item: T
+
+
+@dataclass
+class GenericNode[T]:
+    """A recursive generic dataclass: its children are nodes of the same ``T``."""
+
+    value: T
+    children: list[GenericNode[T]] = field(default_factory=list)
+
+
+@dataclass
+class QuotedIntBox(GenericBox["int"]):
+    """Inherits ``GenericBox`` with its argument written as a string."""
+
+
+@dataclass
+class QuotedListBox[U](GenericBox["list[U]"]):
+    """A quoted base argument naming the subclass's own parameter."""
+
+
+@dataclass
+class GrowingBox[T]:
+    """A generic dataclass whose recursion wraps its argument one level further."""
+
+    deeper: GrowingBox[list[T]] | None = None
 
 
 class Pingable(typing.Protocol):
@@ -1125,13 +1151,380 @@ def test_literal_alias_with_no_values_is_refused() -> None:
         DataclassSchema(_holder(Empty))
 
 
+class _IntRecord(TypedDict):
+    """``GenericRecord[int]`` written out by hand."""
+
+    value: int
+
+
+@dataclass
+class _IntBox:
+    """``GenericBox[int]`` written out by hand."""
+
+    item: int
+
+
+def test_sequence_matches_a_homogeneous_tuple() -> None:
+    """``Sequence[int]`` behaves exactly like ``tuple[int, ...]``: a list or a tuple."""
+    _assert_same_as_inline(
+        typing.Sequence[int],
+        tuple[int, ...],
+        [{"value": [1]}, {"value": (1,)}, {"value": (1, "x")}, {"value": "1"}],
+    )
+
+
 @pytest.mark.parametrize(
     "annotation", [GenericRecord[int], IntRecord], ids=["inline", "alias"]
 )
-def test_generic_typeddict_is_refused(annotation: typing.Any) -> None:
-    """A parameterized TypedDict is refused instead of failing on the first call."""
-    with pytest.raises(SchemaError, match="generic TypedDicts are not supported yet"):
-        DataclassSchema(_holder(annotation))
+def test_generic_typeddict_validates_its_argument(annotation: typing.Any) -> None:
+    """``GenericRecord[int]`` validates like the TypedDict written with ``int``."""
+    _assert_same_as_inline(
+        annotation,
+        _IntRecord,
+        [{"value": {"value": 1}}, {"value": {"value": "x"}}, {"value": {}}],
+    )
+
+
+def test_bare_generic_typeddict_leaves_its_parameter_unbound() -> None:
+    """A bare ``GenericRecord`` accepts any value, as an unbound ``T`` does."""
+    schema = DataclassSchema(_holder(GenericRecord))
+    assert schema({"value": {"value": object}}).value == {"value": object}
+
+
+def test_generic_typeddict_at_the_top_level() -> None:
+    """``TypedDictSchema(GenericRecord[int])`` validates with ``int`` filled in."""
+    schema = TypedDictSchema(GenericRecord[int])
+    assert schema({"value": 1}) == {"value": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": "x"})
+    assert caught.value.errors[0].path == ["value"]
+
+
+def test_generic_typeddict_in_the_generic_spelling() -> None:
+    """A ``TypedDict, Generic[T]`` class binds T, and a bare subclass leaves it free."""
+
+    class Record(TypedDict, Generic[Free]):
+        value: Free  # type: ignore[valid-type]
+
+    class RecordChild(Record):  # type: ignore[type-arg]
+        label: str
+
+    assert TypedDictSchema(Record[str])({"value": "a"}) == {"value": "a"}
+    with pytest.raises(MultipleInvalid):
+        TypedDictSchema(Record[str])({"value": 1})
+    assert TypedDictSchema(RecordChild)({"value": 1, "label": "y"}) == {
+        "value": 1,
+        "label": "y",
+    }
+
+
+def test_generic_typeddict_qualifiers_take_the_argument() -> None:
+    """``NotRequired[list[T]]`` in a generic TypedDict is ``NotRequired[list[int]]``."""
+
+    class Page[T](TypedDict):
+        items: NotRequired[list[T]]
+
+    schema = TypedDictSchema(Page[int])
+    assert schema({}) == {}
+    assert schema({"items": [1]}) == {"items": [1]}
+    with pytest.raises(MultipleInvalid):
+        schema({"items": ["x"]})
+
+
+@pytest.mark.parametrize(
+    "annotation", [GenericBox[int], IntBox], ids=["inline", "alias"]
+)
+def test_generic_dataclass_builds_from_a_dict(annotation: typing.Any) -> None:
+    """``GenericBox[int]`` builds from a dict and checks ``item`` as an int."""
+    schema = DataclassSchema(_holder(annotation))
+    built = schema({"value": {"item": 1}}).value
+    assert type(built) is GenericBox
+    assert built.item == 1
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": {"item": "x"}})
+    assert caught.value.errors[0].path == ["value", "item"]
+
+
+def test_generic_dataclass_matches_the_hand_written_one() -> None:
+    """``GenericBox[int]`` fails exactly where the hand-written ``_IntBox`` does."""
+    inputs = [{"item": 1}, {"item": "x"}, {}, {"item": 1, "extra": 2}, "box"]
+    generic = DataclassSchema(GenericBox[int])
+    written = DataclassSchema(_IntBox)
+    for data in inputs:
+        try:
+            outcome: typing.Any = ("ok", asdict(generic(data)))
+        except Invalid as exc:
+            outcome = (str(exc), humanize_error(data, exc))
+        try:
+            expected: typing.Any = ("ok", asdict(written(data)))
+        except Invalid as exc:
+            expected = (str(exc), humanize_error(data, exc))
+        assert outcome == expected, data
+
+
+def test_generic_dataclass_passes_an_instance_through() -> None:
+    """An existing ``GenericBox`` is accepted as is, the way a bare one is."""
+    box = GenericBox("anything")
+    assert DataclassSchema(_holder(GenericBox[int]))({"value": box}).value is box
+
+
+def test_generic_dataclass_with_nested_arguments() -> None:
+    """``GenericBox[list[GenericBox[int]]]`` checks all the way down."""
+    schema = DataclassSchema(_holder(GenericBox[list[GenericBox[int]]]))
+    assert schema({"value": {"item": [{"item": 1}]}}).value.item[0].item == 1
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": {"item": [{"item": "x"}]}})
+    assert caught.value.errors[0].path == ["value", "item", 0, "item"]
+
+
+def test_generic_dataclass_in_unions() -> None:
+    """``GenericBox[int] | None`` and ``GenericBox[int] | str`` build the box too."""
+    optional = DataclassSchema(_holder(GenericBox[int] | None))
+    assert optional({"value": None}).value is None
+    assert optional({"value": {"item": 1}}).value == GenericBox(1)
+
+    either = DataclassSchema(_holder(GenericBox[int] | str))
+    assert either({"value": "text"}).value == "text"
+    assert either({"value": {"item": 1}}).value == GenericBox(1)
+    with pytest.raises(MultipleInvalid):
+        either({"value": {"item": "x"}})
+
+
+def test_generic_dataclass_construct_builds_the_box() -> None:
+    """``construct`` builds a ``GenericBox[int]`` field like the validating call."""
+    cases = [
+        (GenericBox[int], {"item": 1}),
+        (GenericBox[int] | str, {"item": 1}),
+        (list[GenericBox[int]], [{"item": 1}]),
+    ]
+    for annotation, value in cases:
+        schema = DataclassSchema(_holder(annotation))
+        built = schema.construct({"value": value})
+        assert built == schema({"value": value}), annotation
+        assert "GenericBox" in repr(built.value), annotation
+
+
+def test_generic_dataclass_at_the_top_level() -> None:
+    """``DataclassSchema(GenericBox[int])`` builds a ``GenericBox`` and compiles."""
+    schema = DataclassSchema(GenericBox[int])
+    assert schema({"item": 1}) == GenericBox(1)
+    assert schema.construct({"item": 1}) == GenericBox(1)
+    with pytest.raises(MultipleInvalid):
+        schema({"item": "x"})
+
+
+def test_generic_dataclass_through_a_generic_base() -> None:
+    """``class Sub(Base[int])`` and ``class Sub[U](Base[list[U]])`` bind the base."""
+
+    @dataclass
+    class Base[T]:
+        item: T
+
+    @dataclass
+    class Fixed(Base[int]):
+        label: str = ""
+
+    @dataclass
+    class Lists[U](Base[list[U]]):
+        pass
+
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Fixed)({"item": "x"})
+    assert DataclassSchema(Lists[str])({"item": ["a"]}).item == ["a"]
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(Lists[str])({"item": ["a", 1]})
+    assert caught.value.errors[0].path == ["item", 1]
+
+
+def test_generic_dataclass_field_redeclared_in_a_subclass() -> None:
+    """A subclass's own annotation of a field wins over its generic base's."""
+
+    @dataclass
+    class Base[T]:
+        item: T
+
+    @dataclass
+    class Narrowed(Base[int]):
+        item: str  # type: ignore[assignment]
+
+    assert DataclassSchema(Narrowed)({"item": "x"}).item == "x"
+
+
+def test_generic_dataclass_field_from_two_bases_takes_the_first() -> None:
+    """A field both generic bases declare takes the bindings of the first in the MRO."""
+
+    @dataclass
+    class Left[T]:
+        item: T
+
+    @dataclass
+    class Right[U]:
+        item: U
+
+    @dataclass
+    class Both(Left[int], Right[str]):
+        pass
+
+    assert DataclassSchema(Both)({"item": 1}) == Both(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(Both)({"item": "x"})
+
+
+def test_generic_dataclass_initvar_takes_the_argument() -> None:
+    """An ``InitVar[T]`` field is checked against the argument too."""
+
+    @dataclass
+    class Seeded[T]:
+        seed: InitVar[T]
+        total: int = 0
+
+        def __post_init__(self, seed: T) -> None:
+            self.total = 1
+
+    assert DataclassSchema(Seeded[int])({"seed": 1}).total == 1
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Seeded[int])({"seed": "x"})
+
+
+def test_recursive_generic_dataclass() -> None:
+    """``Node[int]`` with ``children: list[Node[T]]`` refers back to itself."""
+    schema = DataclassSchema(_holder(GenericNode[int]))
+    built = schema({"value": {"value": 1, "children": [{"value": 2}]}}).value
+    assert built.children[0].value == 2
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": {"value": 1, "children": [{"value": "x"}]}})
+    assert caught.value.errors[0].path == ["value", "children", 0, "value"]
+    assert DataclassSchema(GenericNode)({"value": "any", "children": [{"value": 1}]})
+
+
+def test_generic_dataclass_that_grows_its_argument_is_refused() -> None:
+    """A class whose recursion wraps its own argument further is refused, not looped."""
+    with pytest.raises(SchemaError, match="generic class expands without end"):
+        DataclassSchema(_holder(GrowingBox[int]))
+
+
+def test_generic_dataclass_with_a_type_var_tuple_is_refused() -> None:
+    """A class over ``*Ts`` cannot pair its arguments with parameters, so it is refused."""
+
+    @dataclass
+    class Row[*Ts]:
+        size: int
+
+    with pytest.raises(SchemaError, match="do not match the class's type parameters"):
+        DataclassSchema(_holder(Row[int, str]))
+
+
+def test_generic_dataclass_discriminated_union() -> None:
+    """A tagged union with a generic member still routes on the tag."""
+
+    @dataclass
+    class Plain:
+        kind: Literal["plain"]
+
+    @dataclass
+    class Boxed[T]:
+        kind: Literal["boxed"]
+        item: T
+
+    schema = DataclassSchema(_holder(Plain | Boxed[int]))
+    assert schema({"value": {"kind": "boxed", "item": 1}}).value == Boxed("boxed", 1)
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"value": {"kind": "boxed", "item": "x"}})
+    assert caught.value.errors[0].path == ["value", "item"]
+
+
+def test_generic_typeddict_inside_a_generic_dataclass() -> None:
+    """``Holder[int]`` fills ``int`` into its ``GenericRecord[T]`` field."""
+
+    @dataclass
+    class Holder[U]:
+        record: GenericRecord[U]
+
+    schema = DataclassSchema(Holder[int])
+    assert schema({"record": {"value": 1}}).record == {"value": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"record": {"value": "x"}})
+    assert caught.value.errors[0].path == ["record", "value"]
+
+
+def test_quoted_argument_to_a_generic_class_is_resolved() -> None:
+    """``Box["int"]`` and ``GenericRecord["int"]`` check for an int, as written bare."""
+    assert DataclassSchema(GenericBox["int"])({"item": 1}) == GenericBox(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(GenericBox["int"])({"item": "x"})
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        TypedDictSchema(GenericRecord["int"])({"value": "x"})
+
+
+def test_quote_nested_in_an_argument_is_resolved() -> None:
+    """``Box[list["int"]]`` checks for a list of ints, the quote resolved in place."""
+    schema = DataclassSchema(GenericBox[list["int"]])
+    assert schema({"item": [1]}) == GenericBox([1])
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        schema({"item": ["x"]})
+
+
+def test_quoted_argument_in_a_generic_base_is_resolved() -> None:
+    """A quoted base argument resolves in the subclass, its own parameters included."""
+    assert DataclassSchema(QuotedIntBox)({"item": 1}) == QuotedIntBox(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(QuotedIntBox)({"item": "x"})
+    assert DataclassSchema(QuotedListBox[int])({"item": [1]}).item == [1]
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(QuotedListBox[int])({"item": ["x"]})
+
+
+def test_quoted_argument_that_does_not_resolve_is_refused() -> None:
+    """A quoted argument naming nothing is still a SchemaError for the field."""
+    with pytest.raises(SchemaError, match="field 'item' of 'GenericBox'"):
+        DataclassSchema(GenericBox["NoSuchType"])
+
+
+def test_deep_diamond_of_generic_bases_is_walked_once() -> None:
+    """A long chain of diamonds over a generic base still binds its parameter."""
+    top: typing.Any = QuotedIntBox
+    for level in range(60):
+        left = dataclass(type(f"Left{level}", (top,), {}))
+        right = dataclass(type(f"Right{level}", (top,), {}))
+        top = dataclass(type(f"Join{level}", (left, right), {}))
+
+    assert DataclassSchema(top)({"item": 1}).item == 1
+    with pytest.raises(MultipleInvalid, match="expected int at 'item'"):
+        DataclassSchema(top)({"item": "x"})
+
+
+@needs_read_only
+def test_bare_use_inside_a_self_applied_build_takes_the_default() -> None:
+    """A bare ``Node`` field means ``Node[int]``, even inside a ``Node[T]`` build."""
+    param = TypeVar("param", default=int)  # type: ignore[call-arg]
+    node: typing.Any = types.new_class("Node", (Generic[param],))
+    node.__annotations__ = {"item": param, "child": node | None}
+    node.child = None
+    node = dataclass(node)
+
+    schema = DataclassSchema(node[param])
+    assert schema({"item": "x", "child": {"item": 1}}).child.item == 1
+    with pytest.raises(MultipleInvalid, match=r"expected int at 'child\.item'"):
+        schema({"item": "x", "child": {"item": "x"}})
+
+
+@needs_read_only
+def test_bare_generic_dataclass_takes_its_parameter_default() -> None:
+    """A bare generic dataclass whose ``T`` defaults to ``int`` checks for an int."""
+    param = TypeVar("param", default=int)  # type: ignore[call-arg]
+    defaulted: typing.Any = dataclass(
+        types.new_class(
+            "Defaulted",
+            (Generic[param],),
+            exec_body=lambda namespace: namespace.update(
+                {"__annotations__": {"item": param}}
+            ),
+        )
+    )
+    assert DataclassSchema(defaulted)({"item": 1}).item == 1
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(defaulted)({"item": "x"})
+    assert DataclassSchema(defaulted[str])({"item": "x"}).item == "x"
 
 
 def test_alias_of_a_generic_dataclass_matches_inline() -> None:
@@ -1206,6 +1599,17 @@ def test_parameter_default_that_does_not_resolve_is_refused() -> None:
 
     with pytest.raises(SchemaError, match="'Missing' is not defined"):
         DataclassSchema(_holder(namespace["Values"]))
+
+
+@needs_read_only
+def test_class_parameter_default_that_does_not_resolve_is_refused() -> None:
+    """A generic dataclass whose lazy default is undefined raises SchemaError."""
+    namespace: dict[str, typing.Any] = {"dataclass": dataclass}
+    # Like the alias above: the default syntax needs Python 3.13 to parse.
+    exec("@dataclass\nclass Box[T = Missing]:\n    item: T", namespace)  # noqa: S102
+
+    with pytest.raises(SchemaError, match="'Missing' is not defined"):
+        DataclassSchema(_holder(namespace["Box"]))
 
 
 # TypeVars

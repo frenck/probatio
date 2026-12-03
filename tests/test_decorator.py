@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
+import typing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Annotated, NewType
 
@@ -18,6 +21,7 @@ from probatio import (
     Remove,
     Schema,
     SchemaError,
+    decorator,
     probatio,
 )
 
@@ -299,13 +303,196 @@ def test_dataclass_parameter_is_constructed() -> None:
     assert move({"x": 1, "y": 2}) == 3
 
 
-def test_annotation_that_cannot_resolve_is_a_schema_error() -> None:
-    """An unresolvable annotation is reported as a schema error at decoration."""
+@dataclass
+class Point3D(Point):
+    """A dataclass with an inherited field, decorated as a whole."""
 
+    z: int
+
+
+def test_decorated_dataclass_validates_inherited_fields() -> None:
+    """Decorating a dataclass validates its init, inherited fields included."""
+    build = probatio(Point3D)
+
+    assert build(x=1, y=2, z=3) == Point3D(1, 2, 3)
+    with pytest.raises(MultipleInvalid, match="expected int at 'x'"):
+        build(x="no", y=2, z=3)
+
+
+def test_annotation_that_cannot_resolve_is_a_schema_error() -> None:
+    """A name that never resolves is a SchemaError naming the parameter on call."""
+
+    @probatio
     def f(value: DoesNotExist) -> int:  # type: ignore[name-defined]  # noqa: F821
         return value  # type: ignore[return-value]
 
-    with pytest.raises(SchemaError, match="cannot resolve"):
+    for _ in range(2):
+        with pytest.raises(SchemaError, match="parameter 'value' of 'f'") as caught:
+            f(1)
+        assert type(caught.value) is SchemaError
+        assert isinstance(caught.value.__cause__, NameError)
+
+
+@probatio
+def _uses_a_later_class(point: LaterPoint, scale: int) -> int:
+    """Use a class defined below this function, resolved on the first call."""
+    return (point.x + point.y) * scale
+
+
+@probatio
+async def _awaits_a_later_class(point: LaterPoint) -> int:
+    """The coroutine form of the forward reference above."""
+    return point.x
+
+
+@probatio(returns=True)
+def _returns_a_later_class(x: int) -> LaterPoint:
+    """Return a class defined below this function, validated on the way out."""
+    return LaterPoint(x, x)
+
+
+@dataclass
+class LaterPoint:
+    """Defined after the functions that name it in their annotations."""
+
+    x: int
+    y: int
+
+
+def test_forward_reference_resolves_on_the_first_call() -> None:
+    """A class defined after the decorated function is picked up when it is called."""
+    assert _uses_a_later_class({"x": 1, "y": 2}, 3) == 9
+    assert _uses_a_later_class({"x": 1, "y": 1}, 1) == 2
+    with pytest.raises(MultipleInvalid) as caught:
+        _uses_a_later_class({"x": "a", "y": 1}, 1)
+    assert caught.value.errors[0].path == ["point", "x"]
+
+
+def test_forward_reference_on_a_coroutine_function() -> None:
+    """A coroutine function defers the same way and is still awaited."""
+    assert asyncio.run(_awaits_a_later_class({"x": 4, "y": 0})) == 4
+
+
+def test_forward_reference_in_the_validated_return() -> None:
+    """``returns=True`` with a return class defined later validates on the first call."""
+    assert _returns_a_later_class(2) == LaterPoint(2, 2)
+
+
+class _WatchedAnnotations:
+    """A callable whose ``__annotations__`` records every write to it."""
+
+    def __init__(self) -> None:
+        """Start with no writes recorded."""
+        self.writes: list[object] = []
+
+    @property
+    def __annotations__(self) -> dict[str, object]:  # type: ignore[override]
+        """Annotate ``value`` as an int, with a return annotation left unvalidated."""
+        return {"value": "int", "return": "int"}
+
+    @__annotations__.setter
+    def __annotations__(self, value: object) -> None:
+        """Record the write instead of making it."""
+        self.writes.append(value)
+
+    def __call__(self, value: object) -> object:
+        """Return the value."""
+        return value
+
+
+def test_decorating_never_writes_the_annotations() -> None:
+    """Resolving the annotations reads them only, so no call can see them narrowed."""
+    target = _WatchedAnnotations()
+    checked = probatio(target)
+
+    with pytest.raises(MultipleInvalid, match="expected int at 'value'"):
+        checked("x")
+    assert target.writes == []
+
+
+@probatio
+def _reads_a_raced_point(point: _RacedPoint) -> int:
+    """Name a class defined below, so the first call builds the validators."""
+    return point.x
+
+
+def test_concurrent_first_calls_build_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """First calls racing on a deferred wrapper build its validators only once."""
+    builds: list[object] = []
+    build = decorator._build
+
+    def slow_build(*args: typing.Any) -> typing.Any:
+        builds.append(args)
+        time.sleep(0.01)
+        return build(*args)
+
+    monkeypatch.setattr(decorator, "_build", slow_build)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_reads_a_raced_point, [{"x": n} for n in range(8)]))
+
+    assert results == list(range(8))
+    assert len(builds) == 1
+
+
+@dataclass
+class _RacedPoint:
+    """Defined after the function in the race test names it."""
+
+    x: int
+
+
+def test_return_annotation_that_never_resolves_names_the_return() -> None:
+    """A return annotation that never resolves is reported as the return."""
+
+    @probatio(returns=True)
+    def f(value: int) -> Missing:  # type: ignore[name-defined]  # noqa: F821
+        return value
+
+    with pytest.raises(SchemaError, match="the return of 'f'"):
+        f(1)
+
+
+def test_malformed_annotation_is_reported_even_beside_an_undefined_name() -> None:
+    """A missing name does not hide a malformed annotation next to it at decoration."""
+
+    def f(a: Missing, b: "int +") -> int:  # type: ignore[name-defined]  # noqa: ARG001, F821, F722
+        return 1
+
+    with pytest.raises(SchemaError, match="parameter 'b' of 'f'"):
+        probatio(f)
+
+
+@dataclass
+class _UndefinedBase:
+    """Declares a field whose annotation names nothing."""
+
+    x: Missing  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclass
+class _ChildOfUndefinedBase(_UndefinedBase):
+    """Adds a valid field to a base whose field does not resolve."""
+
+    y: int
+
+
+def test_inherited_field_that_does_not_resolve_names_its_base() -> None:
+    """A decorated class whose base field does not resolve names that field and base."""
+    checked = probatio(_ChildOfUndefinedBase)
+    with pytest.raises(
+        SchemaError,
+        match=r"parameter 'x' of '_ChildOfUndefinedBase' \(declared on '_UndefinedBase'\)",
+    ):
+        checked(x=1, y=2)
+
+
+def test_annotation_that_is_not_python_fails_at_decoration() -> None:
+    """An annotation that is not a valid expression is still refused right away."""
+
+    def f(value: "int +") -> int:  # noqa: F722
+        return value  # type: ignore[no-any-return]
+
+    with pytest.raises(SchemaError, match="cannot resolve the annotation of parameter"):
         probatio(f)
 
 
@@ -587,3 +774,14 @@ def test_a_dict_in_a_remove_element_keeps_the_default_extra_policy() -> None:
 
     # Only an exact ``{"a": int}`` is removed; a dict with another key is kept.
     assert take([{"a": 1}, {"a": 1, "other": 2}]) == [{"a": 1, "other": 2}]
+
+
+def test_no_type_check_skips_annotation_validation() -> None:
+    """A function marked ``@typing.no_type_check`` is not validated by its annotations."""
+
+    @probatio
+    @typing.no_type_check
+    def echo(value: int) -> int:
+        return value
+
+    assert echo("x") == "x"

@@ -119,6 +119,37 @@ def distance(point: Point) -> int:
 distance({"x": 3, "y": 4})  # 7
 ```
 
+### Classes defined further down
+
+An annotation may name a class that is not defined yet when the decorator runs: a
+class written below the function, with `from __future__ import annotations` or on
+Python 3.14, where annotations are read lazily. The decorator then waits, and
+builds its validators on the first call, when the class exists. If the name still
+does not resolve by then, that call raises a `SchemaError` naming the parameter.
+Every other problem with an annotation is still reported when the decorator is
+applied.
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from probatio import probatio
+
+
+@probatio
+def area(shape: Square) -> int:
+    return shape.side * shape.side
+
+
+@dataclass
+class Square:
+    side: int
+
+
+area({"side": 3})  # 9
+```
+
 ## Extra rules per parameter
 
 The annotation gives you the type check. For anything more (a length, a range, a

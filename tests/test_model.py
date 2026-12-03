@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, make_dataclass
 from typing import Annotated
 
 import pytest
+import typing_extensions
 
 from probatio import (
     ALLOW_EXTRA,
@@ -76,6 +77,27 @@ def test_default_policy_is_prevent_extra() -> None:
     """Without an extra argument, an unknown key is rejected."""
     with pytest.raises(MultipleInvalid):
         Point.from_dict({"x": 1, "junk": 2})
+
+
+class Counters(typing_extensions.TypedDict, extra_items=int):
+    """A PEP 728 TypedDict: any extra key holds an int."""
+
+    name: str
+
+
+@dataclass
+class Report(SchemaMixin):
+    """A model that sets no policy, holding a TypedDict that declares its own."""
+
+    counters: Counters
+
+
+def test_default_policy_leaves_a_nested_declaration_alone() -> None:
+    """Without an extra argument, a nested TypedDict's extra_items still applies."""
+    report = Report.from_dict({"counters": {"name": "a", "hits": 3}})
+    assert report.counters == {"name": "a", "hits": 3}
+    with pytest.raises(MultipleInvalid):
+        Report.from_dict({"counters": {"name": "a", "hits": "many"}})
 
 
 def test_extra_policy_is_applied() -> None:

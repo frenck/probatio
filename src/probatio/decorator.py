@@ -10,7 +10,10 @@ before validating the result.
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import sys
+import threading
 import typing
 from functools import wraps
 
@@ -20,7 +23,7 @@ from probatio.dataclass_schema import (
     _UnsupportedAnnotationError,
 )
 from probatio.error import Invalid, SchemaError
-from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, Schema
+from probatio.schema import ALLOW_EXTRA, Schema
 from probatio.validators import All
 from probatio.validators.combinators import _branch_holds_mapping
 
@@ -72,7 +75,7 @@ def _infer(
     belongs: the ``constraints`` map, or ``Annotated[type, validator]``.
     """
     try:
-        return _annotation_to_schema(annotation, {}, PREVENT_EXTRA)
+        return _annotation_to_schema(annotation, {}, None)
     except _UnsupportedAnnotationError as exc:
         if (
             isinstance(exc, _NotATypeError)
@@ -114,6 +117,79 @@ def _check_constraints(
         raise SchemaError(message)
 
 
+class _UnresolvedError(SchemaError):
+    """An annotation names something that does not exist (yet).
+
+    Raised while decorating, it defers building the validators to the first call,
+    since the name may well be defined by then: a class written below the function
+    that uses it. Raised again on a call, it is the error the caller sees.
+    """
+
+
+class _AnnotationsOf:
+    """Carry some of a callable's annotations into ``get_type_hints``.
+
+    ``get_type_hints`` reads ``__annotations__`` and finds the globals (and type
+    parameters) to evaluate them in through ``__wrapped__``, so this resolves the
+    chosen annotations as the callable's own, without touching the callable.
+    """
+
+    def __init__(
+        self, func: typing.Callable[..., typing.Any], annotations: dict[str, typing.Any]
+    ) -> None:
+        """Hold ``annotations``, resolved in the scope of ``func``."""
+        self.__annotations__ = annotations
+        self.__wrapped__ = func
+        self.__type_params__ = getattr(func, "__type_params__", ())
+
+
+def _where(name: str) -> str:
+    """Name a validated annotation in a message: a parameter, or the return."""
+    return "the return" if name == _RETURN else f"parameter {name!r}"
+
+
+def _unresolved(
+    func: typing.Callable[..., typing.Any],
+    name: str,
+    exc: Exception,
+    owner: type | None = None,
+) -> SchemaError:
+    """Build the error for an annotation that does not resolve, naming where it is.
+
+    ``owner`` is the base class that declares an inherited field, named so the
+    message points at the annotation that failed rather than at the class
+    decorated. A name that does not exist (yet) is an ``_UnresolvedError``, so
+    decorating can defer to the first call. Anything else is a plain
+    ``SchemaError``.
+    """
+    declared = f" (declared on {owner.__name__!r})" if owner is not None else ""
+    message = (
+        f"probatio cannot resolve the annotation of {_where(name)} of "
+        f"{_name(func)!r}{declared}: {exc}"
+    )
+    failure = _UnresolvedError if isinstance(exc, NameError) else SchemaError
+    return failure(message)
+
+
+def _signature(func: typing.Callable[..., typing.Any]) -> inspect.Signature:
+    """Read the signature of ``func``, even with an annotation that cannot resolve.
+
+    Only the parameters' names, kinds, and defaults are used from it; the
+    annotations are resolved separately (``_resolve_hints``). Python 3.14
+    evaluates annotations when they are first read (PEP 649), so a class defined
+    further down raises NameError here; the read is then retried with the
+    annotations left as forward references. Before 3.14 an annotation was
+    evaluated at definition (or is a string), so the plain read cannot fail on a
+    missing name.
+    """
+    try:
+        return inspect.signature(func)
+    except NameError:  # pragma: >=3.14 cover
+        annotationlib = importlib.import_module("annotationlib")
+        forward_references = {"annotation_format": annotationlib.Format.FORWARDREF}
+        return inspect.signature(func, **forward_references)
+
+
 def _resolve_hints(
     func: typing.Callable[..., typing.Any],
     needed: set[str],
@@ -122,21 +198,141 @@ def _resolve_hints(
 
     An unrelated annotation (a skipped ``*args``, or the return when return
     validation is off) is never resolved, so a forward reference there cannot break
-    decoration. Only ``needed`` names are resolved, by narrowing the callable's
-    ``__annotations__`` around a single ``get_type_hints`` call and restoring it.
+    decoration. A failure names the annotation behind it (see ``_unresolved``).
+
+    The callable itself is never touched: the chosen annotations are resolved
+    through a stand-in (``_hints_of``). Narrowing ``func.__annotations__`` in place
+    would let a call racing the first build see the narrowed dict.
     """
-    annotations = getattr(func, "__annotations__", None) or {}
+    if getattr(func, "__no_type_check__", False):
+        # ``@typing.no_type_check`` opts out of annotations being types at all;
+        # ``get_type_hints`` returns nothing for it, and so does this.
+        return {}
+
+    try:
+        annotations = getattr(func, "__annotations__", None) or {}
+    except NameError:  # pragma: >=3.14 cover
+        # Python 3.14 evaluates annotations when first read (PEP 649), so one
+        # naming something not defined yet raises, even an unrelated one. Read as
+        # forward references, only a validated one can then fail below.
+        annotationlib = importlib.import_module("annotationlib")
+        annotations = annotationlib.get_annotations(
+            func, format=annotationlib.Format.FORWARDREF
+        )
+
     wanted = {name: value for name, value in annotations.items() if name in needed}
     if not wanted:
         return {}
     try:
-        func.__annotations__ = wanted
-        return typing.get_type_hints(func, include_extras=True)
-    except Exception as exc:
-        message = f"probatio cannot resolve the annotations of {_name(func)!r}: {exc}"
-        raise SchemaError(message) from exc
-    finally:
-        func.__annotations__ = annotations
+        return _hints_of(func, wanted)
+    except Exception:  # noqa: BLE001 - every failure is diagnosed below
+        failures = list(_failures(func, wanted))
+
+    # A name that is not defined yet defers to the first call, but only once
+    # nothing else is wrong: a malformed annotation is reported right away.
+    name, owner, exc = next(
+        (failure for failure in failures if not isinstance(failure[2], NameError)),
+        failures[0],
+    )
+    raise _unresolved(func, name, exc, owner) from exc
+
+
+def _failures(
+    func: typing.Callable[..., typing.Any], wanted: dict[str, typing.Any]
+) -> typing.Iterator[tuple[str, type | None, Exception]]:
+    """Resolve each annotation on its own, yielding every one that fails.
+
+    Each failure comes with its field name, the base class declaring it when that
+    is not the class decorated, and the exception. A class's bases are checked
+    too, since their annotations are resolved along with its own.
+    """
+    if not isinstance(func, type):
+        for name, value in wanted.items():
+            try:
+                _hints_of(func, {name: value})
+            except Exception as exc:  # noqa: BLE001 - any failure points here
+                yield name, None, exc
+        return
+
+    for owner in reversed(func.__mro__):
+        own = wanted if owner is func else _own_annotations(owner)
+        for name, value in own.items():
+            try:
+                _owner_hints(owner, {name: value})
+            except Exception as exc:  # noqa: BLE001 - any failure points here
+                yield name, None if owner is func else owner, exc
+
+
+def _hints_of(
+    func: typing.Callable[..., typing.Any], annotations: dict[str, typing.Any]
+) -> dict[str, typing.Any]:
+    """Resolve ``annotations`` as ``get_type_hints(func)`` would resolve them.
+
+    For a function, method, or other callable, a stand-in carries them with
+    ``func`` as its ``__wrapped__``, so they are evaluated in its globals and type
+    parameters. A class is resolved through its MRO, each class in its own
+    namespace (``_class_hints``).
+    """
+    if isinstance(func, type):
+        return _class_hints(func, annotations)
+    return typing.get_type_hints(_AnnotationsOf(func, annotations), include_extras=True)
+
+
+def _class_hints(
+    cls: type, annotations: dict[str, typing.Any]
+) -> dict[str, typing.Any]:
+    """Resolve a class's hints, with ``annotations`` standing in for its own.
+
+    The annotations its bases declare are resolved too, as ``get_type_hints``
+    does: a dataclass's inherited fields are parameters of its ``__init__``.
+    """
+    hints: dict[str, typing.Any] = {}
+    for owner in reversed(cls.__mro__):
+        own = annotations if owner is cls else _own_annotations(owner)
+        if own:
+            hints.update(_owner_hints(owner, own))
+    return hints
+
+
+def _own_annotations(owner: type) -> dict[str, typing.Any]:
+    """Read the annotations ``owner`` declares itself, left unresolved if need be.
+
+    From Python 3.14 reading them evaluates them (PEP 649), so one naming a class
+    not defined yet raises NameError on the read; it is then read as a forward
+    reference, to fail (and be named) when it is resolved.
+    """
+    try:
+        return inspect.get_annotations(owner)
+    except NameError:  # pragma: >=3.14 cover
+        annotationlib = importlib.import_module("annotationlib")
+        forward_references: dict[str, typing.Any] = annotationlib.get_annotations(
+            owner, format=annotationlib.Format.FORWARDREF
+        )
+        return forward_references
+
+
+def _owner_hints(
+    owner: type, annotations: dict[str, typing.Any]
+) -> dict[str, typing.Any]:
+    """Resolve ``annotations`` in the namespace of the class ``owner`` declares them in.
+
+    A bare stand-in class carries them. Handed the namespaces ``get_type_hints``
+    would pick for ``owner`` (its module and its class body, the module winning a
+    clash) and the type parameters of ``owner``, they evaluate as declared there.
+    """
+    stand_in = type(
+        owner.__name__,
+        (),
+        {"__annotations__": annotations, "__module__": owner.__module__},
+    )
+    stand_in.__type_params__ = getattr(owner, "__type_params__", ())
+    module = sys.modules.get(owner.__module__)
+    return typing.get_type_hints(
+        stand_in,
+        globalns=dict(vars(owner)),
+        localns=dict(vars(module)) if module is not None else {},
+        include_extras=True,
+    )
 
 
 def _parameter_schema(
@@ -306,8 +502,73 @@ def _decorate[**P, R](
     returns: typing.Any,
     error: typing.Callable[[Invalid], BaseException] | None,
 ) -> typing.Callable[P, R]:
+    """Build the validating wrapper around ``func``, now or on its first call.
+
+    An annotation naming a class that is not defined yet (written further down,
+    the usual reason) cannot be translated at decoration. The wrapper is then
+    built on the first call instead, when the class most likely exists. If it
+    still does not, that call raises the ``SchemaError`` naming the parameter.
+    Every other problem with the annotations is still reported at decoration.
+    """
+    try:
+        return _build(func, constraints, returns, error)
+    except _UnresolvedError:
+        return _deferred(func, constraints, returns, error)
+
+
+def _deferred[**P, R](
+    func: typing.Callable[P, R],
+    constraints: dict[str, typing.Any],
+    returns: typing.Any,
+    error: typing.Callable[[Invalid], BaseException] | None,
+) -> typing.Callable[P, R]:
+    """Wrap ``func`` so its validating wrapper is built on the first call.
+
+    Until the build succeeds, each call tries again, so a name defined between
+    two calls is picked up. Once built, calls go straight to the built wrapper.
+    """
+    built: list[typing.Callable[..., typing.Any]] = []
+    # Concurrent first calls build once; the lock is held for the check and the
+    # build only, never while the wrapped function runs.
+    lock = threading.Lock()
+
+    def wrapper_for_call() -> typing.Callable[..., typing.Any]:
+        """Return the built wrapper, building it on the first call."""
+        with lock:
+            if not built:
+                try:
+                    built.append(_build(func, constraints, returns, error))
+                except _UnresolvedError as exc:
+                    # Raised fresh from the cause, so the caller sees a plain
+                    # SchemaError rather than the private marker class.
+                    raise SchemaError(str(exc)) from exc.__cause__
+            return built[0]
+
+    if inspect.iscoroutinefunction(func):
+
+        @wraps(func)
+        async def async_wrapper(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+            """Build the validators if needed, then validate and await ``func``."""
+            return await wrapper_for_call()(*args, **kwargs)
+
+        return typing.cast("typing.Callable[P, R]", async_wrapper)
+
+    @wraps(func)
+    def wrapper(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        """Build the validators if needed, then validate and call ``func``."""
+        return wrapper_for_call()(*args, **kwargs)
+
+    return typing.cast("typing.Callable[P, R]", wrapper)
+
+
+def _build[**P, R](
+    func: typing.Callable[P, R],
+    constraints: dict[str, typing.Any],
+    returns: typing.Any,
+    error: typing.Callable[[Invalid], BaseException] | None,
+) -> typing.Callable[P, R]:
     """Build the validating wrapper (sync or async) around ``func``."""
-    signature = inspect.signature(func)
+    signature = _signature(func)
     _check_constraints(func, constraints, signature)
 
     needed = {

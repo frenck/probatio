@@ -97,13 +97,15 @@ The full set of mappings:
 | `dict[K, V]`                  | `{K: V}` (key and value validated)        |
 | `tuple[X, Y]`                 | `ExactSequence([X, Y])` (positional)      |
 | `tuple[X, ...]`               | a homogeneous sequence of `X`             |
-| `Sequence[T]`                 | `[T]`, like `list[T]`                     |
+| `Sequence[T]`                 | like `tuple[T, ...]`: a list or a tuple   |
+| `MutableSequence[T]`          | `[T]`, like `list[T]`                     |
 | `Set[T]`                      | `{T}`, like `set[T]`                      |
 | `Mapping[K, V]`               | `{K: V}`, like `dict[K, V]`               |
 | `X \| None`                   | `Maybe(X)`                                |
 | `X \| Y`                      | `Any(X, Y)`                               |
 | `Literal["a", "b"]`           | `In(["a", "b"])`                          |
 | a nested dataclass            | its own generated schema                  |
+| a generic `Box[int]`          | its schema, with `T` filled in            |
 | `type Alias = X`              | whatever `X` maps to                      |
 | a `TypeVar`                   | its bound, or any of its constraints      |
 | `Final[X]`, `ReadOnly[X]`     | whatever `X` maps to                      |
@@ -111,7 +113,11 @@ The full set of mappings:
 | `Any`, an unbounded `TypeVar` | accepts any value                         |
 
 A tuple field accepts a list or a tuple, since a sequence arrives as a list from
-JSON, and keeps whichever you gave it.
+JSON, and keeps whichever you gave it. So does a `Sequence[T]` field. A `str`,
+`bytes`, or `bytearray` is a `Sequence` too, but treating one as a sequence of
+characters is almost never what a field means, so it is rejected; a bare
+`Sequence` is a `Sequence[Any]`, under the same rule. A `MutableSequence[T]` takes
+only a list, the one of the two you can change in place.
 
 A `float` field is the one plain type that is not a bare `isinstance`. It honors
 the PEP 484 numeric tower: an `int` is a valid `float` value, so `5` is accepted
@@ -165,6 +171,59 @@ through more aliases: `Literal[Primary, "green"]`, for
 only wraps itself (`type W = Annotated[W, f]`) has no type under it and is
 refused.
 
+### Generic dataclasses and TypedDicts
+
+A generic dataclass used with its arguments validates its fields with the
+arguments filled in. `Box[int]` builds a `Box` from a dict, exactly like `Box`
+does, and checks `item` as an `int`. An existing `Box` instance passes through,
+as it would for a bare `Box`. A generic TypedDict works the same way.
+
+```python
+from dataclasses import dataclass
+
+from probatio import DataclassSchema
+
+
+@dataclass
+class Box[T]:
+    item: T
+
+
+@dataclass
+class Shelf:
+    boxes: list[Box[int]]
+
+
+DataclassSchema(Shelf)({"boxes": [{"item": 1}, {"item": 2}]})
+# Shelf(boxes=[Box(item=1), Box(item=2)])
+```
+
+<!-- verify: raises MultipleInvalid -->
+
+```python
+DataclassSchema(Shelf)({"boxes": [{"item": "x"}]})
+# MultipleInvalid: expected int at 'boxes[0].item'
+```
+
+The arguments reach everywhere the parameter is used: `list[T]` in a
+`Box[str]` field is a `list[str]`, and an argument may itself be generic, like
+`Box[list[Box[int]]]`. A subclass of a generic dataclass binds it too: `class
+IntBox(Box[int])` checks `item` as an `int`. A quoted argument, like
+`Box["int"]`, is resolved in the module the class statement sits in (for a direct
+`DataclassSchema(Box["int"])`, the module of `Box`). A TypedDict cannot do the
+same: one inheriting from a parameterized generic TypedDict (`class
+Child(Page[int])`) is refused with a `SchemaError`, see
+[TypedDicts](/guides/typeddict/). A recursive generic dataclass, like a
+`Node[T]` with `children: list[Node[T]]`, refers back to itself the way a
+recursive dataclass does. One whose recursion keeps wrapping its own argument
+(`Node[list[T]]` inside `Node[T]`) never meets itself again, and is refused like
+the matching alias. `DataclassSchema(Box[int])` and `TypedDictSchema(Page[int])`
+work at the top level too.
+
+A bare `Box` leaves `T` unbound, so its bound applies, or any value when it has
+none. When `T` has a default (Python 3.13 and later), a bare `Box` takes it, the
+way a bare generic alias does.
+
 ### Annotations that are refused
 
 Some annotations would validate nothing useful: the schema could check the
@@ -209,9 +268,9 @@ DataclassSchema(Batch)
 
 The bare forms are fine: an unparameterized `Iterable` or `deque` says nothing
 about its elements, so it validates as an `isinstance` check, as it always has.
-Other generic classes, like a `Callable[[int], int]` or your own generic class,
-validate as the class too, since their arguments describe nothing a schema can
-check on the value.
+Other generic classes, like a `Callable[[int], int]` or a generic class of your
+own that is neither a dataclass nor a TypedDict, validate as the class too, since
+their arguments describe nothing a schema can check on the value.
 
 ## Layering extra rules
 
@@ -523,7 +582,10 @@ DataclassSchema(Doc, extra=REMOVE_EXTRA)({"meta": {"id": 1, "typo": 2}})
 
 The default (`PREVENT_EXTRA`) is unchanged: an unknown key, at any level, is
 rejected. `Key(extra=...)` on a plain (leaf) field has nothing to apply to and is
-ignored.
+ignored. A nested TypedDict that declares its own extra keys (PEP 728 `closed` or
+`extra_items`, see [TypedDicts](/guides/typeddict/#extra-keys-closed-and-extra_items))
+keeps its declaration under the default; an `extra` you pass, or a
+`Key(extra=...)`, wins over it.
 
 ## Coercing a field's type
 
