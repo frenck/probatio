@@ -14,6 +14,7 @@ import pytest
 
 import probatio
 from probatio import UNDEFINED, Optional, Schema
+from probatio.markers import Undefined
 
 
 class _CustomSchema(Schema):
@@ -46,6 +47,11 @@ def test_infer_keeps_the_subclass_type() -> None:
     inferred = assert_type(_CustomSchema.infer({"a": 1}), _CustomSchema)
 
     assert type(inferred) is _CustomSchema
+
+
+def test_undefined_can_be_called_without_arguments() -> None:
+    """A bare ``Undefined()`` type-checks, as voluptuous code may call it."""
+    assert isinstance(assert_type(Undefined(), Undefined), Undefined)
 
 
 def test_a_default_narrows_to_its_factory_past_an_undefined_check() -> None:

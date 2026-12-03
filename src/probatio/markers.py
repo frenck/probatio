@@ -21,6 +21,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from enum import Enum
 
+    # Aliased: ``Self`` in this module is the recursive-schema marker.
+    from typing import Self as TypingSelf
+
     # Type checkers narrow ``value is not UNDEFINED`` only for an enum member, not
     # for an instance of a plain class, so they see a one-member enum. At runtime
     # it stays the plain class voluptuous has: a real enum would be picked up by
@@ -30,6 +33,10 @@ if TYPE_CHECKING:
         """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
 
         UNDEFINED = "undefined"
+
+        def __new__(cls, *_args: Any) -> TypingSelf:
+            """Let a bare ``Undefined()`` check, as the runtime class allows it."""
+            ...
 
     UNDEFINED: Final = Undefined.UNDEFINED
 
