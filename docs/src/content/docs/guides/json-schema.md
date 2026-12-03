@@ -461,7 +461,9 @@ pointer: `#/$defs/a%20b` names the definition `a b`, and `%2F` separates
 segments. A plain-name fragment (`#item`) names the subschema that declares
 `"$anchor": "item"` (or `$dynamicAnchor`). The decoder reads the document as one
 resource, so an anchor that is missing, declared twice, or sits under a nested
-`$id` (which starts a resource of its own) is refused with a `SchemaError`.
+`$id` (which starts a resource of its own) is refused with a `SchemaError`,
+and so is a plain-name reference made from under a nested `$id`, which names an
+anchor of that resource rather than of the document.
 An anchor inside a keyword the decoder does not know, like an `x-` extension,
 still counts as a declaration.
 

@@ -2085,6 +2085,14 @@ def test_an_anchor_under_a_property_named_like_a_keyword_resolves() -> None:
             },
             "more than once",
         ),
+        (
+            {
+                "$defs": {"a": {"$anchor": "x", "type": "integer"}},
+                "type": "object",
+                "properties": {"p": {"$id": "child.json", "$ref": "#x"}},
+            },
+            "from under a nested '\\$id'",
+        ),
     ],
 )
 def test_an_anchor_that_cannot_be_resolved_is_refused(

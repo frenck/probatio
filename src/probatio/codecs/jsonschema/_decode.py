@@ -134,6 +134,9 @@ class _Decode:
     # Every ``$anchor`` in the document, indexed on the first reference to one
     # (see ``_anchor_index``), so each further one is a lookup.
     anchors: dict[str, list[tuple[Any, bool]]] | None = None
+    # The anchor names a ``$ref`` under a nested ``$id`` points at, built with
+    # ``anchors``. Such a reference means an anchor of that nested resource.
+    nested_anchor_refs: frozenset[str] = frozenset()
     # Whether objects decode open: true anywhere inside an ``allOf``, ``anyOf``,
     # ``oneOf`` or ``not`` subtree (see ``_from_node``).
     open_objects: bool = False
@@ -556,9 +559,21 @@ def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
     resource, the document, so an anchor under a nested ``$id`` is refused,
     and so is a name that is missing or declared twice: picking one would be
     guessing at what the reference means.
+
+    A reference made from under a nested ``$id`` names an anchor of that
+    resource, not of the document, so it is refused as well. Resolved targets
+    are cached by the reference text, which is the same string from either
+    resource, so the name is refused wherever it is referenced from.
     """
     if ctx.anchors is None:
-        ctx.anchors = _anchor_index(ctx.root)
+        ctx.anchors, ctx.nested_anchor_refs = _anchor_index(ctx.root)
+
+    if name in ctx.nested_anchor_refs:
+        message = (
+            f"JSON Schema '$ref' {ref!r} is made from under a nested '$id', "
+            f"which resolves it against a resource of its own; not supported"
+        )
+        raise SchemaError(message)
 
     declarations = ctx.anchors.get(name, [])
     if not declarations:
@@ -595,8 +610,12 @@ _SCHEMA_MAP_KEYWORDS = frozenset(
 )
 
 
-def _anchor_index(root: Any) -> dict[str, list[tuple[Any, bool]]]:
+def _anchor_index(
+    root: Any,
+) -> tuple[dict[str, list[tuple[Any, bool]]], frozenset[str]]:
     """Map each ``$anchor`` (or ``$dynamicAnchor``) name to the subschemas declaring it.
+
+    Also returns the anchor names a ``$ref`` under a nested ``$id`` points at.
 
     Each declaration carries whether it sits under a nested ``$id`` (the root's
     own ``$id`` names the document, and changes nothing). Any nested one counts,
@@ -613,6 +632,7 @@ def _anchor_index(root: Any) -> dict[str, list[tuple[Any, bool]]]:
     skipping such keywords would stop their anchors resolving at all.
     """
     index: dict[str, list[tuple[Any, bool]]] = {}
+    nested_refs: set[str] = set()
     seen: set[int] = set()
     pending: list[tuple[Any, bool]] = [(root, False)]
     while pending:
@@ -634,6 +654,10 @@ def _anchor_index(root: Any) -> dict[str, list[tuple[Any, bool]]]:
         for name in dict.fromkeys(name for name in names if isinstance(name, str)):
             index.setdefault(name, []).append((node, embedded))
 
+        ref = node.get("$ref")
+        if embedded and isinstance(ref, str) and _names_an_anchor(ref):
+            nested_refs.add(unquote(ref[1:]))
+
         for keyword, child in node.items():
             if keyword in _DATA_KEYWORDS:
                 continue
@@ -644,7 +668,12 @@ def _anchor_index(root: Any) -> dict[str, list[tuple[Any, bool]]]:
 
             pending.append((child, embedded))
 
-    return index
+    return index, frozenset(nested_refs)
+
+
+def _names_an_anchor(ref: str) -> bool:
+    """Whether a ``$ref`` is a plain-name fragment (``#item``), not a pointer."""
+    return ref.startswith("#") and not unquote(ref[1:]).startswith("/") and ref != "#"
 
 
 def _from_typed(node: dict[str, Any], ctx: _Decode) -> Any:
