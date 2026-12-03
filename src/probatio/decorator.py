@@ -197,6 +197,11 @@ def _resolve_hints(
     through a stand-in (``_hints_of``). Narrowing ``func.__annotations__`` in place
     would let a call racing the first build see the narrowed dict.
     """
+    if getattr(func, "__no_type_check__", False):
+        # ``@typing.no_type_check`` opts out of annotations being types at all;
+        # ``get_type_hints`` returns nothing for it, and so does this.
+        return {}
+
     try:
         annotations = getattr(func, "__annotations__", None) or {}
     except NameError:  # pragma: >=3.14 cover

@@ -846,9 +846,8 @@ def _typeddict_field_substitutions(
 
     A TypedDict has no MRO to walk: its ``__annotations__`` already hold every
     inherited field, copied from the bases in order, with its own annotations
-    written over them. A copy is the very object the base holds, while a field the
-    class declares again is a new object (even ``value: U`` over a base's
-    ``value: T``), so identity tells a redeclaration from an inherited copy.
+    written over them. See ``_is_inherited_copy`` for how a copy is told apart
+    from a field the class declares again.
     """
     fields: dict[str, dict[TypingAny, TypingAny]] = {}
     inherited: dict[str, TypingAny] = {}
@@ -857,9 +856,30 @@ def _typeddict_field_substitutions(
         inherited.update(origin.__annotations__)
 
     for name, annotation in cls.__annotations__.items():
-        if name not in inherited or annotation is not inherited[name]:
+        if name not in inherited or not _is_inherited_copy(annotation, inherited[name]):
             fields[name] = substitution
     return fields
+
+
+def _is_inherited_copy(annotation: TypingAny, inherited: TypingAny) -> bool:
+    """Whether a TypedDict's field annotation is a base's, not its own.
+
+    Usually a copy is the very object the base holds. From Python 3.14 a TypedDict
+    may evaluate its inherited annotations again, so a copy can also be a new but
+    equal object (``list[T]`` over the same ``T``). A field declared again differs
+    either way: ``value: U`` over a base's ``value: T`` names another parameter. A
+    forward reference (a string, kept as a ``ForwardRef``) is never evaluated
+    again, and an equal one could still mean another class's parameter of the same
+    name (``"list[T]"`` over the subclass's own ``T``), so only identity counts
+    there.
+    """
+    if annotation is inherited:
+        return True
+    if isinstance(annotation, (str, ForwardRef)) or isinstance(
+        inherited, (str, ForwardRef)
+    ):
+        return False
+    return bool(annotation == inherited)
 
 
 def _field_hints(

@@ -740,3 +740,14 @@ def test_a_dict_in_a_remove_element_keeps_the_default_extra_policy() -> None:
 
     # Only an exact ``{"a": int}`` is removed; a dict with another key is kept.
     assert take([{"a": 1}, {"a": 1, "other": 2}]) == [{"a": 1, "other": 2}]
+
+
+def test_no_type_check_skips_annotation_validation() -> None:
+    """A function marked ``@typing.no_type_check`` is not validated by its annotations."""
+
+    @probatio
+    @typing.no_type_check
+    def echo(value: int) -> int:
+        return value
+
+    assert echo("x") == "x"
