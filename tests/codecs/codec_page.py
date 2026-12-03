@@ -266,9 +266,9 @@ def legend(expectations: dict[str, dict[str, str | None]]) -> str:
         + """
 
 Booleans and whole floats count toward neither narrower nor wider. Python says
-`True == 1` and `1.0 == 1`, JSON says those are different types, so a schema and
-a document disagreeing on them is the two type models parting ways, not the
-encoder.
+`True == 1`, where JSON keeps booleans apart from numbers. And JSON Schema counts
+`1.0` as an integer, where Python's `int` does not. A schema and a document
+disagreeing on them is the two type models parting ways, not the encoder.
 
 **strict refuses** after an outcome means `strict=True` raises `SchemaError`
 for that schema instead of returning the document. Strict mode refuses where the

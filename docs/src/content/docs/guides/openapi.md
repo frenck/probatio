@@ -74,9 +74,10 @@ Those two spellings, `"3.0"` and `"3.1.0"`, are the only ones accepted (they
 match voluptuous-openapi's `OpenApiVersion` values); anything else, `"3.1"`
 included, raises `ValueError` rather than quietly rendering as one of them.
 
-`nullable` is the visible difference. A value that also accepts `None` renders
-as a single `nullable: True` on 3.0, and as a `{"type": "null"}` branch on 3.1,
-the JSON Schema way:
+`nullable` is the visible difference. A value of one type that also accepts
+`None` renders as a single `nullable: True` on 3.0, and as a `{"type": "null"}`
+branch on 3.1, the JSON Schema way. Null beside several branches is different on
+3.0; see [what 3.0 cannot say](#what-30-cannot-say).
 
 ```python
 from probatio import Schema, Maybe, to_openapi
@@ -104,8 +105,8 @@ widens. Strict refuses each widening below, with one exception: null.
   `Any(int, str, None)`, the only 3.0 shape for it is voluptuous-openapi's
   nullable object, which lets every object through as well:
   `{"type": "object", "nullable": true, "description": "Must be null"}`. Strict
-  lets this one pass; the [coverage page](/reference/codec-coverage/) shows the
-  rows it widens.
+  lets this one pass, except under a leading `EnsureList` (below); the
+  [coverage page](/reference/codec-coverage/) shows the rows it widens.
 - **No `const`.** A constant is a one-member `enum`, which carries the type of
   its members, as voluptuous-openapi does. On 3.0 `type: integer` does not take
   `0.0` where `const: 0` does, so a `not` over an integer enum would let `0.0`
@@ -117,7 +118,10 @@ widens. Strict refuses each widening below, with one exception: null.
 - **No `prefixItems`.** An `ExactSequence` keeps only the length it pins, and a
   decoded `prefixItems` with a tail keeps only its `minItems` and `maxItems`. An
   empty `ExactSequence` has no position to lose, so the length keywords say all
-  of it, on both versions.
+  of it, on both versions. On 3.1 a nonempty `ExactSequence` renders
+  `prefixItems` with `items: false` but, unlike `to_json_schema`, no
+  `minItems`/`maxItems`, so a shorter array passes and strict does not notice.
+  That is a known bug. A decoded `prefixItems` keeps its bounds.
 - **No `propertyNames`.** A key that matches by shape is dropped, so the object
   takes any name. On 3.1 it renders as `propertyNames`, under the [JSON Schema
   rules](/guides/json-schema/#property-names). A key that takes every name, such
@@ -136,8 +140,9 @@ to_openapi(schema, openapi_version="3.1.0")["dependentRequired"]
 # {'lat': ['lon'], 'lon': ['lat']}
 ```
 
-A leading `EnsureList` offers the forms it wraps beside the list, and its null
-form follows the version: a branch on 3.1, the flag on 3.0. Where the scalar
+A leading `EnsureList` offers the forms it wraps beside the list, null among
+them. On 3.1 that is a `{"type": "null"}` branch. On 3.0 it is the nullable
+object above, as a branch of its own, and here strict refuses it. Where the scalar
 form would have to say "not null", which 3.0 has no way to spell, the whole
 rendering widens rather than writing a branch that admits one value too many, so
 3.0 gets the branch with the array exclusion it can spell and without the null

@@ -76,8 +76,9 @@ Every encoder (`to_json_schema`, `to_openapi`, `to_field_list`) works to one
 rule: the document describes the values to send, and it is never narrower than
 the schema, apart from a short list of named exceptions. Where an encoder cannot
 say exactly what a construct accepts, it says less: an open `{}`, or a looser
-keyword. Wider is allowed. And `strict=True` turns a rendering the encoder knows
-is lossy into a `SchemaError`.
+keyword. Wider is allowed. And on `to_json_schema` and `to_openapi`,
+`strict=True` turns a rendering the encoder knows is lossy into a `SchemaError`.
+`to_field_list` has no strict mode.
 
 ### What the document describes
 
@@ -203,7 +204,10 @@ bounded `Length` on its own is one branch per sized type (`string`, `array`,
 takes the `type` a sibling gives, and a `Length` takes a sibling's `string`,
 `array` or `object`; beside any other type the length keeps its branches. Parts
 that conflict stay apart under `allOf`, each typed on its own. An unbounded
-`Range()` or `Length()` checks nothing and renders as `{}`.
+`Range()` or `Length()` checks nothing and renders as `{}`. One exception, a
+known bug: `to_openapi` drops a bare `dict` sibling, so
+`All(dict, Length(min=1))` renders all three length branches instead of an
+object with `minProperties`. That is wider, and strict lets it pass.
 
 ```python
 from probatio import All, Length, Range, Schema, to_json_schema
@@ -222,7 +226,8 @@ to_json_schema(Schema(All(list, Length(min=1))))
 
 A `Match` is anchored at the start, since `Match` is and a `pattern` is not:
 `Match("a")` renders `^(?:a)`, and a pattern that already starts with `^` goes
-as written. A consumer reads it as ECMA-262, the regex dialect of JSON Schema
+as written, unless a top-level `|` leaves another branch unanchored:
+`Match("^a|b")` renders `^(?:^a|b)`. A consumer reads it as ECMA-262, the regex dialect of JSON Schema
 and OpenAPI. The two dialects differ at the edges: Python's `$` also matches
 before a final line break, its `.` takes a `\r`, and its `\d` and `\w` take any
 Unicode digit or letter where ECMA's take ASCII. So `Match(r"^\d+$")` accepts
@@ -484,7 +489,9 @@ A `format` decodes to the matching validator: `date-time`, `date` and `time`
 to an RFC 3339 check, `email` to `Email()`, `uri` to `Url()`, `ipv4` and `ipv6`
 to `IPv4Address()` and `IPv6Address()`, `uuid` to `UUID()`, `hostname` to
 `Hostname()`, and `byte` (like `contentEncoding: base64`) to `Base64()`. Any other
-format, `duration` included, decodes to a plain string. A `writeOnly` property
+format, `duration` included, decodes to a plain string. JSON Schema makes
+`format` an annotation unless the consumer asserts it, so this is the spec's own
+default; a schema that relies on an asserted `duration` gets a wider validator. A `writeOnly` property
 decodes to a `Secret` key. `oneOf` decodes with its exact semantics (a value
 must match exactly one branch), unlike the looser `anyOf`.
 
