@@ -28,7 +28,7 @@ from probatio import (
     Unordered,
 )
 from probatio._protocols import child_schemas
-from probatio.codecs import jsonschema
+from probatio.codecs.jsonschema import _decode, _encode, _nodes
 
 # Building one of these inside a class body is what holding a sub-schema means.
 # ``_compile_validators`` is the combinators' shared wrapper around ``compile_schema``.
@@ -47,10 +47,10 @@ _KNOWN_HOLDERS = {
     Unordered,
     Maybe,
     Msg,
-    jsonschema._Not,
-    jsonschema._WhenType,
-    jsonschema._ContainsCount,
-    jsonschema._JsonPrefixItems,
+    _nodes._Not,
+    _nodes._WhenType,
+    _nodes._ContainsCount,
+    _nodes._JsonPrefixItems,
 }
 
 # Holders that do not define the hook, on purpose. ``FromJSONString`` compiles its
@@ -71,7 +71,7 @@ def _probatio_classes() -> set[type]:
         importlib.import_module(f"probatio.validators.{module_info.name}")
         for module_info in pkgutil.iter_modules(probatio.validators.__path__)
     ]
-    for module in [*modules, jsonschema]:
+    for module in [*modules, _nodes, _encode, _decode]:
         classes.update(
             value
             for value in vars(module).values()

@@ -21,7 +21,7 @@ from collections.abc import Hashable, Iterator, Mapping
 from typing import Any, cast
 
 from probatio.codecs._shared import UNSUPPORTED, custom_field
-from probatio.codecs.jsonschema import _JsonPattern
+from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
     Exclusive,

@@ -231,9 +231,10 @@ ignore = [
 # library's branchiness (PLR0911/PLR0912/C901). A002: `type` mirrors the
 # Coerce/validator attribute names from the voluptuous API.
 "src/probatio/codecs/openapi.py" = ["PLR0911", "PLR0912", "C901", "A002"]
-# The decode dispatchers (_from_node, _from_typed) branch once per JSON Schema
-# keyword/type they recognize, so they exceed the return-count threshold (PLR0911).
-"src/probatio/codecs/jsonschema.py" = ["PLR0911"]
+# The encode and decode dispatchers (_convert, _from_node, _from_typed) branch once
+# per node kind or JSON Schema keyword/type they recognize, so they exceed the
+# return-count threshold (PLR0911).
+"src/probatio/codecs/jsonschema/*.py" = ["PLR0911"]
 
 [tool.ruff.lint.flake8-pytest-style]
 mark-parentheses = false

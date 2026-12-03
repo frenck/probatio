@@ -150,8 +150,10 @@ decorator. They share a small base in `validators/_base.py`.
 ### The codecs
 
 `codecs/` converts schemas to and from other schema languages, for the
-constructs that map cleanly: JSON Schema (`jsonschema.py`), OpenAPI
-(`openapi.py`), and a plain field-list serialization (`fields.py`). A custom
+constructs that map cleanly: JSON Schema (the `jsonschema/` package, with the
+encoder in `_encode.py`, the decoder in `_decode.py`, and the validators the
+decoder builds in `_nodes.py`), OpenAPI (`openapi.py`), and a plain field-list
+serialization (`fields.py`). A custom
 serializer returns the `UNSUPPORTED` sentinel to defer a construct it does not
 handle to the built-in logic.
 

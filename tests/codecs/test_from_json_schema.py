@@ -13,7 +13,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-import probatio.codecs.jsonschema as jsonschema_codec
+import probatio.codecs.jsonschema._decode as decoder_module
 from probatio import (
     Invalid,
     Maybe,
@@ -28,7 +28,7 @@ from probatio import (
     to_openapi,
 )
 from probatio.codecs._shared import _opens_a_class_on_a_bracket, compile_ecma_pattern
-from probatio.codecs.jsonschema import _JsonPrefixItems
+from probatio.codecs.jsonschema._nodes import _JsonPrefixItems
 from probatio.error import LengthInvalid, SchemaError, SequenceTypeInvalid
 from probatio.markers import Forbidden
 from probatio.validators import (
@@ -3217,7 +3217,7 @@ def test_closed_base_reads_open_once_the_branch_budget_runs_out(
     closed: bool,  # noqa: FBT001
 ) -> None:
     """Past the branch-name budget a base reads open, the spec's reading, never wider."""
-    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", budget)
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", budget)
     document = {
         "properties": {"b": _INTEGER},
         "allOf": [{"properties": {"c": _INTEGER, "d": _INTEGER}}],
@@ -3234,7 +3234,7 @@ def test_branch_budget_charges_every_repeated_required_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``required`` list repeating one name costs one unit per entry, not one in all."""
-    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 5)
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 5)
     schema = from_json_schema(
         {"properties": {"b": _INTEGER}, "allOf": [{"required": ["c"] * 5}]},
     )
@@ -3248,7 +3248,7 @@ def test_branch_budget_charges_a_queued_branch_list_before_copying_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A nested branch list is paid for when queued, even if the walk stops early."""
-    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 4)
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 4)
     early_out = [True, True, True, {"additionalProperties": True}]
     schema = from_json_schema(
         {
@@ -3275,13 +3275,13 @@ def test_each_reference_resolves_once_per_decode(
 ) -> None:
     """A pointer followed by many closed objects' walks is resolved a single time."""
     resolved: list[str] = []
-    resolve = jsonschema_codec._resolve_pointer
+    resolve = decoder_module._resolve_pointer
 
     def counting(ref: str, root: dict[str, Any]) -> Any:
         resolved.append(ref)
         return resolve(ref, root)
 
-    monkeypatch.setattr(jsonschema_codec, "_resolve_pointer", counting)
+    monkeypatch.setattr(decoder_module, "_resolve_pointer", counting)
     shared = {"properties": {"b": _INTEGER}, "allOf": [{"$ref": "#/$defs/base"}]}
     from_json_schema(
         {
@@ -3297,7 +3297,7 @@ def test_branch_budget_runs_out_on_a_queued_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Following a ``$ref`` costs a unit too; with none left the base reads open."""
-    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 1)
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 1)
     schema = from_json_schema(
         {
             "$defs": {"A": {"properties": {"a": _INTEGER}}},
@@ -3315,13 +3315,13 @@ def test_repeated_type_entries_decode_the_node_once_each(
 ) -> None:
     """A ``type`` list repeating ``object`` decodes the object once, not per entry."""
     decoded: list[str] = []
-    from_typed = jsonschema_codec._from_typed
+    from_typed = decoder_module._from_typed
 
     def counting(node: dict[str, Any], ctx: Any) -> Any:
         decoded.append(node["type"])
         return from_typed(node, ctx)
 
-    monkeypatch.setattr(jsonschema_codec, "_from_typed", counting)
+    monkeypatch.setattr(decoder_module, "_from_typed", counting)
     schema = from_json_schema(
         {"type": ["object", "object", "null", "object"], "properties": {"a": _INTEGER}},
     )
@@ -3336,7 +3336,7 @@ def test_spent_branch_budget_leaves_objects_without_combinators_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Once the budget is gone, a closed object with no combinator still stays closed."""
-    monkeypatch.setattr(jsonschema_codec, "_BRANCH_NAME_BUDGET", 0)
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 0)
     schema = from_json_schema(
         {
             "properties": {

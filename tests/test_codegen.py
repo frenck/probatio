@@ -61,7 +61,7 @@ from probatio import (
 )
 from probatio._codegen import _emitters, compile_mapping
 from probatio._engine import _MappingValidator
-from probatio.codecs.jsonschema import (
+from probatio.codecs.jsonschema._nodes import (
     _ContainsCount,
     _DeferredRef,
     _JsonNumberType,
