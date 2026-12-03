@@ -802,6 +802,7 @@ def test_default_to_under_maybe_keeps_its_default_as_written(
         pytest.param(
             All(DefaultTo(5), int), {"default": 5, "type": "integer"}, id="fits"
         ),
+        pytest.param(All(int, DefaultTo(5.0)), {"type": "integer"}, id="float"),
     ],
 )
 def test_an_all_drops_a_default_its_type_turns_away(

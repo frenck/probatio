@@ -3642,13 +3642,12 @@ _JSON_TYPE_BY_PYTHON_TYPE: tuple[tuple[type, str], ...] = (
 def _json_types(value: Any) -> set[str]:
     """Return the JSON types a JSON-safe value has.
 
-    An integral number is an ``integer`` and a ``number`` both, and a ``bool``
-    is a ``boolean`` only, however Python compares it.
+    An ``int`` is an ``integer`` and a ``number`` both, and a ``bool`` is a
+    ``boolean`` only, however Python compares it. A ``float`` is a ``number``
+    only, even ``5.0``: JSON Schema 2020-12 calls it an integer, but OpenAPI
+    3.0 does not, and dropping the annotation is harmless where it would fit.
     """
-    integral = isinstance(value, int) or (
-        isinstance(value, float) and value.is_integer()
-    )
-    if integral and not isinstance(value, bool):
+    if isinstance(value, int) and not isinstance(value, bool):
         return {"integer", "number"}
 
     return {
