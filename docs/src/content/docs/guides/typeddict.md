@@ -98,6 +98,11 @@ class Partial(TypedDict, total=False):
 TypedDictSchema(Partial)({})  # {}
 ```
 
+A `ReadOnly` key (PEP 705, Python 3.13 and later) only forbids mutation, so it
+validates as the type it wraps and leaves presence alone. It combines with
+`Required` and `NotRequired` in either order: `ReadOnly[NotRequired[int]]` and
+`NotRequired[ReadOnly[int]]` are both an optional `int`.
+
 ## Annotations drive the validators
 
 Each field's annotation becomes a validator. The mapping is deep, not just the
@@ -188,7 +193,10 @@ The two share the annotation engine, so the [dataclasses
 guide](/guides/dataclasses/) covers the rest, and it all behaves the same with a
 `TypedDict`:
 
-- The [annotation mapping table](/guides/dataclasses/#annotations-drive-the-validators).
+- The [annotation mapping table](/guides/dataclasses/#annotations-drive-the-validators),
+  including type aliases and `TypeVar`s, and the
+  [annotations that are refused](/guides/dataclasses/#annotations-that-are-refused)
+  when the schema is built.
 - [Coercing a field's type](/guides/dataclasses/#coercing-a-fields-type) with an
   `Annotated` hint.
 - [Recursive](/guides/dataclasses/#recursive-dataclasses) and mutually recursive

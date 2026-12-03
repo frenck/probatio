@@ -92,7 +92,12 @@ repeat("ab", "3")  # 'ababab'
 The full annotation mapping is the one
 [dataclasses use](/guides/dataclasses/#annotations-drive-the-validators): unions
 become `Any`, `X | None` becomes `Maybe`, and a parameter typed as a dataclass
-validates a mapping into an instance.
+validates a mapping into an instance. A type alias or a bound `TypeVar` validates
+as what it stands for. An annotation that cannot be validated, like
+`Iterable[int]` or `typing.Self`, is
+[refused](/guides/dataclasses/#annotations-that-are-refused) with a `SchemaError`
+when the decorator is applied, not on the first call. A return annotation only
+counts when the return is validated.
 
 ```python
 from dataclasses import dataclass
