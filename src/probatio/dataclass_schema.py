@@ -387,6 +387,13 @@ def _refuse_named_tuple(annotation: TypingAny) -> _UnsupportedAnnotationError:
 # real alias eight deep by hand (``Pair[Pair[...]]``) is well past any sane schema.
 _ALIAS_EXPANSION_LIMIT = 8
 
+# How many type aliases, of any kind, may be expanding at once. Distinct aliases
+# each resolve, so the per-alias cap above never stops a long chain of them, but
+# every layer costs Python stack frames: a chain a thousand aliases deep would
+# overflow the stack mid-build. No real program nests 64 distinct aliases inside
+# one another, so past that the annotation is refused rather than crashed on.
+_ALIAS_DEPTH_LIMIT = 64
+
 
 class _ByIdentity:
     """Key an unhashable alias argument by the object itself, never by its repr.
@@ -447,6 +454,16 @@ def _alias_key(annotation: TypingAny) -> tuple[TypeAliasType, tuple[TypingAny, .
     )
 
 
+def _parameter_default(param: TypingAny) -> TypingAny:
+    """Return a type parameter's PEP 696 default, or the parameter itself if none.
+
+    Defaults arrived in Python 3.13; on 3.12 there is no ``has_default``, so every
+    parameter comes back as itself.
+    """
+    has_default = getattr(param, "has_default", None)
+    return param.__default__ if has_default is not None and has_default() else param
+
+
 def _alias_value(annotation: TypingAny) -> TypingAny:
     """Return what a type alias stands for, with a generic alias's arguments filled in.
 
@@ -463,19 +480,30 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
         raise _UnsupportedAnnotationError(
             annotation, f"cannot be validated: its value does not resolve ({exc})."
         ) from exc
-    if alias is annotation:
-        return value
-
     params = alias.__type_params__
-    args = get_args(annotation)
-    if len(args) != len(params) or not all(
-        isinstance(param, TypeVar) for param in params
-    ):
-        raise _UnsupportedAnnotationError(
-            annotation,
-            "cannot be validated: its arguments do not match the alias's type "
-            "parameters.",
-        )
+    if alias is annotation:
+        # Used bare: each parameter takes its PEP 696 default (``type Values[T =
+        # int]`` is ``list[int]``), and one without a default stays unbound, the way
+        # a type checker reads a bare generic alias (a bound still applies).
+        args = tuple(_parameter_default(param) for param in params)
+    else:
+        given = get_args(annotation)
+        missing = params[len(given) :]
+        defaults = tuple(_parameter_default(param) for param in missing)
+        if (
+            len(given) > len(params)
+            or not all(isinstance(param, TypeVar) for param in params)
+            or any(
+                default is param
+                for default, param in zip(defaults, missing, strict=True)
+            )
+        ):
+            raise _UnsupportedAnnotationError(
+                annotation,
+                "cannot be validated: its arguments do not match the alias's type "
+                "parameters.",
+            )
+        args = (*given, *defaults)
 
     substitution = dict(zip(params, args, strict=True))
     if isinstance(value, TypeVar):
@@ -536,20 +564,26 @@ def _alias_parts(
 def _guard_alias_growth(
     annotation: TypingAny, key: TypingAny, keys: Iterable[TypingAny]
 ) -> None:
-    """Refuse an alias once ``_ALIAS_EXPANSION_LIMIT`` uses of it are expanding.
+    """Refuse an alias that expands too deep to be translated.
 
-    ``keys`` are the alias keys already being expanded around this use. Only uses
-    of the same alias count, so a finite chain of distinct aliases always resolves.
+    ``keys`` are the alias keys already being expanded around this use. Once
+    ``_ALIAS_EXPANSION_LIMIT`` uses of the same alias are expanding, it keeps growing
+    its own arguments and never ends. Once ``_ALIAS_DEPTH_LIMIT`` aliases of any kind
+    are expanding, the chain is deeper than the stack can follow.
     """
     alias = key[0]
-    expanding = sum(
-        1 for other in keys if isinstance(other, tuple) and other[0] is alias
-    )
-    if expanding >= _ALIAS_EXPANSION_LIMIT:
+    expanding = [other for other in keys if isinstance(other, tuple)]
+    if sum(1 for other in expanding if other[0] is alias) >= _ALIAS_EXPANSION_LIMIT:
         raise _UnsupportedAnnotationError(
             annotation,
             "cannot be validated: the type alias expands without end, its "
             "recursion never repeats the same arguments.",
+        )
+    if len(expanding) >= _ALIAS_DEPTH_LIMIT:
+        raise _UnsupportedAnnotationError(
+            annotation,
+            f"cannot be validated: it nests more than {_ALIAS_DEPTH_LIMIT} type "
+            "aliases deep.",
         )
 
 
@@ -590,7 +624,7 @@ class _Unwrapped:
     aliases: list[TypingAny]
 
 
-def _unwrap(annotation: TypingAny) -> _Unwrapped:
+def _unwrap(annotation: TypingAny, *, through_annotated: bool = True) -> _Unwrapped:
     """Peel every wrapping layer off an annotation, down to the type it wraps.
 
     Walks ``_peel_step`` through any nesting of ``Annotated``, qualifiers, and type
@@ -604,11 +638,17 @@ def _unwrap(annotation: TypingAny) -> _Unwrapped:
     A chain of distinct aliases always resolves fully. An alias that wraps itself
     (``type W = Annotated[W, f]``) has no type under it and is refused, as is one
     that keeps growing its own arguments; nothing is ever silently dropped.
+
+    ``through_annotated=False`` stops at an ``Annotated``, returning it as the base.
+    Union tag routing and the trusted constructor use that: metadata can coerce or
+    reject, so a member or value behind it keeps its ordered validation.
     """
     metadata: list[TypingAny] = []
     qualifiers: list[TypingAny] = []
     aliases: list[TypingAny] = []
     while (layer := _peel_step(annotation)) is not None:
+        if not through_annotated and get_origin(annotation) is Annotated:
+            break
         if _is_alias_use(annotation):
             key = _alias_key(annotation)
             if key in aliases:
@@ -644,6 +684,10 @@ def _literal_values(
         key = _alias_key(arg)
         if key in seen:
             continue
+        # ``seen`` holds the aliases expanding around this member, so one that grows
+        # its arguments through Literal members (``type Grow[T] =
+        # Literal[Grow[list[T]], "a"]``) is still caught.
+        _guard_alias_growth(arg, key, seen)
         # Resolve the whole alias chain (``type Palette = Primary``). Python only
         # allows a Literal (or an alias of one) here, so metadata or a qualifier on
         # the way means the member is not one.
@@ -823,7 +867,14 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
     if origin in (TypingUnion, types.UnionType):
         return _union_to_schema(args, self_refs, extra)
     if origin is Literal:
-        return In(_literal_values(args))
+        values = _literal_values(args)
+        if not values:
+            # ``type Empty = Literal[Empty]``: an In([]) would reject everything.
+            raise _UnsupportedAnnotationError(
+                annotation,
+                "cannot be validated: it has no values once its aliases are expanded.",
+            )
+        return In(values)
     if not args:
         # A bare generic alias (``typing.List``, ``typing.Dict``): no element type
         # to descend into, so validate the container type itself.
@@ -834,6 +885,13 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
         # A generic NamedTuple (``Point[int]``) has the class as its origin, so it
         # would otherwise fall through to the same fieldless ``isinstance`` check.
         raise _refuse_named_tuple(annotation)
+    if is_typeddict(origin):
+        # A TypedDict has no runtime type, so the ``isinstance`` fallback below would
+        # raise a TypeError on the first call.
+        raise _UnsupportedAnnotationError(
+            annotation,
+            "cannot be validated: generic TypedDicts are not supported yet.",
+        )
     if origin is list:
         return [_annotation_to_schema(args[0], self_refs, extra)]
     if origin is set:
@@ -910,8 +968,11 @@ def _literal_tags(dataclass_type: type) -> dict[str, TypingAny]:
     """
     tags: dict[str, TypingAny] = {}
     hints = get_type_hints(dataclass_type, include_extras=True)
-    for name, annotation in hints.items():
-        base = _unwrap(_field_annotation(annotation)).base
+    for field in _iter_init_fields(dataclass_type):
+        # Only constructor fields, the ones the schema validates: an ``init=False``
+        # field never comes from the input, and its alias may not even resolve.
+        name = field.name
+        base = _unwrap(_field_annotation(hints[name])).base
         if get_origin(base) is Literal:
             # Flattened like the field's own validator, so ``Literal[Both]`` for
             # ``type Both = Literal["a", "b"]`` is two values, not one tag.
@@ -931,8 +992,13 @@ def _build_discriminant(
     single-value ``Literal`` differs across members. The returned discriminant
     reads that field from the input and selects the one matching member.
     """
-    # A member may name its dataclass through an alias or an ``Annotated``.
-    bases = [_unwrap(member_type).base for member_type in member_types]
+    # A member may name its dataclass through an alias or a qualifier. An
+    # ``Annotated`` member stays opaque: its metadata may coerce the input (even
+    # rewrite the tag), so the union keeps trying the members in order.
+    bases = [
+        _unwrap(member_type, through_annotated=False).base
+        for member_type in member_types
+    ]
     if not all(_is_dataclass_type(base) for base in bases):
         return None
 
@@ -1507,23 +1573,30 @@ def _mentions_dataclass(
     return any(_mentions_dataclass(arg, seen) for arg in get_args(base))
 
 
-def _is_dict_shaped(annotation: TypingAny) -> bool:
-    """Whether a value of ``annotation`` can arrive as a ``dict`` at runtime.
+def _may_accept_dict(annotation: TypingAny) -> bool:
+    """Whether a value of ``annotation`` might be a ``dict`` at runtime.
 
-    A single-dataclass union dispatches on ``isinstance(value, dict)``, so any
-    alternative a dict satisfies is ambiguous with the dataclass branch and must fall
-    back to validation: a plain ``dict``, a ``Mapping``/``MutableMapping`` (whose
-    origin is ``collections.abc.Mapping``, not ``dict``), or a ``TypedDict`` (a plain
-    dict at runtime). Without this, a mapping input would be fed to the dataclass
-    constructor instead of passing through as the mapping alternative.
+    A single-dataclass union dispatches on ``isinstance(value, dict)``, so it is only
+    safe when every other alternative is known *not* to accept a dict; anything else
+    falls back to validation. Known safe: a ``Literal`` (its values are hashable,
+    never a dict) and a class that is neither a ``Mapping`` nor a base of ``dict``.
+    Everything else counts as accepting one: a ``dict``, a ``Mapping``, a
+    ``TypedDict``, ``object``, ``Any``, a ``TypeVar``, an ``Annotated`` (its
+    metadata may change the value), and any form this cannot see into.
     """
-    annotation = _unwrap(annotation).base
-    if is_typeddict(annotation):
-        return True
-    if isinstance(annotation, type):
-        return issubclass(annotation, Mapping)
+    annotation = _unwrap(annotation, through_annotated=False).base
     origin = get_origin(annotation)
-    return isinstance(origin, type) and issubclass(origin, Mapping)
+    if origin is Literal:
+        return False
+
+    runtime_type = origin if origin is not None else annotation
+    if not isinstance(runtime_type, type) or is_typeddict(runtime_type):
+        return True
+    try:
+        return issubclass(dict, runtime_type) or issubclass(runtime_type, Mapping)
+    except TypeError:
+        # A Protocol that is not runtime checkable cannot answer; assume it might.
+        return True
 
 
 def _union_expr(
@@ -1554,11 +1627,11 @@ def _union_expr(
             return f"({inner} if {var} is not None else None)"
         return inner
 
-    bases = [_unwrap(member).base for member in non_none]
+    bases = [_unwrap(member, through_annotated=False).base for member in non_none]
     in_dataclasses = [base for base in bases if _is_dataclass_type(base)]
     plain = [base for base in bases if not _is_dataclass_type(base)]
     if len(in_dataclasses) == 1 and not any(
-        _mentions_dataclass(member) or _is_dict_shaped(member) for member in plain
+        _mentions_dataclass(member) or _may_accept_dict(member) for member in plain
     ):
         sub = _build_constructor(in_dataclasses[0], building)
         if sub is None:
@@ -1584,11 +1657,13 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     trusted); a dataclass recurses into its own constructor; a ``list``, an
     ``Optional``, or a single-dataclass ``Union`` recurses into its element or member.
 
-    Wrappers (``Annotated``, qualifiers, aliases) are looked through: the trusted
-    path skips their validators anyway. ``building`` also holds the aliases being
-    built, so a recursive alias falls back to validating instead of looping.
+    Aliases and qualifiers are looked through. An ``Annotated`` is not: its metadata
+    may coerce or reject, so a dataclass behind it is left to validation, while a
+    plain value behind it passes through as any plain value does. ``building`` also
+    holds the aliases being built, so a recursive alias falls back to validating
+    instead of looping.
     """
-    unwrapped = _unwrap(annotation)
+    unwrapped = _unwrap(annotation, through_annotated=False)
     if any(key in building for key in unwrapped.aliases):
         return None
     building = building | set(unwrapped.aliases)

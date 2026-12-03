@@ -154,9 +154,12 @@ An alias carries its `Annotated` metadata along, `Key` included: a field typed
 `Port`, for `type Port = Annotated[int, Key(alias="p")]`, reads its value from
 `"p"`. An outer `Annotated[Port, ...]` adds its metadata after the alias's own,
 and, as anywhere, a field takes at most one `Key`. The result is the same as
-writing the whole annotation inline, through any mix and depth of aliases,
-`Annotated`, `Final`, `ReadOnly`, and `NotRequired`, and that includes a union
-tag. A `Literal` can list an alias of another `Literal` as a member, directly or
+writing the whole annotation inline, through any mix of aliases, `Annotated`,
+`Final`, `ReadOnly`, and `NotRequired`. There are two depth limits: one generic
+alias nested inside itself more than eight deep (`Identity[Identity[...]]`), or a
+chain of more than 64 aliases, is refused. A bare generic alias takes its
+parameter defaults (Python 3.13 and later), so `type Values[T = int] = list[T]`
+used as `Values` is a `list[int]`. A `Literal` can list an alias of another `Literal` as a member, directly or
 through more aliases: `Literal[Primary, "green"]`, for
 `type Primary = Literal["red", "blue"]`, accepts all three values. An alias that
 only wraps itself (`type W = Annotated[W, f]`) has no type under it and is

@@ -52,6 +52,7 @@ from probatio import (
     TypedDictSchema,
     probatio,
 )
+from probatio.dataclass_schema import _build_discriminant
 from probatio.humanize import humanize_error
 
 if sys.version_info >= (3, 13):
@@ -90,6 +91,14 @@ type CircleTag = Literal["circle"]
 type Nested = list[Nested]
 type SelfWrappedLiteral = Annotated[SelfWrappedLiteral, "doc"]
 type NodeList = list[TreeNode]
+type AliasedRoutedA = RoutedA
+type ChildAlias = Child
+type Broken = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
+type Grow[T] = Literal[Grow[list[T]], "a"]
+type Empty = Literal[Empty]
+type IntRecord = GenericRecord[int]
+type IntBox = GenericBox[int]
+type BoundedList[T: int] = list[T]
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
 
 Bounded = TypeVar("Bounded", bound=int)
@@ -183,6 +192,56 @@ class TreeNode:
 
     name: str
     children: NodeList = field(default_factory=list)
+
+
+@dataclass
+class RoutedA:
+    """A tagged member reachable from a "b" tag through a coercer."""
+
+    kind: Literal["a"]
+    radius: int
+
+
+@dataclass
+class RoutedB:
+    """The member the raw "b" tag names."""
+
+    kind: Literal["b"]
+
+
+def _rewrite_tag(value: typing.Any) -> typing.Any:
+    """Turn a "b" tag into an "a" tag, leaving anything else alone."""
+    if isinstance(value, dict) and value.get("kind") == "b":
+        return {**value, "kind": "a"}
+    return value
+
+
+@dataclass
+class TaggedWithCache:
+    """A tagged member with an ``init=False`` field typed by a broken alias."""
+
+    kind: Literal["x"]
+    cache: Broken = field(init=False, default=None)
+
+
+class GenericRecord[T](TypedDict):
+    """A generic TypedDict, which is not supported yet."""
+
+    value: T
+
+
+@dataclass
+class GenericBox[T]:
+    """A generic dataclass, which stays on its isinstance path for now."""
+
+    item: T
+
+
+class Pingable(typing.Protocol):
+    """A Protocol that is not runtime checkable, so class checks raise."""
+
+    def ping(self) -> None:
+        """Answer a ping."""
 
 
 class Point(NamedTuple):
@@ -940,6 +999,145 @@ def test_construct_with_a_typevar_field_validates() -> None:
         value: Bounded  # type: ignore[valid-type]
 
     assert DataclassSchema(Box).construct({"value": 1}).value == 1
+
+
+def test_annotated_union_member_keeps_its_coercer_before_routing() -> None:
+    """An Annotated member is tried in order, so its coercer can rewrite the tag."""
+    schema = DataclassSchema(
+        _holder(Annotated[RoutedA, Coerce(_rewrite_tag)] | RoutedB)
+    )
+    assert schema({"value": {"kind": "b", "radius": 1}}).value == RoutedA("a", 1)
+
+
+def test_alias_union_member_still_routes_by_tag() -> None:
+    """A plain alias member still gets the tag discriminator; an Annotated one not."""
+    assert _build_discriminant([AliasedRoutedA, RoutedB], [object, object])
+    assert (
+        _build_discriminant(
+            [Annotated[RoutedA, Coerce(_rewrite_tag)], RoutedB], [object, object]
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [Annotated[Child, "doc"] | object, Child | object],
+    ids=["annotated", "plain"],
+)
+def test_construct_does_not_dispatch_a_dict_another_member_accepts(
+    annotation: typing.Any,
+) -> None:
+    """A dict ``object`` accepts is not fed to the dataclass constructor."""
+    schema = DataclassSchema(_holder(annotation))
+    data = {"value": {"x": 1}}
+    assert schema.construct(data).value == schema(data).value == {"x": 1}
+
+
+def test_construct_fast_path_through_a_plain_alias() -> None:
+    """A plain alias of a dataclass keeps the generated fast constructor."""
+    schema = DataclassSchema(_holder(ChildAlias | int))
+    assert schema._fast_constructor() is not None
+    assert schema.construct({"value": {"name": "a"}}).value == Child("a")
+    assert schema.construct({"value": 5}).value == 5
+
+
+def test_construct_fast_path_beside_a_literal() -> None:
+    """A Literal alternative never holds a dict, so the fast constructor is kept."""
+    schema = DataclassSchema(_holder(Child | Literal["none"]))
+    assert schema._fast_constructor() is not None
+    assert schema.construct({"value": "none"}).value == "none"
+    assert schema.construct({"value": {"name": "a"}}).value == Child("a")
+
+
+def test_construct_beside_a_protocol_falls_back() -> None:
+    """A Protocol that cannot answer class checks counts as maybe holding a dict."""
+    schema = DataclassSchema(_holder(Child | Pingable))
+    assert schema._fast_constructor() is None
+    assert schema.construct({"value": {"name": "a"}}).value == Child("a")
+
+
+def test_union_tags_ignore_fields_outside_the_constructor() -> None:
+    """An init=False field with a broken alias does not break tag detection."""
+    schema = DataclassSchema(_holder(TaggedWithCache | RoutedB))
+    assert schema({"value": {"kind": "x"}}).value.kind == "x"
+    assert schema({"value": {"kind": "b"}}).value == RoutedB("b")
+
+
+def test_alias_chain_past_the_depth_cap_is_refused() -> None:
+    """1,200 distinct aliases around int are refused with a SchemaError, not a crash."""
+    with pytest.raises(SchemaError, match="field 'value' of 'Holder': ") as caught:
+        DataclassSchema(_holder(_alias_chain(int, 1200)))
+    assert caught.match("nests more than 64 type aliases deep")
+
+
+def test_alias_chain_within_the_depth_cap_resolves() -> None:
+    """A long but finite chain of distinct aliases still resolves."""
+    _assert_same_as_inline(
+        _alias_chain(Annotated[int, Key(alias="v")], 60),
+        Annotated[int, Key(alias="v")],
+        [{"v": 1}, {"v": "x"}],
+    )
+
+
+def test_literal_alias_growing_through_its_members_is_refused() -> None:
+    """``type Grow[T] = Literal[Grow[list[T]], "a"]`` is refused, not overflowed."""
+    with pytest.raises(SchemaError, match="expands without end"):
+        DataclassSchema(_holder(Grow[int]))
+
+
+def test_literal_alias_with_no_values_is_refused() -> None:
+    """``type Empty = Literal[Empty]`` has no values, so it is refused."""
+    with pytest.raises(SchemaError, match="has no values"):
+        DataclassSchema(_holder(Empty))
+
+
+@pytest.mark.parametrize(
+    "annotation", [GenericRecord[int], IntRecord], ids=["inline", "alias"]
+)
+def test_generic_typeddict_is_refused(annotation: typing.Any) -> None:
+    """A parameterized TypedDict is refused instead of failing on the first call."""
+    with pytest.raises(SchemaError, match="generic TypedDicts are not supported yet"):
+        DataclassSchema(_holder(annotation))
+
+
+def test_alias_of_a_generic_dataclass_matches_inline() -> None:
+    """An alias of ``GenericBox[int]`` behaves exactly like the inline annotation."""
+    _assert_same_as_inline(
+        IntBox,
+        GenericBox[int],
+        [{"value": GenericBox(1)}, {"value": {"item": 1}}, {"value": 1}],
+    )
+
+
+def test_bare_generic_alias_keeps_its_bound() -> None:
+    """A bare generic alias leaves its parameter unbound, but the bound applies."""
+    _assert_same_as_inline(BoundedList, list[int], [{"value": [1]}, {"value": ["x"]}])
+
+
+@needs_read_only
+def test_bare_generic_alias_takes_its_parameter_default() -> None:
+    """``type Values[T = int] = list[T]`` used bare validates as list[int]."""
+    param = TypeVar("param", default=int)  # type: ignore[call-arg]
+    values = typing.TypeAliasType("Values", list[param], type_params=(param,))  # type: ignore[valid-type]
+    schema = DataclassSchema(_holder(values))
+    assert schema({"value": [1]}).value == [1]
+    with pytest.raises(MultipleInvalid):
+        schema({"value": ["x"]})
+    _assert_same_as_inline(values, list[int], [{"value": [1]}, {"value": ["x"]}])
+
+
+@needs_read_only
+def test_partially_applied_alias_takes_the_remaining_defaults() -> None:
+    """``type Pair[K, V = int] = dict[K, V]`` used as Pair[str] is dict[str, int]."""
+    key = TypeVar("key")
+    value = TypeVar("value", default=int)  # type: ignore[call-arg]
+    pair = typing.TypeAliasType("Pair", dict[key, value], type_params=(key, value))  # type: ignore[valid-type]
+    _assert_same_as_inline(
+        pair[str],
+        dict[str, int],
+        [{"value": {"a": 1}}, {"value": {"a": "x"}}, {"value": {1: 1}}],
+    )
 
 
 # TypeVars
