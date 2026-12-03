@@ -345,15 +345,18 @@ def test_detector_refuses_patterns_too_costly_to_read() -> None:
     nesting = 1000
     pattern = "(a{" * nesting + "}" + "x" * nesting + "){2}" * nesting
 
-    tracemalloc.start()
+    # Timed on its own: tracing allocations slows the guard several times over.
     start = time.perf_counter()
+    assert is_catastrophic(pattern) is True
+    assert time.perf_counter() - start < 2.0
+
+    tracemalloc.start()
     try:
-        assert is_catastrophic(pattern) is True
+        is_catastrophic(pattern)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
 
-    assert time.perf_counter() - start < 2.0
     assert peak < 32_000_000
 
 
