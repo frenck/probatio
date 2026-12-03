@@ -7,6 +7,7 @@ an untrusted schema (a JSON Schema document) or recurses through ``Self``.
 from __future__ import annotations
 
 import gc
+import sys
 import time
 import tracemalloc
 import weakref
@@ -292,6 +293,10 @@ def test_detector_bounds_deeply_nested_nullable_groups() -> None:
     assert time.perf_counter() - start < 1.0
 
 
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython",
+    reason="relies on reference counting freeing an object without the collector",
+)
 @pytest.mark.parametrize("pattern", ["(ab)", "(a+)+", "((a)|(b))*c"])
 def test_detector_leaves_no_reader_cycle_behind(
     pattern: str, monkeypatch: pytest.MonkeyPatch
