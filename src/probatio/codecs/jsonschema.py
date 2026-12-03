@@ -43,6 +43,7 @@ from probatio.codecs._shared import (
     UniqueChain,
     abandoned_group_names,
     bare_bounds,
+    base64_string,
     claimed_canonical_name,
     claimed_canonical_names,
     compared_members,
@@ -54,6 +55,7 @@ from probatio.codecs._shared import (
     decoded_renderer,
     default_to_schema,
     demands_presence,
+    drop_unfit_default,
     ecma_pattern,
     either,
     encoding_root,
@@ -90,6 +92,7 @@ from probatio.codecs._shared import (
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
+    string_format,
     tagged_format,
     temporal_format,
     with_cross_type_twins,
@@ -1232,7 +1235,7 @@ def _convert_all(
     # A scoped keyword that disagrees with the rest moves into an ``allOf`` of
     # its own, and the rest stays on top: there an All around this one can still
     # see the type it carries.
-    retargeted = settle_bounds(merged, unscoped)
+    retargeted = drop_unfit_default(settle_bounds(merged, unscoped))
     merged = _merge_parts([retargeted, *scoped])
     if merged is None:
         branches = [*retargeted.get("allOf", []), *scoped]
@@ -1517,7 +1520,7 @@ def _convert_misc(node: Any) -> dict[str, Any] | None:
     if isinstance(node, Duration | AsTimedelta):
         # ``duration`` is the standard JSON Schema format for an ISO 8601 duration
         # (draft 2019-09 onward), the string these validators accept.
-        return {"type": "string", "format": "duration"}
+        return string_format("duration")
 
     return default_to_schema(node)
 
@@ -1526,7 +1529,7 @@ def _convert_typed(node: Any) -> dict[str, Any] | None:
     """Render the network, identifier, and numeric-bound validators."""
     for validator_type, json_format in FORMAT_BY_TYPE.items():
         if isinstance(node, validator_type):
-            return {"type": "string", "format": json_format}
+            return string_format(json_format)
 
     if isinstance(node, STRING_TYPES):
         return {"type": "string"}
@@ -1538,7 +1541,7 @@ def _convert_typed(node: Any) -> dict[str, Any] | None:
         return {"type": "number", "minimum": _PERCENT_MIN, "maximum": _PERCENT_MAX}
 
     if isinstance(node, Base64):
-        return {"type": "string", "contentEncoding": "base64"}
+        return base64_string()
 
     return None
 
@@ -1549,10 +1552,10 @@ def _convert_named(node: Any) -> dict[str, Any] | None:
         return {"type": "boolean"}
 
     if node is Email:
-        return {"type": "string", "format": "email"}
+        return string_format("email")
 
     if node in (Url, FqdnUrl):
-        return {"type": "string", "format": "uri"}
+        return string_format("uri")
 
     if is_one_of(node, _STRING_FUNCS):
         return {"type": "string"}

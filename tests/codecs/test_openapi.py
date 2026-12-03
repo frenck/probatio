@@ -793,6 +793,70 @@ def test_default_to_under_maybe_keeps_its_default_as_written(
     assert to_openapi(schema, openapi_version=version, strict=True) == expected
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "expected"),
+    [
+        pytest.param(All(str, DefaultTo(5)), {"type": "string"}, id="after"),
+        pytest.param(All(DefaultTo(5), str), {"type": "string"}, id="before"),
+        pytest.param(
+            All(DefaultTo(5), int), {"default": 5, "type": "integer"}, id="fits"
+        ),
+    ],
+)
+def test_an_all_drops_a_default_its_type_turns_away(
+    validator: object, expected: dict[str, Any], version: str
+) -> None:
+    """A merged ``default`` of another JSON type than ``type`` can never apply."""
+    document = to_openapi(Schema(validator), openapi_version=version)
+
+    assert document == expected
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("3.0", {"type": "string", "nullable": True}),
+        ("3.1.0", {"anyOf": [{"type": "null"}, {"type": "string"}]}),
+    ],
+)
+def test_maybe_around_an_all_with_an_unfit_default_drops_it(
+    version: str, expected: dict[str, Any]
+) -> None:
+    """Admitting null afterwards does not bring back a default the type turned away."""
+    document = to_openapi(
+        Schema(Maybe(All(str, DefaultTo(5)))), openapi_version=version
+    )
+
+    assert document == expected
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+
+
+def test_an_all_drops_a_default_its_3_0_schema_turns_away() -> None:
+    """The 3.0 document is a valid Schema Object, with no default it rejects."""
+    document = to_openapi(Schema(All(str, DefaultTo(5))))
+
+    assert "default" not in document
+    OAS30Validator.check_schema(document)
+    # 3.0 requires a default to satisfy its schema, and this one never did.
+    assert not OAS30Validator(document).is_valid(5)
+
+
+def test_an_all_keeps_a_null_default_beside_nullable() -> None:
+    """On 3.0 ``nullable`` admits a null default beside ``type``."""
+
+    def hook(node: object) -> object:
+        """Render ``str`` as a nullable string with a null default."""
+        if node is str:
+            return {"type": "string", "nullable": True, "default": None}
+        return UNSUPPORTED
+
+    rendered = to_openapi(Schema(All(str)), custom_serializer=hook)
+
+    assert rendered == {"type": "string", "nullable": True, "default": None}
+
+
 def test_new_string_validators_to_openapi() -> None:
     """A character-class validator renders as a string; Base64 adds contentEncoding."""
     assert to_openapi(Schema(Alpha())) == {"type": "string"}
@@ -2841,6 +2905,32 @@ def test_match_keeps_a_backspace_class_and_an_ascii_pattern() -> None:
         "type": "string",
         "pattern": r"^\D\b",
     }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("branches", "value"),
+    [
+        pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
+        pytest.param([Email(), str], "abc", id="email"),
+        pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Date(), str], "abc", id="date"),
+        pytest.param([IPv4Address(), str], "abc", id="ipv4"),
+        pytest.param([UUID(), str], "abc", id="uuid"),
+        pytest.param([Base64(), str], "!", id="base64"),
+        pytest.param([probatio.Lower, int], 1, id="bare_format"),
+    ],
+)
+def test_an_exactly_one_some_of_over_a_format_falls_back(
+    branches: list[object], value: object, version: str
+) -> None:
+    """A ``format`` is an annotation, so ``oneOf`` would see two branches match."""
+    schema = Schema(probatio.SomeOf(branches, min_valid=1, max_valid=1))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, value)
+    assert "oneOf" not in document
+    assert _validates(document, version, value)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

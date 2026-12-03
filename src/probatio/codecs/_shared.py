@@ -1890,7 +1890,7 @@ def render_type_scoped(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
 
 def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
     """Render a decoded ``date-time`` or ``time`` back to its format."""
-    return {"type": "string", "format": node.__probatio_json_format__}
+    return string_format(node.__probatio_json_format__)
 
 
 def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
@@ -3514,6 +3514,30 @@ STRING_TYPES = (
 )
 
 
+def string_format(json_format: str) -> dict[str, Any]:
+    """Render a string with a ``format``, and record it as a widening.
+
+    A ``format`` is an annotation unless the consumer asserts formats, and even
+    asserted, its reading and the validator's part ways at the edges. So the
+    rendering accepts more than its validator. On its own that is the allowed
+    direction, but an exactly-one ``oneOf`` around it has to know (see
+    ``note_widening``): ``SomeOf([Email(), str], 1, 1)`` takes ``"abc"``, which
+    both branches of a ``oneOf`` match when nobody asserts ``email``.
+    """
+    note_widening()
+    return {"type": "string", "format": json_format}
+
+
+def base64_string() -> dict[str, Any]:
+    """Render a ``Base64`` string, and record it as a widening.
+
+    ``contentEncoding`` is an annotation too, never asserted, so it widens the
+    way a ``format`` does (see ``string_format``).
+    """
+    note_widening()
+    return {"type": "string", "contentEncoding": "base64"}
+
+
 def tagged_format(node: Any) -> dict[str, Any] | None:
     """Render a validator that names its string ``format``, or None if it names none.
 
@@ -3527,7 +3551,7 @@ def tagged_format(node: Any) -> dict[str, Any] | None:
     if json_format is None:
         return None
 
-    return {"type": "string", "format": json_format}
+    return string_format(json_format)
 
 
 # The date and time validators, string and ``As*`` parser alike, with the
@@ -3557,7 +3581,7 @@ def temporal_format(node: Any) -> dict[str, Any] | None:
         if node.format != getattr(node, "DEFAULT_FORMAT", None):
             return {"type": "string"}
 
-        return {"type": "string", "format": json_format}
+        return string_format(json_format)
 
     return None
 
@@ -3576,3 +3600,55 @@ def default_to_schema(node: Any) -> dict[str, Any] | None:
 
     default = json_safe(node.default())
     return {} if default is UNREPRESENTABLE else {"default": default}
+
+
+def drop_unfit_default(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop a merged ``default`` the ``type`` beside it turns away.
+
+    ``All(str, DefaultTo(5))`` merges to ``{"type": "string", "default": 5}``.
+    OpenAPI 3.0 requires a ``default`` to satisfy the schema it sits in, and the
+    default can never apply anyway: ``str`` turns ``None`` away before
+    ``DefaultTo`` would replace it. Only the JSON type is compared, with an
+    OpenAPI 3.0 ``nullable`` admitting null, and dropping an annotation never
+    changes what the document accepts.
+    """
+    declared = schema.get("type")
+    if "default" not in schema or not isinstance(declared, str):
+        return schema
+
+    allowed = {declared, "null"} if schema.get("nullable") is True else {declared}
+    if allowed & _json_types(schema["default"]):
+        return schema
+
+    return {key: value for key, value in schema.items() if key != "default"}
+
+
+# The JSON type of each JSON-safe Python type but the numbers, which
+# ``_json_types`` reads on their own.
+_JSON_TYPE_BY_PYTHON_TYPE: tuple[tuple[type, str], ...] = (
+    (type(None), "null"),
+    (bool, "boolean"),
+    (float, "number"),
+    (str, "string"),
+    (list, "array"),
+    (dict, "object"),
+)
+
+
+def _json_types(value: Any) -> set[str]:
+    """Return the JSON types a JSON-safe value has.
+
+    An integral number is an ``integer`` and a ``number`` both, and a ``bool``
+    is a ``boolean`` only, however Python compares it.
+    """
+    integral = isinstance(value, int) or (
+        isinstance(value, float) and value.is_integer()
+    )
+    if integral and not isinstance(value, bool):
+        return {"integer", "number"}
+
+    return {
+        json_type
+        for python_type, json_type in _JSON_TYPE_BY_PYTHON_TYPE
+        if isinstance(value, python_type)
+    }

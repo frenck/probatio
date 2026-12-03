@@ -36,6 +36,7 @@ from probatio.codecs._shared import (
     UniqueChain,
     abandoned_group_names,
     bare_bounds,
+    base64_string,
     claimed_canonical_name,
     claimed_canonical_names,
     compared_members,
@@ -48,6 +49,7 @@ from probatio.codecs._shared import (
     decoded_renderer,
     default_to_schema,
     demands_presence,
+    drop_unfit_default,
     ecma_pattern,
     either,
     encoding_root,
@@ -83,6 +85,7 @@ from probatio.codecs._shared import (
     settle_bounds,
     some_of_after_dropped_keys,
     standalone,
+    string_format,
     tagged_format,
     temporal_format,
     widenings,
@@ -1381,6 +1384,8 @@ def _oa_combinator(
     if isinstance(node, NotIn):
         return _oa_not_in(node)
     if is_one_of(node, _OPENAPI_FORMATS):
+        # A ``format`` widens (see ``string_format``), and this one has no type.
+        note_widening()
         return {"format": _OPENAPI_FORMATS[node]}
 
     if isinstance(node, Msg):
@@ -1489,7 +1494,7 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
             _open("the per-position types of an ExactSequence on OpenAPI 3.0")
         return {"type": "array", "minItems": count, "maxItems": count}
     if isinstance(node, Duration | AsTimedelta):
-        return {"type": "string", "format": "duration"}
+        return string_format("duration")
     return None
 
 
@@ -1570,7 +1575,7 @@ def _oa_typed(node: Any) -> dict[str, Any] | None:
     """Render the network, identifier, and numeric-bound validators."""
     for validator_type, json_format in FORMAT_BY_TYPE.items():
         if isinstance(node, validator_type):
-            return {"type": "string", "format": json_format}
+            return string_format(json_format)
 
     if isinstance(node, STRING_TYPES):
         return {"type": "string"}
@@ -1583,7 +1588,7 @@ def _oa_typed(node: Any) -> dict[str, Any] | None:
             "maximum": _OA_PERCENT_MAX,
         }
     if isinstance(node, Base64):
-        return {"type": "string", "contentEncoding": "base64"}
+        return base64_string()
 
     return None
 
@@ -1723,7 +1728,7 @@ def _oa_merge_parts(
         all_of = [standalone(part) for part in all_of]
         return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
 
-    settled = settle_bounds(merged, all_of)
+    settled = drop_unfit_default(settle_bounds(merged, all_of))
     return _widen_for_ensure_list(settled, version, leading=leading)
 
 

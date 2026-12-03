@@ -73,9 +73,13 @@ voluptuous-openapi leaves them open or says more than the validator does.
 `uri`; the bare names, never called, keep voluptuous-openapi's untyped `format`.
 `Datetime`, `Date`, `Time` and their `As*` parsers carry a `format` only in their
 ISO form: a custom `strptime` format reads strings like `"2024"`, which no
-`date-time` is, so it renders as a plain string. A `DefaultTo` accepts any value,
-so all it carries is its default, as a `default` annotation, or nothing when the
-default has no JSON form:
+`date-time` is, so it renders as a plain string. A `format` is an annotation
+unless the consumer asserts it, so an exactly-one `SomeOf` over one renders
+`anyOf`: under `oneOf` a value both branches match would be turned away. A
+`DefaultTo` accepts any value, so all it carries is its default, as a `default`
+annotation, or nothing when the default has no JSON form. Merged beside a `type`
+its JSON type does not match, as in `All(str, DefaultTo(5))`, the default is left
+out, since 3.0 requires it to satisfy its schema and it could never apply:
 
 ```python
 from probatio import Datetime, DefaultTo, Email, Schema, to_openapi
