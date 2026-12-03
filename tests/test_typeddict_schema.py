@@ -756,6 +756,8 @@ def test_legacy_extra_items_metadata_reads_as_undeclared(
 ) -> None:
     """Without the NoExtraItems sentinel, ``None`` and ``False`` declare nothing."""
     monkeypatch.delattr(typing_extensions, "NoExtraItems")
+    # From Python 3.15 typing has PEP 728 (and the sentinel) itself.
+    monkeypatch.delattr(typing, "NoExtraItems", raising=False)
     with pytest.raises(MultipleInvalid) as caught:
         TypedDictSchema(_LegacyShaped)({"name": "a", "x": None})
     assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
