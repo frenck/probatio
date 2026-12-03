@@ -2103,6 +2103,22 @@ def test_an_anchor_that_cannot_be_resolved_is_refused(
         from_json_schema(document)
 
 
+def test_an_anchor_under_a_component_named_like_a_keyword_resolves() -> None:
+    """An OpenAPI component called default is a schema, so its anchor resolves."""
+    document = {
+        "components": {
+            "schemas": {"default": {"$anchor": "item", "type": "integer"}},
+            "parameters": {"p": {"schema": {"$anchor": "other", "type": "string"}}},
+        },
+        "type": "array",
+        "items": {"$ref": "#item"},
+    }
+
+    assert from_json_schema(document)([1, 2]) == [1, 2]
+    with pytest.raises(Invalid):
+        from_json_schema(document)(["x"])
+
+
 def test_a_shared_reference_under_a_nested_id_is_still_refused() -> None:
     """One $ref dict used inside and outside a nested $id is refused, whichever is walked first."""
     shared = {"$ref": "#x"}

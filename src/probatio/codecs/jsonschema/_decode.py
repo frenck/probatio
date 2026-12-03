@@ -662,16 +662,38 @@ def _anchor_index(
             nested_refs.add(unquote(ref[1:]))
 
         for keyword, child in node.items():
-            if keyword in _DATA_KEYWORDS:
-                continue
-
-            if keyword in _SCHEMA_MAP_KEYWORDS and isinstance(child, dict):
-                pending.extend((subschema, embedded) for subschema in child.values())
-                continue
-
-            pending.append((child, embedded))
+            pending.extend(
+                (walked, embedded) for walked in _anchor_walk(keyword, child)
+            )
 
     return index, frozenset(nested_refs)
+
+
+def _anchor_walk(keyword: str, child: Any) -> list[Any]:
+    """Return what the anchor walk visits next under one keyword of a schema.
+
+    A data keyword holds no schema. A keyword mapping names to subschemas hands
+    over the subschemas themselves, so a name that spells a keyword is not read
+    as one. Anything else is walked as it is.
+    """
+    if keyword in _DATA_KEYWORDS:
+        return []
+
+    if keyword in _SCHEMA_MAP_KEYWORDS and isinstance(child, dict):
+        return list(child.values())
+
+    if keyword == "components" and isinstance(child, dict):
+        # OpenAPI keeps its named schemas one level down, under
+        # ``components.schemas``: those names are not keywords either.
+        walked: list[Any] = []
+        for section, members in child.items():
+            if section == "schemas" and isinstance(members, dict):
+                walked.extend(members.values())
+            else:
+                walked.append(members)
+        return walked
+
+    return [child]
 
 
 def _names_an_anchor(ref: str) -> bool:
