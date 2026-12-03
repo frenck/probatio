@@ -72,3 +72,21 @@ def test_unresolved_return_does_not_block_the_parameters() -> None:
     assert f(3) == 3
     with pytest.raises(MultipleInvalid):
         f("x")
+
+
+def test_unquoted_forward_reference_in_an_inherited_field_names_its_base() -> None:
+    """An inherited field naming a missing class is reported with the base declaring it."""
+
+    @dataclass
+    class Base:
+        x: NoSuchType  # noqa: F821
+
+    @dataclass
+    class Child(Base):
+        y: int
+
+    checked = probatio(Child)
+    with pytest.raises(
+        SchemaError, match=r"parameter 'x' of 'Child' \(declared on 'Base'\)"
+    ):
+        checked(x=1, y=2)

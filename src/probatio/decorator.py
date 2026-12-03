@@ -149,16 +149,23 @@ def _where(name: str) -> str:
 
 
 def _unresolved(
-    func: typing.Callable[..., typing.Any], name: str, exc: Exception
+    func: typing.Callable[..., typing.Any],
+    name: str,
+    exc: Exception,
+    owner: type | None = None,
 ) -> SchemaError:
     """Build the error for an annotation that does not resolve, naming where it is.
 
-    A name that does not exist (yet) is an ``_UnresolvedError``, so decorating
-    can defer to the first call. Anything else is a plain ``SchemaError``.
+    ``owner`` is the base class that declares an inherited field, named so the
+    message points at the annotation that failed rather than at the class
+    decorated. A name that does not exist (yet) is an ``_UnresolvedError``, so
+    decorating can defer to the first call. Anything else is a plain
+    ``SchemaError``.
     """
+    declared = f" (declared on {owner.__name__!r})" if owner is not None else ""
     message = (
         f"probatio cannot resolve the annotation of {_where(name)} of "
-        f"{_name(func)!r}: {exc}"
+        f"{_name(func)!r}{declared}: {exc}"
     )
     failure = _UnresolvedError if isinstance(exc, NameError) else SchemaError
     return failure(message)
@@ -218,20 +225,42 @@ def _resolve_hints(
         return {}
     try:
         return _hints_of(func, wanted)
-    except Exception as exc:
-        name = next(name for name in wanted if _fails(func, name, wanted[name]))
-        raise _unresolved(func, name, exc) from exc
+    except Exception:  # noqa: BLE001 - every failure is diagnosed below
+        failures = list(_failures(func, wanted))
+
+    # A name that is not defined yet defers to the first call, but only once
+    # nothing else is wrong: a malformed annotation is reported right away.
+    name, owner, exc = next(
+        (failure for failure in failures if not isinstance(failure[2], NameError)),
+        failures[0],
+    )
+    raise _unresolved(func, name, exc, owner) from exc
 
 
-def _fails(
-    func: typing.Callable[..., typing.Any], name: str, value: typing.Any
-) -> bool:
-    """Whether the annotation of ``name`` fails to resolve on its own."""
-    try:
-        _hints_of(func, {name: value})
-    except Exception:  # noqa: BLE001 - any failure points at this annotation
-        return True
-    return False
+def _failures(
+    func: typing.Callable[..., typing.Any], wanted: dict[str, typing.Any]
+) -> typing.Iterator[tuple[str, type | None, Exception]]:
+    """Resolve each annotation on its own, yielding every one that fails.
+
+    Each failure comes with its field name, the base class declaring it when that
+    is not the class decorated, and the exception. A class's bases are checked
+    too, since their annotations are resolved along with its own.
+    """
+    if not isinstance(func, type):
+        for name, value in wanted.items():
+            try:
+                _hints_of(func, {name: value})
+            except Exception as exc:  # noqa: BLE001 - any failure points here
+                yield name, None, exc
+        return
+
+    for owner in reversed(func.__mro__):
+        own = wanted if owner is func else _own_annotations(owner)
+        for name, value in own.items():
+            try:
+                _owner_hints(owner, {name: value})
+            except Exception as exc:  # noqa: BLE001 - any failure points here
+                yield name, None if owner is func else owner, exc
 
 
 def _hints_of(
@@ -259,10 +288,27 @@ def _class_hints(
     """
     hints: dict[str, typing.Any] = {}
     for owner in reversed(cls.__mro__):
-        own = annotations if owner is cls else inspect.get_annotations(owner)
+        own = annotations if owner is cls else _own_annotations(owner)
         if own:
             hints.update(_owner_hints(owner, own))
     return hints
+
+
+def _own_annotations(owner: type) -> dict[str, typing.Any]:
+    """Read the annotations ``owner`` declares itself, left unresolved if need be.
+
+    From Python 3.14 reading them evaluates them (PEP 649), so one naming a class
+    not defined yet raises NameError on the read; it is then read as a forward
+    reference, to fail (and be named) when it is resolved.
+    """
+    try:
+        return inspect.get_annotations(owner)
+    except NameError:  # pragma: >=3.14 cover
+        annotationlib = importlib.import_module("annotationlib")
+        forward_references: dict[str, typing.Any] = annotationlib.get_annotations(
+            owner, format=annotationlib.Format.FORWARDREF
+        )
+        return forward_references
 
 
 def _owner_hints(

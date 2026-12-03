@@ -730,16 +730,19 @@ def _typeddict_class(annotation: TypingAny) -> type | None:
 def _class_key(annotation: TypingAny, cls: type) -> TypingAny:
     """Key a dataclass or TypedDict use for recursion tracking.
 
-    A bare class is its own key. ``Node[int]`` is keyed like a type alias use, by
-    the class and its arguments, so ``Node[int]`` and ``Node[str]`` build schemas of
-    their own while ``Node[int]`` met again inside itself refers back. ``Node[T]``
-    over the class's own parameters, as a bare ``Node`` spells itself in its own
-    body, is the bare class.
+    A use is keyed by the class and what its type parameters are bound to, PEP 696
+    defaults included, so two uses that bind the same share a key and two that
+    bind differently never do: ``Node[int]`` and ``Node[str]`` build schemas of
+    their own, a bare ``Node[T = int]`` is ``Node[int]``, and ``Node[int]`` met
+    again inside itself refers back. A use that binds nothing (``Node`` without
+    defaults, or ``Node[T]`` over its own parameters) is the bare class.
     """
-    args = get_args(annotation)
-    if annotation is cls or args == getattr(cls, "__parameters__", ()):
+    params = getattr(cls, "__parameters__", ())
+    bound = _class_substitution(annotation, cls)
+    effective = tuple(bound.get(param, param) for param in params)
+    if effective == params:
         return cls
-    return (cls, tuple(_argument_key(argument) for argument in args))
+    return (cls, tuple(_argument_key(argument) for argument in effective))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -756,25 +759,47 @@ class _PolicyKey:
     extra: int | None
 
 
-def _class_substitution(annotation: TypingAny, cls: type) -> dict[TypingAny, TypingAny]:
+def _class_substitution(
+    annotation: TypingAny, cls: type, scope: type | None = None
+) -> dict[TypingAny, TypingAny]:
     """Bind a generic class's own type parameters for one use of it.
 
     ``Box[int]`` binds ``T`` to ``int``. A bare ``Box`` leaves ``T`` unbound (its
     bound still applies) unless ``T`` has a PEP 696 default, the same reading a
     bare generic alias gets.
+
+    A quoted argument (``Box["int"]``) is resolved first, in ``scope``: the class
+    whose bases the use was written in, or else ``cls`` itself, since the caller's
+    namespace is unknown. One that does not resolve there is kept as it is, and
+    refused once a field needs it.
     """
+    given = None
+    if annotation is not cls:
+        given = tuple(
+            _resolve_argument(argument, scope or cls)
+            for argument in get_args(annotation)
+        )
+
     try:
         return _bind_parameters(
-            annotation,
-            getattr(cls, "__parameters__", ()),
-            get_args(annotation) if annotation is not cls else None,
-            "the class's",
+            annotation, getattr(cls, "__parameters__", ()), given, "the class's"
         )
     except NameError as exc:  # pragma: >=3.13 cover - defaults are PEP 696, 3.13+
         raise _UnsupportedAnnotationError(
             annotation,
             f"cannot be validated: a type parameter default does not resolve ({exc}).",
         ) from exc
+
+
+def _resolve_argument(argument: TypingAny, scope: type) -> TypingAny:
+    """Resolve a quoted type argument in ``scope``, or keep it when it cannot be."""
+    if not isinstance(argument, (str, ForwardRef)):
+        return argument
+
+    try:
+        return _resolve_in_class(scope, argument)
+    except _UnsupportedAnnotationError:
+        return argument
 
 
 def _generic_bases(
@@ -790,7 +815,7 @@ def _generic_bases(
     for base in types.get_original_bases(cls):
         origin = get_origin(base) or base
         if _is_dataclass_type(origin) or _is_typeddict(origin):
-            own = _class_substitution(base, origin)
+            own = _class_substitution(base, origin, cls)
             yield (
                 origin,
                 {
@@ -812,10 +837,18 @@ def _field_substitutions(
     ``Sub[int]`` reads ``item`` as ``list[int]``. The declaring class is the one
     whose annotation ``get_type_hints`` returned for the field.
     """
-    if _is_typeddict(cls):
-        return _typeddict_field_substitutions(cls, substitution)
-
     bindings = _class_bindings(cls, substitution, {})
+
+    if _is_typeddict(cls):
+        # A TypedDict keeps no MRO of its bases, so a field cannot be traced to
+        # the class declaring it. Its bases are all bare here (a parameterized one
+        # is refused, see ``_parameterized_typeddict_base``), binding their
+        # parameters by default at most, so one merged set serves every field.
+        merged: dict[TypingAny, TypingAny] = {}
+        for bound in bindings.values():
+            for param, argument in bound.items():
+                merged.setdefault(param, argument)
+        return dict.fromkeys(cls.__annotations__, merged)
 
     # ``get_type_hints`` walks the MRO from ``object`` up, a later class replacing
     # an earlier one's annotation; walking it the same way makes each field end up
@@ -832,54 +865,52 @@ def _class_bindings(
     substitution: dict[TypingAny, TypingAny],
     bindings: dict[type, dict[TypingAny, TypingAny]],
 ) -> dict[type, dict[TypingAny, TypingAny]]:
-    """Collect the bound type parameters of ``cls`` and of every generic base below it."""
-    bindings.setdefault(cls, substitution)
+    """Collect the bound type parameters of ``cls`` and of every generic base below it.
+
+    A class reached again through another path (a diamond) keeps the bindings it
+    was first reached with, and its bases are not walked again, so a deep diamond
+    hierarchy costs one visit per class.
+    """
+    if cls in bindings:
+        return bindings
+
+    bindings[cls] = substitution
     for origin, bound in _generic_bases(cls, substitution):
         _class_bindings(origin, bound, bindings)
     return bindings
 
 
-def _typeddict_field_substitutions(
-    cls: type, substitution: dict[TypingAny, TypingAny]
-) -> dict[str, dict[TypingAny, TypingAny]]:
-    """Map each TypedDict field to the bindings of the class declaring it.
+def _parameterized_typeddict_base(cls: type, seen: set[type]) -> TypingAny:
+    """Return the first parameterized generic TypedDict ``cls`` inherits, or None.
 
-    A TypedDict has no MRO to walk: its ``__annotations__`` already hold every
-    inherited field, copied from the bases in order, with its own annotations
-    written over them. See ``_is_inherited_copy`` for how a copy is told apart
-    from a field the class declares again.
+    A TypedDict erases its bases from its MRO, so which class declares an
+    inherited field cannot be told reliably, and with it which binding of a
+    type parameter applies. ``class Child(Base[int])`` is therefore refused, and so
+    is any TypedDict inheriting from such a class. A bare generic base
+    (``class Child(Base)``) is fine: its parameters stay unbound.
     """
-    fields: dict[str, dict[TypingAny, TypingAny]] = {}
-    inherited: dict[str, TypingAny] = {}
-    for origin, bound in _generic_bases(cls, substitution):
-        fields.update(_typeddict_field_substitutions(origin, bound))
-        inherited.update(origin.__annotations__)
+    for base in types.get_original_bases(cls):
+        origin = get_origin(base)
+        if origin is not None and _is_typeddict(origin):
+            return base
+        if origin is None and _is_typeddict(base) and base not in seen:
+            seen.add(base)
+            found = _parameterized_typeddict_base(base, seen)
+            if found is not None:
+                return found
+    return None
 
-    for name, annotation in cls.__annotations__.items():
-        if name not in inherited or not _is_inherited_copy(annotation, inherited[name]):
-            fields[name] = substitution
-    return fields
 
-
-def _is_inherited_copy(annotation: TypingAny, inherited: TypingAny) -> bool:
-    """Whether a TypedDict's field annotation is a base's, not its own.
-
-    Usually a copy is the very object the base holds. From Python 3.14 a TypedDict
-    may evaluate its inherited annotations again, so a copy can also be a new but
-    equal object (``list[T]`` over the same ``T``). A field declared again differs
-    either way: ``value: U`` over a base's ``value: T`` names another parameter. A
-    forward reference (a string, kept as a ``ForwardRef``) is never evaluated
-    again, and an equal one could still mean another class's parameter of the same
-    name (``"list[T]"`` over the subclass's own ``T``), so only identity counts
-    there.
-    """
-    if annotation is inherited:
-        return True
-    if isinstance(annotation, (str, ForwardRef)) or isinstance(
-        inherited, (str, ForwardRef)
-    ):
-        return False
-    return bool(annotation == inherited)
+def _refuse_parameterized_typeddict_base(annotation: TypingAny, cls: type) -> None:
+    """Refuse a TypedDict that inherits from a parameterized generic TypedDict."""
+    base = _parameterized_typeddict_base(cls, set())
+    if base is not None:
+        raise _UnsupportedAnnotationError(
+            annotation,
+            f"cannot be validated: it inherits from {get_origin(base).__name__}[...], "
+            "and a TypedDict inheriting from a parameterized generic TypedDict is "
+            "not supported yet.",
+        )
 
 
 def _field_hints(
@@ -1162,6 +1193,8 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
     # runtime type of its own.
     cls = _dataclass_class(annotation) or _typeddict_class(annotation)
     if cls is not None:
+        if not _is_dataclass_type(cls):
+            _refuse_parameterized_typeddict_base(annotation, cls)
         key = _class_key(annotation, cls)
         reference = self_refs.get(_PolicyKey(key, extra))
         if reference is not None:
@@ -2340,6 +2373,10 @@ def create_typeddict_schema(
             f"create_typeddict_schema expects a TypedDict type, got {typeddict_type!r}"
         )
         raise SchemaError(message)
+    try:
+        _refuse_parameterized_typeddict_base(typeddict_type, cls)
+    except _UnsupportedAnnotationError as exc:
+        raise SchemaError(str(exc)) from exc
 
     # Register the deferred reference before field schemas are built.
     self_refs = dict(_self_refs or {})
@@ -2379,7 +2416,9 @@ _ABSENT: TypingAny = object()
 
 
 def _declared_extra_items(
-    cls: type, substitution: dict[TypingAny, TypingAny]
+    cls: type,
+    substitution: dict[TypingAny, TypingAny],
+    seen: set[type] | None = None,
 ) -> TypingAny:
     """Return what a TypedDict declares about keys beyond its fields (PEP 728).
 
@@ -2393,45 +2432,61 @@ def _declared_extra_items(
 
     The attributes are read with fallbacks: ``typing_extensions`` sets them today,
     ``typing`` will once the PEP lands there, and a TypedDict from an older
-    ``typing`` has neither.
+    ``typing`` has neither. A base reached again through a diamond is read once.
     """
     closed = getattr(cls, "__closed__", None)
     extra_items = getattr(cls, "__extra_items__", _ABSENT)
-    undeclared = (
-        _ABSENT,
-        getattr(typing, "NoExtraItems", _ABSENT),
-        getattr(_typing_extensions(), "NoExtraItems", _ABSENT),
-    )
+    sentinels = [
+        marker
+        for marker in (
+            getattr(typing, "NoExtraItems", _ABSENT),
+            getattr(_typing_extensions(), "NoExtraItems", _ABSENT),
+        )
+        if marker is not _ABSENT
+    ]
+    if not sentinels:
+        # A ``typing_extensions`` from before the ``NoExtraItems`` sentinel puts
+        # ``__extra_items__ = None`` and ``__closed__ = False`` on every
+        # TypedDict, declared or not, so there they say nothing.
+        if extra_items is None:
+            extra_items = _ABSENT
+        if closed is False:
+            closed = None
+    undeclared = (_ABSENT, *sentinels)
 
     if closed:
         return _CLOSED
     if not any(extra_items is marker for marker in undeclared):
-        value = _substitute(_resolve_extra_items(cls, extra_items), substitution)
+        value = _substitute(_resolve_in_class(cls, extra_items), substitution)
         return _CLOSED if _unwrap(value).base in (Never, NoReturn) else value
     if closed is False:
         return object
 
+    seen = seen if seen is not None else set()
     for origin, bound in _generic_bases(cls, substitution):
-        declared = _declared_extra_items(origin, bound)
+        if origin in seen:
+            continue
+        seen.add(origin)
+        declared = _declared_extra_items(origin, bound, seen)
         if declared is not _UNDECLARED:
             return declared
     return _UNDECLARED
 
 
-def _resolve_extra_items(cls: type, extra_items: TypingAny) -> TypingAny:
-    """Resolve an ``extra_items`` declaration the way a field annotation resolves.
+def _resolve_in_class(cls: type, value: TypingAny) -> TypingAny:
+    """Resolve a type written in a class statement the way a field annotation resolves.
 
-    ``extra_items="Node"`` is a forward reference, often to the class itself, so it
-    is evaluated where the class's fields are: in the declaring class's module,
-    with the class's own namespace and type parameters in scope. That also turns
-    ``None`` into ``NoneType``, as it does for a field.
+    ``extra_items="Node"`` or ``class Sub(Box["int"])`` holds a forward reference,
+    often to the class itself, so it is evaluated where the class's fields are: in
+    the class's module, with its own namespace and type parameters in scope. That
+    also turns ``None`` into ``NoneType``, as it does for a field.
     """
     module = sys.modules.get(cls.__module__)
     local_names = dict(vars(cls))
     local_names.update(
         (param.__name__, param) for param in getattr(cls, "__type_params__", ())
     )
-    carrier = types.SimpleNamespace(__annotations__={"extra_items": extra_items})
+    carrier = types.SimpleNamespace(__annotations__={"value": value})
     try:
         hints = get_type_hints(
             carrier,
@@ -2441,9 +2496,9 @@ def _resolve_extra_items(cls: type, extra_items: TypingAny) -> TypingAny:
         )
     except Exception as exc:
         raise _UnsupportedAnnotationError(
-            extra_items, f"cannot be resolved ({exc})."
+            value, f"cannot be resolved ({exc})."
         ) from exc
-    return hints["extra_items"]
+    return hints["value"]
 
 
 class TypedDictSchema[TypedDictT](Schema):

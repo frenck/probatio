@@ -1,16 +1,16 @@
 """Generic TypedDict inheritance with annotations evaluated, not left as strings.
 
-From Python 3.14 a TypedDict may evaluate its inherited annotations again, so a
-field copied from a base is an equal but new object. The other test modules use
-``from __future__ import annotations``, which keeps every annotation a string and
-hides that; this one deliberately does not.
+The other test modules use ``from __future__ import annotations``, which keeps
+every annotation a string; this one deliberately does not. A TypedDict erases its
+bases from its MRO, so a subclass of a parameterized generic TypedDict is refused
+in both spellings, while a bare generic base keeps its parameter free.
 """
 
 import typing
 
 import pytest
 
-from probatio import MultipleInvalid, TypedDictSchema
+from probatio import MultipleInvalid, SchemaError, TypedDictSchema
 
 typing_extensions = pytest.importorskip("typing_extensions")
 
@@ -53,19 +53,29 @@ class ExtQuoted[T](QuotedBase[object]):
     items: "list[T]"  # type: ignore[misc]
 
 
-@pytest.mark.parametrize("child", [StdChild, ExtChild], ids=["typing", "extensions"])
-def test_inherited_field_keeps_the_base_binding(child: type) -> None:
-    """An inherited ``list[T]`` field validates with the base's binding of ``T``."""
-    schema = TypedDictSchema(child)
-    assert schema({"items": [1]}) == {"items": [1]}
-    with pytest.raises(MultipleInvalid):
-        schema({"items": ["x"]})
+class ExtBare(ExtBase):  # type: ignore[type-arg]
+    """Inherits the generic base bare, so ``T`` stays free."""
+
+    label: str
 
 
-@pytest.mark.parametrize("child", [ExtNarrowed, ExtQuoted], ids=["evaluated", "quoted"])
-def test_redeclared_field_takes_the_subclass_binding(child: typing.Any) -> None:
-    """A field declared again over the subclass's own parameter uses its binding."""
-    schema = TypedDictSchema(child[int])
-    assert schema({"items": [1]}) == {"items": [1]}
+@pytest.mark.parametrize(
+    "child",
+    [StdChild, ExtChild, ExtNarrowed[int], ExtQuoted[int]],
+    ids=["typing", "extensions", "evaluated", "quoted"],
+)
+def test_parameterized_generic_base_is_refused(child: typing.Any) -> None:
+    """A subclass of a parameterized generic TypedDict is refused in both spellings."""
+    with pytest.raises(SchemaError, match="parameterized generic TypedDict is not"):
+        TypedDictSchema(child)
+
+
+def test_bare_generic_base_keeps_its_parameter_free() -> None:
+    """A bare generic base validates its fields with ``T`` unbound."""
+    schema = TypedDictSchema(ExtBare)
+    assert schema({"items": ["a", 1], "label": "x"}) == {
+        "items": ["a", 1],
+        "label": "x",
+    }
     with pytest.raises(MultipleInvalid):
-        schema({"items": ["x"]})
+        schema({"items": "not a list", "label": "x"})

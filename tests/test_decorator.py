@@ -452,6 +452,40 @@ def test_return_annotation_that_never_resolves_names_the_return() -> None:
         f(1)
 
 
+def test_malformed_annotation_is_reported_even_beside_an_undefined_name() -> None:
+    """A missing name does not hide a malformed annotation next to it at decoration."""
+
+    def f(a: Missing, b: "int +") -> int:  # type: ignore[name-defined]  # noqa: ARG001, F821, F722
+        return 1
+
+    with pytest.raises(SchemaError, match="parameter 'b' of 'f'"):
+        probatio(f)
+
+
+@dataclass
+class _UndefinedBase:
+    """Declares a field whose annotation names nothing."""
+
+    x: Missing  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclass
+class _ChildOfUndefinedBase(_UndefinedBase):
+    """Adds a valid field to a base whose field does not resolve."""
+
+    y: int
+
+
+def test_inherited_field_that_does_not_resolve_names_its_base() -> None:
+    """A decorated class whose base field does not resolve names that field and base."""
+    checked = probatio(_ChildOfUndefinedBase)
+    with pytest.raises(
+        SchemaError,
+        match=r"parameter 'x' of '_ChildOfUndefinedBase' \(declared on '_UndefinedBase'\)",
+    ):
+        checked(x=1, y=2)
+
+
 def test_annotation_that_is_not_python_fails_at_decoration() -> None:
     """An annotation that is not a valid expression is still refused right away."""
 

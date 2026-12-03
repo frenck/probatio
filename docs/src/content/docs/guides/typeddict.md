@@ -142,6 +142,16 @@ A generic `TypedDict` used with its arguments, like `Page[int]` for
 `class Page[T](TypedDict)`, validates its fields with the arguments filled in, the
 same as a [generic dataclass](/guides/dataclasses/#generic-dataclasses-and-typeddicts).
 
+Inheriting from a parameterized generic `TypedDict` (`class Child(Page[int])`, or
+`class Child[U](Page[U])`) is not supported yet, and building a schema for such a
+class raises a `SchemaError`. Python erases a `TypedDict`'s bases from its MRO, so
+which class declares an inherited field, and which binding of `T` applies to it,
+cannot be told reliably. Inheriting the generic class bare (`class
+Child(Page)`) is allowed: `T` stays unbound there, so its bound applies. Under
+`from __future__ import annotations` an inherited field over a `class Page[T]`
+parameter cannot be resolved from the subclass at all, so that raises a
+`SchemaError` too; the `Generic[T]` spelling does not have that problem.
+
 For anything beyond the type check (a length, a range, a pattern), the same two
 options as dataclasses apply: pass `additional_constraints`, a map from key to a
 validator that runs after the type check, or put the rule on the field with

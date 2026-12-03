@@ -207,8 +207,13 @@ DataclassSchema(Shelf)({"boxes": [{"item": "x"}]})
 
 The arguments reach everywhere the parameter is used: `list[T]` in a
 `Box[str]` field is a `list[str]`, and an argument may itself be generic, like
-`Box[list[Box[int]]]`. A subclass of a generic base binds it too: `class
-IntBox(Box[int])` checks `item` as an `int`. A recursive generic dataclass, like a
+`Box[list[Box[int]]]`. A subclass of a generic dataclass binds it too: `class
+IntBox(Box[int])` checks `item` as an `int`. A quoted argument, like
+`Box["int"]`, is resolved in the module the class statement sits in (for a direct
+`DataclassSchema(Box["int"])`, the module of `Box`). A TypedDict cannot do the
+same: one inheriting from a parameterized generic TypedDict (`class
+Child(Page[int])`) is refused with a `SchemaError`, see
+[TypedDicts](/guides/typeddict/). A recursive generic dataclass, like a
 `Node[T]` with `children: list[Node[T]]`, refers back to itself the way a
 recursive dataclass does. One whose recursion keeps wrapping its own argument
 (`Node[list[T]]` inside `Node[T]`) never meets itself again, and is refused like

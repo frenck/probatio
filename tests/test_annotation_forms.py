@@ -250,6 +250,16 @@ class GenericNode[T]:
 
 
 @dataclass
+class QuotedIntBox(GenericBox["int"]):
+    """Inherits ``GenericBox`` with its argument written as a string."""
+
+
+@dataclass
+class QuotedListBox[U](GenericBox["list[U]"]):
+    """A quoted base argument naming the subclass's own parameter."""
+
+
+@dataclass
 class GrowingBox[T]:
     """A generic dataclass whose recursion wraps its argument one level further."""
 
@@ -1191,20 +1201,21 @@ def test_generic_typeddict_at_the_top_level() -> None:
 
 
 def test_generic_typeddict_in_the_generic_spelling() -> None:
-    """A ``TypedDict, Generic[T]`` class and a subclass of ``Base[int]`` both bind T."""
+    """A ``TypedDict, Generic[T]`` class binds T, and a bare subclass leaves it free."""
 
     class Record(TypedDict, Generic[Free]):
         value: Free  # type: ignore[valid-type]
 
-    class IntRecordChild(Record[int]):  # type: ignore[misc]
+    class RecordChild(Record):  # type: ignore[type-arg]
         label: str
 
     assert TypedDictSchema(Record[str])({"value": "a"}) == {"value": "a"}
     with pytest.raises(MultipleInvalid):
         TypedDictSchema(Record[str])({"value": 1})
-    with pytest.raises(MultipleInvalid) as caught:
-        TypedDictSchema(IntRecordChild)({"value": "x", "label": "y"})
-    assert caught.value.errors[0].path == ["value"]
+    assert TypedDictSchema(RecordChild)({"value": 1, "label": "y"}) == {
+        "value": 1,
+        "label": "y",
+    }
 
 
 def test_generic_typeddict_qualifiers_take_the_argument() -> None:
@@ -1434,6 +1445,59 @@ def test_generic_typeddict_inside_a_generic_dataclass() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         schema({"record": {"value": "x"}})
     assert caught.value.errors[0].path == ["record", "value"]
+
+
+def test_quoted_argument_to_a_generic_class_is_resolved() -> None:
+    """``Box["int"]`` and ``GenericRecord["int"]`` check for an int, as written bare."""
+    assert DataclassSchema(GenericBox["int"])({"item": 1}) == GenericBox(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(GenericBox["int"])({"item": "x"})
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        TypedDictSchema(GenericRecord["int"])({"value": "x"})
+
+
+def test_quoted_argument_in_a_generic_base_is_resolved() -> None:
+    """A quoted base argument resolves in the subclass, its own parameters included."""
+    assert DataclassSchema(QuotedIntBox)({"item": 1}) == QuotedIntBox(1)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        DataclassSchema(QuotedIntBox)({"item": "x"})
+    assert DataclassSchema(QuotedListBox[int])({"item": [1]}).item == [1]
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(QuotedListBox[int])({"item": ["x"]})
+
+
+def test_quoted_argument_that_does_not_resolve_is_refused() -> None:
+    """A quoted argument naming nothing is still a SchemaError for the field."""
+    with pytest.raises(SchemaError, match="field 'item' of 'GenericBox'"):
+        DataclassSchema(GenericBox["NoSuchType"])
+
+
+def test_deep_diamond_of_generic_bases_is_walked_once() -> None:
+    """A long chain of diamonds over a generic base still binds its parameter."""
+    top: typing.Any = QuotedIntBox
+    for level in range(60):
+        left = dataclass(type(f"Left{level}", (top,), {}))
+        right = dataclass(type(f"Right{level}", (top,), {}))
+        top = dataclass(type(f"Join{level}", (left, right), {}))
+
+    assert DataclassSchema(top)({"item": 1}).item == 1
+    with pytest.raises(MultipleInvalid, match="expected int at 'item'"):
+        DataclassSchema(top)({"item": "x"})
+
+
+@needs_read_only
+def test_bare_use_inside_a_self_applied_build_takes_the_default() -> None:
+    """A bare ``Node`` field means ``Node[int]``, even inside a ``Node[T]`` build."""
+    param = TypeVar("param", default=int)  # type: ignore[call-arg]
+    node: typing.Any = types.new_class("Node", (Generic[param],))
+    node.__annotations__ = {"item": param, "child": node | None}
+    node.child = None
+    node = dataclass(node)
+
+    schema = DataclassSchema(node[param])
+    assert schema({"item": "x", "child": {"item": 1}}).child.item == 1
+    with pytest.raises(MultipleInvalid, match=r"expected int at 'child\.item'"):
+        schema({"item": "x", "child": {"item": "x"}})
 
 
 @needs_read_only

@@ -9,6 +9,7 @@ the dataclass builder.
 from __future__ import annotations
 
 import sys
+import typing
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Annotated, Never, NotRequired, Required, TypedDict
@@ -515,16 +516,39 @@ class _PolicyNode(typing_extensions.TypedDict, extra_items=int):
     child: NotRequired[Annotated[_PolicyNode, Key(extra=PREVENT_EXTRA)]]
 
 
-class _RedeclaredParent[T](typing_extensions.TypedDict):
-    """Declares ``value`` over its own parameter, read-only."""
+_LegacyT = typing.TypeVar("_LegacyT")
+
+
+class _GenericParent[T](typing_extensions.TypedDict):
+    """A generic TypedDict, inherited from below."""
 
     value: typing_extensions.ReadOnly[T]
 
 
-class _RedeclaredChild[U](_RedeclaredParent[object]):
-    """Narrows the inherited ``value`` to its own parameter."""
+class _NarrowedChild[U](_GenericParent[object]):
+    """Inherits a parameterized generic TypedDict, which is refused."""
 
     value: U
+
+
+class _BoundChild(_GenericParent[int]):
+    """Inherits ``_GenericParent`` with its parameter bound, which is refused."""
+
+
+class _LegacyChild(_GenericParent[int], typing.Generic[_LegacyT]):  # noqa: UP046 - the spelling under test
+    """The ``Generic``-style spelling of a refused base."""
+
+    label: _LegacyT
+
+
+class _GrandChild(_BoundChild):
+    """Inherits a refused class bare, which is refused too."""
+
+
+class _HoldsBoundChild(TypedDict):
+    """Nests a refused TypedDict as a field."""
+
+    child: _BoundChild
 
 
 @dataclass
@@ -701,13 +725,84 @@ def test_key_extra_on_a_recursive_field_builds_under_its_own_policy() -> None:
         assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
 
 
-def test_redeclared_generic_field_takes_the_subclass_bindings() -> None:
-    """A field a generic subclass declares again is filled in with its own argument."""
-    schema = TypedDictSchema(_RedeclaredChild[int])
-    assert schema({"value": 1}) == {"value": 1}
+@pytest.mark.parametrize(
+    "typeddict",
+    [_NarrowedChild, _NarrowedChild[int], _BoundChild, _LegacyChild[str], _GrandChild],
+)
+def test_parameterized_generic_typeddict_base_is_refused(typeddict: object) -> None:
+    """A TypedDict inheriting ``Base[X]``, directly or further up, is refused."""
+    with pytest.raises(SchemaError, match="parameterized generic TypedDict is not"):
+        TypedDictSchema(typeddict)  # type: ignore[arg-type]
+
+
+def test_parameterized_generic_typeddict_base_is_refused_as_a_field() -> None:
+    """Nested as a field, the refused TypedDict is named with the field."""
+    with pytest.raises(SchemaError, match="field 'child' of '_HoldsBoundChild'"):
+        TypedDictSchema(_HoldsBoundChild)
+
+
+class _LegacyShaped(TypedDict):
+    """Carries the metadata an old typing_extensions puts on every TypedDict."""
+
+    name: str
+
+
+_LegacyShaped.__extra_items__ = None  # type: ignore[attr-defined]
+_LegacyShaped.__closed__ = False  # type: ignore[attr-defined]
+
+
+def test_legacy_extra_items_metadata_reads_as_undeclared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the NoExtraItems sentinel, ``None`` and ``False`` declare nothing."""
+    monkeypatch.delattr(typing_extensions, "NoExtraItems")
     with pytest.raises(MultipleInvalid) as caught:
-        schema({"value": "one"})
-    assert "expected int" in str(caught.value)
+        TypedDictSchema(_LegacyShaped)({"name": "a", "x": None})
+    assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+    assert TypedDictSchema(_OpenItems)({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+
+
+class _DiamondTop(typing_extensions.TypedDict, extra_items=int):
+    """The shared base of a diamond, declaring the extra items."""
+
+    name: str
+
+
+class _DiamondLeft(_DiamondTop):
+    """One side of the diamond."""
+
+
+class _DiamondRight(_DiamondTop):
+    """The other side of the diamond."""
+
+
+class _DiamondJoin(_DiamondLeft, _DiamondRight):
+    """Inherits the declaration through both sides."""
+
+
+class _DiamondUndeclared(TypedDict):
+    """The shared base of a diamond that declares nothing."""
+
+    name: str
+
+
+class _DiamondUndeclaredLeft(_DiamondUndeclared):
+    """One side of the undeclared diamond."""
+
+
+class _DiamondUndeclaredRight(_DiamondUndeclared):
+    """The other side of the undeclared diamond."""
+
+
+class _DiamondUndeclaredJoin(_DiamondUndeclaredLeft, _DiamondUndeclaredRight):
+    """Inherits nothing about extra keys, through both sides."""
+
+
+def test_extra_items_is_found_through_a_diamond() -> None:
+    """A declaration reached through two bases applies, and is read once."""
+    assert TypedDictSchema(_DiamondJoin)({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+    with pytest.raises(MultipleInvalid):
+        TypedDictSchema(_DiamondUndeclaredJoin)({"name": "a", "x": 1})
 
 
 def test_explicitly_open_typeddict_keeps_extra_keys() -> None:
