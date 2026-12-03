@@ -361,17 +361,85 @@ def _is_named_tuple(annotation: type) -> bool:
     return issubclass(annotation, tuple) and hasattr(annotation, "_fields")
 
 
-def _alias_key(annotation: TypingAny) -> TypingAny:
-    """Key a type alias use for recursion tracking, even with unhashable arguments.
+def _refuse_named_tuple(annotation: TypingAny) -> _UnsupportedAnnotationError:
+    """Refuse a NamedTuple, bare or generic: its fields would go unchecked.
 
-    ``Pair[Annotated[int, []]]`` cannot be hashed (its metadata is a list), so it is
-    keyed by its repr instead. Every other alias use keys as itself.
+    An ``isinstance`` check would pass any instance, whatever its fields hold, and a
+    NamedTuple has no mapping form to validate field by field.
     """
+    return _UnsupportedAnnotationError(
+        annotation,
+        "cannot be validated: a NamedTuple's fields are not checked. Use a "
+        "dataclass, or a tuple[...] of its field types.",
+    )
+
+
+# How many uses of one type alias may be expanding at once. Same-specialization
+# recursion (``type Tree = list[Tree] | int``) never stacks, it hits the deferred
+# reference on the first repeat. An alias that grows its own argument on every step
+# (``type Nest[T] = T | list[Nest[list[T]]]``) never repeats a specialization, so
+# without a cap it would expand until the interpreter's recursion limit. Nesting a
+# real alias eight deep by hand (``Pair[Pair[...]]``) is well past any sane schema.
+_ALIAS_EXPANSION_LIMIT = 8
+
+
+class _ByIdentity:
+    """Key an unhashable alias argument by the object itself, never by its repr.
+
+    Two different objects can share a repr (two function-local aliases both named
+    ``Alias``), so a repr key could mistake one alias use for another. Identity is
+    exact, and holding the object keeps its id from being reused.
+    """
+
+    __slots__ = ("target",)
+
+    def __init__(self, target: TypingAny) -> None:
+        """Wrap ``target``, compared and hashed by identity."""
+        self.target = target
+
+    def __eq__(self, other: object) -> bool:
+        """Equal only to a wrapper around the very same object."""
+        return isinstance(other, _ByIdentity) and other.target is self.target
+
+    def __hash__(self) -> int:
+        """Hash by the wrapped object's identity."""
+        return id(self.target)
+
+
+def _is_alias_use(annotation: TypingAny) -> bool:
+    """Whether ``annotation`` is a PEP 695 type alias, bare or with arguments."""
+    return isinstance(annotation, TypeAliasType) or isinstance(
+        get_origin(annotation), TypeAliasType
+    )
+
+
+def _alias_of(annotation: TypingAny) -> TypeAliasType:
+    """Return the ``TypeAliasType`` behind an alias use (``Pair`` for ``Pair[int]``)."""
+    if isinstance(annotation, TypeAliasType):
+        return annotation
+    return cast("TypeAliasType", get_origin(annotation))
+
+
+def _argument_key(argument: TypingAny) -> TypingAny:
+    """Key one alias argument: by equality when it hashes, by identity when not."""
     try:
-        hash(annotation)
+        hash(argument)
     except TypeError:
-        return repr(annotation)
-    return annotation
+        return _ByIdentity(argument)
+    return argument
+
+
+def _alias_key(annotation: TypingAny) -> tuple[TypeAliasType, tuple[TypingAny, ...]]:
+    """Key a type alias use for recursion tracking: the alias plus its arguments.
+
+    The alias object itself is part of the key, so two distinct aliases never share
+    one, whatever their names. ``Pair[Annotated[int, []]]`` has an unhashable
+    argument (its metadata is a list), which is keyed by identity instead.
+    """
+    return (
+        _alias_of(annotation),
+        tuple(_argument_key(argument) for argument in get_args(annotation)),
+    )
 
 
 def _alias_value(annotation: TypingAny) -> TypingAny:
@@ -381,9 +449,7 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
     substitution goes by parameter name, not position, since the value may use the
     parameters in a different order than the alias declares them.
     """
-    alias = (
-        annotation if isinstance(annotation, TypeAliasType) else get_origin(annotation)
-    )
+    alias = _alias_of(annotation)
     try:
         value = alias.__value__
     except NameError as exc:
@@ -429,12 +495,27 @@ def _alias_to_schema(
     build terminates, and the reference is bound to the finished fragment, so deep
     or cyclic data fails cleanly instead of overflowing the stack. An alias that
     does not recurse costs nothing extra; its value is translated in place.
+
+    An alias whose recursion changes its own argument at every step never meets
+    itself again, so the number of uses of one alias expanding at once is capped
+    (``_ALIAS_EXPANSION_LIMIT``) and such an alias is refused.
     """
     key = _alias_key(annotation)
     if key in self_refs:
         ref = self_refs[key]
         ref.used = True
         return ref
+
+    alias = key[0]
+    expanding = sum(
+        1 for other in self_refs if isinstance(other, tuple) and other[0] is alias
+    )
+    if expanding >= _ALIAS_EXPANSION_LIMIT:
+        raise _UnsupportedAnnotationError(
+            annotation,
+            "cannot be validated: the type alias expands without end, its "
+            "recursion never repeats the same arguments.",
+        )
 
     ref = _RecursiveSchemaRef()
     fragment = _annotation_to_schema(
@@ -540,9 +621,7 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
             return All(*extras, base_schema)
         return All(base_schema, *extras)
 
-    if isinstance(annotation, TypeAliasType) or isinstance(
-        get_origin(annotation), TypeAliasType
-    ):
+    if _is_alias_use(annotation):
         return _alias_to_schema(annotation, self_refs, extra)
     if isinstance(annotation, TypeVar):
         return _typevar_to_schema(annotation, self_refs, extra)
@@ -567,13 +646,7 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
         if not isinstance(annotation, type):
             raise _refuse(annotation)
         if _is_named_tuple(annotation):
-            # An ``isinstance`` check would pass any instance, whatever its fields
-            # hold, and a NamedTuple has no mapping form to validate field by field.
-            raise _UnsupportedAnnotationError(
-                annotation,
-                "cannot be validated: a NamedTuple's fields are not checked. Use a "
-                "dataclass, or a tuple[...] of its field types.",
-            )
+            raise _refuse_named_tuple(annotation)
         return annotation
 
     args = get_args(annotation)
@@ -593,6 +666,10 @@ def _annotation_to_schema(  # noqa: C901, PLR0911, PLR0912
         return origin
     if origin is type or origin in _ELEMENT_CONTAINERS or origin in _MAPPING_CONTAINERS:
         raise _refuse_container(annotation, origin, args)
+    if isinstance(origin, type) and _is_named_tuple(origin):
+        # A generic NamedTuple (``Point[int]``) has the class as its origin, so it
+        # would otherwise fall through to the same fieldless ``isinstance`` check.
+        raise _refuse_named_tuple(annotation)
     if origin is list:
         return [_annotation_to_schema(args[0], self_refs, extra)]
     if origin is set:
@@ -785,8 +862,35 @@ def _field_annotation(hint: TypingAny) -> TypingAny:
     return hint
 
 
+def _expand_to_metadata(annotation: TypingAny) -> TypingAny:
+    """Look through type aliases to the ``Annotated`` metadata a field's Key sits in.
+
+    ``type Port = Annotated[int, Key(alias="p")]`` puts the Key one alias away
+    from the field, so the alias (and an alias of an alias, and the base of an outer
+    ``Annotated[Port, ...]``) is expanded first. An outer ``Annotated`` keeps its
+    metadata after the alias's own, the way nested ``Annotated`` flattens. The
+    expansion is capped, so an alias that only wraps itself in metadata ends; the
+    translator has already refused or depth-guarded such an alias by then.
+    """
+    for _ in range(_ALIAS_EXPANSION_LIMIT):
+        if _is_alias_use(annotation):
+            annotation = _alias_value(annotation)
+        elif get_origin(annotation) is Annotated and _is_alias_use(
+            get_args(annotation)[0]
+        ):
+            base, *meta = get_args(annotation)
+            annotation = Annotated[(_alias_value(base), *meta)]
+        else:
+            break
+    return annotation
+
+
 def _field_key_spec(annotation: TypingAny) -> Key | None:
-    """Return the ``Key`` spec in a field annotation's ``Annotated`` metadata, or None."""
+    """Return the ``Key`` spec in a field annotation's ``Annotated`` metadata, or None.
+
+    Type aliases are looked through first, so a Key inside an alias still applies.
+    """
+    annotation = _expand_to_metadata(annotation)
     if get_origin(annotation) is not Annotated:
         return None
     _, *meta = get_args(annotation)
@@ -1247,11 +1351,10 @@ def _is_indirect(annotation: TypingAny) -> bool:
     constructor does not follow it; it treats such a field as possibly holding a
     dataclass and falls back to validating, which follows it correctly.
     """
-    origin = get_origin(annotation)
     return (
-        isinstance(annotation, (TypeAliasType, TypeVar))
-        or isinstance(origin, TypeAliasType)
-        or origin in (Final, _READ_ONLY)
+        _is_alias_use(annotation)
+        or isinstance(annotation, TypeVar)
+        or get_origin(annotation) in (Final, _READ_ONLY)
     )
 
 

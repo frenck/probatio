@@ -150,6 +150,11 @@ valid `T` then. `Final[X]` and `ReadOnly[X]` say how a field may be used, not wh
 it holds, so they validate as `X`. A `Final` field with a default is still a
 constructor field, and gets validated like any other.
 
+An alias carries its `Annotated` metadata along, `Key` included: a field typed
+`Port`, for `type Port = Annotated[int, Key(alias="p")]`, reads its value from
+`"p"`. An outer `Annotated[Port, ...]` adds its metadata after the alias's own,
+and, as anywhere, a field takes at most one `Key`.
+
 ### Annotations that are refused
 
 Some annotations would validate nothing useful: the schema could check the

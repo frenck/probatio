@@ -24,6 +24,7 @@ from typing import (
     Annotated,
     ClassVar,
     Final,
+    Generic,
     LiteralString,
     NamedTuple,
     Never,
@@ -49,6 +50,7 @@ from probatio import (
     TypedDictSchema,
     probatio,
 )
+from probatio.humanize import humanize_error
 
 if sys.version_info >= (3, 13):
     from typing import ReadOnly, TypeIs
@@ -67,6 +69,13 @@ type Tree = list[Tree] | int
 type GenericTree[T] = list[GenericTree[T]] | T
 type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 type Loop = Loop
+type Nest[T] = T | list[Nest[list[T]]]
+type Port = Annotated[int, Key(alias="p")]
+type PortAgain = Port
+type Renamed[T] = Annotated[T, Key(alias="v")]
+type Wrapped = Annotated[Wrapped, str.strip]
+type Password = Annotated[str, Key(secret=True)]
+type AdminFlag = Annotated[bool, Key(forbidden=True)]
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
 
 Bounded = TypeVar("Bounded", bound=int)
@@ -107,6 +116,18 @@ class Point(NamedTuple):
 
     x: int
     y: int
+
+
+class GenericPoint(NamedTuple, Generic[Free]):  # noqa: UP046 - the spelling under test
+    """A generic NamedTuple in the ``Generic[T]`` spelling."""
+
+    x: Free  # type: ignore[valid-type]
+
+
+class NewGenericPoint[T](NamedTuple):
+    """A generic NamedTuple in the PEP 695 spelling."""
+
+    x: T
 
 
 # Type aliases
@@ -341,6 +362,175 @@ def test_type_alias_in_a_decorator() -> None:
         double(0)
     with pytest.raises(MultipleInvalid):
         double(-1)
+
+
+def _holder(annotation: typing.Any) -> type:
+    """Build a dataclass with one field ``value``, annotated with a live object."""
+    return dataclass(type("Holder", (), {"__annotations__": {"value": annotation}}))
+
+
+def test_alias_uses_are_keyed_by_identity_not_repr() -> None:
+    """Two distinct aliases sharing a name and repr are never mistaken for each other."""
+
+    def make_inner() -> typing.Any:
+        type Alias[T] = T
+        return Alias
+
+    inner = make_inner()
+
+    def make_outer() -> typing.Any:
+        type Alias[T] = list[inner[T]]  # type: ignore[valid-type]
+        return Alias
+
+    outer = make_outer()
+    schema = DataclassSchema(_holder(outer[Annotated[int, []]]))
+    assert schema({"value": [1]}).value == [1]
+    with pytest.raises(MultipleInvalid):
+        schema({"value": [[]]})
+
+
+@pytest.mark.parametrize(
+    "argument", [int, Annotated[int, []]], ids=["hashable", "unhashable"]
+)
+def test_alias_that_grows_its_argument_is_refused(argument: typing.Any) -> None:
+    """An alias whose recursion never repeats its arguments is refused, not overflowed."""
+    with pytest.raises(SchemaError, match="field 'value' of 'Holder': ") as caught:
+        DataclassSchema(_holder(Nest[argument]))
+    assert caught.match("expands without end")
+
+
+def test_generic_recursive_alias_with_an_unhashable_argument() -> None:
+    """A recursive alias over an unhashable argument still meets itself and builds."""
+    schema = DataclassSchema(_holder(GenericTree[Annotated[str, []]]))
+    assert schema({"value": ["a", ["b"]]}).value == ["a", ["b"]]
+    with pytest.raises(MultipleInvalid):
+        schema({"value": ["a", [1]]})
+
+
+def test_key_inside_a_type_alias_applies_to_the_field() -> None:
+    """A Key in the alias's Annotated metadata renames the dataclass field."""
+
+    @dataclass
+    class Server:
+        port: Port
+
+    assert DataclassSchema(Server)({"p": 1}).port == 1
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Server)({"p": "x"})
+
+
+def test_key_inside_an_alias_of_an_alias() -> None:
+    """A Key two aliases away still applies."""
+
+    @dataclass
+    class Server:
+        port: PortAgain
+
+    assert DataclassSchema(Server)({"p": 1}).port == 1
+
+
+def test_key_inside_a_generic_alias() -> None:
+    """A Key in a generic alias applies once its argument is filled in."""
+
+    @dataclass
+    class Box:
+        value: Renamed[int]
+
+    assert DataclassSchema(Box)({"v": 1}).value == 1
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Box)({"v": "x"})
+
+
+def test_key_inside_an_alias_under_final() -> None:
+    """Final[Port] keeps the alias's Key."""
+
+    @dataclass
+    class Server:
+        port: Final[Port] = 80  # type: ignore[misc]
+
+    assert DataclassSchema(Server)({"p": 1}).port == 1
+    assert DataclassSchema(Server)({}).port == 80
+
+
+def test_key_inside_an_alias_with_outer_metadata() -> None:
+    """An outer Annotated around the alias adds its validators to the alias's Key."""
+
+    @dataclass
+    class Server:
+        port: Annotated[Port, Range(min=1)]
+
+    assert DataclassSchema(Server)({"p": 1}).port == 1
+    with pytest.raises(MultipleInvalid):
+        DataclassSchema(Server)({"p": 0})
+
+
+def test_secret_key_inside_an_alias_redacts_the_value() -> None:
+    """A Key(secret=True) in an alias keeps the value out of error messages."""
+
+    @dataclass
+    class Login:
+        password: Password
+
+    data = {"password": 123}
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(Login)(data)
+    assert "<redacted>" in humanize_error(data, caught.value)
+    assert "123" not in humanize_error(data, caught.value)
+
+
+def test_forbidden_key_inside_an_alias_rejects_the_field() -> None:
+    """A Key(forbidden=True) in an alias rejects a supplied value, else the default."""
+
+    @dataclass
+    class Account:
+        is_admin: AdminFlag = False
+
+    schema = DataclassSchema(Account)
+    assert schema({}).is_admin is False
+    with pytest.raises(MultipleInvalid):
+        schema({"is_admin": True})
+
+
+def test_key_in_an_alias_and_outside_it_is_two_keys() -> None:
+    """A Key on the alias and another around it is refused, like any two Keys."""
+
+    @dataclass
+    class Server:
+        port: Annotated[Port, Key(alias="q")]
+
+    with pytest.raises(SchemaError, match="more than one Key spec"):
+        DataclassSchema(Server)
+
+
+def test_key_inside_an_alias_in_a_typeddict() -> None:
+    """NotRequired[Port] in a TypedDict keeps the alias's Key and stays optional."""
+
+    class Server(TypedDict):
+        port: NotRequired[Port]
+
+    assert TypedDictSchema(Server)({"p": 1}) == {"port": 1}
+    assert TypedDictSchema(Server)({}) == {}
+
+
+@needs_read_only
+def test_key_inside_an_alias_under_read_only() -> None:
+    """ReadOnly[Port] in a TypedDict keeps the alias's Key."""
+
+    class Server(TypedDict):
+        port: ReadOnly[Port]
+
+    assert TypedDictSchema(Server)({"p": 1}) == {"port": 1}
+
+
+def test_alias_that_wraps_itself_in_metadata_still_builds() -> None:
+    """Looking for a Key through a self-wrapping alias stops, and data is depth-guarded."""
+
+    @dataclass
+    class Text:
+        value: Wrapped
+
+    with pytest.raises(Invalid):
+        DataclassSchema(Text)({"value": " x "})
 
 
 # TypeVars
@@ -655,6 +845,38 @@ def test_annotation_that_validates_nothing_is_refused(
     with pytest.raises(SchemaError, match="field 'value' of 'Holder': ") as caught:
         DataclassSchema(holder)
     assert caught.match(match)
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [GenericPoint[int], NewGenericPoint[int]],
+    ids=["Generic", "PEP 695"],
+)
+def test_generic_named_tuple_is_refused(annotation: typing.Any) -> None:
+    """A generic NamedTuple is refused like a bare one, not passed as isinstance."""
+    with pytest.raises(SchemaError, match="field 'value' of 'Holder': ") as caught:
+        DataclassSchema(_holder(annotation))
+    assert caught.match("a NamedTuple's fields are not checked")
+
+
+def test_generic_named_tuple_is_refused_in_a_typeddict() -> None:
+    """A generic NamedTuple TypedDict field is refused, naming the field."""
+
+    class Record(TypedDict):
+        value: GenericPoint[int]
+
+    with pytest.raises(SchemaError, match="field 'value' of 'Record': "):
+        TypedDictSchema(Record)
+
+
+def test_generic_named_tuple_is_refused_in_a_decorator() -> None:
+    """A generic NamedTuple parameter is refused when the decorator is applied."""
+
+    def move(point: NewGenericPoint[int]) -> NewGenericPoint[int]:
+        return point
+
+    with pytest.raises(SchemaError, match="parameter 'point' of 'move': "):
+        probatio(move)
 
 
 def test_refusal_names_the_innermost_field() -> None:
