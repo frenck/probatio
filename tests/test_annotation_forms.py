@@ -383,6 +383,17 @@ def test_generic_type_alias_with_wrong_argument_count_is_refused() -> None:
         DataclassSchema(Segment)
 
 
+def test_generic_type_alias_missing_an_argument_is_refused() -> None:
+    """Swapped[int] leaves ``V`` of ``type Swapped[K, V]`` without a value, so it is refused."""
+
+    @dataclass
+    class Mapping:
+        value: Swapped[int]  # type: ignore[type-arg]
+
+    with pytest.raises(SchemaError, match="do not match the alias's type parameters"):
+        DataclassSchema(Mapping)
+
+
 def test_generic_type_alias_over_a_param_spec_is_refused() -> None:
     """An alias over a ParamSpec has no value type to substitute, so it is refused."""
 
@@ -1138,6 +1149,33 @@ def test_partially_applied_alias_takes_the_remaining_defaults() -> None:
         dict[str, int],
         [{"value": {"a": 1}}, {"value": {"a": "x"}}, {"value": {1: 1}}],
     )
+
+
+@needs_read_only
+def test_parameter_default_may_name_an_earlier_parameter() -> None:
+    """``type Pair[T = int, U = T]`` is tuple[int, int] bare, tuple[str, str] as Pair[str]."""
+    first = TypeVar("first", default=int)  # type: ignore[call-arg]
+    second = TypeVar("second", default=first)  # type: ignore[call-arg]
+    pair = typing.TypeAliasType(
+        "Pair",
+        tuple[first, second],  # type: ignore[valid-type]
+        type_params=(first, second),
+    )
+    inputs = [{"value": (1, 1)}, {"value": (1, "x")}, {"value": ("a", "b")}]
+    _assert_same_as_inline(pair, tuple[int, int], inputs)
+    _assert_same_as_inline(pair[str], tuple[str, str], inputs)
+
+
+@needs_read_only
+def test_parameter_default_that_does_not_resolve_is_refused() -> None:
+    """A lazy PEP 696 default naming an undefined type raises SchemaError, not NameError."""
+    namespace: dict[str, typing.Any] = {}
+    # The default syntax needs Python 3.13 to even parse, so it cannot live at
+    # module level next to the other aliases.
+    exec("type Values[T = Missing] = list[T]", namespace)  # noqa: S102
+
+    with pytest.raises(SchemaError, match="a type parameter default does not resolve"):
+        DataclassSchema(_holder(namespace["Values"]))
 
 
 # TypeVars

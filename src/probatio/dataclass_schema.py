@@ -454,14 +454,35 @@ def _alias_key(annotation: TypingAny) -> tuple[TypeAliasType, tuple[TypingAny, .
     )
 
 
-def _parameter_default(param: TypingAny) -> TypingAny:
+def _parameter_default(param: TypingAny, annotation: TypingAny) -> TypingAny:
     """Return a type parameter's PEP 696 default, or the parameter itself if none.
 
     Defaults arrived in Python 3.13; on 3.12 there is no ``has_default``, so every
     parameter comes back as itself.
     """
     has_default = getattr(param, "has_default", None)
-    return param.__default__ if has_default is not None and has_default() else param
+    if has_default is None or not has_default():
+        return param
+
+    try:
+        return param.__default__
+    except NameError as exc:
+        # Like an alias value, a default is evaluated lazily, on first access.
+        raise _UnsupportedAnnotationError(
+            annotation,
+            f"cannot be validated: a type parameter default does not resolve ({exc}).",
+        ) from exc
+
+
+def _substitute(form: TypingAny, substitution: dict[TypingAny, TypingAny]) -> TypingAny:
+    """Fill the type parameters of ``form`` in from ``substitution``, by identity."""
+    if isinstance(form, TypeVar):
+        return substitution.get(form, form)
+
+    free = getattr(form, "__parameters__", ())
+    if not free:
+        return form
+    return form[tuple(substitution.get(param, param) for param in free)]
 
 
 def _alias_value(annotation: TypingAny) -> TypingAny:
@@ -480,39 +501,38 @@ def _alias_value(annotation: TypingAny) -> TypingAny:
         raise _UnsupportedAnnotationError(
             annotation, f"cannot be validated: its value does not resolve ({exc})."
         ) from exc
+
     params = alias.__type_params__
-    if alias is annotation:
-        # Used bare: each parameter takes its PEP 696 default (``type Values[T =
-        # int]`` is ``list[int]``), and one without a default stays unbound, the way
-        # a type checker reads a bare generic alias (a bound still applies).
-        args = tuple(_parameter_default(param) for param in params)
-    else:
-        given = get_args(annotation)
-        missing = params[len(given) :]
-        defaults = tuple(_parameter_default(param) for param in missing)
-        if (
-            len(given) > len(params)
-            or not all(isinstance(param, TypeVar) for param in params)
-            or any(
-                default is param
-                for default, param in zip(defaults, missing, strict=True)
-            )
-        ):
-            raise _UnsupportedAnnotationError(
-                annotation,
-                "cannot be validated: its arguments do not match the alias's type "
-                "parameters.",
-            )
-        args = (*given, *defaults)
+    applied = alias is not annotation
+    given = get_args(annotation) if applied else ()
+    mismatch = _UnsupportedAnnotationError(
+        annotation,
+        "cannot be validated: its arguments do not match the alias's type parameters.",
+    )
+    if applied and (
+        len(given) > len(params)
+        or not all(isinstance(param, TypeVar) for param in params)
+    ):
+        raise mismatch
 
-    substitution = dict(zip(params, args, strict=True))
-    if isinstance(value, TypeVar):
-        return substitution.get(value, value)
+    # Parameters fill in left to right, so a default may name an earlier parameter:
+    # ``type Pair[T = int, U = T]`` used bare is ``tuple[int, int]``.
+    substitution: dict[TypingAny, TypingAny] = {}
+    for position, param in enumerate(params):
+        if position < len(given):
+            substitution[param] = given[position]
+            continue
 
-    free = getattr(value, "__parameters__", ())
-    if not free:
-        return value
-    return value[tuple(substitution.get(param, param) for param in free)]
+        default = _parameter_default(param, annotation)
+        if default is not param:
+            substitution[param] = _substitute(default, substitution)
+        elif applied:
+            # Applied, a parameter without a default is a missing argument. Used
+            # bare, it stays unbound, the way a type checker reads a bare generic
+            # alias (a bound still applies).
+            raise mismatch
+
+    return _substitute(value, substitution)
 
 
 def _alias_parts(
