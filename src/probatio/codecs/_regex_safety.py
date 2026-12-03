@@ -71,6 +71,15 @@ _MAX_CLASS_SIZE = 1024
 # class reads as ANY, which is conservative.
 _MAX_EXPANDED_CHARS = 16 * _MAX_CLASS_SIZE
 
+# How many tree items a pattern may read into per character of its source. A
+# well-formed pattern reads each character once or twice, but a brace that
+# runs across group boundaries (``(a{(a{...}``) makes every nested body re-read
+# the rest of the pattern, which grows with the square of its length. Past
+# this budget the pattern is refused (fail closed), so neither memory nor time
+# can run away on crafted input.
+_ITEMS_PER_CHAR = 8
+_MIN_ITEM_BUDGET = 4096
+
 # Deepest group nesting the nullability check recurses into; past it a group body
 # is conservatively treated as nullable, bounding the work on adversarial nesting.
 _MAX_NULLABLE_DEPTH = 20
@@ -287,6 +296,10 @@ _Sequence = tuple[_Item, ...]
 _Body = tuple[_Sequence, ...]
 
 
+class _PatternTooComplexError(Exception):
+    """Raised when reading a pattern would exceed its item budget."""
+
+
 class _Reader:
     """Read a pattern into the tree: the one place that knows regex syntax.
 
@@ -312,6 +325,7 @@ class _Reader:
         # and the expansion budget left for distinct ones.
         self._classes: dict[str, _CharSet] = {}
         self._expansion_left = _MAX_EXPANDED_CHARS
+        self._items_left = max(_ITEMS_PER_CHAR * len(pattern), _MIN_ITEM_BUDGET)
 
     def _find(self, char: str, start: int, end: int) -> int:
         """Return the first ``char`` in ``[start, end)``, or ``-1``.
@@ -342,13 +356,14 @@ class _Reader:
         key = (start, end)
         body = self._bodies.get(key)
         if body is None:
-            body = tuple(
-                [
-                    self._sequence(begin, finish)
-                    for begin, finish in self._alternatives(start, end)
-                ]
-            )
-            self._bodies[key] = body
+            sequences = []
+            for begin, finish in self._alternatives(start, end):
+                sequence = self._sequence(begin, finish)
+                self._items_left -= len(sequence)
+                if self._items_left < 0:
+                    raise _PatternTooComplexError
+                sequences.append(sequence)
+            body = self._bodies[key] = tuple(sequences)
         return body
 
     def forget(self) -> None:
@@ -705,6 +720,8 @@ def is_catastrophic(pattern: str) -> bool:
     reader = _Reader(pattern)
     try:
         return _check(reader)
+    except _PatternTooComplexError:
+        return True  # Too costly to analyze: refuse it, as the depth caps do.
     finally:
         # Every group points back at the reader that cached it, a cycle only
         # the cyclic collector reclaims. Dropping the cache breaks it now.

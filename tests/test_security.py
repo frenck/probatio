@@ -340,6 +340,23 @@ def test_detector_reads_classes_past_the_budget_as_any() -> None:
     assert is_catastrophic(_wide_classes(17) + "a+[b]+") is True
 
 
+def test_detector_refuses_patterns_too_costly_to_read() -> None:
+    """A brace spanning nested groups is refused fast, not read quadratically."""
+    nesting = 1000
+    pattern = "(a{" * nesting + "}" + "x" * nesting + "){2}" * nesting
+
+    tracemalloc.start()
+    start = time.perf_counter()
+    try:
+        assert is_catastrophic(pattern) is True
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert time.perf_counter() - start < 2.0
+    assert peak < 32_000_000
+
+
 def test_detector_reads_deep_nesting_without_recursion() -> None:
     """A hundred thousand open groups are refused fast, not with a RecursionError."""
     start = time.perf_counter()
