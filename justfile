@@ -55,10 +55,11 @@ fmt:
     uv run --no-sync ruff check --fix .
     uv run --no-sync ruff format .
 
-# Type-check with both mypy and ty.
+# Type-check with both mypy and ty. tests/test_typing.py holds `assert_type`
+# regressions, so it is checked along with the package.
 typecheck:
-    uv run --no-sync mypy src/probatio
-    uv run --no-sync ty check src/probatio
+    uv run --no-sync mypy src/probatio tests/test_typing.py
+    uv run --no-sync ty check src/probatio tests/test_typing.py
     uv run --no-sync mypy packages/pytest-probatio/src
 
 # Spell-check the codebase (codespell; config in pyproject.toml).

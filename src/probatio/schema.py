@@ -17,6 +17,10 @@ import warnings
 from contextvars import ContextVar
 from typing import Any
 
+# Aliased: ``Self`` in this module is the recursive-schema marker. Imported at
+# runtime so ``typing.get_type_hints`` can resolve the methods that return it.
+from typing import Self as TypingSelf
+
 from probatio import _compile as _compile_module
 from probatio._build_policy import BuildPolicy, get_build_policy
 from probatio._codegen import compile_mapping, compile_sequence
@@ -515,7 +519,7 @@ class Schema:
         # never. Both ON and AUTO mean "set up to compile", so both arm.
         return get_compile_policy() is not CompilePolicy.OFF
 
-    def compile(self) -> Schema:
+    def compile(self) -> TypingSelf:
         """Eagerly opt this schema into a compiled validator, and return ``self``.
 
         The explicit twin of ``compile=True``, spelled to mirror ``re.compile``. It
@@ -745,7 +749,7 @@ class Schema:
     __hash__ = None  # type: ignore[assignment]
 
     @classmethod
-    def infer(cls, data: Any, **kwargs: Any) -> Schema:
+    def infer(cls, data: Any, **kwargs: Any) -> TypingSelf:
         """Build a Schema from concrete example data (an API response, say).
 
         Each value becomes its type: a scalar maps to ``type(value)``, a non-empty
@@ -774,7 +778,7 @@ class Schema:
         schema: Schemable,
         required: bool | None = None,  # noqa: FBT001
         extra: int | None = None,
-    ) -> Schema:
+    ) -> TypingSelf:
         """Return a new Schema with ``schema``'s keys merged into this mapping.
 
         Keys are matched by the bare key underneath any marker, and a key in

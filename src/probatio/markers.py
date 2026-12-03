@@ -13,23 +13,43 @@ and even copying and mutating them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from probatio.error import SchemaError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from enum import Enum
 
+    # Aliased: ``Self`` in this module is the recursive-schema marker.
+    from typing import Self as TypingSelf
 
-class Undefined:
-    """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
+    # Type checkers narrow ``value is not UNDEFINED`` only for an enum member, not
+    # for an instance of a plain class, so they see a one-member enum. At runtime
+    # it stays the plain class voluptuous has: a real enum would be picked up by
+    # every place that treats an enum class as a set of values, and
+    # ``Schema(Undefined)`` would start accepting the string ``"undefined"``.
+    class Undefined(Enum):
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
 
-    def __repr__(self) -> str:
-        """Render clearly so it is recognizable in debug output."""
-        return "<undefined>"
+        UNDEFINED = "undefined"
 
+        def __new__(cls, *_args: Any) -> TypingSelf:
+            """Let a bare ``Undefined()`` check, as the runtime class allows it."""
+            ...
 
-UNDEFINED = Undefined()
+    UNDEFINED: Final = Undefined.UNDEFINED
+
+else:
+
+    class Undefined:
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
+
+        def __repr__(self) -> str:
+            """Render clearly so it is recognizable in debug output."""
+            return "<undefined>"
+
+    UNDEFINED = Undefined()
 
 
 class VirtualPathComponent(str):
