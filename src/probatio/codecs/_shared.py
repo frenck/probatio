@@ -3579,6 +3579,10 @@ def temporal_format(node: Any) -> dict[str, Any] | None:
             continue
 
         if node.format != getattr(node, "DEFAULT_FORMAT", None):
+            # Any string passes the document, where the validator reads only
+            # the strings its pattern parses: a widening an exactly-one
+            # ``oneOf`` around it has to hear.
+            note_widening()
             return {"type": "string"}
 
         return string_format(json_format)

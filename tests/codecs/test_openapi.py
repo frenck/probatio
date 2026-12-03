@@ -2914,6 +2914,7 @@ def test_match_keeps_a_backspace_class_and_an_ascii_pattern() -> None:
         pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
         pytest.param([Email(), str], "abc", id="email"),
         pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Datetime("%Y"), str], "abc", id="custom_datetime"),
         pytest.param([Date(), str], "abc", id="date"),
         pytest.param([IPv4Address(), str], "abc", id="ipv4"),
         pytest.param([UUID(), str], "abc", id="uuid"),
@@ -2931,6 +2932,15 @@ def test_an_exactly_one_some_of_over_a_format_falls_back(
     assert _accepts(schema, value)
     assert "oneOf" not in document
     assert _validates(document, version, value)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_strict_refuses_an_exactly_one_some_of_over_a_format(version: str) -> None:
+    """The ``anyOf`` fallback passes what two branches match, which strict refuses."""
+    schema = Schema(probatio.SomeOf([Url(), FqdnUrl()], min_valid=1, max_valid=1))
+
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

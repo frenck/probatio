@@ -3219,6 +3219,7 @@ def test_an_exactly_one_some_of_over_an_ascii_digit_pattern_falls_back() -> None
         pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
         pytest.param([Email(), str], "abc", id="email"),
         pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Datetime("%Y"), str], "abc", id="custom_datetime"),
         pytest.param([Date(), str], "abc", id="date"),
         pytest.param([IPv4Address(), str], "abc", id="ipv4"),
         pytest.param([UUID(), str], "abc", id="uuid"),

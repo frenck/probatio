@@ -1439,12 +1439,11 @@ def _oa_some_of(
 
     if node.min_valid == node.max_valid == 1:
         if count > 1 and inexact_renderings() != before:
-            # A branch that widened reported that already. One that only narrowed
-            # did not, and the ``anyOf`` passes a value two branches match: that
-            # is a widening a scope around this one has to hear, and strict mode
-            # refuses it.
-            if widenings() == before[0]:
-                _imprecise("an exactly-one SomeOf over a narrowed branch")
+            # Taking the fallback is a widening of its own, whatever prompted it:
+            # ``anyOf`` passes a value two branches match. A branch that only
+            # widened quietly, a ``format`` say, refused nothing in strict mode,
+            # so this is where strict mode hears it, as in ``to_json_schema``.
+            _imprecise("an exactly-one SomeOf whose branches are not all exact")
             return {"anyOf": branches}
 
         return {"oneOf": branches}
