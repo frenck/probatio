@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gc
 import time
+import tracemalloc
 import weakref
 
 import pytest
@@ -313,6 +314,30 @@ def test_detector_leaves_no_reader_cycle_behind(
     finally:
         if was_enabled:
             gc.enable()
+
+
+def _wide_classes(count: int) -> str:
+    """Return ``count`` distinct classes of a thousand characters each."""
+    return "".join(f"[{chr(0x100 + i)}-{chr(0x100 + i + 999)}]" for i in range(count))
+
+
+def test_detector_bounds_memory_across_many_wide_classes() -> None:
+    """Thousands of wide classes stay within a few megabytes, not hundreds."""
+    tracemalloc.start()
+    try:
+        is_catastrophic("[\u0100-\u04fe]" * 4096)
+        is_catastrophic(_wide_classes(2000))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 16_000_000
+
+
+def test_detector_reads_classes_past_the_budget_as_any() -> None:
+    """Once the expansion budget is spent, a further class overlaps everything."""
+    assert is_catastrophic(_wide_classes(16) + "a+[b]+") is False
+    assert is_catastrophic(_wide_classes(17) + "a+[b]+") is True
 
 
 def test_detector_reads_deep_nesting_without_recursion() -> None:

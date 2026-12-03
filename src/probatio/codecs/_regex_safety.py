@@ -65,6 +65,12 @@ _MAX_ALTERNATIVES = 50
 # treated as ANY instead, so a crafted ``[\\x00-\\U0010ffff]`` cannot hang the guard.
 _MAX_CLASS_SIZE = 1024
 
+# The tree keeps every class it expands, so the per-class cap alone does not
+# bound memory: hundreds of distinct wide classes would hold hundreds of large
+# sets at once. Past this many expanded characters in one pattern, a further
+# class reads as ANY, which is conservative.
+_MAX_EXPANDED_CHARS = 16 * _MAX_CLASS_SIZE
+
 # Deepest group nesting the nullability check recurses into; past it a group body
 # is conservatively treated as nullable, bounding the work on adversarial nesting.
 _MAX_NULLABLE_DEPTH = 20
@@ -302,6 +308,10 @@ class _Reader:
         self._closers: dict[int, int | None] = {}
         self._positions: dict[str, list[int]] = {}
         self._literals: dict[str, frozenset[str]] = {}
+        # Classes by their source text, so a repeated ``[a-z]`` is one set,
+        # and the expansion budget left for distinct ones.
+        self._classes: dict[str, _CharSet] = {}
+        self._expansion_left = _MAX_EXPANDED_CHARS
 
     def _find(self, char: str, start: int, end: int) -> int:
         """Return the first ``char`` in ``[start, end)``, or ``-1``.
@@ -528,9 +538,20 @@ class _Reader:
             close = self._find("]", index + 1, end)
             if close == -1:
                 return frozenset({"["}), index + 1
-            return _class_set(pattern[index + 1 : close]), close + 1
+            return self._class(pattern[index + 1 : close]), close + 1
 
         return None, index + 1  # The ``.`` wildcard.
+
+    def _class(self, body: str) -> _CharSet:
+        """Return the set of a class body, shared and within the expansion budget."""
+        if body in self._classes:
+            return self._classes[body]
+
+        chars = _class_set(body) if self._expansion_left > 0 else None
+        if chars is not None:
+            self._expansion_left -= len(chars[1] if isinstance(chars, tuple) else chars)
+        self._classes[body] = chars
+        return chars
 
     def _quantifier(self, index: int, end: int) -> tuple[_Quantifier | None, int]:
         """Read the quantifier at ``index`` (with any lazy or possessive suffix).
