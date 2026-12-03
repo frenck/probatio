@@ -792,14 +792,25 @@ def _class_substitution(
 
 
 def _resolve_argument(argument: TypingAny, scope: type) -> TypingAny:
-    """Resolve a quoted type argument in ``scope``, or keep it when it cannot be."""
-    if not isinstance(argument, (str, ForwardRef)):
+    """Resolve a quoted type argument in ``scope``, or keep it when it cannot be.
+
+    The quote may sit anywhere inside the argument (``Box[list["int"]]``);
+    ``get_type_hints`` evaluates nested forward references along with the rest.
+    """
+    if not _has_forward_reference(argument):
         return argument
 
     try:
         return _resolve_in_class(scope, argument)
     except _UnsupportedAnnotationError:
         return argument
+
+
+def _has_forward_reference(argument: TypingAny) -> bool:
+    """Whether a quoted type sits in ``argument``, at any depth."""
+    if isinstance(argument, (str, ForwardRef)):
+        return True
+    return any(_has_forward_reference(inner) for inner in get_args(argument))
 
 
 def _generic_bases(

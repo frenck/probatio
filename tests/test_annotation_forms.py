@@ -1456,6 +1456,14 @@ def test_quoted_argument_to_a_generic_class_is_resolved() -> None:
         TypedDictSchema(GenericRecord["int"])({"value": "x"})
 
 
+def test_quote_nested_in_an_argument_is_resolved() -> None:
+    """``Box[list["int"]]`` checks for a list of ints, the quote resolved in place."""
+    schema = DataclassSchema(GenericBox[list["int"]])
+    assert schema({"item": [1]}) == GenericBox([1])
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        schema({"item": ["x"]})
+
+
 def test_quoted_argument_in_a_generic_base_is_resolved() -> None:
     """A quoted base argument resolves in the subclass, its own parameters included."""
     assert DataclassSchema(QuotedIntBox)({"item": 1}) == QuotedIntBox(1)
