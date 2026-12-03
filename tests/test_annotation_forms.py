@@ -98,6 +98,8 @@ type Grow[T] = Literal[Grow[list[T]], "a"]
 type Empty = Literal[Empty]
 type IntRecord = GenericRecord[int]
 type IntBox = GenericBox[int]
+type BareBox = GenericBox
+type BareRecord = GenericRecord
 type BoundedList[T: int] = list[T]
 type BoundedTree[T: int] = list[BoundedTree[T]] | T
 type Unresolved = DoesNotExist  # type: ignore[name-defined]  # noqa: F821
@@ -1034,8 +1036,8 @@ def test_alias_union_member_still_routes_by_tag() -> None:
 
 @pytest.mark.parametrize(
     "annotation",
-    [Annotated[Child, "doc"] | object, Child | object],
-    ids=["annotated", "plain"],
+    [Annotated[Child, "doc"] | object, Child | object, Child | typing.Any],
+    ids=["annotated", "plain", "any"],
 )
 def test_construct_does_not_dispatch_a_dict_another_member_accepts(
     annotation: typing.Any,
@@ -1044,6 +1046,20 @@ def test_construct_does_not_dispatch_a_dict_another_member_accepts(
     schema = DataclassSchema(_holder(annotation))
     data = {"value": {"x": 1}}
     assert schema.construct(data).value == schema(data).value == {"x": 1}
+
+
+@pytest.mark.parametrize(
+    ("aliased", "inline"),
+    [(BareBox, GenericBox), (BareRecord, GenericRecord)],
+    ids=["dataclass", "typeddict"],
+)
+def test_alias_of_a_bare_generic_class_acts_inline(
+    aliased: typing.Any, inline: typing.Any
+) -> None:
+    """``type BareBox = GenericBox`` routes like ``GenericBox`` written inline."""
+    _assert_same_as_inline(
+        aliased, inline, [{"value": {"item": 1}}, {"value": {"value": 1}}, {"value": 1}]
+    )
 
 
 def test_construct_fast_path_through_a_plain_alias() -> None:

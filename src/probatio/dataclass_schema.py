@@ -470,7 +470,9 @@ def _substitute(form: TypingAny, substitution: dict[TypingAny, TypingAny]) -> Ty
     if isinstance(form, TypeVar):
         return substitution.get(form, form)
 
-    free = getattr(form, "__parameters__", ())
+    # A bare generic class (``type Boxes = Box``) has free parameters of its own,
+    # but subscripting it with them would hide its dataclass or TypedDict routing.
+    free = () if isinstance(form, type) else getattr(form, "__parameters__", ())
     if not free:
         return form
     return form[tuple(substitution.get(param, param) for param in free)]
@@ -1604,6 +1606,9 @@ def _may_accept_dict(annotation: TypingAny) -> bool:
     origin = get_origin(annotation)
     if origin is Literal:
         return False
+    if annotation is TypingAny:
+        # ``Any`` is a class since Python 3.11, so the check below would say no.
+        return True
 
     runtime_type = origin if origin is not None else annotation
     if not isinstance(runtime_type, type) or is_typeddict(runtime_type):
