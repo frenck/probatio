@@ -17,6 +17,12 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+from probatio.codecs._mapping_keys import (
+    KeyKind,
+    MappingKey,
+    MappingKeys,
+    classify_mapping,
+)
 from probatio.codecs._shared import (
     BOUNDS_VALIDATORS,
     MIXED_ITEMS,
@@ -27,18 +33,13 @@ from probatio.codecs._shared import (
     ExclusiveGroup,
     TypeScoped,
     UniqueChain,
-    abandoned_group_names,
     bare_bounds,
-    claimed_canonical_name,
-    claimed_canonical_names,
     compared_members,
     conditional_required_constraint,
-    contested_names,
     covers_every_property_name,
     custom_field,
     decoded_renderer,
     default_to_schema,
-    demands_presence,
     drop_unfit_default,
     ecma_pattern,
     either,
@@ -53,16 +54,12 @@ from probatio.codecs._shared import (
     inclusive_constraints,
     inexact_renderings,
     is_one_of,
-    is_shape_key,
     json_safe,
     key_presence_constraint,
     let_removed_properties_pass_on,
-    literal_any_names,
-    literal_key_names,
     may_match_a_name,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
-    names_handed_elsewhere_first,
     note_cross_type_narrowing,
     note_widening,
     numeric_bounds,
@@ -91,16 +88,11 @@ from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
     Exclusive,
-    Extra,
     Forbidden,
     Inclusive,
-    Marker,
-    Optional,
     Remove,
-    Required,
     Self,
     Undefined,
-    resolve_key,
 )
 from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
@@ -360,7 +352,7 @@ class _Groups:
     def __init__(self, abandoned: frozenset[str] = frozenset()) -> None:
         """Start with no groups recorded, ignoring the ones already abandoned."""
         # A group with an unrenderable member is not rendered at all; see
-        # ``abandoned_group_names``.
+        # ``MappingKeys.abandoned_groups``.
         self.abandoned = abandoned
         self.required_any: list[list[str]] = []
         # Each group holds one entry per member: the names that satisfy it.
@@ -486,21 +478,14 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # The properties a ``Remove`` key wrote, which are finished once the object's
     # ``additionalProperties`` is known.
     removed: dict[str, dict[str, Any]] = {}
-    # A name two keys can match belongs to whichever the engine tries first, so a
-    # constraint over it would not agree with validation; collected up front
-    # because precedence does not follow declaration order.
-    contested = contested_names(node)
-    handed_elsewhere = names_handed_elsewhere_first(node)
-    # Names a key owns before a forbidden ``Any`` is tried, wherever declared.
-    claimed_names = claimed_canonical_names(node)
-    literal_names = literal_key_names(node)
-    groups = _Groups(abandoned_group_names(node, contested))
-    for key, value in node.items():
-        # Resolve the marker chain first, so a nested marker (``Secret(Remove(...))``)
-        # is classified by the marker it actually carries, not just the outer wrapper.
-        facets = resolve_key(key)
-        marker = facets.marker
-        name = facets.key
+    # Every key read once, marker chain and all, with the facts that depend on all
+    # of them: precedence does not follow declaration order, so a name two keys
+    # can match, and which of them the engine tries first, is known up front.
+    keys = classify_mapping(node, required_default=required_default)
+    groups = _Groups(keys.abandoned_groups)
+    for entry in keys.entries:
+        marker = entry.marker
+        name = entry.name
         if isinstance(marker, Forbidden):
             # Checked before the value is rendered: the engine never validates it,
             # so it says nothing about what the object accepts, and a value with
@@ -509,38 +494,25 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             # weighs it once every key is known, since what it rejects depends on
             # the others.
             forbid_listed_names(
-                name,
-                properties,
-                handed_elsewhere,
-                claimed_names,
-                literal_names,
-                nothing=lambda: False,
-                widen=_open,
+                entry, properties, keys, nothing=lambda: False, widen=_open
             )
             continue
 
-        value_schema = _convert(value, required_default=required_default, extra=extra)
+        value_schema = _convert(
+            entry.value, required_default=required_default, extra=extra
+        )
 
-        if (names := literal_any_names(name)) is not None:
+        if entry.kind is KeyKind.NAMES:
             # ``Any`` over literal names is a fixed set of properties, not a
             # variable key. Collapsing it to ``additionalProperties`` would hide
             # the names from the reader of the schema.
-            unclaimed = [listed for listed in names if listed not in properties]
-            decorated = _decorate_property(
-                value_schema,
-                marker,
-                secret=facets.secret,
-                description=facets.description,
-            )
+            unclaimed = [listed for listed in entry.names if listed not in properties]
             _emit_any_key(
-                names,
-                decorated,
-                marker,
+                entry,
+                _decorate_property(value_schema, entry),
                 properties,
                 groups,
-                required_default=required_default,
-                contested=contested,
-                handed_elsewhere=handed_elsewhere,
+                keys,
             )
             if isinstance(marker, Remove):
                 # Only the properties this key wrote. One that was there already
@@ -548,14 +520,11 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 removed.update({listed: properties[listed] for listed in unclaimed})
             continue
 
-        if is_shape_key(name):
+        if entry.kind is KeyKind.SHAPE:
             # A type/callable key is a variable key. ``Remove`` still validates a
             # present value before dropping it, so its value schema still applies
             # to the keys it matches, the same as a plain variable key.
-            # A raw ``Extra`` is the catch-all, which the engine never demands.
-            if key is not Extra and demands_presence(
-                marker, required_default=required_default
-            ):
+            if entry.demands:
                 # No keyword says "some property matching this must exist", so
                 # the document accepts an object without one.
                 _open("a required key matched by shape rather than by name")
@@ -571,14 +540,14 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 keeping_keys.append((name, value_schema))
             continue
 
-        if not isinstance(name, str):
+        if entry.kind is KeyKind.NAMELESS:
             # A non-string literal key never matches a JSON object key (those are
             # strings), so emitting ``properties[name]`` would render an entry
             # ``json.dumps`` coerces to a string the schema does not actually
             # match. Skip it deliberately rather than emit a misleading property.
             # A required one rejects every object, though, and the document
             # cannot say that.
-            if demands_presence(marker, required_default=required_default):
+            if entry.demands:
                 _open("a required key no property name can be")
             continue
 
@@ -591,24 +560,16 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             properties[name] = removed[name] = dict(value_schema)
             continue
 
-        decorated = _decorate_property(
-            value_schema,
-            marker,
-            secret=facets.secret,
-            description=facets.description,
-        )
         _emit_named_key(
-            name,
-            decorated,
-            marker,
+            entry,
+            _decorate_property(value_schema, entry),
             properties,
             required,
             groups,
-            required_default=required_default,
         )
 
     additional: Any
-    if forbids_every_other_name(node, closed=not allow_extra, widen=_open):
+    if forbids_every_other_name(keys, closed=not allow_extra, widen=_open):
         # Only the ``Remove`` keys tried before it still let a name through; every
         # other variable key is never reached, so its key and value schemas say
         # nothing about the object. No key schema is left for ``propertyNames``:
@@ -623,7 +584,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
             variable_values, keeping_keys, allow_extra=allow_extra
         )
     let_removed_properties_pass_on(
-        node,
+        keys,
         properties,
         removed,
         additional,
@@ -663,17 +624,16 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     return result
 
 
-def _emit_named_key(  # noqa: PLR0913, PLR0917
-    name: str,
+def _emit_named_key(
+    entry: MappingKey,
     decorated: dict[str, Any],
-    marker: Marker | None,
     properties: dict[Any, Any],
     required: list[Any],
     groups: _Groups,
-    *,
-    required_default: bool,
 ) -> None:
     """Place a decorated property and record any group membership it carries."""
+    marker = entry.marker
+    name = entry.name
     if isinstance(marker, Alias):
         # An aliased key is accepted under any of its names, so each renders as a
         # property; the "one name must be present" rule (for a required Alias)
@@ -682,8 +642,8 @@ def _emit_named_key(  # noqa: PLR0913, PLR0917
             properties[alias_name] = decorated
         # A canonical name the alias does not accept is still claimed by it, so
         # the object must let it through with any value.
-        if (claimed := claimed_canonical_name(marker, name)) is not None:
-            properties[claimed] = {}
+        if entry.claimed is not None:
+            properties[entry.claimed] = {}
         groups.add_alias(marker)
         return
 
@@ -695,20 +655,16 @@ def _emit_named_key(  # noqa: PLR0913, PLR0917
     # A ``Required`` marker carrying a default does not demand presence (the
     # default fills the key in), so it stays out of ``required``; the ``default``
     # keyword already conveys it.
-    elif _is_required(marker, required_default=required_default):
+    elif entry.demands:
         required.append(name)
 
 
-def _emit_any_key(  # noqa: PLR0913
-    names: list[str],
+def _emit_any_key(
+    entry: MappingKey,
     decorated: dict[str, Any],
-    marker: Marker | None,
     properties: dict[Any, Any],
     groups: _Groups,
-    *,
-    required_default: bool,
-    contested: frozenset[str],
-    handed_elsewhere: frozenset[str],
+    keys: MappingKeys,
 ) -> None:
     """Place one property per name an ``Any`` key lists, and its presence rule.
 
@@ -731,6 +687,8 @@ def _emit_any_key(  # noqa: PLR0913
     name it lists: where another key can match one, the engine may never let this
     one see it, and the rule would disagree with validation in both directions.
     """
+    marker = entry.marker
+    names = entry.names
     for name in names:
         if name in properties:
             continue
@@ -739,15 +697,12 @@ def _emit_any_key(  # noqa: PLR0913
         # silently edit the others this key expanded into.
         properties[name] = (
             _open("a property for a name another key is tried for first")
-            if name in handed_elsewhere
+            if name in keys.handed_elsewhere
             else dict(decorated)
         )
 
     grouped = isinstance(marker, Inclusive | Exclusive)
-    demands_one = not isinstance(marker, Remove) and _is_required(
-        marker, required_default=required_default
-    )
-    if (grouped or demands_one) and not contested.isdisjoint(names):
+    if (grouped or entry.demands) and not keys.contested.isdisjoint(names):
         # Dropping the rule widens the document, which is what strict mode exists
         # to refuse; otherwise it is the best-effort default.
         _open("a presence rule for a name another key can also match")
@@ -760,22 +715,8 @@ def _emit_any_key(  # noqa: PLR0913
         groups.add_exclusive(marker, names)
         return
 
-    if demands_one:
+    if entry.demands:
         groups.add_required_any(names)
-
-
-def _is_required(marker: Marker | None, *, required_default: bool) -> bool:
-    """Whether a mapping key must be present in the emitted schema.
-
-    A ``Required`` marker demands presence unless it carries a default (which
-    fills the key in, so the input may omit it). A bare key follows the schema's
-    ``required`` default, and an ``Optional`` never demands presence.
-    """
-    if isinstance(marker, Required):
-        return isinstance(marker.default, Undefined)
-    if isinstance(marker, Optional):
-        return False
-    return required_default
 
 
 def _additional_properties(
@@ -848,26 +789,20 @@ def _record_variable_key(
         keys.append(name)
 
 
-def _decorate_property(
-    prop: dict[str, Any],
-    marker: Marker | None,
-    *,
-    secret: bool = False,
-    description: Any = None,
-) -> dict[str, Any]:
-    """Attach a description, default, and secret flag to a rendered value schema."""
-    if description is not None:
-        prop = {**prop, "description": description}
+def _decorate_property(prop: dict[str, Any], entry: MappingKey) -> dict[str, Any]:
+    """Attach a key's description, default, and secret flag to its rendered value."""
+    if entry.description is not None:
+        prop = {**prop, "description": entry.description}
     # ``Optional``, ``Required``, ``Alias``, ``Inclusive``, and ``Exclusive`` all
     # carry a ``default``; the others do not.
-    factory = getattr(marker, "default", None)
+    factory = getattr(entry.marker, "default", None)
     if factory is not None and not isinstance(factory, Undefined):
         # ``default`` is annotation-only, so a non-JSON default (a ``datetime``,
         # say) is omitted rather than emitted raw and crashing ``json.dumps``.
         default = json_safe(factory())
         if default is not UNREPRESENTABLE:
             prop = {**prop, "default": default}
-    if secret:
+    if entry.secret:
         # ``writeOnly`` is JSON Schema's marker for a secret (a password field).
         prop = {**prop, "writeOnly": True}
 
