@@ -6,11 +6,14 @@ an untrusted schema (a JSON Schema document) or recurses through ``Self``.
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 
 import pytest
 
 import probatio as p
+from probatio.codecs import _regex_safety
 from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
     _MAX_NULLABLE_DEPTH,
@@ -286,6 +289,30 @@ def test_detector_bounds_deeply_nested_nullable_groups() -> None:
     start = time.perf_counter()
     assert is_catastrophic(pattern) is True
     assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize("pattern", ["(ab)", "(a+)+", "((a)|(b))*c"])
+def test_detector_leaves_no_reader_cycle_behind(
+    pattern: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished check frees its reader without waiting for the cyclic collector."""
+    readers: list[weakref.ref[_Reader]] = []
+
+    class TrackedReader(_Reader):
+        def __init__(self, text: str) -> None:
+            super().__init__(text)
+            readers.append(weakref.ref(self))
+
+    monkeypatch.setattr(_regex_safety, "_Reader", TrackedReader)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        is_catastrophic(pattern)
+        assert readers
+        assert all(reader() is None for reader in readers)
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def test_detector_reads_deep_nesting_without_recursion() -> None:

@@ -341,6 +341,10 @@ class _Reader:
             self._bodies[key] = body
         return body
 
+    def forget(self) -> None:
+        """Drop the parsed bodies, which hold groups pointing back at this reader."""
+        self._bodies.clear()
+
     def _closing_paren(self, opened: int) -> int | None:
         """Return the ``)`` that closes the ``(`` at ``opened``, or ``None``."""
         closers = self._closers
@@ -678,6 +682,17 @@ def is_catastrophic(pattern: str) -> bool:
     quantifiers on overlapping character sets.
     """
     reader = _Reader(pattern)
+    try:
+        return _check(reader)
+    finally:
+        # Every group points back at the reader that cached it, a cycle only
+        # the cyclic collector reclaims. Dropping the cache breaks it now.
+        reader.forget()
+
+
+def _check(reader: _Reader) -> bool:
+    """Run both families of checks over a pattern's tree."""
+    pattern = reader.pattern
     if any(_scan(sequence, 0)[0] for sequence in reader.body(0, len(pattern))):
         return True
 
