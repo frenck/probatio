@@ -108,7 +108,7 @@ test = [
   "mashumaro==3.23",
   # Hypothesis drives the property-based and differential fuzz tests (the engine
   # and the codecs are hammered with generated schemas and data). Dev-only.
-  "hypothesis==6.170.27",
+  "hypothesis==6.170.28",
   # typing_extensions is a test-only input: its TypedDict (PEP 728's closed and
   # extra_items) and qualifiers are accepted when present. probatio never imports
   # it, so it is never a runtime dependency.
