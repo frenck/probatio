@@ -1259,17 +1259,22 @@ def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
     return None
 
 
-def first_part_wrapping_in_list(parts: list[Any]) -> int | None:
-    """Return where an ``All`` first hands on a value an ``EnsureList`` wrapped.
+def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | None:
+    """Return where an ``All`` first hands on a list it made or thinned out.
 
-    That is the index of the first ``EnsureList``, or ``All`` led by one, with
-    another part after it, or None when there is none. The parts after it
-    validate the list it returned, not the input: ``All(int, EnsureList(),
-    Length(min=1))`` takes ``1``, which a length check on the input rejects. A
-    leading ``EnsureList`` is not a part here; the encoders read it on its own.
+    That is the index of the first part, with another part after it, that wraps
+    its value in a list (an ``EnsureList``, or an ``All`` holding one) or drops
+    items from it (a list schema with a ``Remove`` element), or None when there
+    is none. The parts after it validate that list, not the input: ``All(int,
+    EnsureList(), Length(min=1))`` takes ``1``, and ``All([Remove(int)],
+    Length(max=0))`` takes ``[1]``, both of which a check on the input rejects.
+
+    With ``items_head``, the first part is the ``EnsureList(item)`` the encoders
+    read as the head: its wrapping is rendered, so only dropping items counts.
     """
     for index, part in enumerate(parts[:-1]):
-        if _wraps_in_list(part):
+        at_head = items_head and index == 0
+        if (not at_head and _wraps_in_list(part)) or _drops_items(part):
             return index
 
     return None
@@ -1284,10 +1289,21 @@ def _wraps_in_list(node: Any) -> bool:
     if isinstance(node, EnsureList):
         return overridden_base(node) is None
 
-    return (
-        isinstance(node, All)
-        and bool(node.validators)
-        and _wraps_in_list(node.validators[0])
+    return isinstance(node, All) and any(
+        _wraps_in_list(member) for member in node.validators
+    )
+
+
+def _drops_items(node: Any) -> bool:
+    """Whether ``node`` hands on a list with the items a ``Remove`` matched dropped."""
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None and isinstance(node.validator, Remove)
+
+    if isinstance(node, list | tuple | set | frozenset):
+        return any(isinstance(element, Remove) for element in node)
+
+    return isinstance(node, All) and any(
+        _drops_items(member) for member in node.validators
     )
 
 

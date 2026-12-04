@@ -2097,6 +2097,8 @@ def test_ensure_list_with_an_item_renders_as_its_all_twin(
         All(int, EnsureList(), [int], Length(min=1)),
         All(int, All(EnsureList(), [int]), Length(min=1)),
         All(EnsureList(int), EnsureList(), Length(min=1)),
+        All(All(int, EnsureList(int)), Length(min=1)),
+        All(All(int, EnsureList()), Length(min=1)),
     ],
     ids=repr,
 )
@@ -2110,7 +2112,31 @@ def test_the_parts_after_a_later_ensure_list_are_left_out(node: All[Any]) -> Non
 
     assert schema(1) == [1]
     jsonschema.Draft202012Validator(document).validate(1)
-    with pytest.raises(SchemaError, match="an EnsureList that is not its first"):
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All([Remove(int)], Length(max=0)),
+        All(EnsureList(), [Remove(int)], Length(max=0)),
+        All(EnsureList(Remove(int)), Length(max=0)),
+        All(All([Remove(int)]), Length(max=0)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_dropped_items_are_left_out(node: All[Any]) -> None:
+    """Parts after a Remove element see the thinned list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema([1]) == []
+    jsonschema.Draft202012Validator(document).validate([1])
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
         to_json_schema(schema, strict=True)
 
 

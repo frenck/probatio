@@ -1619,26 +1619,34 @@ def test_a_trailing_ensure_list_describes_the_unwrapped_value() -> None:
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 @pytest.mark.parametrize(
     "later",
-    ["item", "bare", "nested"],
+    ["item", "bare", "nested", "nested_later", "removing"],
 )
-def test_the_parts_after_a_later_ensure_list_are_left_out(
-    later: str, version: str
-) -> None:
-    """Parts after an EnsureList that is not first see a list, so they widen."""
-    from probatio import EnsureList, Length  # noqa: PLC0415
+def test_the_parts_after_a_reshaped_list_are_left_out(later: str, version: str) -> None:
+    """Parts after one that makes or thins out a list see that list, so they widen."""
+    from probatio import EnsureList, Length, Remove  # noqa: PLC0415
     from probatio.error import SchemaError  # noqa: PLC0415
 
-    wrapping = {
-        "item": EnsureList(int),
-        "bare": EnsureList(),
-        "nested": probatio.All(EnsureList(), [int]),
+    node, value, result = {
+        "item": (probatio.All(int, EnsureList(int), Length(min=1)), 1, [1]),
+        "bare": (probatio.All(int, EnsureList(), Length(min=1)), 1, [1]),
+        "nested": (
+            probatio.All(int, probatio.All(EnsureList(), [int]), Length(min=1)),
+            1,
+            [1],
+        ),
+        "nested_later": (
+            probatio.All(probatio.All(int, EnsureList(int)), Length(min=1)),
+            1,
+            [1],
+        ),
+        "removing": (probatio.All(EnsureList(Remove(int)), Length(max=0)), [1], []),
     }[later]
-    schema = Schema(probatio.All(int, wrapping, Length(min=1)))
+    schema = Schema(node)
     validator = OAS30Validator if version == "3.0" else OAS31Validator
 
-    assert schema(1) == [1]
-    validator(to_openapi(schema, openapi_version=version)).validate(1)
-    with pytest.raises(SchemaError, match="an EnsureList that is not its first"):
+    assert schema(value) == result
+    validator(to_openapi(schema, openapi_version=version)).validate(value)
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
         to_openapi(schema, strict=True, openapi_version=version)
 
 
