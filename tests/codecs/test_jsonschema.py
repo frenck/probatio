@@ -6316,7 +6316,8 @@ def test_a_defs_entry_from_a_custom_serializer_is_never_left_out() -> None:
 
 
 @pytest.mark.parametrize(
-    "ref", ["#/$defs/Widens", "#/%24defs/Widens", "#/$defs/Wid%65ns"]
+    "ref",
+    ["#/$defs/Widens", "#/%24defs/Widens", "#/$defs/Wid%65ns", "#%2F$defs/Widens"],
 )
 def test_a_definition_a_custom_serializer_entry_refers_to_is_kept(ref: str) -> None:
     """The walk follows references out of the serializer's own entries, however spelled."""

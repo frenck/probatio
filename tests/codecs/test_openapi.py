@@ -64,6 +64,7 @@ from probatio import (
     Url,
     to_openapi,
 )
+from probatio.codecs._shared import COMPONENTS_POINTER, same_up_to_references
 from tests.codecs import call_overrides
 from tests.strategies import canonical_openapi
 
@@ -5771,14 +5772,15 @@ def test_an_entry_the_caller_has_keeps_what_it_refers_to() -> None:
             # One reference here goes nowhere: the caller's to keep, not ours.
             "Mine": {
                 "allOf": [
-                    {"$ref": "#/components/schemas/Other"},
+                    {"$ref": "#/components/schemas/Mail"},
                     {"$ref": "#/components/schemas/Nowhere"},
                 ]
             },
-            "Other": {"type": "integer"},
         }
     }
-    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
 
     document = to_openapi(
         schema,
@@ -5786,8 +5788,73 @@ def test_an_entry_the_caller_has_keeps_what_it_refers_to() -> None:
         custom_serializer=_claims_with({"$ref": "#/components/schemas/Mine"}),
     )
 
+    # ``Mail`` is only reached through the caller's ``Mine``: the ``not`` that
+    # referred to it widened away.
     assert document["properties"]["m"] == {"$ref": "#/components/schemas/Mine"}
-    assert set(components["schemas"]) == {"Mine", "Other", "Pet"}
+    assert set(components["schemas"]) == {"Mine", "Mail", "Pet"}
+
+
+def test_a_deep_pointer_pairs_with_the_entry_its_definition_reuses() -> None:
+    """A pointer into a definition only matches one into the entry that definition is."""
+    ours = {"$ref": "#/components/schemas/B_2/properties/name"}
+    names = {"B_2"}
+
+    assert same_up_to_references(
+        ours,
+        {"$ref": "#/components/schemas/B/properties/name"},
+        COMPONENTS_POINTER,
+        {("B_2", "B")},
+        names,
+    )
+    # Spelled the same, but ``B_2`` is not what the other side pairs it with.
+    assert not same_up_to_references(
+        ours, dict(ours), COMPONENTS_POINTER, {("B_2", "B")}, names
+    )
+    assert not same_up_to_references(
+        ours,
+        {"$ref": "#/components/schemas/B/properties/other"},
+        COMPONENTS_POINTER,
+        {("B_2", "B")},
+        names,
+    )
+
+
+def test_a_kept_name_that_looks_generated_is_reused_on_the_next_call() -> None:
+    """A decoded ``schema1`` that stepped aside is found again, not written anew."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/schema1"}},
+            "$defs": {"schema1": {"type": "string"}},
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"schema1": {"type": "integer"}}}
+
+    first = to_openapi(schema, components=components)
+    second = to_openapi(schema, components=components)
+
+    assert first == second
+    assert len(components["schemas"]) == 2
+
+
+def test_read_only_stays_on_the_property_beside_a_reference_on_3_0() -> None:
+    """``readOnly`` decides what a request needs, so it stays where 3.0 reads it."""
+    components: dict[str, Any] = {"schemas": {"Mine": {"type": "string"}}}
+    schema = Schema({"m": _components_marker})
+
+    document = to_openapi(
+        schema,
+        components=components,
+        openapi_version="3.0",
+        custom_serializer=_claims_with(
+            {"$ref": "#/components/schemas/Mine", "readOnly": True}
+        ),
+    )
+
+    assert document["properties"]["m"] == {
+        "allOf": [{"$ref": "#/components/schemas/Mine"}],
+        "readOnly": True,
+    }
 
 
 _NULLABLE_COMPONENTS = {

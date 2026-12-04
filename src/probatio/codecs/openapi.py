@@ -374,15 +374,23 @@ def _reuse_candidates(natural: str, existing: dict[str, Any]) -> list[str]:
     for a generated name every other generated one), in numeric order. That
     order makes the choice the same on every call.
     """
-    if _GENERATED_NAME.fullmatch(natural):
-        family = [name for name in existing if _GENERATED_NAME.fullmatch(name)]
-    else:
-        suffixed = re.compile(rf"{re.escape(natural)}_([0-9]+)")
-        family = [name for name in existing if suffixed.fullmatch(name)]
+    # A kept name steps aside to ``<name>_2``. A generated one takes the next
+    # free ``schemaN``, but a kept name can look generated (a decoded
+    # ``schema1``), so a name of that shape looks in both families.
+    suffixed = re.compile(rf"{re.escape(natural)}_([0-9]+)")
+    generated = _GENERATED_NAME.fullmatch(natural) is not None
+    family = [
+        name
+        for name in existing
+        if suffixed.fullmatch(name) or (generated and _GENERATED_NAME.fullmatch(name))
+    ]
 
     others = sorted(
         (name for name in family if name != natural),
-        key=lambda name: int(name.rsplit("_", 1)[-1].removeprefix("schema")),
+        key=lambda name: (
+            int(name.rsplit("_", 1)[-1].removeprefix("schema")),
+            name,
+        ),
     )
     return [natural, *others] if natural in existing else others
 
@@ -639,7 +647,9 @@ def _one_of_as_any_of(result: dict[str, Any]) -> dict[str, Any]:
 
 
 # Keywords that describe a schema without deciding what it accepts.
-_ANNOTATIONS = frozenset({"nullable", "description", "title", "default", "writeOnly"})
+_ANNOTATIONS = frozenset(
+    {"nullable", "description", "title", "default", "readOnly", "writeOnly"}
+)
 
 
 def _takes_a_null_branch(result: dict[str, Any]) -> bool:

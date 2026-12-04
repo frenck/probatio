@@ -2381,12 +2381,16 @@ def _pointer_tokens(ref: Any) -> list[str] | None:
     unescaped (``~1`` is ``/``, ``~0`` is ``~``), so ``#/%24defs/a~1b`` is the
     tokens ``$defs`` and ``a/b``. ``None`` for anything but a JSON pointer.
     """
-    if not isinstance(ref, str) or not ref.startswith("#/"):
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+
+    # Decoded before the slash is looked for: ``#%2F$defs/x`` is ``#/$defs/x``.
+    fragment = unquote(ref[1:])
+    if not fragment.startswith("/"):
         return None
 
     return [
-        token.replace("~1", "/").replace("~0", "~")
-        for token in unquote(ref[1:]).split("/")[1:]
+        token.replace("~1", "/").replace("~0", "~") for token in fragment.split("/")[1:]
     ]
 
 
@@ -2762,10 +2766,16 @@ def same_up_to_references(
         if _is_data_keyword(key):
             return _json_equal(value, other)
 
-        name = _own_reference_name(value, prefix) if key == "$ref" else None
-        if name is not None and name in names:
-            entry = _pointer_after(other, prefix)
-            return entry is not None and len(entry) == 1 and (name, entry[0]) in pairs
+        # A reference into one of ``names``, deeper pointers included: the
+        # other side has to point the same way into the entry it is paired with.
+        mine = _pointer_after(value, prefix) if key == "$ref" else None
+        if mine is not None and mine[0] in names:
+            theirs = _pointer_after(other, prefix)
+            return (
+                theirs is not None
+                and theirs[1:] == mine[1:]
+                and (mine[0], theirs[0]) in pairs
+            )
 
         if key in _SCHEMA_MAPS and isinstance(value, dict):
             return (
@@ -2780,15 +2790,6 @@ def same_up_to_references(
         return same(value, other)
 
     return same(ours, theirs)
-
-
-def _own_reference_name(ref: Any, prefix: str) -> str | None:
-    """Return the name in a reference written the way ``definition_reference`` does."""
-    if not isinstance(ref, str) or not ref.startswith(prefix):
-        return None
-
-    name = ref[len(prefix) :]
-    return None if "/" in name else name.replace("~1", "/").replace("~0", "~")
 
 
 def referenced_names(node: Any, prefix: str) -> set[str]:
