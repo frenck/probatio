@@ -126,6 +126,12 @@ widens. Strict refuses each widening below, with one exception: null.
   takes any name. On 3.1 it renders as `propertyNames`, under the [JSON Schema
   rules](/guides/json-schema/#property-names). A key that takes every name, such
   as `str` or `Extra`, constrains nothing and passes on both versions.
+- **Nothing beside a `$ref`.** 3.0 ignores every keyword next to a reference.
+  A keyword that constrains moves into an `allOf` with the reference, where it
+  holds. An annotation, such as `description` or the `writeOnly` of a `Secret`,
+  stays beside that `allOf`, where a reader sees it. A nullable reference
+  becomes an `anyOf` of the reference and the null above, since the flag would
+  be ignored too.
 - **No `dependentRequired`** (3.0 silently ignores it). An `Inclusive` group and
   an `AllOrNone` become an `allOf` that accepts every member present or none,
   and a `RequiredWith` the implication `RequiredWithout` uses. These are exact,
@@ -186,14 +192,106 @@ accepts nothing, and 3.0 wants at least one enum member, so there it renders
 format render as they do in [JSON
 Schema](/guides/json-schema/#formats-and-defaults).
 
-## Recursion
+## Recursion and components
 
 A `Self` bound to the whole schema renders as `{"$ref": "#"}`, as in JSON
-Schema. A `Self` bound to a nested scope, and a `$ref` read back by
-`from_json_schema` or `from_openapi`, render open (`{}`) on both versions:
-`to_openapi` writes no definitions. Strict refuses both. Use `to_json_schema`
-for a schema that needs them; it renders them into `$defs` (see
-[definitions](/guides/json-schema/#definitions-self-and-ref)).
+Schema. Anything else that needs a definition has no place in a Schema object
+on its own: a `Self` bound to a nested scope, and a `$ref` read back by
+`from_json_schema` or `from_openapi`. In an OpenAPI document definitions live
+under `components/schemas`, so hand `to_openapi` that Components Object with
+`components=` and it puts them there. Without it, both render open (`{}`) and
+strict refuses them. For a `$ref` the error says which one:
+
+<!-- verify: raises SchemaError -->
+
+```python
+from probatio import from_json_schema, to_openapi
+
+schema = from_json_schema(
+    {
+        "type": "array",
+        "items": {"$ref": "#/$defs/tag"},
+        "$defs": {"tag": {"type": "string"}},
+    }
+)
+to_openapi(schema, strict=True)
+```
+
+`from_openapi` takes the same argument the other way: a pointer to
+`#/components/schemas/<name>` resolves against it, from the schema and from
+inside another component alike. Every other local pointer still resolves
+against the schema. The components are read like the schema, untrusted, with
+the same depth and pattern guards, and only the ones the schema reaches are
+read at all. A pointer to a component that is not there raises `SchemaError`.
+
+```python
+from probatio import from_openapi, to_openapi
+
+components = {
+    "schemas": {
+        "Category": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {
+                    "type": "array",
+                    "items": {"$ref": "#/components/schemas/Category"},
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+schema = from_openapi({"$ref": "#/components/schemas/Category"}, components=components)
+schema({"name": "tools", "children": [{"name": "saws"}]})
+# {'name': 'tools', 'children': [{'name': 'saws'}]}
+
+written = {}
+to_openapi(schema, components=written)
+# {'$ref': '#/components/schemas/Category'}
+written["schemas"]["Category"]["properties"]["children"]
+# {'type': 'array', 'items': {'$ref': '#/components/schemas/Category'}}
+```
+
+Each target is written once and referenced from every place that uses it. A
+decoded reference keeps the name it had, and a nested `Self` gets a generated
+one (`schema1`, `schema2`). So does a decoded name a Components Object cannot
+hold: it takes letters, digits, `.`, `_` and `-` only. An entry the Components
+Object already holds is never replaced. One that is the same as the definition
+is reused, so many schemas can share one Components Object, encoded one after
+the other. One that differs makes the new definition take a name of its own,
+with a numeric suffix (`Category_2`), and the next call reuses that one.
+Encoding the same schema again changes nothing. The Components Object is only
+written to when the call succeeds.
+
+```python
+to_openapi(schema, components=written)
+# {'$ref': '#/components/schemas/Category'}
+list(written["schemas"])
+# ['Category']
+```
+
+With components, `#` would point at the OpenAPI document rather than at the
+schema, so a `Self` bound to the whole schema hoists the schema itself. What
+comes back is the reference to it:
+
+```python
+from probatio import Optional, Schema, Self, to_openapi
+
+tree = Schema({"value": int, Optional("children"): [Self]})
+to_openapi(tree)["properties"]["children"]
+# {'type': 'array', 'items': {'$ref': '#'}}
+
+written = {}
+to_openapi(tree, components=written)
+# {'$ref': '#/components/schemas/schema1'}
+written["schemas"]["schema1"]["properties"]["children"]
+# {'type': 'array', 'items': {'$ref': '#/components/schemas/schema1'}}
+```
+
+A definition nothing refers to by the end, because the construct around its
+reference widened after all, is left out, as [in JSON
+Schema](/guides/json-schema/#definitions-self-and-ref).
 
 ## Strict mode
 

@@ -1884,6 +1884,7 @@
       'kind': 'function',
       'signature': list([
         'schema POSITIONAL_OR_KEYWORD required',
+        'components KEYWORD_ONLY None',
       ]),
     }),
     'get_build_policy': dict({
@@ -1957,6 +1958,7 @@
       'kind': 'function',
       'signature': list([
         'schema POSITIONAL_OR_KEYWORD required',
+        'components KEYWORD_ONLY None',
         'custom_serializer KEYWORD_ONLY None',
         "openapi_version KEYWORD_ONLY '3.0'",
         'strict KEYWORD_ONLY False',

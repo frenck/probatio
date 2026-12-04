@@ -15,10 +15,10 @@ from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Generator, Iterable
+    from collections.abc import Callable, Container, Generator, Iterable, Iterator
 
     from probatio.codecs._mapping_keys import MappingKey, MappingKeys
     from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
@@ -2132,6 +2132,12 @@ class _ScopeFrame:
     pending: int = 0
 
 
+# Where each codec writes the definitions it hoists, as the start of the JSON
+# pointer that refers to one.
+DEFS_POINTER = "#/$defs/"
+COMPONENTS_POINTER = "#/components/schemas/"
+
+
 @dataclass
 class _EncodingState:
     """What one encoding call tracks about the definitions it hoists into ``$defs``.
@@ -2143,13 +2149,24 @@ class _EncodingState:
     references whose target is being rendered, keyed on identity: they are no
     scope for a ``Self``, so they stay off that stack.
 
-    The remaining fields serve the ``$defs`` rendering: the hoisted
+    The remaining fields serve the definitions rendering: the hoisted
     ``definitions`` by name, what a finished definition was given (``hoisted``,
     keyed on the identity of the ``Schema`` or decoded reference, so one
     instance is one definition: its name, whether rendering it widened, and
     whether it narrowed in a way a ``not`` flips), every name handed out, how
     many generated names were, and how many references to a scope still open
     are counted as widenings (``pending``).
+
+    ``pointer`` is where the definitions live in the finished document: under
+    ``$defs`` for JSON Schema, under ``components/schemas`` for OpenAPI, or
+    ``None`` when the document has no such place and nothing may be hoisted.
+    ``reserved`` are names someone else already holds there, which no
+    definition of this call takes. ``renamed`` maps a name given in their place
+    to the one it would have had, which ``natural_names`` and ``naturals`` keep
+    track of the way ``names`` and ``issued`` do (see ``_definition_name``).
+    ``root`` is the document root as a scope of its own, for a document whose
+    ``#`` is not the schema (see ``render_self``). ``finish`` is the codec's
+    last pass over a definition, run as it is hoisted (see ``_render_scope``).
     """
 
     root_wrappers: frozenset[int] = frozenset()
@@ -2160,6 +2177,13 @@ class _EncodingState:
     names: set[str] = field(default_factory=set)
     issued: int = 0
     pending: int = 0
+    natural_names: set[str] = field(default_factory=set)
+    naturals: int = 0
+    pointer: str | None = DEFS_POINTER
+    reserved: frozenset[str] = frozenset()
+    renamed: dict[str, str] = field(default_factory=dict)
+    root: _ScopeFrame | None = None
+    finish: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 # ``None`` outside an encoding call, which reads as the document root.
@@ -2183,6 +2207,10 @@ _NAMED_POINTER_PREFIXES = ("#/$defs/", "#/definitions/", "#/components/schemas/"
 # them. Any other name gets a generated one.
 _KEPT_NAME = re.compile(r"[A-Za-z0-9._~/-]+")
 
+# The names OpenAPI allows as a key of ``components/schemas``. A kept name
+# outside them (one with a ``/`` or ``~``) gets a generated one there.
+_COMPONENT_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
 
 def root_wrappers(schema: Any) -> frozenset[int]:
     """Identify the wrappers around the encoded schema that share its ``Self``.
@@ -2204,15 +2232,34 @@ def root_wrappers(schema: Any) -> frozenset[int]:
 
 
 @contextmanager
-def encoding_root(schema: Any) -> Generator[_EncodingState]:
+def encoding_root(
+    schema: Any,
+    *,
+    pointer: str | None = DEFS_POINTER,
+    reserved: Iterable[str] = (),
+    finish: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> Generator[_EncodingState]:
     """Mark ``schema`` as the document root for the ``Self`` it contains.
 
     Each call gets a state of its own, so an encoding started from inside a
     custom serializer neither sees nor disturbs the definitions of the call
     around it. The same goes for what it reports as widened: that is about its
     own document, so the count is put back when it ends.
+
+    ``pointer`` is where the hoisted definitions go, or ``None`` when the
+    document has no place for them. Anything other than ``$defs`` sits outside
+    the schema, so ``#`` is not the schema there, and the root becomes a scope
+    of its own that a ``Self`` at the top is hoisted from. ``reserved`` are the
+    names already taken in that place. ``finish`` is run over each definition
+    as it is hoisted (see ``_render_scope``).
     """
-    state = _EncodingState(root_wrappers(schema))
+    state = _EncodingState(
+        root_wrappers(schema),
+        pointer=pointer,
+        reserved=frozenset(reserved),
+        root=None if pointer in (None, DEFS_POINTER) else _ScopeFrame(),
+        finish=finish,
+    )
     token = _SELF_SCOPE.set(state)
     widened = _WIDENINGS.set(_WIDENINGS.get())
     narrowed = _POLARITY_NARROWINGS.set(_POLARITY_NARROWINGS.get())
@@ -2229,31 +2276,16 @@ def _is_root_wrapper(state: _EncodingState, node: Any) -> bool:
     return not state.frames and id(node) in state.root_wrappers
 
 
-@contextmanager
-def nested_self_scope(node: Any) -> Generator[None]:
-    """Enter a node that builds its own schema, which a ``Self`` inside refers to.
-
-    A nested ``Schema``, ``Maybe``, ``Msg`` and the positions of an
-    ``ExactSequence`` each validate their contents as a schema of their own, so
-    a ``Self`` below them is that schema, not the document root. Entering one of
-    the root's own wrappers changes nothing.
-    """
-    state = _SELF_SCOPE.get() or _EncodingState()
-    if _is_root_wrapper(state, node):
-        yield
-        return
-
-    state.frames.append(_ScopeFrame())
-    try:
-        yield
-    finally:
-        state.frames.pop()
-
-
 def self_is_document_root() -> bool:
     """Whether a ``Self`` here refers to the document root, where ``$ref: "#"`` points."""
     state = _SELF_SCOPE.get()
     return state is None or not state.frames
+
+
+def can_hoist() -> bool:
+    """Whether the document being rendered has a place for hoisted definitions."""
+    state = _SELF_SCOPE.get()
+    return state is None or state.pointer is not None
 
 
 def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
@@ -2262,22 +2294,60 @@ def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
     ``wanted`` is taken when it is free, and otherwise gets the first numeric
     suffix that is. Without one, the next generated name that is free. One pool
     for both, since a decoded document may call its own definition ``schema1``.
+
+    A name in ``reserved`` belongs to someone else and is skipped the same way.
+    The name the definition would have had without them is remembered in
+    ``renamed``: when the definition turns out to be the one already there, the
+    finished document uses that one instead (see ``to_openapi``).
     """
+    if wanted is not None and state.pointer == COMPONENTS_POINTER:
+        # A Components Object takes fewer names than ``$defs`` does.
+        wanted = wanted if _COMPONENT_NAME.fullmatch(wanted) else None
+
+    natural = _free_name(wanted, state.naturals + 1, state.natural_names)
+    state.natural_names.add(natural)
     if wanted is None:
-        state.issued += 1
-        name = f"{_DEFINITION_PREFIX}{state.issued}"
-        while name in state.names:
-            state.issued += 1
-            name = f"{_DEFINITION_PREFIX}{state.issued}"
-    else:
-        name = wanted
-        suffix = 1
-        while name in state.names:
-            suffix += 1
-            name = f"{wanted}_{suffix}"
+        state.naturals = _generated_number(natural)
+
+    name = natural
+    if natural in state.names or natural in state.reserved:
+        name = _free_name(wanted, state.issued + 1, state.names, state.reserved)
+        state.renamed[name] = natural
+    if wanted is None:
+        state.issued = max(state.issued, _generated_number(name))
 
     state.names.add(name)
     return name
+
+
+def _free_name(
+    wanted: str | None,
+    first_number: int,
+    taken: set[str],
+    reserved: frozenset[str] = frozenset(),
+) -> str:
+    """Return the first name for ``wanted`` that is neither taken nor reserved.
+
+    Without ``wanted`` the name is generated, counting from ``first_number``, so
+    a document with many of them does not try every earlier number again.
+    """
+    if wanted is None:
+        number = first_number
+        while (name := f"{_DEFINITION_PREFIX}{number}") in taken or name in reserved:
+            number += 1
+        return name
+
+    name = wanted
+    suffix = 1
+    while name in taken or name in reserved:
+        suffix += 1
+        name = f"{wanted}_{suffix}"
+    return name
+
+
+def _generated_number(name: str) -> int:
+    """Return the number in a generated definition name."""
+    return int(name.removeprefix(_DEFINITION_PREFIX))
 
 
 def kept_definition_name(pointer: str) -> str | None:
@@ -2292,19 +2362,51 @@ def kept_definition_name(pointer: str) -> str | None:
     ``_KEPT_NAME``).
     """
     for prefix in _NAMED_POINTER_PREFIXES:
-        if not pointer.startswith(prefix):
+        rest = _pointer_after(pointer, prefix)
+        if rest is None:
             continue
 
-        # The decoder percent-decodes a reference before it splits it, so a
-        # ``%2F`` separates segments here too.
-        token = unquote(pointer[len(prefix) :])
-        if "/" in token:
+        if len(rest) != 1:
             return None
 
-        name = token.replace("~1", "/").replace("~0", "~")
-        return name if _KEPT_NAME.fullmatch(name) else None
+        return rest[0] if _KEPT_NAME.fullmatch(rest[0]) else None
 
     return None
+
+
+def _pointer_tokens(ref: Any) -> list[str] | None:
+    """Split a local ``$ref`` into its pointer tokens, the way the decoder does.
+
+    The fragment is percent-decoded first, then split, then each token
+    unescaped (``~1`` is ``/``, ``~0`` is ``~``), so ``#/%24defs/a~1b`` is the
+    tokens ``$defs`` and ``a/b``. ``None`` for anything but a JSON pointer.
+    """
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+
+    # Decoded before the slash is looked for: ``#%2F$defs/x`` is ``#/$defs/x``.
+    fragment = unquote(ref[1:])
+    if not fragment.startswith("/"):
+        return None
+
+    return [
+        token.replace("~1", "/").replace("~0", "~") for token in fragment.split("/")[1:]
+    ]
+
+
+def _pointer_after(ref: Any, prefix: str) -> list[str] | None:
+    """Return the tokens of ``ref`` past ``prefix``, or None if it is not under it.
+
+    Both are compared as decoded tokens, so a spelling the decoder reads the
+    same way (``#/%24defs/x`` for ``#/$defs/x``) counts the same.
+    """
+    tokens = _pointer_tokens(ref)
+    wanted = _pointer_tokens(prefix.rstrip("/"))
+    if tokens is None or wanted is None or tokens[: len(wanted)] != wanted:
+        return None
+
+    rest = tokens[len(wanted) :]
+    return rest or None
 
 
 def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
@@ -2319,8 +2421,8 @@ def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
     if state is None or not isinstance(ref, str):
         return None
 
-    prefix = "#/$defs/"
-    if not ref.startswith(prefix):
+    prefix = state.pointer
+    if prefix is None or not ref.startswith(prefix):
         return None
 
     name = ref[len(prefix) :].replace("~1", "/").replace("~0", "~")
@@ -2328,8 +2430,64 @@ def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def definition_reference(name: str) -> dict[str, Any]:
-    """Return the reference to a hoisted definition, its name escaped as a pointer."""
-    return {"$ref": f"#/$defs/{name.replace('~', '~0').replace('/', '~1')}"}
+    """Return the reference to a hoisted definition, its name escaped as a pointer.
+
+    It points where the encoding under way puts its definitions.
+    """
+    state = _SELF_SCOPE.get()
+    prefix = state.pointer if state is not None and state.pointer else DEFS_POINTER
+    return {"$ref": prefix + _escaped(name)}
+
+
+def _escaped(name: str) -> str:
+    """Escape a definition name as one JSON pointer segment."""
+    return name.replace("~", "~0").replace("/", "~1")
+
+
+def _reference_name(ref: Any, prefix: str) -> str | None:
+    """Return the definition name a ``$ref`` under ``prefix`` points into, or None.
+
+    Read the way the decoder resolves it (see ``_pointer_tokens``). A pointer
+    deeper into the definition counts as one into the definition.
+    """
+    rest = _pointer_after(ref, prefix)
+    return None if rest is None else rest[0]
+
+
+# Keywords whose value is data a document carries, never a schema: a ``$ref``
+# inside one is a value someone wrote, which neither keeps a definition nor
+# may be renamed. An ``x-`` extension is data as well.
+_DATA_KEYWORDS = frozenset({"const", "enum", "default", "example", "examples"})
+
+# Keywords whose value maps names to schemas, so a property called ``enum``
+# still holds a schema.
+_SCHEMA_MAPS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
+)
+
+
+def _is_data_keyword(key: Any) -> bool:
+    """Whether a keyword's value is literal data rather than a schema."""
+    return key in _DATA_KEYWORDS or (isinstance(key, str) and key.startswith("x-"))
+
+
+def _schema_children(node: dict[str, Any]) -> Iterator[Any]:
+    """Yield what a schema object holds that may be or hold a schema.
+
+    Everything but the literal data (see ``_DATA_KEYWORDS``). A keyword nobody
+    knows is walked like a schema: a definition it refers to is better kept
+    than left dangling.
+    """
+    for key, value in node.items():
+        if _is_data_keyword(key):
+            continue
+
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            yield from value.values()
+        elif isinstance(value, list):
+            yield from value
+        else:
+            yield value
 
 
 def _refer_to_open_scope(state: _EncodingState, frame: _ScopeFrame) -> dict[str, Any]:
@@ -2388,6 +2546,12 @@ def _render_scope(
     if frame.name is None:
         return body
 
+    if state.finish is not None:
+        # A pass the codec otherwise runs over the finished document can widen
+        # the body (OpenAPI 3.0 admitting null). Behind a reference nothing
+        # around it would see that, so it runs here, where it still counts.
+        body = state.finish(body)
+
     # The references made inside the body to a scope still open were each counted
     # as a widening. Those to this scope are settled now it is finished, so what
     # is left once all of them are set aside is what really widened. Those to a
@@ -2413,19 +2577,26 @@ def _render_scope(
 def render_self() -> dict[str, Any]:
     """Render a ``Self`` as a reference to the schema it is bound to.
 
-    At the document root that is ``#``. Inside a scope it is the definition that
-    scope is hoisted into, which the scope gets the first time a ``Self`` asks.
+    At the document root that is ``#``, unless the document around the schema
+    is not the schema itself (see ``encoding_root``): then the root is hoisted
+    too. Inside a scope it is the definition that scope is hoisted into, which
+    the scope gets the first time a ``Self`` asks.
 
     The schema referred to is still being rendered, so the reference is reported
     as a possible widening (see ``_refer_to_open_scope``). The root is never
     finished while anything is rendered, so there the report stands.
     """
     state = _SELF_SCOPE.get()
-    if state is None or not state.frames:
-        note_widening()
-        return {"$ref": "#"}
+    if state is not None and state.frames:
+        return _refer_to_open_scope(state, state.frames[-1])
 
-    return _refer_to_open_scope(state, state.frames[-1])
+    if state is not None and state.root is not None:
+        # ``#`` is the document around the schema here, an OpenAPI document
+        # say, so the root is hoisted like any other scope.
+        return _refer_to_open_scope(state, state.root)
+
+    note_widening()
+    return {"$ref": "#"}
 
 
 def hoisted_scope(
@@ -2490,6 +2661,203 @@ def hoisted_reference(
         return _render_scope(state, frame, render, key)
     finally:
         del state.open_references[key]
+
+
+def hoisted_root(state: _EncodingState, body: dict[str, Any]) -> dict[str, Any]:
+    """Finish the document root, hoisted into a definition when a ``Self`` asked.
+
+    Only a document whose ``#`` is not the schema hoists its root (see
+    ``render_self``). It then renders as a reference to that definition, like
+    any other scope a ``Self`` refers to. Called before the encoding ends, while
+    ``state`` is still the active one.
+    """
+    if state.root is None or state.root.name is None:
+        return body
+
+    state.definitions[state.root.name] = body
+    return definition_reference(state.root.name)
+
+
+def renamed_references(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Return a copy of a rendered document with its references renamed.
+
+    A reference counts when it points into a renamed definition the way the
+    decoder would read it (see ``_pointer_after``): spelled with percent
+    escapes, say, or pointing deeper into the definition. The part after the
+    name is kept. The names being renamed are ones the encoder made up, so no
+    other reference can mean them.
+    """
+    if not renames:
+        return node
+
+    return _rename(node, renames, prefix)
+
+
+def _rename(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Rewrite every ``$ref`` into a renamed definition where ``node`` holds a schema.
+
+    Literal data is copied as it is (see ``_schema_children``): an ``enum``
+    member that looks like a reference is a value, and renaming it would
+    change which values the enum takes.
+    """
+    if not isinstance(node, dict):
+        return node
+
+    result: dict[str, Any] = {}
+    for key, value in node.items():
+        if _is_data_keyword(key):
+            result[key] = value
+        elif key in _SCHEMA_MAPS and isinstance(value, dict):
+            result[key] = {
+                name: _rename(child, renames, prefix) for name, child in value.items()
+            }
+        elif isinstance(value, list):
+            result[key] = [_rename(item, renames, prefix) for item in value]
+        else:
+            result[key] = _rename(value, renames, prefix)
+
+    rest = _pointer_after(result.get("$ref"), prefix)
+    if rest is not None and rest[0] in renames:
+        # Written back escaped as the pointer needs it, then percent-encoded
+        # where the decoder would otherwise read a token differently.
+        tokens = [renames[rest[0]], *rest[1:]]
+        result["$ref"] = prefix + "/".join(
+            quote(_escaped(token), safe=_POINTER_SAFE) for token in tokens
+        )
+    return result
+
+
+# What a pointer token may hold unencoded in a ``$ref``'s fragment: everything
+# RFC 3986 allows there except ``%``, which the decoder would read as an escape.
+_POINTER_SAFE = "~!$&'()*+,;=:@-._"
+
+
+def same_up_to_references(
+    ours: Any,
+    theirs: Any,
+    prefix: str,
+    pairs: Container[tuple[str, str]],
+    names: Container[str],
+) -> bool:
+    """Whether a rendered schema says what another one says, its references aside.
+
+    Where ``ours`` refers to one of ``names``, ``theirs`` has to refer to an
+    entry ``pairs`` pairs that name with. Everything else, the literal data
+    above all, has to be equal as JSON.
+    """
+    # ``jsonschema._nodes`` imports this module, see ``_decoded_renderers``.
+    from probatio.codecs.jsonschema._nodes import _json_equal  # noqa: PLC0415
+
+    def same(mine: Any, other: Any) -> bool:
+        """Compare one level, and what it holds."""
+        if isinstance(mine, list) and isinstance(other, list):
+            return len(mine) == len(other) and all(map(same, mine, other))
+
+        if not isinstance(mine, dict) or not isinstance(other, dict):
+            return _json_equal(mine, other)
+
+        if mine.keys() != other.keys():
+            return False
+
+        return all(same_keyword(key, value, other[key]) for key, value in mine.items())
+
+    def same_keyword(key: Any, value: Any, other: Any) -> bool:
+        """Compare what one keyword holds on both sides."""
+        if _is_data_keyword(key):
+            return _json_equal(value, other)
+
+        # A reference into one of ``names``, deeper pointers included: the
+        # other side has to point the same way into the entry it is paired with.
+        mine = _pointer_after(value, prefix) if key == "$ref" else None
+        if mine is not None and mine[0] in names:
+            theirs = _pointer_after(other, prefix)
+            return (
+                theirs is not None
+                and theirs[1:] == mine[1:]
+                and (mine[0], theirs[0]) in pairs
+            )
+
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            return (
+                isinstance(other, dict)
+                and value.keys() == other.keys()
+                and all(
+                    same(child, other[child_name])
+                    for child_name, child in value.items()
+                )
+            )
+
+        return same(value, other)
+
+    return same(ours, theirs)
+
+
+def referenced_names(node: Any, prefix: str) -> set[str]:
+    """Return the definition names the ``$ref`` values in ``node`` point at.
+
+    Only references under ``prefix`` count, and a reference is not followed
+    into what it names. Only the schemas in ``node`` are walked: a ``$ref``
+    inside literal data is a value, not a reference (see ``_schema_children``).
+    """
+    names: set[str] = set()
+    seen: set[int] = set()
+    pending: list[Any] = [node]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, dict) or id(current) in seen:
+            continue
+
+        # A caller's own definitions may be any Python object, a dict that
+        # holds itself included, so each one is visited once.
+        seen.add(id(current))
+        pending.extend(_schema_children(current))
+        name = _reference_name(current.get("$ref"), prefix)
+        if name is not None:
+            names.add(name)
+
+    return names
+
+
+def reachable_definitions(
+    document: Any,
+    definitions: dict[str, Any],
+    prefix: str,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the hoisted definitions the document still refers to, directly or not.
+
+    A definition is hoisted the moment its reference is rendered. When the
+    construct around that reference is opened afterwards (a ``not`` whose
+    contents widened, say), nothing refers to the definition any more. Left in,
+    it is noise, and a document decoded and encoded again would lose it, so the
+    two would never agree.
+
+    The walk starts at the document and follows each reference under ``prefix``
+    into the definition it names. It follows them through ``existing`` too, the
+    definitions the caller already had, which are never dropped themselves.
+
+    With nothing hoisted there is nothing to drop, and the walk over the whole
+    document is skipped: that is most schemas, and the walk is what they would
+    pay for it.
+    """
+    if not definitions:
+        return definitions
+
+    existing = existing or {}
+    reached: set[str] = set()
+    pending = referenced_names(document, prefix)
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+
+        reached.add(name)
+        if name in definitions:
+            pending |= referenced_names(definitions[name], prefix)
+        elif name in existing:
+            pending |= referenced_names(existing[name], prefix)
+
+    return {name: body for name, body in definitions.items() if name in reached}
 
 
 def membership_normalizes_strings(node: In, members: list[Any]) -> bool:

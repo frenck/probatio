@@ -464,6 +464,12 @@ the same `$ref` there and outside is two definitions. Inside its own definition
 a reference refers to a schema still being rendered, so an exactly-one `oneOf`
 around it renders as `anyOf`, as beside a `Self`.
 
+A definition is written the moment its first reference is rendered. When the
+construct around that reference widens afterwards (a `not` that opens up because
+its contents came out wider, for example), nothing refers to the definition any
+more. It is left out, together with anything only it referred to. A `$defs` entry a
+custom serializer wrote is the serializer's and always stays.
+
 ## Decoding
 
 `from_json_schema` understands the keywords below. A purely descriptive keyword

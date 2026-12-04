@@ -123,6 +123,9 @@ class _Decode:
 
     root: dict[str, Any]
     openapi: bool
+    # The OpenAPI Components Object a ``#/components/schemas/...`` reference
+    # resolves against, when the caller passed one (see ``from_openapi``).
+    components: dict[str, Any] | None = None
     # Keyed by the pointer *and* both modes below: one target decodes differently
     # inside and outside a combinator, so a decode made for one must never be
     # handed to the other.
@@ -182,17 +185,60 @@ def from_json_schema(schema: dict[str, Any]) -> Schema:
     return _decode(schema, openapi=False)
 
 
-def from_openapi(schema: dict[str, Any]) -> Schema:
+def from_openapi(
+    schema: dict[str, Any], *, components: dict[str, Any] | None = None
+) -> Schema:
     """Build a ``Schema`` from an OpenAPI Schema object.
 
     The same decoder as ``from_json_schema`` plus the OpenAPI 3.0 ``nullable``
     keyword (a nullable value also accepts ``None``). The inverse of ``to_openapi``
     for the constructs that map cleanly.
+
+    ``components`` is the OpenAPI Components Object the schema's references
+    point into. A ``$ref`` to ``#/components/schemas/<name>`` resolves against
+    it, from the schema and from inside a component alike; every other local
+    reference resolves against the schema, as it does without it. The
+    components are read like the schema: untrusted, with the same safeguards,
+    and only the ones the schema reaches.
     """
-    return _decode(schema, openapi=True)
+    component_schemas(components)
+    return _decode(schema, openapi=True, components=components)
 
 
-def _decode(schema: dict[str, Any], *, openapi: bool) -> Schema:
+def component_schemas(components: Any) -> dict[str, Any] | None:
+    """Return the schemas an OpenAPI Components Object holds, checking its shape.
+
+    ``None`` when there is no Components Object, and an empty dict when it has
+    no ``schemas``. One shaped like no Components Object is refused with a
+    ``SchemaError``. ``to_openapi`` reads its ``components`` through this too.
+    """
+    if components is None:
+        return None
+
+    if not isinstance(components, dict):
+        message = (
+            "components must be an OpenAPI Components Object (a dict), got "
+            f"{type(components).__name__}"
+        )
+        raise SchemaError(message)
+
+    schemas = components.get("schemas", {})
+    if not isinstance(schemas, dict):
+        message = (
+            "components['schemas'] must map names to schemas (a dict), got "
+            f"{type(schemas).__name__}"
+        )
+        raise SchemaError(message)
+
+    return schemas
+
+
+def _decode(
+    schema: dict[str, Any],
+    *,
+    openapi: bool,
+    components: dict[str, Any] | None = None,
+) -> Schema:
     """Run a decode from the root schema, wrapping the result in a Schema.
 
     The schema is untrusted, and exhaustively type-checking every field of an
@@ -203,7 +249,8 @@ def _decode(schema: dict[str, Any], *, openapi: bool) -> Schema:
     A ``SchemaError`` a specific check raised keeps its own message.
     """
     try:
-        node = _from_node(schema, _Decode(root=schema, openapi=openapi))
+        context = _Decode(root=schema, openapi=openapi, components=components)
+        node = _from_node(schema, context)
     except SchemaError:
         raise
     except (TypeError, AttributeError, KeyError, IndexError, ValueError) as exc:
@@ -538,17 +585,46 @@ def _resolve_pointer(ref: str, ctx: _Decode) -> Any:
     if not fragment.startswith("/"):
         return _anchor_target(fragment, ref, ctx)
 
+    tokens = [
+        raw.replace("~1", "/").replace("~0", "~") for raw in fragment[1:].split("/")
+    ]
     target: Any = ctx.root
-    for raw in fragment[1:].split("/"):
-        token = raw.replace("~1", "/").replace("~0", "~")
+    if ctx.components is not None and tokens[0] == "components":
+        target = _components_base(tokens, ref, ctx.components)
+
+    for token in tokens:
         try:
             # A list segment is addressed by an integer index (RFC 6901).
             target = target[int(token)] if isinstance(target, list) else target[token]
         except (KeyError, IndexError, ValueError, TypeError) as exc:
             message = f"cannot resolve JSON pointer {ref!r}"
+            if ctx.openapi and tokens[0] == "components":
+                message += (
+                    "; the given components have no such schema"
+                    if ctx.components is not None
+                    else "; pass the Components Object it points into as components="
+                )
             raise SchemaError(message) from exc
 
     return target
+
+
+def _components_base(tokens: list[str], ref: str, components: dict[str, Any]) -> Any:
+    """Return what a ``#/components/...`` pointer walks down from.
+
+    The pointer is written against the OpenAPI document, which holds the
+    components under ``components``, so it walks from a document holding
+    nothing else. Only ``schemas`` holds schemas: a pointer into
+    ``parameters``, say, would decode an object that is no schema as one.
+    """
+    if len(tokens) < 3 or tokens[1] != "schemas":
+        message = (
+            f"JSON Schema '$ref' {ref!r} points into the components but not at "
+            "one of components['schemas']"
+        )
+        raise SchemaError(message)
+
+    return {"components": components}
 
 
 def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
@@ -567,6 +643,18 @@ def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
     """
     if ctx.anchors is None:
         ctx.anchors, ctx.nested_anchor_refs = _anchor_index(ctx.root)
+        if ctx.components is not None:
+            # A component is no resource of the schema's, but one with an
+            # ``$id`` starts a resource of its own all the same, and a
+            # reference made under it means an anchor of that resource. Its
+            # anchors stay out of the index: the schema's own are what a plain
+            # name resolves to. Only the components the schema reaches count,
+            # since the rest are never read, and they are all found here, up
+            # front: a target is cached by its reference text, so one resolved
+            # before its component was looked at would slip past the check.
+            reached = _reached_components(ctx.root, ctx.components)
+            _, nested_refs = _anchor_index({"components": {"schemas": reached}})
+            ctx.nested_anchor_refs |= nested_refs
 
     if name in ctx.nested_anchor_refs:
         message = (
@@ -694,6 +782,56 @@ def _anchor_walk(keyword: str, child: Any) -> list[Any]:
         return walked
 
     return [child]
+
+
+def _reached_components(root: Any, components: dict[str, Any]) -> dict[str, Any]:
+    """Return the components the schema refers to, directly or through others.
+
+    It follows each ``#/components/schemas/<name>`` reference the way the
+    decoder reads one (percent-decoded, then the pointer's own escapes), from
+    the schema and from every component reached so far. A pointer deeper into
+    a component reaches all of it. The walk is iterative and visits each
+    container once, so a deep or cyclic document cannot exhaust the stack.
+    """
+    # ``from_openapi`` has checked the shape already: ``schemas``, when there,
+    # is a dict.
+    schemas = components.get("schemas", {})
+    reached: dict[str, Any] = {}
+    seen: set[int] = set()
+    pending: list[Any] = [root]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict | list) or id(node) in seen:
+            continue
+
+        seen.add(id(node))
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+
+        name = _component_name(node.get("$ref"))
+        if name is not None and name in schemas and name not in reached:
+            reached[name] = schemas[name]
+            pending.append(schemas[name])
+
+        for keyword, child in node.items():
+            pending.extend(_anchor_walk(keyword, child))
+
+    return reached
+
+
+def _component_name(ref: Any) -> str | None:
+    """Return the component a ``#/components/schemas/...`` reference names."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+
+    tokens = [
+        raw.replace("~1", "/").replace("~0", "~") for raw in unquote(ref[1:]).split("/")
+    ]
+    if len(tokens) < 4 or tokens[:3] != ["", "components", "schemas"]:
+        return None
+
+    return tokens[3]
 
 
 def _names_an_anchor(ref: str) -> bool:
