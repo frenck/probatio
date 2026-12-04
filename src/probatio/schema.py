@@ -15,7 +15,8 @@ from __future__ import annotations
 import threading
 import warnings
 from contextvars import ContextVar
-from typing import Any
+from types import GenericAlias
+from typing import TYPE_CHECKING, Any, TypeVar
 
 # Aliased: ``Self`` in this module is the recursive-schema marker. Imported at
 # runtime so ``typing.get_type_hints`` can resolve the methods that return it.
@@ -56,6 +57,39 @@ from probatio.markers import (
     Required,
     Self,
 )
+
+# What a schema's call is promised to return: ``Schema[Config]`` says "this returns a
+# ``Config``", and a bare ``Schema`` means ``Schema[Any]``. Covariant, because a
+# schema promising a ``bool`` keeps a promise of an ``int``.
+#
+# Type checkers see ``class Schema(Generic[ResultT_co])`` with an ``Any`` default.
+# The default needs PEP 696, which ``typing.TypeVar`` only takes from Python 3.13,
+# and Probatio supports 3.12 with no runtime dependencies, so checkers read the
+# ``typing_extensions`` spelling (they ship its stubs, nothing is imported).
+#
+# The runtime does not get ``Generic`` at all. Its ``__init_subclass__`` would run
+# on every Schema subclass and read the new class through its metaclass, which may
+# be the caller's code, and ``Generic`` would join every Schema's MRO. Instead the
+# stand-in below makes the base plain ``object``, and ``Schema.__class_getitem__``
+# subscribes the way ``list[int]`` does. ``Schema[Config](...)`` and
+# ``class ConfigSchema(Schema[Config])`` work, and a plain Schema is built and
+# subclassed exactly as before.
+if TYPE_CHECKING:
+    from typing import Generic as _GenericToCheckers
+
+    from typing_extensions import TypeVar as _DefaultedTypeVar
+
+    ResultT_co = _DefaultedTypeVar("ResultT_co", covariant=True, default=Any)
+else:
+    ResultT_co = TypeVar("ResultT_co", covariant=True)
+
+    class _GenericToCheckers:
+        """Stand in for ``Generic`` at runtime: subscripting it gives ``object``."""
+
+        def __class_getitem__(cls, _parameters: object) -> type:
+            """Return ``object``, so the class statement gets no extra base."""
+            return object
+
 
 # How a Schema's validator moves: the ``_compiled`` state machine
 #
@@ -311,11 +345,16 @@ def _literal_index(keys: dict[Any, Any]) -> dict[Any, Any]:
     return index
 
 
-class Schema:
+class Schema(_GenericToCheckers[ResultT_co]):
     """A compiled, callable schema.
 
     Build it from a type, a literal, a callable, or a nested ``Schema``, then
     call it with a value to validate that value.
+
+    It is generic in what a call returns, ``Any`` unless you say otherwise.
+    ``Schema[Config](...)`` types the call as returning a ``Config``. Nothing checks
+    that promise against the definition, much like ``cast``; ``DataclassSchema``
+    and ``TypedDictSchema`` are the ones that derive it from a type.
     """
 
     # The active validator, one per state of the machine drawn at the top of this
@@ -326,6 +365,23 @@ class Schema:
     # The interpreted engine, parked here only while the schema is ARMED; absent
     # from the instance dict in every other state, which is how ARMED is told apart.
     _interpreted: CompiledSchema
+
+    def __class_getitem__(cls, item: Any) -> GenericAlias:
+        """Subscribe at runtime the way ``list[int]`` does, with no ``Generic`` base.
+
+        ``Schema[Config]`` is a ``types.GenericAlias``: calling it builds a plain
+        Schema, and subclassing it subclasses Schema. Type checkers read the
+        ``Generic[ResultT_co]`` base instead, so this never changes what they infer.
+
+        A subclass declared with type parameters, like ``DataclassSchema[T]``, does
+        have ``Generic`` further down its MRO. It gets ``Generic``'s subscription,
+        so ``DataclassSchema[A, B]`` still raises and its parameters substitute.
+        """
+        generic_subscribe = getattr(super(), "__class_getitem__", None)
+        if generic_subscribe is not None:
+            return generic_subscribe(item)  # type: ignore[no-any-return]
+
+        return GenericAlias(cls, item)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Warn when the subclass overrides a voluptuous compile hook Probatio never calls.
@@ -447,7 +503,7 @@ class Schema:
                 if not self._built:  # pragma: no branch
                     self._build()
 
-    def __call__(self, data: Any, *, context: Any = _INHERIT_CONTEXT) -> Any:
+    def __call__(self, data: Any, *, context: Any = _INHERIT_CONTEXT) -> ResultT_co:
         """Validate ``data``, returning the result or raising ``MultipleInvalid``.
 
         ``context`` is made available to validators that read ``current_context()``
@@ -465,17 +521,20 @@ class Schema:
         if not self._built:
             self._ensure_built()
 
+        # The engine is untyped, so each return below hands back ``Any`` as the
+        # promised ``ResultT_co``. Ignored rather than routed through a typed local:
+        # this is the hot path, and the promise is unchecked by design anyway.
         if context is not _INHERIT_CONTEXT:
-            return self._call_with_context(data, context)
+            return self._call_with_context(data, context)  # type: ignore[no-any-return]
 
         # The body is inlined here (no helper call) so recursive ``Self`` and
         # ``$ref`` validation keeps the same stack-frame budget the depth guard is
         # tuned against; an extra frame per level would trip RecursionError early.
         if self._uses_self:
-            return self._call_recursive(data)
+            return self._call_recursive(data)  # type: ignore[no-any-return]
 
         try:
-            return self._compiled(data)
+            return self._compiled(data)  # type: ignore[no-any-return]
         except MultipleInvalid:
             raise
         except Invalid as exc:

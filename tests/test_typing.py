@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Self, assert_type, get_type_hints
+from typing import Any, Self, TypedDict, assert_type, get_type_hints
 
 import pytest
 
@@ -20,6 +21,7 @@ from probatio import (
     All,
     Capitalize,
     Clamp,
+    DataclassSchema,
     ExactSequence,
     HexColor,
     In,
@@ -34,6 +36,7 @@ from probatio import (
     SomeOf,
     Strip,
     Title,
+    TypedDictSchema,
     Unordered,
     Upper,
 )
@@ -42,6 +45,29 @@ from probatio.markers import Undefined
 
 class _CustomSchema(Schema):
     """A Schema subclass, to check the methods that return ``type(self)``."""
+
+
+@dataclass
+class _User:
+    """A dataclass, for the schemas that derive their result type from one."""
+
+    name: str
+
+
+class _Config(TypedDict):
+    """A TypedDict, for the schemas that derive their result type from one."""
+
+    host: str
+
+
+def _validate_user(schema: Schema[_User], data: Any) -> _User:
+    """Take any schema promising a ``_User``, the way a caller's helper would."""
+    return schema(data)
+
+
+def _describe(schema: Schema) -> Schema:
+    """Take and return a bare ``Schema``, which must not need a type argument."""
+    return schema
 
 
 def test_version_is_typed_as_a_string() -> None:
@@ -70,6 +96,56 @@ def test_infer_keeps_the_subclass_type() -> None:
     inferred = assert_type(_CustomSchema.infer({"a": 1}), _CustomSchema)
 
     assert type(inferred) is _CustomSchema
+
+
+def test_a_plain_schema_returns_any() -> None:
+    """An unparameterized Schema is a ``Schema[Any]``, and its call returns ``Any``."""
+    schema = assert_type(Schema(int), Schema[Any])
+
+    assert assert_type(schema(5), Any) == 5
+
+
+def test_a_parameterized_schema_returns_its_type() -> None:
+    """``Schema[int](...)`` and an annotated ``Schema`` both type the call result."""
+    explicit = Schema[int](int)
+    annotated: Schema[int] = Schema(int)
+
+    assert assert_type(explicit(5), int) == 5
+    assert assert_type(annotated(5), int) == 5
+
+
+def test_a_schema_is_covariant_in_its_result() -> None:
+    """A ``Schema[bool]`` is accepted where a ``Schema[int]`` is expected."""
+    wider: Schema[int] = Schema[bool](bool)
+
+    assert wider(True) is True
+
+
+def test_derived_schemas_are_schemas_of_their_type() -> None:
+    """DataclassSchema and TypedDictSchema of ``C`` are each a ``Schema[C]``."""
+    users: Schema[_User] = DataclassSchema(_User)
+    configs: Schema[_Config] = TypedDictSchema(_Config)
+
+    assert assert_type(users({"name": "a"}), _User) == _User("a")
+    assert assert_type(configs({"host": "a"}), _Config) == {"host": "a"}
+    assert _validate_user(DataclassSchema(_User), {"name": "a"}) == _User("a")
+    assert _validate_user(Schema[_User](_User), _User("a")) == _User("a")
+
+
+def test_extend_keeps_the_class_and_its_type_argument() -> None:
+    """``extend`` is typed as ``Self``: a plain Schema stays ``Schema[Any]``."""
+    plain = assert_type(Schema({"a": int}).extend({"b": str}), Schema[Any])
+    promised = Schema[dict[str, Any]]({"a": int})
+
+    assert_type(promised.extend({"b": str}), Schema[dict[str, Any]])
+    assert plain({"a": 1, "b": "c"}) == {"a": 1, "b": "c"}
+
+
+def test_a_bare_schema_annotation_needs_no_type_argument() -> None:
+    """A bare ``Schema`` annotation type-checks under ``mypy --strict``."""
+    schema = Schema(int)
+
+    assert _describe(schema) is schema
 
 
 def test_undefined_can_be_called_without_arguments() -> None:

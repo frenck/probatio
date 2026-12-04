@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+import typing
 from typing import Any
 
 import pytest
@@ -194,6 +197,80 @@ def test_repr_mirrors_voluptuous_with_extra_and_required() -> None:
         "<Schema({'a': <class 'int'>}, extra=ALLOW_EXTRA, required=False) object at 0x"
     )
     assert rendered.endswith(">")
+
+
+def test_a_schema_can_be_parameterized_at_runtime() -> None:
+    """``Schema[int]`` subscripts at runtime and builds a plain ``Schema``."""
+    schema = Schema[int](int)
+
+    assert type(schema) is Schema
+    assert schema(5) == 5
+    with pytest.raises(MultipleInvalid):
+        schema("five")
+
+
+def test_a_generic_subclass_keeps_its_own_subscription() -> None:
+    """A Schema subclass with type parameters still counts and substitutes them."""
+
+    class Pair[First, Second](Schema[First]):
+        """Declare two parameters, only one of them the result."""
+
+    with pytest.raises(TypeError, match="Too many arguments"):
+        Pair[int, str, bytes]  # type: ignore[misc]
+
+    assert typing.get_args(Pair[int, str]) == (int, str)
+    assert Pair[int, typing.TypeVar("T")][str] == Pair[int, str]
+
+
+def test_a_parameterized_schema_reprs_and_compares_like_a_plain_one() -> None:
+    """The type argument leaves repr, str, and equality as they were."""
+    promised = Schema[int](int)
+    plain = Schema(int)
+
+    assert repr(promised).split(" object at ")[0] == repr(plain).split(" object at ")[0]
+    assert str(promised) == str(plain)
+    assert promised == plain
+
+
+def test_a_parameterized_schema_copies_and_pickles() -> None:
+    """copy, deepcopy, and a pickle round trip keep a parameterized schema working."""
+    schema = Schema[int](int)
+
+    for clone in (
+        copy.copy(schema),
+        copy.deepcopy(schema),
+        pickle.loads(pickle.dumps(schema)),  # noqa: S301 - our own bytes
+    ):
+        assert clone == schema
+        assert clone(5) == 5
+
+
+def test_a_parameterized_mapping_schema_validates_on_both_engines() -> None:
+    """A parameterized mapping schema validates interpreted, compiled, and nested."""
+    interpreted = Schema[dict[str, int]]({"port": int}, compile=False)
+    compiled = Schema[dict[str, int]]({"port": int}, compile=True)
+    outer = Schema({"server": interpreted})
+
+    assert interpreted({"port": 80}) == {"port": 80}
+    assert compiled({"port": 80}) == {"port": 80}
+    assert outer({"server": {"port": 80}}) == {"server": {"port": 80}}
+    with pytest.raises(MultipleInvalid):
+        compiled({"port": "eighty"})
+
+
+def test_a_subclass_of_a_parameterized_schema_validates() -> None:
+    """A class deriving from ``Schema[int]`` is a working Schema subclass."""
+
+    class ConfigSchema(Schema[dict[str, Any]]):
+        """Promise a dict, through the class rather than the instance."""
+
+    schema = ConfigSchema({"port": int})
+    extended = schema.extend({"host": str})
+
+    assert isinstance(schema, Schema)
+    assert schema({"port": 80}) == {"port": 80}
+    assert type(extended) is ConfigSchema
+    assert extended({"port": 80, "host": "a"}) == {"port": 80, "host": "a"}
 
 
 def test_composed_schema_matches_the_inline_form() -> None:

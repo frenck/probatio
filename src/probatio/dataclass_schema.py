@@ -115,7 +115,6 @@ from probatio.markers import (
     resolve_key,
 )
 from probatio.schema import (
-    _INHERIT_CONTEXT,
     ALLOW_EXTRA,
     PREVENT_EXTRA,
     CompiledSchema,
@@ -2160,7 +2159,7 @@ def _build_constructor(
     return define_function(source, namespace, "_construct")
 
 
-class DataclassSchema[DataclassT](Schema):
+class DataclassSchema[DataclassT](Schema[DataclassT]):
     """A ``Schema`` generated from a dataclass type.
 
     Calling it validates a mapping against the dataclass's fields and returns a
@@ -2168,8 +2167,9 @@ class DataclassSchema[DataclassT](Schema):
     Thin wrapper over ``create_dataclass_schema``; see it for the full mapping.
 
     It is generic in the dataclass type, so ``DataclassSchema(User)`` is a
-    ``DataclassSchema[User]`` and calling it is typed as returning a ``User``,
-    unlike a plain ``Schema`` whose result is ``Any``.
+    ``DataclassSchema[User]``, a ``Schema[User]`` whose call is typed as returning
+    a ``User``. Unlike a hand-written ``Schema[User]``, the type here is derived,
+    not promised.
     """
 
     def __init__(
@@ -2240,15 +2240,6 @@ class DataclassSchema[DataclassT](Schema):
             cached = _build_constructor(self.dataclass_type)
             self._construct_fn = cached
         return cached
-
-    if TYPE_CHECKING:
-        # Declared for the type checker only, to narrow the base's ``Any`` return
-        # to the dataclass type. At runtime the class uses ``Schema.__call__``
-        # directly, so a validation does not pay a delegating wrapper frame.
-        def __call__(
-            self, data: TypingAny, *, context: TypingAny = _INHERIT_CONTEXT
-        ) -> DataclassT:
-            """Validate ``data`` and return the constructed dataclass instance."""
 
     def _compilable(self) -> bool:
         """Report that a dataclass compiles via its inner mapping, under the ``All``."""
@@ -2512,7 +2503,7 @@ def _resolve_in_class(cls: type, value: TypingAny) -> TypingAny:
     return hints["value"]
 
 
-class TypedDictSchema[TypedDictT](Schema):
+class TypedDictSchema[TypedDictT](Schema[TypedDictT]):
     """A ``Schema`` generated from a TypedDict type.
 
     Calling it validates a mapping against the TypedDict's fields and returns the
@@ -2522,8 +2513,9 @@ class TypedDictSchema[TypedDictT](Schema):
     adds per-field validators. Thin wrapper over ``create_typeddict_schema``.
 
     It is generic in the TypedDict type, so ``TypedDictSchema(Config)`` is a
-    ``TypedDictSchema[Config]`` and calling it is typed as returning a ``Config``,
-    unlike a plain ``Schema`` whose result is ``Any``.
+    ``TypedDictSchema[Config]``, a ``Schema[Config]`` whose call is typed as
+    returning a ``Config``. Unlike a hand-written ``Schema[Config]``, the type here
+    is derived, not promised.
     """
 
     def __init__(
@@ -2560,14 +2552,6 @@ class TypedDictSchema[TypedDictT](Schema):
             "plain Schema of the fields."
         )
         raise SchemaError(message)
-
-    if TYPE_CHECKING:
-        # Type-checker-only override, exactly like ``DataclassSchema.__call__``:
-        # narrows the return type without costing a runtime wrapper frame.
-        def __call__(
-            self, data: TypingAny, *, context: TypingAny = _INHERIT_CONTEXT
-        ) -> TypedDictT:
-            """Validate ``data`` and return it typed as the TypedDict."""
 
     def construct(self, data: TypingAny) -> TypedDictT:
         """Return **trusted** ``data`` typed as the TypedDict, skipping validation.
