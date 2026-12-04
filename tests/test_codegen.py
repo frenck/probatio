@@ -488,9 +488,14 @@ class _BothGroups(Exclusive, Inclusive):
     """A marker that puts its key in an exclusive and an inclusive group."""
 
     def __init__(self, key: str) -> None:
-        """Join exclusive group ``e`` and inclusive group ``i``."""
+        """Join exclusive group ``e`` and inclusive group ``i``, with no default."""
         Exclusive.__init__(self, key, "e")
         self.group_of_inclusion = "i"
+        # ``Exclusive`` hands its arguments on positionally, so through this MRO
+        # they land in ``Inclusive``'s slots and leave a default and a message
+        # behind. Reset both, so the double group is the only thing that differs.
+        self.default = UNDEFINED
+        self.msg = None
 
 
 class _RequiredRemove(Remove, Required):
