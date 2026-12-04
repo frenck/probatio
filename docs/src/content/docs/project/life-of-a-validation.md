@@ -111,9 +111,9 @@ That was call 49. On call 50 the counter reaches the threshold before it
 validates. It calls `Schema._compile_from`, which hands the engine to
 `compile_mapping` in `_codegen.py`:
 
-- `_is_generatable` checks the shape: literal `str` keys only, no groups,
-  aliases, `Remove` or `Forbidden`, and nothing that reaches a recursive `$ref`.
-  This one passes.
+- `_is_generatable` checks the shape: string literal keys only (a `StrEnum`
+  member counts), no aliases, no `Forbidden`, no `Exclusive` group with a default,
+  and nothing that reaches a recursive `$ref`. This one passes.
 - `_emit_field` writes the lines for `"port"`. The key is optional, so it reads
   with `data.get`. The value is an `All`, so `_inline_value` dispatches through
   the `_emitters` table to `_inline_all`, which inlines `Coerce(int)` with
