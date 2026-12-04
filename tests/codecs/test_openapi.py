@@ -5718,6 +5718,78 @@ def test_a_reference_inside_literal_data_is_not_renamed_on_reuse() -> None:
     assert set(components["schemas"]) == {"Pet"}
 
 
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("#/components/%73chemas/Pet_2", "#/components/schemas/Pet"),
+        (
+            "#/components/schemas/Pet_2/properties/name",
+            "#/components/schemas/Pet/properties/name",
+        ),
+    ],
+    ids=["percent-encoded", "into-the-definition"],
+)
+def test_a_reference_spelled_otherwise_follows_a_reused_entry(
+    written: str, expected: str
+) -> None:
+    """A serializer's reference into a definition that steps aside is retargeted too."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+
+    document = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=_claims_with({"$ref": written}),
+    )
+
+    assert document["properties"]["m"] == {"$ref": expected}
+    assert set(components["schemas"]) == {"Pet"}
+
+
+def test_a_nullable_enum_component_merges_on_3_1() -> None:
+    """On 3.1 a reference to a nullable enum merges with a sibling bound."""
+    schema = probatio.from_openapi(
+        {"allOf": [{"$ref": "#/components/schemas/N"}, {"minLength": 1}]},
+        components={"schemas": {"N": {"enum": ["a", None]}}},
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version="3.1.0")
+
+    assert document == {"$ref": "#/components/schemas/N", "minLength": 1}
+    assert components["schemas"]["N"] == {
+        "type": ["string", "null"],
+        "enum": ["a", None],
+    }
+
+
+def test_an_entry_the_caller_has_keeps_what_it_refers_to() -> None:
+    """Pruning follows references through the caller's entries, and drops none of them."""
+    components: dict[str, Any] = {
+        "schemas": {
+            # One reference here goes nowhere: the caller's to keep, not ours.
+            "Mine": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/Other"},
+                    {"$ref": "#/components/schemas/Nowhere"},
+                ]
+            },
+            "Other": {"type": "integer"},
+        }
+    }
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+
+    document = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=_claims_with({"$ref": "#/components/schemas/Mine"}),
+    )
+
+    assert document["properties"]["m"] == {"$ref": "#/components/schemas/Mine"}
+    assert set(components["schemas"]) == {"Mine", "Other", "Pet"}
+
+
 _NULLABLE_COMPONENTS = {
     "schemas": {
         "N": {

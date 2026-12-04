@@ -648,8 +648,12 @@ def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
             # ``$id`` starts a resource of its own all the same, and a
             # reference made under it means an anchor of that resource. Its
             # anchors stay out of the index: the schema's own are what a plain
-            # name resolves to.
-            _, nested_refs = _anchor_index({"components": ctx.components})
+            # name resolves to. Only the components the schema reaches count,
+            # since the rest are never read, and they are all found here, up
+            # front: a target is cached by its reference text, so one resolved
+            # before its component was looked at would slip past the check.
+            reached = _reached_components(ctx.root, ctx.components)
+            _, nested_refs = _anchor_index({"components": {"schemas": reached}})
             ctx.nested_anchor_refs |= nested_refs
 
     if name in ctx.nested_anchor_refs:
@@ -778,6 +782,56 @@ def _anchor_walk(keyword: str, child: Any) -> list[Any]:
         return walked
 
     return [child]
+
+
+def _reached_components(root: Any, components: dict[str, Any]) -> dict[str, Any]:
+    """Return the components the schema refers to, directly or through others.
+
+    It follows each ``#/components/schemas/<name>`` reference the way the
+    decoder reads one (percent-decoded, then the pointer's own escapes), from
+    the schema and from every component reached so far. A pointer deeper into
+    a component reaches all of it. The walk is iterative and visits each
+    container once, so a deep or cyclic document cannot exhaust the stack.
+    """
+    # ``from_openapi`` has checked the shape already: ``schemas``, when there,
+    # is a dict.
+    schemas = components.get("schemas", {})
+    reached: dict[str, Any] = {}
+    seen: set[int] = set()
+    pending: list[Any] = [root]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict | list) or id(node) in seen:
+            continue
+
+        seen.add(id(node))
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+
+        name = _component_name(node.get("$ref"))
+        if name is not None and name in schemas and name not in reached:
+            reached[name] = schemas[name]
+            pending.append(schemas[name])
+
+        for keyword, child in node.items():
+            pending.extend(_anchor_walk(keyword, child))
+
+    return reached
+
+
+def _component_name(ref: Any) -> str | None:
+    """Return the component a ``#/components/schemas/...`` reference names."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+
+    tokens = [
+        raw.replace("~1", "/").replace("~0", "~") for raw in unquote(ref[1:]).split("/")
+    ]
+    if len(tokens) < 4 or tokens[:3] != ["", "components", "schemas"]:
+        return None
+
+    return tokens[3]
 
 
 def _names_an_anchor(ref: str) -> bool:

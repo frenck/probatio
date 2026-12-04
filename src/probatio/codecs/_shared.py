@@ -15,7 +15,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable, Iterator
@@ -2677,21 +2677,20 @@ def hoisted_root(state: _EncodingState, body: dict[str, Any]) -> dict[str, Any]:
 def renamed_references(node: Any, renames: dict[str, str], prefix: str) -> Any:
     """Return a copy of a rendered document with its references renamed.
 
-    Only a reference written exactly the way ``definition_reference`` writes one
-    is touched. The names being renamed are ones the encoder made up, so no
+    A reference counts when it points into a renamed definition the way the
+    decoder would read it (see ``_pointer_after``): spelled with percent
+    escapes, say, or pointing deeper into the definition. The part after the
+    name is kept. The names being renamed are ones the encoder made up, so no
     other reference can mean them.
     """
     if not renames:
         return node
 
-    targets = {
-        prefix + _escaped(old): prefix + _escaped(new) for old, new in renames.items()
-    }
-    return _rename(node, targets)
+    return _rename(node, renames, prefix)
 
 
-def _rename(node: Any, targets: dict[str, str]) -> Any:
-    """Rewrite every ``$ref`` found in ``targets`` where ``node`` holds a schema.
+def _rename(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Rewrite every ``$ref`` into a renamed definition where ``node`` holds a schema.
 
     Literal data is copied as it is (see ``_schema_children``): an ``enum``
     member that looks like a reference is a value, and renaming it would
@@ -2706,17 +2705,27 @@ def _rename(node: Any, targets: dict[str, str]) -> Any:
             result[key] = value
         elif key in _SCHEMA_MAPS and isinstance(value, dict):
             result[key] = {
-                name: _rename(child, targets) for name, child in value.items()
+                name: _rename(child, renames, prefix) for name, child in value.items()
             }
         elif isinstance(value, list):
-            result[key] = [_rename(item, targets) for item in value]
+            result[key] = [_rename(item, renames, prefix) for item in value]
         else:
-            result[key] = _rename(value, targets)
+            result[key] = _rename(value, renames, prefix)
 
-    ref = result.get("$ref")
-    if isinstance(ref, str) and ref in targets:
-        result["$ref"] = targets[ref]
+    rest = _pointer_after(result.get("$ref"), prefix)
+    if rest is not None and rest[0] in renames:
+        # Written back escaped as the pointer needs it, then percent-encoded
+        # where the decoder would otherwise read a token differently.
+        tokens = [renames[rest[0]], *rest[1:]]
+        result["$ref"] = prefix + "/".join(
+            quote(_escaped(token), safe=_POINTER_SAFE) for token in tokens
+        )
     return result
+
+
+# What a pointer token may hold unencoded in a ``$ref``'s fragment: everything
+# RFC 3986 allows there except ``%``, which the decoder would read as an escape.
+_POINTER_SAFE = "~!$&'()*+,;=:@-._"
 
 
 def same_up_to_references(
@@ -2825,7 +2834,14 @@ def reachable_definitions(
     The walk starts at the document and follows each reference under ``prefix``
     into the definition it names. It follows them through ``existing`` too, the
     definitions the caller already had, which are never dropped themselves.
+
+    With nothing hoisted there is nothing to drop, and the walk over the whole
+    document is skipped: that is most schemas, and the walk is what they would
+    pay for it.
     """
+    if not definitions:
+        return definitions
+
     existing = existing or {}
     reached: set[str] = set()
     pending = referenced_names(document, prefix)

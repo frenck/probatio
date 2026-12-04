@@ -506,3 +506,34 @@ def test_an_anchor_reached_from_under_an_id_in_a_component_is_refused() -> None:
             },
             components={"schemas": {"C": {"$id": "other.json", "$ref": "#n"}}},
         )
+
+
+def test_an_unreached_component_under_an_id_leaves_the_anchors_alone() -> None:
+    """A component the schema never reaches cannot block an anchor of the schema's own."""
+    schema = from_openapi(
+        {"$ref": "#n", "$defs": {"N": {"$anchor": "n", "type": "integer"}}},
+        components={"schemas": {"Unused": {"$id": "other.json", "$ref": "#n"}}},
+    )
+
+    assert schema(3) == 3
+
+
+def test_an_anchor_from_a_component_reached_through_another_is_refused() -> None:
+    """The guard follows components through each other, and through a spelled-out pointer."""
+    with pytest.raises(SchemaError, match="nested '\\$id'"):
+        from_openapi(
+            {
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#n"},
+                    "b": {"allOf": [{"$ref": "#/components/schemas/%46irst"}]},
+                },
+                "$defs": {"N": {"$anchor": "n", "type": "integer"}},
+            },
+            components={
+                "schemas": {
+                    "First": {"$ref": "#/components/schemas/Second"},
+                    "Second": {"$id": "other.json", "$ref": "#n"},
+                }
+            },
+        )

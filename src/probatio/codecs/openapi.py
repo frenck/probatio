@@ -298,7 +298,16 @@ def to_openapi(
             schema,
             pointer=None if existing is None else COMPONENTS_POINTER,
             reserved=existing or (),
-            finish=partial(_admit_null, version=openapi_version),
+            # Only 3.0 admits null by widening (a nullable object), which a
+            # ``not`` or ``oneOf`` around a reference has to know of while it
+            # renders. On 3.1 null is a ``type`` entry that widens nothing, and
+            # a list-valued ``type`` would only trip a merge, so the final pass
+            # does it there.
+            finish=(
+                partial(_admit_null, version=openapi_version)
+                if openapi_version == _V3_0
+                else None
+            ),
         ) as state:
             rendered = hoisted_root(
                 state, _oa(schema, custom_serializer, openapi_version)
@@ -448,8 +457,7 @@ def _finished(node: Any, version: str) -> Any:
     """Run the passes over a rendered schema that need all of it to be there."""
     finished = _admit_null(node, version)
     if version == _V3_0:
-        finished = _with_array_items(finished)
-        finished = _with_lone_references(finished)
+        finished = _as_3_0(finished)
     return finished
 
 
@@ -497,20 +505,15 @@ def _admit_null(node: Any, version: str) -> Any:
     return result
 
 
-def _with_array_items(node: Any) -> Any:
-    """Give every array schema in a 3.0 document an ``items``, as 3.0 requires.
+def _as_3_0(node: Any) -> Any:
+    """Apply the 3.0 fix-ups to every schema in a finished document, in one walk.
 
-    OpenAPI 3.0 says ``items`` must be present when ``type`` is ``array``. Many
-    renderings type an array without saying what its items are: an empty list
-    (``maxItems: 0``), a ``Length`` branch, a ``Unique``, a 3.0 ``ExactSequence``
-    or ``Contains`` that dropped its keyword. Each gets ``items: {}``, any item,
-    which is what it already meant.
-
-    It runs once, on the finished document. Added while an ``All`` still merges,
-    an empty ``items`` would conflict with a sibling's typed one. Only the
-    keywords that hold subschemas are followed: anything else (an ``x-``
-    extension, a ``discriminator`` mapping, an ``enum``, a ``default``) is data
-    that merely may look like a schema, and stays as written.
+    Each fix-up only looks at the schema it is given, after its subschemas are
+    done, so both run on the same walk: a document is walked once, not once per
+    fix-up. Only the keywords that hold subschemas are followed: anything else
+    (an ``x-`` extension, a ``discriminator`` mapping, an ``enum``, a
+    ``default``) is data that merely may look like a schema, and stays as
+    written.
     """
     if not isinstance(node, dict):
         return node
@@ -518,23 +521,36 @@ def _with_array_items(node: Any) -> Any:
     result = dict(node)
     for key in _SUBSCHEMA_KEYWORDS:
         if key in result:
-            result[key] = _with_array_items(result[key])
+            result[key] = _as_3_0(result[key])
     for key in _SUBSCHEMA_LIST_KEYWORDS:
         if isinstance(result.get(key), list):
-            result[key] = [_with_array_items(branch) for branch in result[key]]
+            result[key] = [_as_3_0(branch) for branch in result[key]]
     for key in _NAME_MAPS:
         if isinstance(result.get(key), dict):
-            result[key] = {
-                name: _with_array_items(child) for name, child in result[key].items()
-            }
+            result[key] = {name: _as_3_0(child) for name, child in result[key].items()}
 
+    _give_array_items(result)
+    return _with_lone_reference(result)
+
+
+def _give_array_items(result: dict[str, Any]) -> None:
+    """Give an array schema in a 3.0 document an ``items``, as 3.0 requires.
+
+    OpenAPI 3.0 says ``items`` must be present when ``type`` is ``array``. Many
+    renderings type an array without saying what its items are: an empty list
+    (``maxItems: 0``), a ``Length`` branch, a ``Unique``, a 3.0 ``ExactSequence``
+    or ``Contains`` that dropped its keyword. Each gets ``items: {}``, any item,
+    which is what it already meant.
+
+    It runs on the finished document (see ``_as_3_0``). Added while an ``All``
+    still merges, an empty ``items`` would conflict with a sibling's typed one.
+    """
     if result.get("type") == "array" and "items" not in result:
         result["items"] = {}
-    return result
 
 
-def _with_lone_references(node: Any) -> Any:
-    """Move what sits beside a ``$ref`` in a 3.0 document where it still counts.
+def _with_lone_reference(result: dict[str, Any]) -> dict[str, Any]:
+    """Move what sits beside a ``$ref`` in a 3.0 schema where it still counts.
 
     OpenAPI 3.0 ignores every keyword next to a ``$ref``. A merge can still put
     one there (an ``All`` of a reference and a bound, say), and a 3.0 reader
@@ -548,23 +564,6 @@ def _with_lone_references(node: Any) -> Any:
     reads it. Choosing which annotations matter would only be a list to get
     wrong. A bare reference stays as it is.
     """
-    if not isinstance(node, dict):
-        return node
-
-    result = dict(node)
-    for key in _SUBSCHEMA_KEYWORDS:
-        if key in result:
-            result[key] = _with_lone_references(result[key])
-    for key in _SUBSCHEMA_LIST_KEYWORDS:
-        if isinstance(result.get(key), list):
-            result[key] = [_with_lone_references(branch) for branch in result[key]]
-    for key in _NAME_MAPS:
-        if isinstance(result.get(key), dict):
-            result[key] = {
-                name: _with_lone_references(child)
-                for name, child in result[key].items()
-            }
-
     if "$ref" not in result or len(result) == 1:
         return result
 
