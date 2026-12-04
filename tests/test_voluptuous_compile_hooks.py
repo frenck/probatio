@@ -122,6 +122,34 @@ def test_a_plain_subclass_does_not_warn() -> None:
     assert Plain(int)(5) == 5
 
 
+def test_a_subclass_of_a_parameterized_schema_still_warns() -> None:
+    """Deriving from ``Schema[int]`` warns, without asking the metaclass anything."""
+    asked: list[str] = []
+
+    class Watching(type):
+        """Record every attribute lookup on the classes it creates."""
+
+        def __getattribute__(cls, name: str) -> Any:
+            """Record the lookup, then answer it as type does."""
+            asked.append(name)
+            return super().__getattribute__(name)
+
+    with pytest.warns(UserWarning, match=HOOK_WARNING) as caught:
+
+        class Lenient(Schema[int], metaclass=Watching):
+            """Override a hook through a parameterized base."""
+
+            def _compile(self, schema: Any) -> Any:  # noqa: ARG002
+                """Replace compilation, as voluptuous would honor."""
+                return _hooked
+
+    assert asked == []
+    (warning,) = caught
+    assert "Lenient._compile," in str(warning.message)
+    assert type.__dict__["__mro__"].__get__(Lenient) == (Lenient, Schema, object)
+    assert Lenient(int)(5) == 5
+
+
 def test_overriding_a_method_probatio_uses_does_not_warn() -> None:
     """An override of one of Probatio's own build methods is not a voluptuous hook."""
     with warnings.catch_warnings():

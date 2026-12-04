@@ -186,6 +186,10 @@ carries forward an upstream request.
 - `TypedDictSchema`, `create_typeddict_schema`: build a schema from a TypedDict and
   return the validated mapping typed as that TypedDict (nothing constructed, since
   a TypedDict is a plain dict at runtime). voluptuous has no equivalent.
+- `Schema[T]`: `Schema` is generic in what a call returns, `Any` by default, so
+  `Schema[Config](...)` types the result as a `Config` (a promise nothing checks).
+  `DataclassSchema` and `TypedDictSchema` are a `Schema` of their type. A bare
+  `Schema` works as before. voluptuous has no equivalent.
 - `Exclusive(..., required=True)`: an exclusive group must hold exactly one key
   (an empty group is an error). Carries forward [issue #115](https://github.com/alecthomas/voluptuous/issues/115).
 - `Exclusive(..., default=...)`: fill a group member when the exclusive group is
