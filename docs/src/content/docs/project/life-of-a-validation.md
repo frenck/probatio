@@ -174,14 +174,18 @@ def _validate(data):
         if not _issuperset(data.keys()):
             raise _Bail
     except _Bail:
-        return _interpreted(data)
-    return out
+        pass
+    else:
+        return out
+    return _interpreted(data)
 ```
 
 Read it as a success path and nothing more. Anything it is not sure about raises
-`_Bail`, and the handler hands the whole input to `_interpreted`: the same
-`_MappingValidator` that ran calls 1 to 49. A dict subclass or a non-dict skips
-the attempt and goes there directly. The generated code never builds an error.
+`_Bail`, and the whole input goes to `_interpreted`: the same `_MappingValidator`
+that ran calls 1 to 49. That call sits after the `try`, not in the handler, so an
+error it raises does not carry `_Bail` as its context. A dict subclass or a
+non-dict skips the attempt and goes there directly. The generated code never
+builds an error.
 
 That includes valid input it does not handle. `Coerce(int)` takes a float, but
 the inlined version only knows `int` and `str`, so a float bails and the engine

@@ -1641,3 +1641,63 @@ def test_compiled_matches_interpreted_for_remove_strenum_and_groups(
         assert _strict_outcome(compiled, dict(payload)) == _strict_outcome(
             interpreted, dict(payload)
         )
+
+
+@dataclass
+class _NonNegative:
+    """A dataclass whose __post_init__ rejects a negative weight with ValueError."""
+
+    weight: float
+
+    def __post_init__(self) -> None:
+        if self.weight < 0:
+            message = "weight must not be negative"
+            raise ValueError(message)
+
+
+_CHAIN_CASES = {
+    "mapping": (
+        lambda compiled: Schema({"a": int, "b": str}, compile=compiled),
+        {"a": "x", "b": "y"},
+    ),
+    "nested_mapping": (
+        lambda compiled: Schema({"a": {"b": int}}, compile=compiled),
+        {"a": {"b": "x"}},
+    ),
+    "inlined_in": (
+        lambda compiled: Schema({"a": In([1, 2])}, compile=compiled),
+        {"a": []},
+    ),
+    "sequence": (lambda compiled: Schema([int], compile=compiled), [1, "x"]),
+    "constructed": (
+        lambda compiled: DataclassSchema(_NonNegative, compile=compiled),
+        {"weight": -1.0},
+    ),
+}
+
+
+def _chain(schema: Schema, data: object) -> list[tuple[str, str | None, str | None]]:
+    """Validate failing data, and name the cause and context of every error."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    def name(exception: BaseException | None) -> str | None:
+        return None if exception is None else type(exception).__name__
+
+    return [
+        (type(error).__name__, name(error.__cause__), name(error.__context__))
+        for error in [caught.value, *caught.value.errors]
+    ]
+
+
+@pytest.mark.parametrize("name", list(_CHAIN_CASES))
+def test_a_compiled_error_has_the_interpreted_chain(name: str) -> None:
+    """A compiled schema's error carries the interpreted cause and context, never _Bail.
+
+    The generated code defers to the interpreted engine on any bail. It does so
+    after its except clause, so the error that engine raises does not carry the
+    internal _Bail, or the constructor's ValueError, as an implicit context.
+    """
+    build, data = _CHAIN_CASES[name]
+
+    assert _chain(build(True), data) == _chain(build(False), data)
