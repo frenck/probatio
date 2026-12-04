@@ -325,3 +325,171 @@ def test_openapi_closed_prefix_items_accepts_a_shorter_array() -> None:
     for rejected in ([1, 1], [1, 2, 3], ["a"]):
         with pytest.raises(Invalid):
             schema(rejected)
+
+
+_PET_COMPONENTS = {
+    "schemas": {
+        "Pet": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "friend": {"$ref": "#/components/schemas/Pet"},
+                "owner": {"$ref": "#/components/schemas/Owner"},
+            },
+            "required": ["name"],
+        },
+        "Owner": {"type": "object", "properties": {"pets": {"type": "array"}}},
+    }
+}
+
+
+def test_a_component_reference_resolves_against_the_components() -> None:
+    """A ``#/components/schemas`` pointer reads the given components, recursion and all."""
+    schema = from_openapi(
+        {"type": "array", "items": {"$ref": "#/components/schemas/Pet"}},
+        components=_PET_COMPONENTS,
+    )
+
+    value = [{"name": "a", "friend": {"name": "b", "owner": {"pets": []}}}]
+    assert schema(value) == value
+    with pytest.raises(Invalid):
+        schema([{"name": "a", "friend": {"name": 1}}])
+    with pytest.raises(Invalid):
+        schema([{"name": "a", "owner": {"pets": "none"}}])
+
+
+def test_a_pointer_into_a_component_resolves_too() -> None:
+    """A pointer may go on past the component's name, into its properties."""
+    schema = from_openapi(
+        {"$ref": "#/components/schemas/Pet/properties/name"},
+        components=_PET_COMPONENTS,
+    )
+
+    assert schema("x") == "x"
+    with pytest.raises(Invalid):
+        schema(1)
+
+
+def test_other_local_pointers_still_resolve_against_the_schema() -> None:
+    """Only the components pointers change; ``#`` and ``#/$defs`` mean the schema."""
+    schema = from_openapi(
+        {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/n"},
+                "self": {"$ref": "#"},
+            },
+            "$defs": {"n": {"type": "integer"}},
+        },
+        components={"schemas": {}},
+    )
+
+    assert schema({"a": 1, "self": {"a": 2}}) == {"a": 1, "self": {"a": 2}}
+    with pytest.raises(Invalid):
+        schema({"self": {"a": "x"}})
+
+
+def test_a_missing_component_names_the_pointer() -> None:
+    """A component the given components lack is a clean error naming the reference."""
+    with pytest.raises(
+        SchemaError, match=r"'#/components/schemas/Cat'.*no such schema"
+    ):
+        from_openapi({"$ref": "#/components/schemas/Cat"}, components=_PET_COMPONENTS)
+
+
+def test_a_component_reference_without_components_says_what_to_pass() -> None:
+    """Without components the pointer cannot resolve, and the error says why."""
+    with pytest.raises(SchemaError, match="as components="):
+        from_openapi({"$ref": "#/components/schemas/Pet"})
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    ["#/components/parameters/Pet", "#/components/schemas", "#/components"],
+)
+def test_a_pointer_into_components_but_not_at_a_schema_is_refused(
+    pointer: str,
+) -> None:
+    """Only ``components/schemas`` holds schemas, so nothing else is read as one."""
+    components = {"schemas": {"Pet": {"type": "string"}}, "parameters": {"Pet": {}}}
+
+    with pytest.raises(SchemaError, match="not at one of components"):
+        from_openapi({"$ref": pointer}, components=components)
+
+
+@pytest.mark.parametrize(
+    ("components", "message"),
+    [
+        ([], "must be an OpenAPI Components Object"),
+        ({"schemas": ["Pet"]}, r"components\['schemas'\] must map names"),
+        ({"schemas": {"Pet": 3}}, "must be an object or boolean"),
+        ({"schemas": {"Pet": {"type": 3}}}, "'type' must be a string or array"),
+    ],
+    ids=["not_a_dict", "schemas_not_a_dict", "not_a_schema", "malformed_schema"],
+)
+def test_malformed_components_are_refused(components: object, message: str) -> None:
+    """The components are untrusted input like the schema: refused, never crashed on."""
+    with pytest.raises(SchemaError, match=message):
+        from_openapi({"$ref": "#/components/schemas/Pet"}, components=components)  # type: ignore[arg-type]
+
+
+def test_a_malformed_component_nothing_refers_to_is_not_read() -> None:
+    """Only the components the schema reaches are decoded."""
+    schema = from_openapi(
+        {"$ref": "#/components/schemas/Pet"},
+        components={"schemas": {"Pet": {"type": "string"}, "Broken": 3}},
+    )
+
+    assert schema("x") == "x"
+
+
+def test_the_depth_guard_reaches_into_components() -> None:
+    """A component nested past the limit is refused, not a stack overflow."""
+    deep: dict[str, object] = {"type": "string"}
+    for _ in range(200):
+        deep = {"type": "array", "items": deep}
+
+    with pytest.raises(SchemaError, match="nests deeper"):
+        from_openapi(
+            {"$ref": "#/components/schemas/Deep"},
+            components={"schemas": {"Deep": deep}},
+        )
+
+
+def test_a_chain_of_components_counts_toward_the_depth_guard() -> None:
+    """Each reference into the next component nests one level deeper."""
+    schemas = {
+        f"c{index}": {
+            "type": "array",
+            "items": {"$ref": f"#/components/schemas/c{index + 1}"},
+        }
+        for index in range(200)
+    }
+    schemas["c200"] = {"type": "string"}
+
+    with pytest.raises(SchemaError, match="nests deeper"):
+        from_openapi(
+            {"$ref": "#/components/schemas/c0"}, components={"schemas": schemas}
+        )
+
+
+def test_the_regex_guard_reaches_into_components() -> None:
+    """A catastrophic pattern in a component is refused like one in the schema."""
+    with pytest.raises(SchemaError, match="catastrophic regular expression"):
+        from_openapi(
+            {"$ref": "#/components/schemas/Bad"},
+            components={"schemas": {"Bad": {"type": "string", "pattern": "(a+)+$"}}},
+        )
+
+
+def test_decoded_component_names_survive_a_round_trip() -> None:
+    """Encoding what was decoded from components writes the same names back."""
+    schema = from_openapi(
+        {"$ref": "#/components/schemas/Pet"}, components=_PET_COMPONENTS
+    )
+    components: dict[str, object] = {}
+
+    assert to_openapi(schema, components=components) == {
+        "$ref": "#/components/schemas/Pet"
+    }
+    assert set(components["schemas"]) == {"Pet", "Owner"}  # type: ignore[call-overload]

@@ -2132,6 +2132,12 @@ class _ScopeFrame:
     pending: int = 0
 
 
+# Where each codec writes the definitions it hoists, as the start of the JSON
+# pointer that refers to one.
+DEFS_POINTER = "#/$defs/"
+COMPONENTS_POINTER = "#/components/schemas/"
+
+
 @dataclass
 class _EncodingState:
     """What one encoding call tracks about the definitions it hoists into ``$defs``.
@@ -2143,13 +2149,23 @@ class _EncodingState:
     references whose target is being rendered, keyed on identity: they are no
     scope for a ``Self``, so they stay off that stack.
 
-    The remaining fields serve the ``$defs`` rendering: the hoisted
+    The remaining fields serve the definitions rendering: the hoisted
     ``definitions`` by name, what a finished definition was given (``hoisted``,
     keyed on the identity of the ``Schema`` or decoded reference, so one
     instance is one definition: its name, whether rendering it widened, and
     whether it narrowed in a way a ``not`` flips), every name handed out, how
     many generated names were, and how many references to a scope still open
     are counted as widenings (``pending``).
+
+    ``pointer`` is where the definitions live in the finished document: under
+    ``$defs`` for JSON Schema, under ``components/schemas`` for OpenAPI, or
+    ``None`` when the document has no such place and nothing may be hoisted.
+    ``reserved`` are names someone else already holds there, which no
+    definition of this call takes. ``renamed`` maps a name given in their place
+    to the one it would have had, which ``natural_names`` and ``naturals`` keep
+    track of the way ``names`` and ``issued`` do (see ``_definition_name``).
+    ``root`` is the document root as a scope of its own, for a document whose
+    ``#`` is not the schema (see ``render_self``).
     """
 
     root_wrappers: frozenset[int] = frozenset()
@@ -2160,6 +2176,12 @@ class _EncodingState:
     names: set[str] = field(default_factory=set)
     issued: int = 0
     pending: int = 0
+    natural_names: set[str] = field(default_factory=set)
+    naturals: int = 0
+    pointer: str | None = DEFS_POINTER
+    reserved: frozenset[str] = frozenset()
+    renamed: dict[str, str] = field(default_factory=dict)
+    root: _ScopeFrame | None = None
 
 
 # ``None`` outside an encoding call, which reads as the document root.
@@ -2204,15 +2226,31 @@ def root_wrappers(schema: Any) -> frozenset[int]:
 
 
 @contextmanager
-def encoding_root(schema: Any) -> Generator[_EncodingState]:
+def encoding_root(
+    schema: Any,
+    *,
+    pointer: str | None = DEFS_POINTER,
+    reserved: Iterable[str] = (),
+) -> Generator[_EncodingState]:
     """Mark ``schema`` as the document root for the ``Self`` it contains.
 
     Each call gets a state of its own, so an encoding started from inside a
     custom serializer neither sees nor disturbs the definitions of the call
     around it. The same goes for what it reports as widened: that is about its
     own document, so the count is put back when it ends.
+
+    ``pointer`` is where the hoisted definitions go, or ``None`` when the
+    document has no place for them. Anything other than ``$defs`` sits outside
+    the schema, so ``#`` is not the schema there, and the root becomes a scope
+    of its own that a ``Self`` at the top is hoisted from. ``reserved`` are the
+    names already taken in that place.
     """
-    state = _EncodingState(root_wrappers(schema))
+    state = _EncodingState(
+        root_wrappers(schema),
+        pointer=pointer,
+        reserved=frozenset(reserved),
+        root=None if pointer in (None, DEFS_POINTER) else _ScopeFrame(),
+    )
     token = _SELF_SCOPE.set(state)
     widened = _WIDENINGS.set(_WIDENINGS.get())
     narrowed = _POLARITY_NARROWINGS.set(_POLARITY_NARROWINGS.get())
@@ -2229,31 +2267,16 @@ def _is_root_wrapper(state: _EncodingState, node: Any) -> bool:
     return not state.frames and id(node) in state.root_wrappers
 
 
-@contextmanager
-def nested_self_scope(node: Any) -> Generator[None]:
-    """Enter a node that builds its own schema, which a ``Self`` inside refers to.
-
-    A nested ``Schema``, ``Maybe``, ``Msg`` and the positions of an
-    ``ExactSequence`` each validate their contents as a schema of their own, so
-    a ``Self`` below them is that schema, not the document root. Entering one of
-    the root's own wrappers changes nothing.
-    """
-    state = _SELF_SCOPE.get() or _EncodingState()
-    if _is_root_wrapper(state, node):
-        yield
-        return
-
-    state.frames.append(_ScopeFrame())
-    try:
-        yield
-    finally:
-        state.frames.pop()
-
-
 def self_is_document_root() -> bool:
     """Whether a ``Self`` here refers to the document root, where ``$ref: "#"`` points."""
     state = _SELF_SCOPE.get()
     return state is None or not state.frames
+
+
+def can_hoist() -> bool:
+    """Whether the document being rendered has a place for hoisted definitions."""
+    state = _SELF_SCOPE.get()
+    return state is None or state.pointer is not None
 
 
 def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
@@ -2262,22 +2285,56 @@ def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
     ``wanted`` is taken when it is free, and otherwise gets the first numeric
     suffix that is. Without one, the next generated name that is free. One pool
     for both, since a decoded document may call its own definition ``schema1``.
+
+    A name in ``reserved`` belongs to someone else and is skipped the same way.
+    The name the definition would have had without them is remembered in
+    ``renamed``: when the definition turns out to be the one already there, the
+    finished document uses that one instead (see ``to_openapi``).
     """
+    natural = _free_name(wanted, state.naturals + 1, state.natural_names)
+    state.natural_names.add(natural)
     if wanted is None:
-        state.issued += 1
-        name = f"{_DEFINITION_PREFIX}{state.issued}"
-        while name in state.names:
-            state.issued += 1
-            name = f"{_DEFINITION_PREFIX}{state.issued}"
-    else:
-        name = wanted
-        suffix = 1
-        while name in state.names:
-            suffix += 1
-            name = f"{wanted}_{suffix}"
+        state.naturals = _generated_number(natural)
+
+    name = natural
+    if natural in state.names or natural in state.reserved:
+        name = _free_name(wanted, state.issued + 1, state.names, state.reserved)
+        state.renamed[name] = natural
+    if wanted is None:
+        state.issued = max(state.issued, _generated_number(name))
 
     state.names.add(name)
     return name
+
+
+def _free_name(
+    wanted: str | None,
+    first_number: int,
+    taken: set[str],
+    reserved: frozenset[str] = frozenset(),
+) -> str:
+    """Return the first name for ``wanted`` that is neither taken nor reserved.
+
+    Without ``wanted`` the name is generated, counting from ``first_number``, so
+    a document with many of them does not try every earlier number again.
+    """
+    if wanted is None:
+        number = first_number
+        while (name := f"{_DEFINITION_PREFIX}{number}") in taken or name in reserved:
+            number += 1
+        return name
+
+    name = wanted
+    suffix = 1
+    while name in taken or name in reserved:
+        suffix += 1
+        name = f"{wanted}_{suffix}"
+    return name
+
+
+def _generated_number(name: str) -> int:
+    """Return the number in a generated definition name."""
+    return int(name.removeprefix(_DEFINITION_PREFIX))
 
 
 def kept_definition_name(pointer: str) -> str | None:
@@ -2319,17 +2376,42 @@ def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
     if state is None or not isinstance(ref, str):
         return None
 
-    prefix = "#/$defs/"
-    if not ref.startswith(prefix):
+    prefix = state.pointer
+    if prefix is None or not ref.startswith(prefix):
         return None
 
     name = ref[len(prefix) :].replace("~1", "/").replace("~0", "~")
     return state.definitions.get(name)
 
 
-def definition_reference(name: str) -> dict[str, Any]:
-    """Return the reference to a hoisted definition, its name escaped as a pointer."""
-    return {"$ref": f"#/$defs/{name.replace('~', '~0').replace('/', '~1')}"}
+def definition_reference(name: str, prefix: str | None = None) -> dict[str, Any]:
+    """Return the reference to a hoisted definition, its name escaped as a pointer.
+
+    ``prefix`` is where the definition lives, by default where the encoding
+    under way puts its definitions.
+    """
+    if prefix is None:
+        state = _SELF_SCOPE.get()
+        prefix = state.pointer if state is not None and state.pointer else DEFS_POINTER
+    return {"$ref": prefix + _escaped(name)}
+
+
+def _escaped(name: str) -> str:
+    """Escape a definition name as one JSON pointer segment."""
+    return name.replace("~", "~0").replace("/", "~1")
+
+
+def _reference_name(ref: Any, prefix: str) -> str | None:
+    """Return the definition name a ``$ref`` under ``prefix`` points into, or None.
+
+    Read the way the decoder resolves it: percent-decoded, split, unescaped. A
+    pointer deeper into the definition counts as one into the definition.
+    """
+    if not isinstance(ref, str) or not ref.startswith(prefix):
+        return None
+
+    segment = unquote(ref[len(prefix) :]).split("/", 1)[0]
+    return segment.replace("~1", "/").replace("~0", "~")
 
 
 def _refer_to_open_scope(state: _EncodingState, frame: _ScopeFrame) -> dict[str, Any]:
@@ -2413,19 +2495,26 @@ def _render_scope(
 def render_self() -> dict[str, Any]:
     """Render a ``Self`` as a reference to the schema it is bound to.
 
-    At the document root that is ``#``. Inside a scope it is the definition that
-    scope is hoisted into, which the scope gets the first time a ``Self`` asks.
+    At the document root that is ``#``, unless the document around the schema
+    is not the schema itself (see ``encoding_root``): then the root is hoisted
+    too. Inside a scope it is the definition that scope is hoisted into, which
+    the scope gets the first time a ``Self`` asks.
 
     The schema referred to is still being rendered, so the reference is reported
     as a possible widening (see ``_refer_to_open_scope``). The root is never
     finished while anything is rendered, so there the report stands.
     """
     state = _SELF_SCOPE.get()
-    if state is None or not state.frames:
-        note_widening()
-        return {"$ref": "#"}
+    if state is not None and state.frames:
+        return _refer_to_open_scope(state, state.frames[-1])
 
-    return _refer_to_open_scope(state, state.frames[-1])
+    if state is not None and state.root is not None:
+        # ``#`` is the document around the schema here, an OpenAPI document
+        # say, so the root is hoisted like any other scope.
+        return _refer_to_open_scope(state, state.root)
+
+    note_widening()
+    return {"$ref": "#"}
 
 
 def hoisted_scope(
@@ -2490,6 +2579,116 @@ def hoisted_reference(
         return _render_scope(state, frame, render, key)
     finally:
         del state.open_references[key]
+
+
+def hoisted_root(state: _EncodingState, body: dict[str, Any]) -> dict[str, Any]:
+    """Finish the document root, hoisted into a definition when a ``Self`` asked.
+
+    Only a document whose ``#`` is not the schema hoists its root (see
+    ``render_self``). It then renders as a reference to that definition, like
+    any other scope a ``Self`` refers to. Called before the encoding ends, while
+    ``state`` is still the active one.
+    """
+    if state.root is None or state.root.name is None:
+        return body
+
+    state.definitions[state.root.name] = body
+    return definition_reference(state.root.name)
+
+
+def renamed_references(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Return a copy of a rendered document with its references renamed.
+
+    Only a reference written exactly the way ``definition_reference`` writes one
+    is touched. The names being renamed are ones the encoder made up, so no
+    other reference can mean them.
+    """
+    if not renames:
+        return node
+
+    targets = {
+        prefix + _escaped(old): prefix + _escaped(new) for old, new in renames.items()
+    }
+    return _rename(node, targets)
+
+
+def _rename(node: Any, targets: dict[str, str]) -> Any:
+    """Rewrite every ``$ref`` found in ``targets``, everywhere in ``node``."""
+    if isinstance(node, list):
+        return [_rename(item, targets) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    result = {key: _rename(value, targets) for key, value in node.items()}
+    ref = result.get("$ref")
+    if isinstance(ref, str) and ref in targets:
+        result["$ref"] = targets[ref]
+    return result
+
+
+def referenced_names(node: Any, prefix: str) -> set[str]:
+    """Return the definition names the ``$ref`` values in ``node`` point at.
+
+    Only references under ``prefix`` count, and a reference is not followed
+    into what it names. Every value is walked, data included: a caller reading
+    this to decide what to keep is better off keeping one too many.
+    """
+    names: set[str] = set()
+    seen: set[int] = set()
+    pending: list[Any] = [node]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, dict | list) or id(current) in seen:
+            continue
+
+        # A caller's own definitions may be any Python object, a dict that
+        # holds itself included, so each container is visited once.
+        seen.add(id(current))
+        if isinstance(current, list):
+            pending.extend(current)
+            continue
+
+        pending.extend(current.values())
+        name = _reference_name(current.get("$ref"), prefix)
+        if name is not None:
+            names.add(name)
+
+    return names
+
+
+def reachable_definitions(
+    document: Any,
+    definitions: dict[str, Any],
+    prefix: str,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the hoisted definitions the document still refers to, directly or not.
+
+    A definition is hoisted the moment its reference is rendered. When the
+    construct around that reference is opened afterwards (a ``not`` whose
+    contents widened, say), nothing refers to the definition any more. Left in,
+    it is noise, and a document decoded and encoded again would lose it, so the
+    two would never agree.
+
+    The walk starts at the document and follows each reference under ``prefix``
+    into the definition it names. It follows them through ``existing`` too, the
+    definitions the caller already had, which are never dropped themselves.
+    """
+    existing = existing or {}
+    reached: set[str] = set()
+    pending = referenced_names(document, prefix)
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+
+        reached.add(name)
+        if name in definitions:
+            pending |= referenced_names(definitions[name], prefix)
+        elif name in existing:
+            pending |= referenced_names(existing[name], prefix)
+
+    return {name: body for name, body in definitions.items() if name in reached}
 
 
 def membership_normalizes_strings(node: In, members: list[Any]) -> bool:

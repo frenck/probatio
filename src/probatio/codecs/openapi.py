@@ -10,6 +10,10 @@ The shape differs from JSON Schema in small but load-bearing ways (the 3.0/3.1
 nullable split, ``required`` always present, ``additionalProperties`` only when
 open, ``format`` names, a type fallback for bare numeric/string constraints), so
 this is a distinct codec rather than a tweak of ``to_json_schema``.
+
+A Schema object has nowhere to keep definitions of its own. Given an OpenAPI
+Components Object, ``to_openapi`` puts what ``to_json_schema`` would hoist into
+``$defs`` under ``components/schemas`` instead.
 """
 
 from __future__ import annotations
@@ -21,10 +25,23 @@ from enum import Enum
 from functools import partial
 from inspect import isroutine, signature
 from types import UnionType
-from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
+    COMPONENTS_POINTER,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
@@ -35,6 +52,7 @@ from probatio.codecs._shared import (
     TypeScoped,
     UniqueChain,
     bare_bounds,
+    can_hoist,
     compared_members,
     conditional_required_constraint,
     count_polarity_narrowing,
@@ -42,6 +60,7 @@ from probatio.codecs._shared import (
     custom_field,
     decoded_renderer,
     default_to_schema,
+    definition_reference,
     drop_unfit_default,
     ecma_pattern,
     either,
@@ -51,6 +70,9 @@ from probatio.codecs._shared import (
     first_part_dropping_keys,
     forbid_listed_names,
     forbids_every_other_name,
+    hoisted_reference,
+    hoisted_root,
+    hoisted_scope,
     inclusive_constraints,
     inexact_renderings,
     is_bounds_validator,
@@ -62,7 +84,6 @@ from probatio.codecs._shared import (
     member_present,
     members_a_json_value_can_equal,
     membership_normalizes_strings,
-    nested_self_scope,
     note_cross_type_narrowing,
     note_widening,
     numeric_bounds,
@@ -73,6 +94,10 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     property_names_for,
+    reachable_definitions,
+    referenced_names,
+    renamed_references,
+    render_self,
     render_typed,
     report_unpaired_values,
     self_is_document_root,
@@ -86,7 +111,8 @@ from probatio.codecs._shared import (
     widenings,
     with_cross_type_twins,
 )
-from probatio.codecs.jsonschema._nodes import _json_equal, _unique_key
+from probatio.codecs.jsonschema._decode import component_schemas
+from probatio.codecs.jsonschema._nodes import _DeferredRef, _json_equal, _unique_key
 from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
@@ -212,6 +238,7 @@ def _imprecise(reason: str) -> None:
 def to_openapi(
     schema: Any,
     *,
+    components: dict[str, Any] | None = None,
     custom_serializer: Any = None,
     openapi_version: str = _V3_0,
     strict: bool = False,
@@ -230,6 +257,19 @@ def to_openapi(
     parses into a Python object renders the form it reads, so a value the
     schema only accepts by converting it may not pass the document.
 
+    ``components`` is an OpenAPI Components Object (``{"schemas": {...}}``) to
+    put shared definitions in. A Schema object has no place of its own for
+    them, so without it a ``$ref`` read in by ``from_json_schema`` or
+    ``from_openapi``, and a ``Self`` inside a nested ``Schema``, render open.
+    With it, each target is written to ``components["schemas"]`` once and
+    referenced as ``#/components/schemas/<name>``, keeping the name it was
+    decoded with where it had one. An entry already there is never replaced:
+    one that is the same is reused, and a different one makes the new
+    definition take another name. A ``Self`` at the top refers to the whole
+    schema, which then goes into the components as well, since ``#`` points at
+    the OpenAPI document rather than at the schema. Nothing is written when the
+    call raises.
+
     By default a construct with no OpenAPI form widens to an open schema (``{}``).
     With ``strict=True`` such a construct raises ``SchemaError`` instead, so a
     lossy conversion is caught rather than silently accepted, the same as
@@ -247,10 +287,17 @@ def to_openapi(
         )
         raise ValueError(message)
 
+    existing = component_schemas(components)
     token = _STRICT.set(strict)
     try:
-        with encoding_root(schema):
-            rendered = _oa(schema, custom_serializer, openapi_version)
+        with encoding_root(
+            schema,
+            pointer=None if existing is None else COMPONENTS_POINTER,
+            reserved=existing or (),
+        ) as state:
+            rendered = hoisted_root(
+                state, _oa(schema, custom_serializer, openapi_version)
+            )
     except RecursionError as exc:
         message = (
             "schema is too deeply nested or references itself; use the Self "
@@ -259,13 +306,139 @@ def to_openapi(
         raise SchemaError(message) from exc
     finally:
         _STRICT.reset(token)
-    finished = _admit_null(rendered, openapi_version)
-    if openapi_version == _V3_0:
+
+    if components is None:
+        return cast("dict[str, Any]", _finished(rendered, openapi_version))
+
+    widened = _widened_by_null(state.definitions, openapi_version)
+    document = _finished(rendered, openapi_version, widened)
+    definitions = {
+        name: _finished(body, openapi_version, widened)
+        for name, body in state.definitions.items()
+    }
+
+    # A definition that came out the same as the entry it was kept from is
+    # that entry: refer to it, and add nothing.
+    reused = _reused_entries(state.renamed, definitions, existing or {})
+    document = renamed_references(document, reused, COMPONENTS_POINTER)
+    definitions = {
+        name: renamed_references(body, reused, COMPONENTS_POINTER)
+        for name, body in definitions.items()
+        if name not in reused
+    }
+
+    definitions = reachable_definitions(
+        document, definitions, COMPONENTS_POINTER, existing
+    )
+    _write_components(components, definitions)
+    return cast("dict[str, Any]", document)
+
+
+def _reused_entries(
+    renamed: dict[str, str],
+    definitions: dict[str, Any],
+    existing: dict[str, Any],
+) -> dict[str, str]:
+    """Pick the definitions that are the entry the caller already has by that name.
+
+    ``renamed`` maps each definition that had to step aside for an entry to
+    the name of that entry. It is the same definition when the two are equal
+    with every reference to such a definition pointing at the entry instead.
+    That holds or fails for a whole group at once (two definitions referring to
+    each other are only the same as two entries referring to each other), so
+    every candidate starts in, and the ones that differ drop out until none do.
+    """
+    reused = {
+        name: entry
+        for name, entry in renamed.items()
+        if name in definitions and entry in existing
+    }
+    while True:
+        same = {
+            name: entry
+            for name, entry in reused.items()
+            if _json_equal(
+                renamed_references(definitions[name], reused, COMPONENTS_POINTER),
+                existing[entry],
+            )
+        }
+        if len(same) == len(reused):
+            return same
+
+        reused = same
+
+
+def _write_components(components: dict[str, Any], definitions: dict[str, Any]) -> None:
+    """Add the finished definitions to the caller's Components Object.
+
+    The names were chosen around the entries the caller had when the call
+    began. A custom serializer could have added one since (by calling
+    ``to_openapi`` with the same components, say), and replacing that would
+    break whatever refers to it, so a clash is refused instead.
+    """
+    if not definitions:
+        return
+
+    schemas = component_schemas(components) or {}
+    clashing = sorted(
+        name
+        for name, body in definitions.items()
+        if name in schemas and not _json_equal(schemas[name], body)
+    )
+    if clashing:
+        message = (
+            f"to_openapi cannot add {', '.join(clashing)} to components: an "
+            "entry by that name was added while the schema was rendered"
+        )
+        raise SchemaError(message)
+
+    components.setdefault("schemas", schemas).update(definitions)
+
+
+def _finished(node: Any, version: str, widened: frozenset[str] = frozenset()) -> Any:
+    """Run the passes over a rendered schema that need all of it to be there.
+
+    ``widened`` holds the references to the definitions admitting null made
+    wider (see ``_widened_by_null``).
+    """
+    finished = _admit_null(node, version, widened)
+    if version == _V3_0:
         finished = _with_array_items(finished)
-    return cast("dict[str, Any]", finished)
+        finished = _with_lone_references(finished)
+    return finished
 
 
-def _admit_null(node: Any, version: str) -> Any:
+def _widened_by_null(definitions: dict[str, Any], version: str) -> frozenset[str]:
+    """Return the references to the definitions that admitting null widens.
+
+    ``_admit_null`` relaxes a ``oneOf`` whose branch it widened, and a branch
+    that is a reference widens with what it refers to, directly or through
+    other definitions. So each definition is tried once on its own, and the
+    widening carried back along the references to it.
+    """
+    widened: set[str] = set()
+    referrers: dict[str, set[str]] = {}
+    for name, body in definitions.items():
+        before = widenings()
+        _admit_null(body, version)
+        if widenings() != before:
+            widened.add(name)
+        for target in referenced_names(body, COMPONENTS_POINTER):
+            referrers.setdefault(target, set()).add(name)
+
+    pending = list(widened)
+    while pending:
+        for referrer in referrers.get(pending.pop(), ()):
+            if referrer not in widened:
+                widened.add(referrer)
+                pending.append(referrer)
+
+    return frozenset(
+        definition_reference(name, COMPONENTS_POINTER)["$ref"] for name in widened
+    )
+
+
+def _admit_null(node: Any, version: str, widened: frozenset[str] = frozenset()) -> Any:
     """Make every nullable schema actually accept null, per the OpenAPI version.
 
     A ``nullable: true`` schema that also carries an ``enum`` rejects null unless
@@ -277,7 +450,8 @@ def _admit_null(node: Any, version: str) -> Any:
     while rendering did not know that yet. One with a branch that widened here is
     relaxed to ``anyOf``, the way ``_oa_some_of`` does it for a widening it saw.
     Only its own branches count: a widening elsewhere in the schema, in a
-    property say, leaves a ``oneOf`` beside it exact.
+    property say, leaves a ``oneOf`` beside it exact. A branch that refers to a
+    definition in ``widened`` counts as widened with it.
     """
     if not isinstance(node, dict):
         return node
@@ -287,16 +461,19 @@ def _admit_null(node: Any, version: str) -> Any:
     for key, value in node.items():
         before = widenings()
         if key in _SUBSCHEMA_KEYWORDS:
-            result[key] = _admit_null(value, version)
+            result[key] = _admit_null(value, version, widened)
         elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
-            result[key] = [_admit_null(branch, version) for branch in value]
+            result[key] = [_admit_null(branch, version, widened) for branch in value]
             if key == "oneOf":
                 relax = widenings() != before
         elif key in _NAME_MAPS and isinstance(value, dict):
             result[key] = {
-                name: _admit_null(child, version) for name, child in value.items()
+                name: _admit_null(child, version, widened)
+                for name, child in value.items()
             }
         else:
+            if key == "$ref" and value in widened:
+                note_widening()
             # Data, not a schema: ``{"nullable": true}`` in a ``const``, an ``x-``
             # extension or a ``discriminator`` is a value someone wrote, and
             # rewriting it would change what it says.
@@ -343,6 +520,44 @@ def _with_array_items(node: Any) -> Any:
     if result.get("type") == "array" and "items" not in result:
         result["items"] = {}
     return result
+
+
+def _with_lone_references(node: Any) -> Any:
+    """Move what sits beside a ``$ref`` in a 3.0 document where it still counts.
+
+    OpenAPI 3.0 ignores every keyword next to a ``$ref``. A merge can still put
+    one there (an ``All`` of a reference and a bound, say), and a 3.0 reader
+    would then let through what the bound turns away. In an ``allOf`` beside
+    the reference it holds again. What only describes the schema stays where
+    it is: ignored or not, it decides nothing.
+    """
+    if not isinstance(node, dict):
+        return node
+
+    result = dict(node)
+    for key in _SUBSCHEMA_KEYWORDS:
+        if key in result:
+            result[key] = _with_lone_references(result[key])
+    for key in _SUBSCHEMA_LIST_KEYWORDS:
+        if isinstance(result.get(key), list):
+            result[key] = [_with_lone_references(branch) for branch in result[key]]
+    for key in _NAME_MAPS:
+        if isinstance(result.get(key), dict):
+            result[key] = {
+                name: _with_lone_references(child)
+                for name, child in result[key].items()
+            }
+
+    asserted = {
+        key: value
+        for key, value in result.items()
+        if key != "$ref" and key not in _ANNOTATIONS
+    }
+    if "$ref" not in result or not asserted:
+        return result
+
+    described = {key: value for key, value in result.items() if key in _ANNOTATIONS}
+    return {"allOf": [{"$ref": result["$ref"]}, asserted], **described}
 
 
 # The keywords whose value is one subschema, and those whose value is a list of
@@ -449,11 +664,12 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
         result.update(described)
         return
 
-    if "not" in result or any(key in result for key in _COMBINATORS):
+    if "not" in result or "$ref" in result or any(k in result for k in _COMBINATORS):
         # A negation has no type to carry null either, and 3.0 ignores the flag
         # beside one, so ``Maybe(NotIn([None]))`` came out rejecting the null it
         # exists to accept. A combinator that cannot simply take a null branch is
-        # in the same position. Everything the schema asserted moves into one
+        # in the same position, and so is a reference, beside which 3.0 ignores
+        # every keyword. Everything the schema asserted moves into one
         # branch of a union with null, which keeps the siblings honest: "all of
         # this, or null" rather than "all of this, and separately maybe null".
         #
@@ -500,14 +716,17 @@ def _oa(
     # what it accepts, and the gate below widens it once the custom hook has had
     # its say.
     if isinstance(node, Schema) and overridden_base(node) is None:
-        with nested_self_scope(node):
-            return _oa(
+        return hoisted_scope(
+            partial(
+                _oa,
                 node.schema,
                 custom,
                 version,
                 required_default=node.required,
                 extra=node.extra,
-            )
+            ),
+            node,
+        )
 
     if custom is not None:
         result = custom(node)
@@ -519,14 +738,10 @@ def _oa(
         return _open(overridden_call(node, base))
 
     if node is Self:
-        # ``Self`` is the recursive reference to the whole enclosing schema; ``#``
-        # targets the document root, the common top-level recursive-schema case. A
-        # ``Self`` inside a nested ``Schema`` refers to that schema instead, which a
-        # reference to the root would get wrong in both directions.
-        if self_is_document_root():
-            return {"$ref": "#"}
+        return _oa_self()
 
-        return _open("a Self inside a nested Schema, which is not the document root")
+    if isinstance(node, _DeferredRef):
+        return _oa_reference(node, custom, version)
 
     if isinstance(node, dict):
         # The strict default (``PREVENT_EXTRA``) closes the object; ``ALLOW_EXTRA``
@@ -550,6 +765,41 @@ def _oa(
         return generic
 
     return _oa_leaf(node, custom, version, extra=extra)
+
+
+def _oa_self() -> dict[str, Any]:
+    """Render a ``Self``, the recursive reference to the schema it is bound to.
+
+    Without components that is ``#``, the document root, the common top-level
+    recursive-schema case. A ``Self`` inside a nested ``Schema`` refers to that
+    schema instead, which a reference to the root would get wrong in both
+    directions, and with no place to hoist it to it renders open. With
+    components every scope a ``Self`` refers to goes there, the root included.
+    """
+    if can_hoist():
+        return render_self()
+
+    if self_is_document_root():
+        return {"$ref": "#"}
+
+    return _open("a Self inside a nested Schema, which is not the document root")
+
+
+def _oa_reference(node: _DeferredRef, custom: Any, version: str) -> dict[str, Any]:
+    """Render a ``$ref`` the decoder read in, as a reference into the components.
+
+    Its target is rendered once, under the name it was decoded with where it
+    had one. Without components there is nowhere to put it, and inlining it
+    instead could double the document with every reference, or never end.
+    """
+    if not can_hoist():
+        return _open(
+            f"the $ref {node.pointer!r} without components= to hold its target"
+        )
+
+    return hoisted_reference(
+        node, node.pointer, partial(_oa, node.schema, custom, version)
+    )
 
 
 def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
@@ -1353,11 +1603,9 @@ def _oa_combinator(
 
     if isinstance(node, Msg):
         # ``Msg`` only swaps the error message; the shape is the wrapped validator.
-        with nested_self_scope(node):
-            return _oa(node.validator, custom, version)
+        return hoisted_scope(partial(_oa, node.validator, custom, version), node)
     if isinstance(node, Maybe):
-        with nested_self_scope(node):
-            return _oa_any([None, node.validator], custom, version, extra=extra)
+        return _oa_maybe(node, custom, version, extra=extra)
     # ``Union``/``Switch`` accept any branch (the discriminant is an optimization),
     # so they render like ``Any``, sharing its version-aware nullable handling.
     if isinstance(node, AnyValidator | UnionValidator):
@@ -1447,8 +1695,7 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
         if not count and version == _V3_1:
             return {"type": "array", "items": False, "minItems": 0, "maxItems": 0}
         if version == _V3_1:
-            with nested_self_scope(node):
-                prefix = [_oa(v, custom, version) for v in node.validators]
+            prefix = _oa_positions(node.validators, custom, version)
             return {"type": "array", "prefixItems": prefix, "items": False}
         # The per-position types need prefixItems, but the length the sequence
         # pins is plain minItems/maxItems, so that much survives.
@@ -1493,12 +1740,11 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
         return cast("dict[str, Any]", _admit_null(subschema(child), version))
 
     def positions(node: Any) -> list[dict[str, Any]]:
-        with nested_self_scope(node):
-            return [subschema(validator) for validator in node.validators]
+        return _oa_positions(node.validators, custom, version)
 
     def tail(node: Any) -> dict[str, Any]:
-        with nested_self_scope(node):
-            return subschema(node.tail)
+        # The tail is a schema of its own too, like each position.
+        return _oa_positions([node.tail], custom, version)[0]
 
     def enum(values: list[Any]) -> dict[str, Any]:
         return _integer_stamp_noted(_oa_enum(values), version)
@@ -1520,6 +1766,20 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
         widen=_open,
         imprecise=_imprecise,
     )
+
+
+def _oa_positions(
+    validators: Iterable[Any], custom: Any, version: str
+) -> list[dict[str, Any]]:
+    """Render the positions of a fixed-length array, each a scope of its own.
+
+    Every position is validated as a schema in its own right, so a ``Self`` in
+    one refers to that position alone, never to a neighbour or the whole array.
+    """
+    return [
+        hoisted_scope(partial(_oa, validator, custom, version))
+        for validator in validators
+    ]
 
 
 def _oa_const(value: Any, version: str) -> dict[str, Any]:
@@ -2054,15 +2314,40 @@ def _oa_any(
         # accepted; an empty ``anyOf`` is invalid, so render the null schema.
         return _oa_null(version)
 
-    if len(validators) == 1:
-        result = _oa(validators[0], custom, version, extra=extra)
+    branches = [
+        _oa(validator, custom, version, extra=extra) for validator in validators
+    ]
+    return _any_of_rendered(branches, nullable=nullable)
+
+
+def _oa_maybe(
+    node: Maybe[Any], custom: Any, version: str, *, extra: int
+) -> dict[str, Any]:
+    """Render a Maybe the way ``_oa_any`` renders ``Any(None, validator)``.
+
+    The wrapped validator is a schema of its own, which a ``Self`` inside it
+    refers to, so it is rendered as one scope. ``None`` is not part of it.
+    """
+    render_inner = partial(_oa, node.validator, custom, version, extra=extra)
+    if version == _V3_0:
+        # 3.0 spells the null as the ``nullable`` flag, not as a branch.
+        return _any_of_rendered([hoisted_scope(render_inner)], nullable=True)
+
+    null = _oa(None, custom, version, extra=extra)
+    return _any_of_rendered([null, hoisted_scope(render_inner)], nullable=False)
+
+
+def _any_of_rendered(
+    branches: list[dict[str, Any]], *, nullable: bool
+) -> dict[str, Any]:
+    """Combine rendered ``Any`` branches, flattened, de-duplicated and collapsed."""
+    if len(branches) == 1:
+        result = branches[0]
         if nullable:
             result["nullable"] = True
         return result
 
-    any_of, nested_nullable = _flatten_any(
-        [_oa(validator, custom, version, extra=extra) for validator in validators],
-    )
+    any_of, nested_nullable = _flatten_any(branches)
     nullable = nullable or nested_nullable
 
     return _collapse_any(_dedup_any(any_of), nullable=nullable)

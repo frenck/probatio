@@ -5084,3 +5084,546 @@ def test_a_required_key_with_a_default_demands_no_match(
 
     assert _accepts(schema, {})
     assert _validates(document, version, {})
+
+
+_VERSIONS = ["3.0", "3.1.0"]
+
+_PETS = {
+    "type": "object",
+    "properties": {
+        "pet": {"$ref": "#/$defs/Pet"},
+        "other": {"$ref": "#/$defs/Pet"},
+    },
+    "$defs": {"Pet": {"type": "object", "properties": {"name": {"type": "string"}}}},
+}
+
+_TREE_COMPONENTS = {
+    "schemas": {
+        "Tree": {
+            "type": "object",
+            "properties": {
+                "value": {"type": "integer"},
+                "kids": {
+                    "type": "array",
+                    "items": {"$ref": "#/components/schemas/Tree"},
+                },
+            },
+            "required": ["value"],
+        }
+    }
+}
+
+_PAIR_COMPONENTS = {
+    "schemas": {
+        "A": {
+            "type": "object",
+            "properties": {"b": {"$ref": "#/components/schemas/B"}},
+        },
+        "B": {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/components/schemas/A"},
+                "n": {"type": "integer"},
+            },
+        },
+    }
+}
+
+
+def _validates_in(
+    document: dict[str, Any],
+    components: dict[str, Any],
+    version: str,
+    value: object,
+) -> bool:
+    """Whether the reference validator accepts the value, with the components in reach.
+
+    The pointers are written against an OpenAPI document, so the schema stands
+    in one that holds the components where they point.
+    """
+    validator = _REFERENCE_VALIDATOR[version]({**document, "components": components})
+    validator.check_schema(validator.schema)
+    return validator.is_valid(value)
+
+
+def _from_component(name: str, components: dict[str, Any]) -> Schema:
+    """Decode the schema that is nothing but a reference to one component."""
+    return probatio.from_openapi(
+        {"$ref": f"#/components/schemas/{name}"}, components=components
+    )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_ref_is_kept_in_components(version: str) -> None:
+    """The target goes into the components once, under its name, and is referenced."""
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        probatio.from_json_schema(_PETS),
+        components=components,
+        openapi_version=version,
+        strict=True,
+    )
+
+    reference = {"$ref": "#/components/schemas/Pet"}
+    assert document["properties"] == {"pet": reference, "other": reference}
+    assert components == {
+        "schemas": {
+            "Pet": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "additionalProperties": False,
+            }
+        }
+    }
+    assert _validates_in(document, components, version, {"pet": {"name": "x"}})
+    assert not _validates_in(document, components, version, {"pet": {"name": 1}})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize("name", ["Tree", "A"])
+def test_recursive_components_round_trip_to_the_same_document(
+    version: str, name: str
+) -> None:
+    """A tree and a mutually recursive pair come back with the same names and shape."""
+    source = _TREE_COMPONENTS if name == "Tree" else _PAIR_COMPONENTS
+    first: dict[str, Any] = {}
+    document = to_openapi(
+        _from_component(name, source), components=first, openapi_version=version
+    )
+
+    second: dict[str, Any] = {}
+    again = to_openapi(
+        probatio.from_openapi(document, components=first),
+        components=second,
+        openapi_version=version,
+    )
+
+    assert document == again == {"$ref": f"#/components/schemas/{name}"}
+    assert first == second
+    assert set(first["schemas"]) == set(source["schemas"])
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_tree_validates_like_its_document(version: str) -> None:
+    """The reference validator and the decoded schema agree on a recursive value."""
+    schema = _from_component("Tree", _TREE_COMPONENTS)
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        schema, components=components, openapi_version=version, strict=True
+    )
+
+    for value in (
+        {"value": 1},
+        {"value": 1, "kids": [{"value": 2, "kids": []}]},
+        {"value": 1, "kids": [{"kids": []}]},
+        {"value": 1, "kids": [{"value": "x"}]},
+    ):
+        assert _validates_in(document, components, version, value) is _accepts(
+            schema, value
+        )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize("name", ["Tree", "A"])
+def test_an_equal_entry_the_caller_has_is_reused(version: str, name: str) -> None:
+    """Encoding into components that already hold the same definitions adds nothing."""
+    components: dict[str, Any] = {}
+    source = _TREE_COMPONENTS if name == "Tree" else _PAIR_COMPONENTS
+    schema = _from_component(name, source)
+    first = to_openapi(schema, components=components, openapi_version=version)
+    before = json.loads(json.dumps(components))
+
+    again = to_openapi(schema, components=components, openapi_version=version)
+
+    assert again == first
+    assert components == before
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_different_entry_by_the_same_name_is_never_replaced(version: str) -> None:
+    """The caller's entry stays, and the definition takes a name of its own."""
+    components: dict[str, Any] = {"schemas": {"Pet": {"type": "string"}}}
+
+    document = to_openapi(
+        probatio.from_json_schema(_PETS),
+        components=components,
+        openapi_version=version,
+    )
+
+    assert document["properties"]["pet"] == {"$ref": "#/components/schemas/Pet_2"}
+    assert components["schemas"]["Pet"] == {"type": "string"}
+    assert components["schemas"]["Pet_2"]["properties"] == {"name": {"type": "string"}}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_an_equal_entry_referring_to_a_replaced_one_is_not_reused(
+    version: str,
+) -> None:
+    """``A`` equals the caller's ``A`` only while ``B`` is the caller's ``B`` too."""
+    components: dict[str, Any] = {}
+    schema = _from_component("A", _PAIR_COMPONENTS)
+    to_openapi(schema, components=components, openapi_version=version)
+    components["schemas"]["B"] = {"type": "string"}
+    caller_a = json.loads(json.dumps(components["schemas"]["A"]))
+
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert document == {"$ref": "#/components/schemas/A_2"}
+    assert components["schemas"]["A"] == caller_a
+    assert components["schemas"]["B"] == {"type": "string"}
+    assert components["schemas"]["A_2"]["properties"]["b"] == {
+        "$ref": "#/components/schemas/B_2"
+    }
+    assert _validates_in(document, components, version, {"b": {"n": 1}})
+    assert not _validates_in(document, components, version, {"b": "x"})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_generated_name_the_caller_has_is_reused_when_equal(version: str) -> None:
+    """A nested ``Self`` encoded twice into the same components is one definition."""
+    components: dict[str, Any] = {}
+    schema = Schema({"a": Schema({probatio.Optional("n"): [probatio.Self]})})
+
+    first = to_openapi(schema, components=components, openapi_version=version)
+    again = to_openapi(schema, components=components, openapi_version=version)
+
+    assert first == again
+    assert list(components["schemas"]) == ["schema1"]
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_ref_without_components_still_renders_open(version: str) -> None:
+    """With nowhere to keep the target, the reference widens as it always did."""
+    document = to_openapi(probatio.from_json_schema(_PETS), openapi_version=version)
+
+    assert document["properties"] == {"pet": {}, "other": {}}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_strict_says_which_ref_needs_components(version: str) -> None:
+    """The refusal names the reference and what would keep it."""
+    with pytest.raises(
+        probatio.SchemaError,
+        match=r"the \$ref '#/\$defs/Pet' without components= to hold its target",
+    ):
+        to_openapi(
+            probatio.from_json_schema(_PETS), openapi_version=version, strict=True
+        )
+
+
+_ROOT_SELF = Schema({"value": int, probatio.Optional("kids"): [probatio.Self]})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_root_self_without_components_refers_to_the_document(version: str) -> None:
+    """Without components the schema is the document, and ``#`` points at it."""
+    document = to_openapi(_ROOT_SELF, openapi_version=version, strict=True)
+
+    assert document["properties"]["kids"]["items"] == {"$ref": "#"}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_root_self_with_components_hoists_the_root(version: str) -> None:
+    """``#`` would be the OpenAPI document, so the root becomes a component too."""
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        _ROOT_SELF, components=components, openapi_version=version, strict=True
+    )
+
+    assert document == {"$ref": "#/components/schemas/schema1"}
+    root = components["schemas"]["schema1"]
+    assert root["properties"]["kids"]["items"] == document
+    for value in ({"value": 1, "kids": [{"value": 2}]}, {"value": 1, "kids": [{}]}):
+        assert _validates_in(document, components, version, value) is _accepts(
+            _ROOT_SELF, value
+        )
+
+
+def test_a_schema_without_a_self_or_a_ref_adds_no_components() -> None:
+    """Nothing to hoist leaves the caller's Components Object as it was."""
+    components: dict[str, Any] = {}
+
+    document = to_openapi(Schema({"a": int}), components=components)
+
+    assert document == to_openapi(Schema({"a": int}))
+    assert components == {}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize(
+    "schema",
+    [
+        Schema({"a": [Schema({probatio.Optional("n"): [probatio.Self]})]}),
+        Schema({"a": Schema({"b": Schema({probatio.Optional("c"): [probatio.Self]})})}),
+        Schema(
+            {
+                probatio.Optional("k"): probatio.Msg(
+                    {probatio.Optional("n"): [probatio.Self]}, "message"
+                )
+            }
+        ),
+        Schema(
+            {
+                probatio.Optional("k"): probatio.Maybe(
+                    {probatio.Optional("n"): [probatio.Self]}
+                )
+            }
+        ),
+        Schema(probatio.Maybe({probatio.Optional("n"): [probatio.Self]})),
+    ],
+    ids=["sequence", "two_levels", "nested_msg", "nested_maybe", "root_maybe"],
+)
+def test_a_nested_self_with_components_is_hoisted_exactly(
+    version: str, schema: Schema
+) -> None:
+    """Every route to a nested scope gets a component, and strict mode has no objection.
+
+    OpenAPI 3.0 has no null type: the null beside a ``Maybe`` reference is a
+    nullable object, which lets every object through, so there the document is
+    only checked for never turning away what the schema takes.
+    """
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        schema, components=components, openapi_version=version, strict=True
+    )
+
+    assert components["schemas"]
+    for value in (
+        None,
+        {},
+        {"a": [{"n": [{"n": []}]}]},
+        {"a": [{"n": [{"x": 1}]}]},
+        {"a": {"b": {"c": [{"c": []}]}}},
+        {"k": {"n": [{"n": [None]}]}},
+        {"k": {"n": [None]}},
+        {"n": [{"n": []}, None]},
+    ):
+        validates = _validates_in(document, components, version, value)
+        if version == "3.1.0":
+            assert validates is _accepts(schema, value), value
+        elif _accepts(schema, value):
+            assert validates, value
+
+
+def test_an_exact_sequence_position_with_components_is_a_scope_of_its_own() -> None:
+    """A ``Self`` in one position refers to that position, never the whole array."""
+    schema = Schema(
+        probatio.ExactSequence([{probatio.Optional("n"): [probatio.Self]}, int])
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components, openapi_version="3.1.0")
+
+    assert document["prefixItems"][0] == {"$ref": "#/components/schemas/schema1"}
+    assert document["prefixItems"][1] == {"type": "integer"}
+    for value in ([{"n": [{"n": []}]}, 1], [{"n": [[{}, 1]]}, 1]):
+        assert _validates_in(document, components, "3.1.0", value) is _accepts(
+            schema, value
+        )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_nullable_reference_accepts_null(version: str) -> None:
+    """3.0 ignores ``nullable`` beside a ``$ref``, so null gets a branch of its own."""
+    schema = probatio.from_openapi(
+        {"anyOf": [{"$ref": "#/components/schemas/Pet"}], "nullable": True},
+        components={"schemas": {"Pet": {"type": "string"}}},
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert "nullable" not in document
+    assert _validates_in(document, components, version, None)
+    assert _validates_in(document, components, version, "x")
+    assert not _validates_in(document, components, version, 1)
+
+
+def test_a_nullable_root_self_accepts_null_on_3_0() -> None:
+    """The same holds for the reference to the root: 3.0 would ignore the flag."""
+    schema = Schema({probatio.Optional("a"): probatio.Any(None, probatio.Self)})
+    document = to_openapi(schema)
+
+    assert _validates(document, "3.0", {"a": None})
+    assert _validates(document, "3.0", {"a": {"a": None}})
+
+
+def test_a_keyword_beside_a_reference_holds_on_3_0() -> None:
+    """3.0 ignores what sits next to a ``$ref``, so it moves into an ``allOf``."""
+    schema = probatio.from_json_schema(
+        {"$ref": "#/$defs/n", "minimum": 0, "$defs": {"n": {"type": "integer"}}}
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    assert document == {
+        "allOf": [{"$ref": "#/components/schemas/n"}, {"minimum": 0}],
+    }
+    assert _validates_in(document, components, "3.0", 1)
+    assert not _validates_in(document, components, "3.0", -1)
+    assert not _validates_in(document, components, "3.0", "x")
+
+
+def test_a_one_of_over_a_reference_null_widens_relaxes_to_any_of() -> None:
+    """A 3.0 null spelled as an object matches objects, through a chain of references.
+
+    ``Inner`` admits null with a nullable-object branch, which also takes every
+    object. ``Outer`` is only a reference to it, so an object matches both
+    branches of the ``oneOf``, which would then turn away what exactly one
+    branch of the schema accepts.
+    """
+    schema = probatio.from_openapi(
+        {
+            "oneOf": [
+                {"$ref": "#/components/schemas/Outer"},
+                {"type": "object", "properties": {}, "additionalProperties": True},
+            ]
+        },
+        components={
+            "schemas": {
+                "Outer": {"$ref": "#/components/schemas/Inner"},
+                "Inner": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "nullable": True,
+                },
+            }
+        },
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    assert "oneOf" not in json.dumps(document)
+    assert _accepts(schema, {"x": 1})
+    assert _validates_in(document, components, "3.0", {"x": 1})
+
+
+def test_a_failed_encode_writes_nothing_into_components() -> None:
+    """A strict refusal after a definition was hoisted leaves the caller's dict alone."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "pet": {"$ref": "#/$defs/Pet"},
+                "mail": {"not": {"type": "string", "format": "email"}},
+            },
+            "$defs": {"Pet": {"type": "string"}},
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"Other": {"type": "integer"}}}
+
+    with pytest.raises(probatio.SchemaError):
+        to_openapi(schema, components=components, strict=True)
+
+    assert components == {"schemas": {"Other": {"type": "integer"}}}
+
+
+@pytest.mark.parametrize(
+    ("components", "message"),
+    [
+        ([], "must be an OpenAPI Components Object"),
+        ({"schemas": []}, r"components\['schemas'\] must map names"),
+    ],
+    ids=["not_a_dict", "schemas_not_a_dict"],
+)
+def test_components_that_are_no_components_object_are_refused(
+    components: Any, message: str
+) -> None:
+    """A malformed Components Object is an error before anything is rendered."""
+    with pytest.raises(probatio.SchemaError, match=message):
+        to_openapi(probatio.from_json_schema(_PETS), components=components)
+
+
+def test_an_entry_added_while_rendering_is_not_replaced() -> None:
+    """A serializer filling the components by the same name mid-call is refused."""
+    components: dict[str, Any] = {}
+
+    def serializer(node: object) -> object:
+        """Claim the marker by writing a clashing entry into the components."""
+        if node is _components_marker:
+            components["schemas"] = {"Pet": {"type": "integer"}}
+            return {}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.All(_components_marker, probatio.from_json_schema(_PETS)))
+
+    with pytest.raises(probatio.SchemaError, match="added while the schema"):
+        to_openapi(schema, components=components, custom_serializer=serializer)
+
+    assert components == {"schemas": {"Pet": {"type": "integer"}}}
+
+
+def _components_marker(value: object) -> object:
+    """Stand for a part of a schema a custom serializer renders."""
+    return value
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_an_orphaned_component_is_left_out(version: str) -> None:
+    """A reference under a ``not`` that widens leaves no component behind."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/Pet"},
+                "b": {"not": {"$ref": "#/$defs/Mail"}},
+            },
+            "$defs": {
+                "Pet": {"type": "string"},
+                "Mail": {"type": "string", "format": "email"},
+            },
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"Unused": {"type": "integer"}}}
+
+    to_openapi(schema, components=components, openapi_version=version)
+
+    assert list(components["schemas"]) == ["Unused", "Pet"]
+
+
+def test_a_definition_already_widened_stays_widened_through_its_references() -> None:
+    """A definition widened by null on its own, and through what it refers to, is one."""
+    schema = probatio.from_openapi(
+        {"$ref": "#/components/schemas/Outer"},
+        components={
+            "schemas": {
+                "Outer": {
+                    "anyOf": [
+                        {"$ref": "#/components/schemas/Inner"},
+                        {"type": "boolean"},
+                    ],
+                    "nullable": True,
+                },
+                "Inner": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "nullable": True,
+                },
+            }
+        },
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    for value in (None, 1, "x", True):
+        assert _validates_in(document, components, "3.0", value)
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_reference_the_components_cannot_answer_is_left_as_written(
+    version: str,
+) -> None:
+    """A serializer's reference to a name nobody defines keeps nothing else alive."""
+
+    def serializer(node: object) -> object:
+        """Claim the marker with a reference into the components."""
+        if node is _components_marker:
+            return {"$ref": "#/components/schemas/Elsewhere"}
+        return UNSUPPORTED
+
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        Schema({"a": _components_marker}),
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    assert document["properties"]["a"] == {"$ref": "#/components/schemas/Elsewhere"}
+    assert components == {}

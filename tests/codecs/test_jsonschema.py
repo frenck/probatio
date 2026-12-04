@@ -6250,3 +6250,76 @@ def test_a_shape_key_that_demands_nothing_stays_exact_under_required(
 def test_package_reexports_the_unsupported_sentinel() -> None:
     """The JSON Schema codec package still exposes the shared UNSUPPORTED sentinel."""
     assert codec_package.UNSUPPORTED is UNSUPPORTED
+
+
+# A reference rendered under a ``not`` whose contents then widen: the ``not``
+# opens, and the definition its reference was hoisted into has nobody left.
+_ORPHANING = {
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/Pet"},
+        "b": {"not": {"$ref": "#/$defs/Widens"}},
+    },
+    "$defs": {
+        "Pet": {"type": "object", "properties": {"n": {"type": "string"}}},
+        "Widens": {"type": "object", "properties": {"e": {"$ref": "#/$defs/Email"}}},
+        "Email": {"type": "string", "format": "email"},
+    },
+}
+
+
+def test_a_definition_nothing_refers_to_any_more_is_left_out() -> None:
+    """The widened ``not`` takes its definition, and the one only it reached, along."""
+    document = _round_trip(_ORPHANING)
+
+    assert document["properties"]["b"] == {}
+    assert list(document["$defs"]) == ["Pet"]
+
+
+def test_leaving_out_an_orphan_makes_the_round_trip_a_fixed_point() -> None:
+    """Encoding the decoded document again gives the same document back."""
+    document = _round_trip(_ORPHANING)
+
+    assert _round_trip(document) == document
+
+
+def test_a_nested_self_under_a_widened_not_leaves_no_definition() -> None:
+    """A ``Self`` scope hoisted under the ``not`` goes when the ``not`` opens."""
+    schema = Schema({"a": _Not(Schema({Optional("n"): [Self], "e": Email()}))})
+
+    assert "$defs" not in to_json_schema(schema)
+
+
+def test_a_definition_reached_only_through_another_is_kept() -> None:
+    """The walk follows a reference from one definition into the next."""
+    document = _round_trip(
+        {
+            "type": "array",
+            "items": {"$ref": "#/$defs/a"},
+            "$defs": {
+                "a": {"type": "array", "items": {"$ref": "#/$defs/b"}},
+                "b": {"type": "string"},
+            },
+        }
+    )
+
+    assert set(document["$defs"]) == {"a", "b"}
+
+
+def test_a_defs_entry_from_a_custom_serializer_is_never_left_out() -> None:
+    """Nothing refers to it, but it is the serializer's, so it stays."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+
+    document = to_json_schema(schema, custom_serializer=_claims_defs({"mine": {}}))
+
+    assert list(document["$defs"]) == ["mine", "Pet"]
+
+
+def test_a_definition_a_custom_serializer_entry_refers_to_is_kept() -> None:
+    """The walk follows references out of the serializer's own entries as well."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+    serializer = _claims_defs({"mine": {"$ref": "#/$defs/Widens"}})
+
+    document = to_json_schema(schema, custom_serializer=serializer)
+
+    assert set(document["$defs"]) == {"mine", "Pet", "Widens", "Email"}

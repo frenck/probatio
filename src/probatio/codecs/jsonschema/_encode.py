@@ -24,6 +24,7 @@ from probatio.codecs._mapping_keys import (
     classify_mapping,
 )
 from probatio.codecs._shared import (
+    DEFS_POINTER,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
@@ -70,6 +71,7 @@ from probatio.codecs._shared import (
     passing_on_is_exact,
     pipeline_parts,
     property_names_for,
+    reachable_definitions,
     render_self,
     render_type_scoped,
     render_typed,
@@ -221,11 +223,16 @@ def _convert_document(schema: Any) -> dict[str, Any]:
     serializer can return one) is merged into; one that already uses one of the
     names is refused, since the references to it are written by then and
     rendering again would read every container in the schema a second time.
+
+    A definition nothing refers to any more, because the construct around its
+    reference widened after all, is left out (see ``reachable_definitions``).
+    One a custom serializer wrote is the serializer's, and always stays.
     """
     with encoding_root(schema) as state:
         document = _convert(schema, required_default=False, extra=PREVENT_EXTRA)
 
-    if not state.definitions:
+    definitions = reachable_definitions(document, state.definitions, DEFS_POINTER)
+    if not definitions:
         return document
 
     existing = document.get("$defs", {})
@@ -236,7 +243,7 @@ def _convert_document(schema: Any) -> dict[str, Any]:
         )
         raise SchemaError(message)
 
-    taken = sorted(existing.keys() & state.definitions.keys())
+    taken = sorted(existing.keys() & definitions.keys())
     if taken:
         message = (
             "to_json_schema names the definitions of a nested Self or a decoded "
@@ -244,7 +251,7 @@ def _convert_document(schema: Any) -> dict[str, Any]:
         )
         raise SchemaError(message)
 
-    return {**document, "$defs": {**existing, **state.definitions}}
+    return {**document, "$defs": {**existing, **definitions}}
 
 
 def _open(reason: str) -> dict[str, Any]:
@@ -857,7 +864,6 @@ def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
 
     if isinstance(node, _DeferredRef):
         # A decoded ``$ref`` goes back out as one, to its target under ``$defs``.
-        # ``to_openapi`` has no such place yet and still renders it open.
         return hoisted_reference(node, node.pointer, partial(_child, node.schema))
 
     # The validators ``from_json_schema`` builds re-emit the keyword they were
