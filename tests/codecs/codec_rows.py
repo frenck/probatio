@@ -797,7 +797,15 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         # duplicates before ``Unique`` compares them.
         ("All([Lower], Unique())", lambda: All([Lower], Unique())),
     ],
-    "EnsureList": [("EnsureList()", lambda: EnsureList())],
+    "EnsureList": [
+        ("EnsureList()", lambda: EnsureList()),
+        ("EnsureList(int)", lambda: EnsureList(int)),
+        ("EnsureList({'a': int})", lambda: EnsureList({"a": int})),
+        (
+            "All(EnsureList(int), Length(min=1))",
+            lambda: All(EnsureList(int), Length(min=1)),
+        ),
+    ],
     "Set": [("Set()", lambda: Set())],
     "Sort": [("Sort()", lambda: Sort())],
     "Sorted": [("Sorted()", lambda: Sorted())],

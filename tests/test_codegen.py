@@ -28,6 +28,7 @@ from probatio import (
     Coerce,
     CompilePolicy,
     DataclassSchema,
+    EnsureList,
     ExactSequence,
     Exclusive,
     Forbidden,
@@ -215,6 +216,13 @@ _BUILDERS = {
     "length_no_bounds": lambda **k: Schema({"x": All(str, Length())}, **k),
     "length_float_bound": lambda **k: Schema({"x": Length(min=1.5)}, **k),
     "match": lambda **k: Schema({"x": Match(r"^[a-z]+$")}, **k),
+    # EnsureList is not inlined: the generated code calls it as an opaque
+    # validator, with or without an item schema, and has to agree on every path.
+    "ensure_list": lambda **k: Schema({"x": EnsureList()}, **k),
+    "ensure_list_item": lambda **k: Schema({"x": EnsureList(Coerce(int))}, **k),
+    "ensure_list_mapping": lambda **k: Schema(
+        {"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA, **k
+    ),
 }
 
 
@@ -298,6 +306,9 @@ _INPUTS: list[object] = [
     {"x": "abc"},
     {"x": "abcdef"},
     {"x": ""},
+    # A mapping alone and in a list, for an item schema over a mapping.
+    {"x": {"a": 1, "b": 2}},
+    {"x": [{"a": "no"}, {"a": 1}, {"a": "x"}]},
     # Inputs whose key order is not the schema's declaration order: the result must
     # be laid out the way the input is, not the way the schema is written (issue
     # #307). Reversed against "types", against "defaults" (leaving the defaulted key

@@ -20,7 +20,7 @@ import enum
 from collections.abc import Hashable, Iterator, Mapping
 from typing import Any, cast
 
-from probatio.codecs._shared import UNSUPPORTED, custom_field
+from probatio.codecs._shared import UNSUPPORTED, custom_field, wraps_items
 from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
@@ -539,7 +539,9 @@ def _serialize_typed(node: Any) -> dict[str, Any] | None:
         node,
         MultipleOf | Duration | AsTimedelta | EnsureList | Sorted | HexInt,
     ):
-        return {}
+        # With an item schema it takes a list of items, which has no field form,
+        # the way ``All(EnsureList(), [item])`` has none.
+        return None if wraps_items(node) else {}
 
     return None
 

@@ -18,6 +18,7 @@ from probatio.error import (
     TypeInvalid,
     ValueInvalid,
 )
+from probatio.markers import UNDEFINED
 from probatio.schema import Schema, Schemable
 from probatio.validators._base import _SafeValidator
 from probatio.validators.combinators import _branch_holds_mapping
@@ -311,28 +312,135 @@ class Unordered(_SafeValidator):
         return False
 
 
-class EnsureList(_SafeValidator):
+class _AsGiven:
+    """Type marker for an ``EnsureList()`` with no item schema.
+
+    Only type checkers read it: such an ``EnsureList`` hands each item back as it
+    came in, so its call keeps the caller's element type rather than promising
+    the type of a schema it does not have.
+    """
+
+
+# The item type an ``EnsureList`` promises. A bare ``EnsureList`` annotation means
+# ``EnsureList[Any]``, as it did before the class took a type parameter. The
+# default needs PEP 696, which ``typing.TypeVar`` only takes from Python 3.13, so
+# checkers read the ``typing_extensions`` spelling, as ``Schema`` does.
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _DefaultedTypeVar
+
+    ItemT_co = _DefaultedTypeVar("ItemT_co", covariant=True, default=typing.Any)
+else:
+    ItemT_co = typing.TypeVar("ItemT_co", covariant=True)
+
+
+# PEP 695 syntax takes no type parameter default before Python 3.13.
+class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
     """Wrap a value in a list so a scalar and a list are handled the same.
 
-    A list passes through unchanged, ``None`` becomes an empty list, and anything
-    else is wrapped in a single-item list. It never fails; it normalizes the
-    common "one value or a list of them" config shape.
+    It normalizes the common "one value or a list of them" config shape. ``None``
+    becomes an empty list, and only a ``list`` counts as a list of items: a
+    ``tuple`` or a ``set`` is one value like any other.
+
+    Without an item schema it never fails: a list passes through unchanged and
+    anything else is wrapped in a single-item list.
+
+    With one, ``EnsureList(item)`` validates as well. A list validates like
+    ``Schema([item])``, so an error carries the index of the failing item. A lone
+    value validates like ``Schema(item)`` and comes back wrapped. Its error has no
+    index, since the value was never in a list: the path points at the value as
+    written. ``All(EnsureList(), [item])`` accepts the same values, but reports
+    that error at ``[0]``, an index that does not exist in the input.
+
+    A ``Self`` inside the item schema refers to the item schema, as it does in a
+    ``Maybe``. A bare ``Self`` as the item has nothing to refer to and is a
+    ``SchemaError``.
     """
 
     @typing.overload
-    def __call__(self, value: None) -> list[typing.Any]: ...
+    def __init__(self: EnsureList[_AsGiven]) -> None: ...
 
     @typing.overload
-    def __call__[T](self, value: list[T]) -> list[T]: ...
+    def __init__(
+        self,
+        validator: type[ItemT_co] | Callable[[typing.Any], ItemT_co],
+    ) -> None: ...
 
     @typing.overload
-    def __call__[T](self, value: list[T] | T) -> list[T]: ...
+    def __init__(self: EnsureList[typing.Any], validator: Schemable) -> None: ...
+
+    def __init__(self, validator: Schemable = UNDEFINED) -> None:
+        """Compile the item schema, when there is one."""
+        self.validator = validator
+        self._item_schema: Schema | None = None
+        self._list_schema: Schema | None = None
+        if validator is not UNDEFINED:
+            self._build_schemas(Schema(validator))
+
+    def _build_schemas(self, item_schema: Schema) -> None:
+        """Hold the item schema, and the list schema built around it.
+
+        The list schema wraps the compiled item schema rather than the raw one,
+        so both forms agree on what a ``Self`` inside refers to.
+        """
+        self._item_schema = item_schema
+        self._list_schema = Schema([item_schema])
+
+    def __repr__(self) -> str:
+        """Render as a constructor call when it holds an item schema."""
+        if self.validator is UNDEFINED:
+            return super().__repr__()
+
+        return f"EnsureList({self.validator!r})"
+
+    def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
+        """Return the item schema, if any, for ``Self`` detection."""
+        if self.validator is UNDEFINED:
+            return ()
+
+        return (self.validator,)
+
+    def __probatio_needs_extra__(self) -> bool:
+        """Whether an enclosing schema's extra policy could reach a nested mapping."""
+        return self.validator is not UNDEFINED and _branch_holds_mapping(self.validator)
+
+    def __probatio_with_extra__(self, extra: int) -> EnsureList[ItemT_co]:
+        """Return a copy whose item schema is compiled under ``extra``.
+
+        ``All(EnsureList(), [schema])`` hands the enclosing schema's extra policy
+        on to a mapping in the item, so this form does the same, on a copy. The
+        shared instance keeps the strict default.
+        """
+        clone = copy.copy(self)
+        clone._build_schemas(Schema(self.validator, extra=extra))  # noqa: SLF001
+
+        return clone
+
+    @typing.overload
+    def __call__(self: EnsureList[_AsGiven], value: None) -> list[typing.Any]: ...
+
+    @typing.overload
+    def __call__[T](self: EnsureList[_AsGiven], value: list[T]) -> list[T]: ...
+
+    @typing.overload
+    def __call__[T](self: EnsureList[_AsGiven], value: list[T] | T) -> list[T]: ...
+
+    @typing.overload
+    def __call__(self, value: typing.Any) -> list[ItemT_co]: ...
 
     def __call__(self, value: typing.Any) -> list[typing.Any]:
-        """Return the value as a list."""
+        """Return the value as a list, its items validated when there is a schema."""
         if value is None:
             return []
-        return value if isinstance(value, list) else [value]
+
+        # Both are set together; asking for both narrows them for type checkers.
+        if self._item_schema is None or self._list_schema is None:
+            return value if isinstance(value, list) else [value]
+
+        if isinstance(value, list):
+            validated: list[typing.Any] = self._list_schema(value)
+            return validated
+
+        return [self._item_schema(value)]
 
 
 class Maybe[T](_SafeValidator):

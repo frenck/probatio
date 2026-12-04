@@ -16,6 +16,7 @@ import probatio.validators
 from probatio import (
     All,
     Any,
+    EnsureList,
     ExactSequence,
     FromJSONString,
     Maybe,
@@ -47,6 +48,7 @@ _KNOWN_HOLDERS = {
     Unordered,
     Maybe,
     Msg,
+    EnsureList,
     _nodes._Not,
     _nodes._WhenType,
     _nodes._ContainsCount,
@@ -143,6 +145,7 @@ _AT_LEAST_ZERO = Range(min=0)
         (Unordered([int, str]), (int, str)),
         (Maybe(int), (int,)),
         (Msg(int, "not an int"), (int,)),
+        (EnsureList(int), (int,)),
     ],
 )
 def test_child_schemas_returns_the_raw_children(
@@ -165,6 +168,7 @@ def test_child_schemas_of_a_tagged_union_lists_cases_then_default() -> None:
     "node",
     [
         Range(min=0),
+        EnsureList(),
         len,
         int,
         All,

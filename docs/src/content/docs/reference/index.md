@@ -197,8 +197,10 @@ mean ...?`) and records them on the error's `candidates`.
   rebuilding the same type. `cls` pins the class.
 - `Maybe(validator, msg=None)`: allow `None`, otherwise validate against
   `validator`.
-- `EnsureList()`: wrap a scalar in a list; a list passes through, `None` becomes
-  `[]`.
+- `EnsureList(validator=UNDEFINED)`: wrap a scalar in a list; a list passes
+  through, `None` becomes `[]`. Given an item schema, it validates each item of a
+  list and a lone value as one item, with no list index in the lone value's error
+  path. Only a `list` counts as a list of items.
 - `NonEmpty(msg=None)`: require a sized value (string, list, mapping) to not be
   empty.
 - `Sorted(msg=None)`: require a sequence to be in ascending order.

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeGuard, cast, get_args, get_origin
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._mapping_keys import KeyKind, literal_any_names
 from probatio.markers import (
+    UNDEFINED,
     Extra,
     Forbidden,
     Remove,
@@ -58,6 +59,7 @@ from probatio.validators import (
     Datetime,
     DefaultTo,
     EndsWith,
+    EnsureList,
     ExactlyOne,
     ExactSequence,
     Fqdn,
@@ -450,6 +452,16 @@ _ENSURE_LIST_READABLE = frozenset(
         "writeOnly",
     }
 )
+
+
+def wraps_items(node: Any) -> TypeGuard[EnsureList[Any]]:
+    """Whether ``node`` is an ``EnsureList`` holding an item schema.
+
+    That form validates each item, and a lone value as one, so it renders as
+    ``All(EnsureList(), [item])`` does. ``EnsureList()`` has no item schema and
+    keeps its own rendering.
+    """
+    return isinstance(node, EnsureList) and node.validator is not UNDEFINED
 
 
 def ensure_list_branches(
@@ -1219,7 +1231,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     if isinstance(node, All | AnyValidator | Union | SomeOf):
         return any(drops_keys(branch, extra) for branch in node.validators)
 
-    if isinstance(node, Maybe):
+    if isinstance(node, Maybe) or wraps_items(node):
         return drops_keys(node.validator, extra)
 
     if isinstance(node, Msg):

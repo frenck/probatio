@@ -1616,6 +1616,163 @@ def test_a_trailing_ensure_list_describes_the_unwrapped_value() -> None:
     assert to_openapi(Schema(probatio.All(int, EnsureList()))) == {"type": "integer"}
 
 
+def _render_or_refuse(schema: Schema, **options: Any) -> object:
+    """Render a schema, or name the error the codec raised instead."""
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    try:
+        return to_openapi(schema, **options)
+    except SchemaError as exc:
+        return f"SchemaError: {exc}"
+
+
+def _unknown_item(value):
+    """Pass anything, as a callable with no hint for the codec to read."""
+    return value
+
+
+def _ensure_list_twins() -> dict[str, tuple[Schema, Schema]]:
+    """Pair each ``EnsureList(item)`` with the ``All(EnsureList(), [item])`` it stands for."""
+    from probatio import ALLOW_EXTRA, REMOVE_EXTRA, EnsureList, Length, Unique  # noqa: PLC0415
+    from probatio import Optional as OptionalKey  # noqa: PLC0415
+
+    mapping = {"a": int, OptionalKey("b"): str}
+    return {
+        "type": (
+            Schema(EnsureList(int)),
+            Schema(probatio.All(EnsureList(), [int])),
+        ),
+        "mapping": (
+            Schema(EnsureList(mapping)),
+            Schema(probatio.All(EnsureList(), [mapping])),
+        ),
+        "nullable_item": (
+            Schema(EnsureList(Maybe(int))),
+            Schema(probatio.All(EnsureList(), [Maybe(int)])),
+        ),
+        "list_item": (
+            Schema(EnsureList([int])),
+            Schema(probatio.All(EnsureList(), [[int]])),
+        ),
+        "open_item": (
+            Schema(EnsureList(_unknown_item)),
+            Schema(probatio.All(EnsureList(), [_unknown_item])),
+        ),
+        "at_the_head": (
+            Schema(probatio.All(EnsureList(int), Length(min=1), Unique())),
+            Schema(probatio.All(EnsureList(), [int], Length(min=1), Unique())),
+        ),
+        "dropping_keys_at_the_head": (
+            Schema(
+                probatio.All(EnsureList({"a": int}), Length(min=1)),
+                extra=REMOVE_EXTRA,
+            ),
+            Schema(
+                probatio.All(EnsureList(), [{"a": int}], Length(min=1)),
+                extra=REMOVE_EXTRA,
+            ),
+        ),
+        "in_an_open_mapping": (
+            Schema({"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA),
+            Schema({"x": probatio.All(EnsureList(), [{"a": int}])}, extra=ALLOW_EXTRA),
+        ),
+    }
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["lenient", "strict"])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("name", list(_ensure_list_twins()))
+def test_ensure_list_with_an_item_renders_as_its_all_twin(
+    name: str, version: str, *, strict: bool
+) -> None:
+    """EnsureList(item) renders, and refuses, exactly as All(EnsureList(), [item])."""
+    item_form, all_form = _ensure_list_twins()[name]
+
+    assert _render_or_refuse(
+        item_form, openapi_version=version, strict=strict
+    ) == _render_or_refuse(all_form, openapi_version=version, strict=strict)
+
+
+def test_ensure_list_with_an_item_offers_what_it_wraps_per_version() -> None:
+    """EnsureList(item) offers the item, a list, and null, each version its own way."""
+    from probatio import EnsureList  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    schema = Schema(EnsureList(int))
+
+    assert to_openapi(schema, openapi_version="3.1.0", strict=True) == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null"},
+            {"type": "array", "items": {"type": "integer"}},
+        ],
+    }
+    assert to_openapi(schema, openapi_version="3.0") == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "array", "items": {"type": "integer"}},
+            {"type": "object", "nullable": True, "description": "Must be null"},
+        ],
+    }
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_openapi(schema, strict=True, openapi_version="3.0")
+
+
+def test_ensure_list_with_an_open_item_is_refused_by_strict() -> None:
+    """An item with no exact rendering widens, and strict says so on both versions."""
+    from probatio import EnsureList  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    schema = Schema(EnsureList(_unknown_item))
+
+    for version in ("3.0", "3.1.0"):
+        with pytest.raises(SchemaError, match="cannot represent"):
+            to_openapi(schema, strict=True, openapi_version=version)
+
+
+def test_a_custom_serializer_owns_an_ensure_list_with_an_item() -> None:
+    """An override for the node is the caller's answer, and it is asked once."""
+    from probatio import EnsureList  # noqa: PLC0415
+
+    claimed = EnsureList(int)
+    seen: list[object] = []
+
+    def hook(node: object) -> object:
+        seen.append(node)
+        return {"type": "string"} if node is claimed else UNSUPPORTED
+
+    assert to_openapi(Schema(claimed), custom_serializer=hook) == {"type": "string"}
+    assert sum(1 for node in seen if node is claimed) == 1
+
+
+def test_ensure_list_with_an_item_scopes_self_to_the_item() -> None:
+    """A Self in the item refers to the item, so the item becomes the component."""
+    from probatio import EnsureList, Self  # noqa: PLC0415
+    from probatio import Optional as OptionalKey  # noqa: PLC0415
+
+    schema = Schema(EnsureList({"name": str, OptionalKey("children"): [Self]}))
+    node = {"$ref": "#/components/schemas/schema1"}
+    components: dict[str, Any] = {}
+
+    assert to_openapi(schema, openapi_version="3.1.0", components=components) == {
+        "anyOf": [
+            {"allOf": [node, {"not": {"type": "array"}}, {"not": {"type": "null"}}]},
+            {"type": "null"},
+            {"type": "array", "items": node},
+        ],
+    }
+    assert components["schemas"] == {
+        "schema1": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {"type": "array", "items": node},
+            },
+            "additionalProperties": False,
+        },
+    }
+
+
 def test_conditional_required_rules_reach_the_document() -> None:
     """A rule that makes one key depend on another is rendered, not dropped."""
     from probatio import RequiredIf, RequiredWithout  # noqa: PLC0415

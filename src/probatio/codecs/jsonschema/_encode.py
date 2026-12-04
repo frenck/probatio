@@ -84,6 +84,7 @@ from probatio.codecs._shared import (
     tagged_format,
     temporal_format,
     with_cross_type_twins,
+    wraps_items,
 )
 from probatio.codecs.jsonschema._nodes import _DeferredRef, _json_equal, _WhenType
 from probatio.error import SchemaError
@@ -966,6 +967,11 @@ def _convert_validator(node: Any, *, extra: int) -> dict[str, Any] | None:
         inner = hoisted_scope(partial(_branch, node.validator, extra=extra))
         return {"anyOf": [{"type": "null"}, inner]}
 
+    if wraps_items(node):
+        # One item, a list of them, or null: what ``All(EnsureList(), [item])``
+        # renders, since it accepts exactly the same values.
+        return _widen_for_ensure_list(_listed_items(node, extra=extra), leading=True)
+
     # ``Union``/``Switch`` accept any branch (the discriminant is an
     # optimization), so they render as ``anyOf`` like ``Any``. Checked with
     # ``Any`` since both wrap ``.validators``.
@@ -1093,14 +1099,23 @@ def _convert_all(
     leading = head is not None and claimed is None
 
     members = validators[1:] if head is not None else validators
+    # ``EnsureList(item)`` at the head is ``EnsureList()`` and then ``[item]``:
+    # its items run first, so they count as the first part of the pipeline.
+    items_head = head if leading and wraps_items(head) else None
+    pipeline = [items_head, *members] if items_head is not None else members
     # A part after one that drops keys validates a value the document never
     # sees, so it has no rendering against the input; it is left out.
-    cut = first_part_dropping_keys(members, extra)
+    cut = first_part_dropping_keys(pipeline, extra)
     if cut is not None:
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
-        members = members[: cut + 1]
+        pipeline = pipeline[: cut + 1]
+    members = pipeline[1:] if items_head is not None else pipeline
 
     chain = chain if chain is not None else UniqueChain()
+    listed = None
+    if items_head is not None:
+        listed = _listed_items(items_head, extra=extra)
+        chain.follow([items_head.validator])
     parts = pipeline_parts(
         members,
         _options().custom,
@@ -1109,6 +1124,8 @@ def _convert_all(
     )
     if claimed is not None:
         parts.insert(0, claimed)
+    if listed is not None:
+        parts.insert(0, listed)
     # A part with its own ``__call__`` never reaches ``_all_part``, and nobody
     # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
     if any(overridden_base(member) is not None for member in members):
@@ -1238,6 +1255,17 @@ def _all_part(
 
     chain.follow(node)
     return cast("dict[str, Any]", bare_bounds(node, _convert_range))
+
+
+def _listed_items(node: EnsureList[Any], *, extra: int) -> dict[str, Any]:
+    """Render the list an ``EnsureList(item)`` validates: an array of the item.
+
+    The item is a schema of its own, which a ``Self`` inside it refers to, so it
+    is rendered as one scope, as a ``Maybe`` renders what it wraps. The engine
+    rebinds the item under the enclosing extra policy, so it renders under it.
+    """
+    item = hoisted_scope(partial(_branch, node.validator, extra=extra))
+    return {"type": "array", "items": item}
 
 
 def _widen_for_ensure_list(merged: dict[str, Any], *, leading: bool) -> dict[str, Any]:

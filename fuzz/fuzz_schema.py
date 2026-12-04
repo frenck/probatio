@@ -79,6 +79,7 @@ def _leaf(fdp):
             p.HexColor(),
             p.NonEmpty(),
             p.EnsureList(),
+            p.EnsureList(int),
             p.Equal(5),
             p.Literal("x"),
             p.Number(),
