@@ -6315,11 +6315,28 @@ def test_a_defs_entry_from_a_custom_serializer_is_never_left_out() -> None:
     assert list(document["$defs"]) == ["mine", "Pet"]
 
 
-def test_a_definition_a_custom_serializer_entry_refers_to_is_kept() -> None:
-    """The walk follows references out of the serializer's own entries as well."""
+@pytest.mark.parametrize(
+    "ref", ["#/$defs/Widens", "#/%24defs/Widens", "#/$defs/Wid%65ns"]
+)
+def test_a_definition_a_custom_serializer_entry_refers_to_is_kept(ref: str) -> None:
+    """The walk follows references out of the serializer's own entries, however spelled."""
     schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
-    serializer = _claims_defs({"mine": {"$ref": "#/$defs/Widens"}})
+    serializer = _claims_defs({"mine": {"$ref": ref}})
 
     document = to_json_schema(schema, custom_serializer=serializer)
 
     assert set(document["$defs"]) == {"mine", "Pet", "Widens", "Email"}
+
+
+@pytest.mark.parametrize("keyword", ["enum", "const", "default", "examples", "x-ref"])
+def test_a_reference_inside_literal_data_keeps_no_definition(keyword: str) -> None:
+    """A ``$ref`` written as a value is data, so the orphan it names still goes."""
+    literal = {"$ref": "#/$defs/Widens"}
+    value = [literal] if keyword in {"enum", "examples"} else literal
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+    serializer = _claims_defs({"mine": {keyword: value}})
+
+    document = to_json_schema(schema, custom_serializer=serializer)
+
+    assert set(document["$defs"]) == {"mine", "Pet"}
+    assert document["$defs"]["mine"] == {keyword: value}

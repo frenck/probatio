@@ -5351,36 +5351,47 @@ def test_a_schema_without_a_self_or_a_ref_adds_no_components() -> None:
 
 @pytest.mark.parametrize("version", _VERSIONS)
 @pytest.mark.parametrize(
-    "schema",
+    ("schema", "maybe"),
     [
-        Schema({"a": [Schema({probatio.Optional("n"): [probatio.Self]})]}),
-        Schema({"a": Schema({"b": Schema({probatio.Optional("c"): [probatio.Self]})})}),
-        Schema(
-            {
-                probatio.Optional("k"): probatio.Msg(
-                    {probatio.Optional("n"): [probatio.Self]}, "message"
-                )
-            }
+        (Schema({"a": [Schema({probatio.Optional("n"): [probatio.Self]})]}), False),
+        (
+            Schema(
+                {"a": Schema({"b": Schema({probatio.Optional("c"): [probatio.Self]})})}
+            ),
+            False,
         ),
-        Schema(
-            {
-                probatio.Optional("k"): probatio.Maybe(
-                    {probatio.Optional("n"): [probatio.Self]}
-                )
-            }
+        (
+            Schema(
+                {
+                    probatio.Optional("k"): probatio.Msg(
+                        {probatio.Optional("n"): [probatio.Self]}, "message"
+                    )
+                }
+            ),
+            False,
         ),
-        Schema(probatio.Maybe({probatio.Optional("n"): [probatio.Self]})),
+        (
+            Schema(
+                {
+                    probatio.Optional("k"): probatio.Maybe(
+                        {probatio.Optional("n"): [probatio.Self]}
+                    )
+                }
+            ),
+            True,
+        ),
+        (Schema(probatio.Maybe({probatio.Optional("n"): [probatio.Self]})), True),
     ],
     ids=["sequence", "two_levels", "nested_msg", "nested_maybe", "root_maybe"],
 )
 def test_a_nested_self_with_components_is_hoisted_exactly(
-    version: str, schema: Schema
+    version: str, schema: Schema, *, maybe: bool
 ) -> None:
     """Every route to a nested scope gets a component, and strict mode has no objection.
 
     OpenAPI 3.0 has no null type: the null beside a ``Maybe`` reference is a
-    nullable object, which lets every object through, so there the document is
-    only checked for never turning away what the schema takes.
+    nullable object, which lets every object through, so there a ``Maybe``
+    document is only checked for never turning away what the schema takes.
     """
     components: dict[str, Any] = {}
     document = to_openapi(
@@ -5399,10 +5410,10 @@ def test_a_nested_self_with_components_is_hoisted_exactly(
         {"n": [{"n": []}, None]},
     ):
         validates = _validates_in(document, components, version, value)
-        if version == "3.1.0":
+        if version == "3.0" and maybe:
+            assert validates or not _accepts(schema, value), value
+        else:
             assert validates is _accepts(schema, value), value
-        elif _accepts(schema, value):
-            assert validates, value
 
 
 def test_an_exact_sequence_position_with_components_is_a_scope_of_its_own() -> None:
@@ -5627,3 +5638,261 @@ def test_a_reference_the_components_cannot_answer_is_left_as_written(
 
     assert document["properties"]["a"] == {"$ref": "#/components/schemas/Elsewhere"}
     assert components == {}
+
+
+_WIDENING_NOT = {
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/Pet"},
+        "b": {"not": {"$ref": "#/$defs/Mail"}},
+    },
+    "$defs": {
+        "Pet": {"type": "string"},
+        "Mail": {"type": "string", "format": "email"},
+    },
+}
+
+
+def _claims_with(rendering: object) -> Any:
+    """Build a custom serializer that renders the marker as ``rendering``."""
+
+    def serializer(node: object) -> object:
+        """Render the marker, defer for the rest."""
+        if node is _components_marker:
+            return rendering
+        return UNSUPPORTED
+
+    return serializer
+
+
+@pytest.mark.parametrize(
+    "ref", ["#/components/schemas/Mail", "#/components/%73chemas/Mai%6c"]
+)
+def test_a_component_a_custom_serializer_refers_to_is_kept(ref: str) -> None:
+    """A reference keeps its component alive, however the pointer is spelled."""
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
+    components: dict[str, Any] = {}
+
+    to_openapi(
+        schema, components=components, custom_serializer=_claims_with({"$ref": ref})
+    )
+
+    assert set(components["schemas"]) == {"Pet", "Mail"}
+
+
+@pytest.mark.parametrize("keyword", ["enum", "const", "default", "example", "x-ref"])
+def test_a_reference_inside_literal_data_keeps_no_component(keyword: str) -> None:
+    """A ``$ref`` written as a value is data, so the orphan it names still goes."""
+    literal = {"$ref": "#/components/schemas/Mail"}
+    rendering = {keyword: [literal] if keyword == "enum" else literal}
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(
+        schema, components=components, custom_serializer=_claims_with(rendering)
+    )
+
+    assert set(components["schemas"]) == {"Pet"}
+    assert document["properties"]["m"] == rendering
+
+
+def test_a_reference_inside_literal_data_is_not_renamed_on_reuse() -> None:
+    """Pointing a definition at the entry it equals leaves an ``enum`` value alone."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+    literal = {"enum": [{"$ref": "#/components/schemas/Pet_2"}]}
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+
+    document = to_openapi(
+        schema, components=components, custom_serializer=_claims_with(literal)
+    )
+
+    assert document["properties"]["m"] == literal
+    assert document["properties"]["p"]["properties"]["pet"] == {
+        "$ref": "#/components/schemas/Pet"
+    }
+    assert set(components["schemas"]) == {"Pet"}
+
+
+_NULLABLE_COMPONENTS = {
+    "schemas": {
+        "N": {
+            "anyOf": [{"type": "integer"}, {"type": "string"}],
+            "nullable": True,
+        }
+    }
+}
+
+
+def test_a_not_over_a_component_null_widens_opens() -> None:
+    """On 3.0 a nullable ``anyOf`` takes every object, so a ``not`` over it cannot stay."""
+    schema = probatio.from_openapi(
+        {"not": {"$ref": "#/components/schemas/N"}}, components=_NULLABLE_COMPONENTS
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version="3.0")
+
+    assert _accepts(schema, {})
+    assert _validates_in(document, components, "3.0", {})
+    with pytest.raises(probatio.SchemaError, match="not whose subschema"):
+        to_openapi(schema, components={}, openapi_version="3.0", strict=True)
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_name_a_component_cannot_have_gets_a_generated_one(version: str) -> None:
+    """A Components Object takes letters, digits, ``.``, ``_`` and ``-`` only."""
+    decoded = {
+        "$ref": "#/$defs/a~1b",
+        "$defs": {
+            "a/b": {"type": "object", "properties": {"n": {"$ref": "#/$defs/a~1b"}}}
+        },
+    }
+    schema = probatio.from_json_schema(decoded)
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert document == {"$ref": "#/components/schemas/schema1"}
+    assert list(components["schemas"]) == ["schema1"]
+    assert set(probatio.to_json_schema(schema)["$defs"]) == {"a/b"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "start"),
+    [
+        (probatio.from_json_schema(_PETS), {}),
+        (probatio.from_json_schema(_PETS), {"schemas": {"Pet": {"type": "string"}}}),
+        (_from_component("Tree", _TREE_COMPONENTS), {}),
+        (_from_component("A", _PAIR_COMPONENTS), {}),
+        (
+            _from_component("A", _PAIR_COMPONENTS),
+            {"schemas": {"A": {"type": "string"}}},
+        ),
+    ],
+    ids=["pets", "pets_collision", "tree", "pair", "pair_collision"],
+)
+def test_encoding_again_into_the_same_components_changes_nothing(
+    schema: Schema, start: dict[str, Any]
+) -> None:
+    """The second, third and fourth call reuse what the first one wrote."""
+    components = json.loads(json.dumps(start))
+    first = to_openapi(schema, components=components)
+    written = json.loads(json.dumps(components))
+
+    for _ in range(3):
+        assert to_openapi(schema, components=components) == first
+        assert components == written
+
+
+def test_a_nested_encoding_does_not_count_against_the_outer_one() -> None:
+    """What a serializer's own ``to_openapi`` call widens is not the outer call's."""
+
+    def serializer(node: object) -> object:
+        """Encode a schema that widens on 3.0, then defer."""
+        if node is str:
+            to_openapi(Schema(probatio.Maybe(probatio.Any(int, str))))
+        return UNSUPPORTED
+
+    schema = Schema(probatio.SomeOf([int, str], min_valid=1, max_valid=1))
+
+    document = to_openapi(schema, custom_serializer=serializer, strict=True)
+
+    assert document == {"oneOf": [{"type": "integer"}, {"type": "string"}]}
+
+
+def test_components_replaced_by_a_serializer_are_the_ones_written_against() -> None:
+    """Reuse and pruning look at the entries there are once the schema is rendered."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+
+    def serializer(node: object) -> object:
+        """Throw the entries away, then render the marker as anything."""
+        if node is _components_marker:
+            components["schemas"] = {}
+            return {}
+        return UNSUPPORTED
+
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+    document = to_openapi(schema, components=components, custom_serializer=serializer)
+
+    for value in ({"m": 1, "p": {"pet": {"name": "x"}}}, {"m": 1, "p": {"pet": 1}}):
+        assert _validates_in(document, components, "3.0", value) is _accepts(
+            schema, value
+        )
+
+
+def test_an_annotation_beside_a_reference_is_kept_on_3_0() -> None:
+    """OpenAPI 3.0 ignores what stands beside a ``$ref``, so the reference is wrapped."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "t": {"$ref": "#/$defs/T", "writeOnly": True, "description": "d"}
+            },
+            "$defs": {"T": {"type": "string"}},
+        }
+    )
+
+    document = to_openapi(schema, components={}, openapi_version="3.0")
+
+    assert document["properties"]["t"] == {
+        "allOf": [{"$ref": "#/components/schemas/T"}],
+        "description": "d",
+        "writeOnly": True,
+    }
+
+
+@pytest.mark.parametrize("null", [None, type(None)])
+def test_a_maybe_over_null_never_asks_the_serializer_for_null(null: object) -> None:
+    """Null renders as null itself on 3.0, whatever a serializer would make of ``None``."""
+
+    def serializer(node: object) -> object:
+        """Claim ``None`` as a string."""
+        if node is None:
+            return {"type": "string"}
+        return UNSUPPORTED
+
+    document = to_openapi(
+        Schema(probatio.Maybe(null)),
+        custom_serializer=serializer,
+        openapi_version="3.0",
+    )
+
+    assert _validates(document, "3.0", None)
+    assert not _validates(document, "3.0", "x")
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_nested_scope_encoded_again_is_the_one_written_before(version: str) -> None:
+    """An ``enum``, a reference elsewhere, and a reference in a branch all reuse it."""
+    scope = Schema(
+        {
+            probatio.Optional("n"): [probatio.Self],
+            probatio.Optional("c"): probatio.In(["a", "b"]),
+            probatio.Optional("m"): _components_marker,
+        }
+    )
+    schema = Schema({"a": probatio.Any(None, scope)})
+    serializer = _claims_with({"$ref": "https://example.com/m"})
+    components: dict[str, Any] = {}
+    first = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    again = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    assert again == first
+    assert list(components["schemas"]) == ["schema1"]

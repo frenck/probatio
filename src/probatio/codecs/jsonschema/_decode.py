@@ -643,6 +643,14 @@ def _anchor_target(name: str, ref: str, ctx: _Decode) -> Any:
     """
     if ctx.anchors is None:
         ctx.anchors, ctx.nested_anchor_refs = _anchor_index(ctx.root)
+        if ctx.components is not None:
+            # A component is no resource of the schema's, but one with an
+            # ``$id`` starts a resource of its own all the same, and a
+            # reference made under it means an anchor of that resource. Its
+            # anchors stay out of the index: the schema's own are what a plain
+            # name resolves to.
+            _, nested_refs = _anchor_index({"components": ctx.components})
+            ctx.nested_anchor_refs |= nested_refs
 
     if name in ctx.nested_anchor_refs:
         message = (

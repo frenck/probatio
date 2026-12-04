@@ -113,9 +113,16 @@ def _plain_json(value: Any) -> bool:
 
 
 def _reached(document: Any, definitions: dict[str, Any], prefix: str) -> set[str]:
-    """Return the definition names the document refers to, directly or not."""
+    """Return the definition names the document refers to, directly or not.
+
+    The document's own ``$defs`` is where the definitions live, not something
+    that refers to them, so the walk starts beside it. Starting in it would
+    count every definition as reached.
+    """
     reached: set[str] = set()
-    pending: list[Any] = [document]
+    pending: list[Any] = [
+        {key: value for key, value in document.items() if key != "$defs"}
+    ]
     while pending:
         node = pending.pop()
         if isinstance(node, list):
@@ -127,6 +134,14 @@ def _reached(document: Any, definitions: dict[str, Any], prefix: str) -> set[str
                 reached.add(name)
                 pending.append(definitions[name])
     return reached
+
+
+def test_a_definition_only_its_own_defs_entry_refers_to_is_not_reached() -> None:
+    """An orphan that refers to itself is not reached through the ``$defs`` holding it."""
+    definitions = {"orphan": {"type": "array", "items": {"$ref": "#/$defs/orphan"}}}
+    document = {"type": "integer", "$defs": definitions}
+
+    assert _reached(document, definitions, "#/$defs/") == set()
 
 
 @st.composite

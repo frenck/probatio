@@ -493,3 +493,16 @@ def test_decoded_component_names_survive_a_round_trip() -> None:
         "$ref": "#/components/schemas/Pet"
     }
     assert set(components["schemas"]) == {"Pet", "Owner"}  # type: ignore[call-overload]
+
+
+def test_an_anchor_reached_from_under_an_id_in_a_component_is_refused() -> None:
+    """A component with an ``$id`` of its own resolves an anchor elsewhere, so it is refused."""
+    with pytest.raises(SchemaError, match="nested '\\$id'"):
+        from_openapi(
+            {
+                "$anchor": "n",
+                "type": "object",
+                "properties": {"c": {"$ref": "#/components/schemas/C"}},
+            },
+            components={"schemas": {"C": {"$id": "other.json", "$ref": "#n"}}},
+        )

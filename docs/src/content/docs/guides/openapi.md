@@ -128,8 +128,10 @@ widens. Strict refuses each widening below, with one exception: null.
   as `str` or `Extra`, constrains nothing and passes on both versions.
 - **Nothing beside a `$ref`.** 3.0 ignores every keyword next to a reference.
   A keyword that constrains moves into an `allOf` with the reference, where it
-  holds. A nullable reference becomes an `anyOf` of the reference and the null
-  above, since the flag would be ignored too.
+  holds. An annotation, such as `description` or the `writeOnly` of a `Secret`,
+  stays beside that `allOf`, where a reader sees it. A nullable reference
+  becomes an `anyOf` of the reference and the null above, since the flag would
+  be ignored too.
 - **No `dependentRequired`** (3.0 silently ignores it). An `Inclusive` group and
   an `AllOrNone` become an `allOf` that accepts every member present or none,
   and a `RequiredWith` the implication `RequiredWithout` uses. These are exact,
@@ -253,12 +255,14 @@ written["schemas"]["Category"]["properties"]["children"]
 
 Each target is written once and referenced from every place that uses it. A
 decoded reference keeps the name it had, and a nested `Self` gets a generated
-one (`schema1`, `schema2`). An entry the Components Object already holds is
-never replaced. One that is the same as the definition is reused, so many
-schemas can share one Components Object, encoded one after the other. One that
-differs makes the new definition take a name of its own, with a numeric suffix
-(`Category_2`). The Components Object is only written to when the call
-succeeds.
+one (`schema1`, `schema2`). So does a decoded name a Components Object cannot
+hold: it takes letters, digits, `.`, `_` and `-` only. An entry the Components
+Object already holds is never replaced. One that is the same as the definition
+is reused, so many schemas can share one Components Object, encoded one after
+the other. One that differs makes the new definition take a name of its own,
+with a numeric suffix (`Category_2`), and the next call reuses that one.
+Encoding the same schema again changes nothing. The Components Object is only
+written to when the call succeeds.
 
 ```python
 to_openapi(schema, components=written)
