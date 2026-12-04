@@ -26,7 +26,7 @@ from probatio.error import (
     settle_hints,
 )
 from probatio.markers import Remove
-from probatio.schema import PREVENT_EXTRA, Schema, compile_schema
+from probatio.schema import PREVENT_EXTRA, Schema, Schemable, compile_schema
 from probatio.validators._base import _SafeValidator
 
 if TYPE_CHECKING:
@@ -842,7 +842,7 @@ class SomeOf(_Combinator):
 
     def __init__(
         self,
-        validators: typing.Any,
+        validators: list[Schemable],
         min_valid: int | None = None,
         max_valid: int | None = None,
         msg: str | None = None,
