@@ -1115,20 +1115,29 @@ def compile_mapping(
         # reports the identical error instead of leaking the raw exception. Any other
         # exception (a genuine constructor ``TypeError``) propagates in both paths.
         tail = [
-            f"    try:\n        return _Type({', '.join(kwargs)})",
-            "    except (ValueError, _Invalid):",
-            "        return _interpreted(data)",
+            "        try:",
+            f"            return _Type({', '.join(kwargs)})",
+            "        except (ValueError, _Invalid):",
+            "            pass",
         ]
     else:
-        tail = ["    return out"]
+        tail = ["        return out"]
+    # The fallback runs after the ``try``, never inside an ``except``: an error
+    # the interpreted engine raises there would carry the internal ``_Bail``, or
+    # the constructor's exception, as its ``__context__``. That shows in every
+    # traceback, and keeps the input alive for as long as the error is. A nested
+    # mapping is never constructed, and leaves the fallback to its caller.
+    fallback_lines = [] if nested else ["    return _interpreted(data)"]
     lines = [
         "def _validate(data):",
         *prologue,
         "    try:",
         *body,
         "    except _Bail:",
-        "        raise" if nested else "        return _interpreted(data)",
+        "        raise" if nested else "        pass",
+        "    else:",
         *tail,
+        *fallback_lines,
     ]
 
     return define_function("\n".join(lines), namespace, "_validate")
@@ -1163,7 +1172,10 @@ def compile_sequence(
         "    try:",
         *inline,
         "    except _Bail:",
-        "        return _interpreted(data)",
-        "    return _v",
+        "        pass",
+        "    else:",
+        "        return _v",
+        # After the ``try``, so its errors do not carry ``_Bail`` as context.
+        "    return _interpreted(data)",
     ]
     return define_function("\n".join(lines), namespace, "_validate")
