@@ -10,6 +10,7 @@ import typing
 from collections.abc import Iterable  # noqa: TC003
 from typing import TYPE_CHECKING
 
+from probatio._engine import PREVENT_EXTRA
 from probatio.error import (
     ExactSequenceInvalid,
     Invalid,
@@ -18,7 +19,7 @@ from probatio.error import (
     TypeInvalid,
     ValueInvalid,
 )
-from probatio.markers import UNDEFINED
+from probatio.markers import UNDEFINED, Remove
 from probatio.schema import Schema, Schemable
 from probatio.validators._base import _SafeValidator
 from probatio.validators.combinators import _branch_holds_mapping
@@ -354,6 +355,9 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
     A ``Self`` inside the item schema refers to the item schema, as it does in a
     ``Maybe``. A bare ``Self`` as the item has nothing to refer to and is a
     ``SchemaError``.
+
+    A ``Remove`` item drops what it matches, as it does in a list schema:
+    ``EnsureList(Remove(int))`` turns ``[1, 2]`` and ``1`` into ``[]``.
     """
 
     @typing.overload
@@ -373,17 +377,25 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
         self.validator = validator
         self._item_schema: Schema | None = None
         self._list_schema: Schema | None = None
+        self._removes = isinstance(validator, Remove)
         if validator is not UNDEFINED:
-            self._build_schemas(Schema(validator))
+            self._build_schemas(extra=PREVENT_EXTRA)
 
-    def _build_schemas(self, item_schema: Schema) -> None:
-        """Hold the item schema, and the list schema built around it.
+    def _build_schemas(self, *, extra: int) -> None:
+        """Compile the item schema, and the list schema built around it.
 
         The list schema wraps the compiled item schema rather than the raw one,
-        so both forms agree on what a ``Self`` inside refers to.
+        so both forms agree on what a ``Self`` inside refers to. A ``Remove`` is
+        a marker only a list schema reads, so its schema is the item, and the
+        list gets the marker back around it.
         """
+        if isinstance(self.validator, Remove):
+            item_schema = Schema(self.validator.schema, extra=extra)
+            self._list_schema = Schema([Remove(item_schema)])
+        else:
+            item_schema = Schema(self.validator, extra=extra)
+            self._list_schema = Schema([item_schema])
         self._item_schema = item_schema
-        self._list_schema = Schema([item_schema])
 
     def __repr__(self) -> str:
         """Render as a constructor call when it holds an item schema."""
@@ -401,7 +413,13 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
 
     def __probatio_needs_extra__(self) -> bool:
         """Whether an enclosing schema's extra policy could reach a nested mapping."""
-        return self.validator is not UNDEFINED and _branch_holds_mapping(self.validator)
+        if self.validator is UNDEFINED:
+            return False
+
+        item = self.validator
+        if isinstance(item, Remove):
+            item = item.schema
+        return _branch_holds_mapping(item)
 
     def __probatio_with_extra__(self, extra: int) -> EnsureList[ItemT_co]:
         """Return a copy whose item schema is compiled under ``extra``.
@@ -411,7 +429,7 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
         shared instance keeps the strict default.
         """
         clone = copy.copy(self)
-        clone._build_schemas(Schema(self.validator, extra=extra))  # noqa: SLF001
+        clone._build_schemas(extra=extra)  # noqa: SLF001
 
         return clone
 
@@ -440,7 +458,8 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
             validated: list[typing.Any] = self._list_schema(value)
             return validated
 
-        return [self._item_schema(value)]
+        item = self._item_schema(value)
+        return [] if self._removes else [item]
 
 
 class Maybe[T](_SafeValidator):

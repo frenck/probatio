@@ -1259,6 +1259,38 @@ def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
     return None
 
 
+def first_part_wrapping_in_list(parts: list[Any]) -> int | None:
+    """Return where an ``All`` first hands on a value an ``EnsureList`` wrapped.
+
+    That is the index of the first ``EnsureList``, or ``All`` led by one, with
+    another part after it, or None when there is none. The parts after it
+    validate the list it returned, not the input: ``All(int, EnsureList(),
+    Length(min=1))`` takes ``1``, which a length check on the input rejects. A
+    leading ``EnsureList`` is not a part here; the encoders read it on its own.
+    """
+    for index, part in enumerate(parts[:-1]):
+        if _wraps_in_list(part):
+            return index
+
+    return None
+
+
+def _wraps_in_list(node: Any) -> bool:
+    """Whether ``node`` hands on its value wrapped by an ``EnsureList``.
+
+    A subclass with its own ``__call__`` may hand on anything; the encoders cut
+    after it for that reason, and name it.
+    """
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None
+
+    return (
+        isinstance(node, All)
+        and bool(node.validators)
+        and _wraps_in_list(node.validators[0])
+    )
+
+
 def some_of_after_dropped_keys(
     node: SomeOf,
     branches: list[dict[str, Any]],

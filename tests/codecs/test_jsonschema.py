@@ -2089,6 +2089,31 @@ def test_ensure_list_with_an_item_renders_as_its_all_twin(
     )
 
 
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(int, EnsureList(int), Length(min=1)),
+        All(int, EnsureList(), Length(min=1)),
+        All(int, EnsureList(), [int], Length(min=1)),
+        All(int, All(EnsureList(), [int]), Length(min=1)),
+        All(EnsureList(int), EnsureList(), Length(min=1)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_a_later_ensure_list_are_left_out(node: All[Any]) -> None:
+    """Parts after an EnsureList that is not first see a list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema(1) == [1]
+    jsonschema.Draft202012Validator(document).validate(1)
+    with pytest.raises(SchemaError, match="an EnsureList that is not its first"):
+        to_json_schema(schema, strict=True)
+
+
 def test_ensure_list_with_an_item_offers_one_item_a_list_or_null() -> None:
     """EnsureList(item) renders the item, a list of items, and null, exactly."""
     assert to_json_schema(Schema(EnsureList(int)), strict=True) == {

@@ -47,6 +47,7 @@ from probatio.codecs._shared import (
     ensure_list_branches,
     exclusive_constraint,
     first_part_dropping_keys,
+    first_part_wrapping_in_list,
     forbid_listed_names,
     forbids_every_other_name,
     hoisted_reference,
@@ -1109,6 +1110,13 @@ def _convert_all(
     if cut is not None:
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
         pipeline = pipeline[: cut + 1]
+    # The same goes for the parts after an ``EnsureList`` that is not the head:
+    # they see the list it made, never the input.
+    first = 1 if items_head is not None else 0
+    wrapped = first_part_wrapping_in_list(pipeline[first:])
+    if wrapped is not None:
+        _open("the parts of an All after an EnsureList that is not its first")
+        pipeline = pipeline[: first + wrapped + 1]
     members = pipeline[1:] if items_head is not None else pipeline
 
     chain = chain if chain is not None else UniqueChain()

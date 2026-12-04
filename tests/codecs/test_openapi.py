@@ -1616,6 +1616,32 @@ def test_a_trailing_ensure_list_describes_the_unwrapped_value() -> None:
     assert to_openapi(Schema(probatio.All(int, EnsureList()))) == {"type": "integer"}
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "later",
+    ["item", "bare", "nested"],
+)
+def test_the_parts_after_a_later_ensure_list_are_left_out(
+    later: str, version: str
+) -> None:
+    """Parts after an EnsureList that is not first see a list, so they widen."""
+    from probatio import EnsureList, Length  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    wrapping = {
+        "item": EnsureList(int),
+        "bare": EnsureList(),
+        "nested": probatio.All(EnsureList(), [int]),
+    }[later]
+    schema = Schema(probatio.All(int, wrapping, Length(min=1)))
+    validator = OAS30Validator if version == "3.0" else OAS31Validator
+
+    assert schema(1) == [1]
+    validator(to_openapi(schema, openapi_version=version)).validate(1)
+    with pytest.raises(SchemaError, match="an EnsureList that is not its first"):
+        to_openapi(schema, strict=True, openapi_version=version)
+
+
 def _render_or_refuse(schema: Schema, **options: Any) -> object:
     """Render a schema, or name the error the codec raised instead."""
     from probatio.error import SchemaError  # noqa: PLC0415

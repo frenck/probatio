@@ -26,6 +26,7 @@ from probatio import (
     MultipleInvalid,
     Optional,
     Range,
+    Remove,
     Schema,
     SchemaError,
     Set,
@@ -593,6 +594,42 @@ def test_ensure_list_item_matches_the_item_schema_on_a_scalar(
         expected = ("ok", [expected[1]])
 
     assert _ensure_list_outcome(Schema(EnsureList(item)), value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [[1, 2], 1, None, [], ["x", 1], "x", [[1]], {"a": 1}],
+    ids=repr,
+)
+def test_ensure_list_remove_item_drops_as_its_all_twin(value: Any) -> None:
+    """A Remove item drops what it matches, with the results of All(EnsureList(), [item]).
+
+    Errors differ only in the path of a lone value, which has no index.
+    """
+    item_form = _ensure_list_outcome(Schema(EnsureList(Remove(int))), value)
+    all_form = _ensure_list_outcome(Schema(All(EnsureList(), [Remove(int)])), value)
+
+    if not isinstance(value, list) and all_form[0] == "err":
+        all_form = ("err", [(msg, path[:-1]) for msg, path in all_form[1]])
+    assert item_form == all_form
+
+
+def test_ensure_list_remove_item_keeps_the_list_schema_marker_semantics() -> None:
+    """On a list, a Remove item validates like Schema([Remove(item)])."""
+    for value in ([1, 2], [], ["x"], [1, "x"]):
+        assert _ensure_list_outcome(
+            Schema(EnsureList(Remove(int))), value
+        ) == _ensure_list_outcome(Schema([Remove(int)]), value)
+
+
+def test_ensure_list_remove_item_hands_the_extra_policy_on() -> None:
+    """A mapping inside a Remove item is as open as the mapping around it."""
+    schema = Schema({"k": EnsureList(Remove({"a": int}))}, extra=ALLOW_EXTRA)
+
+    assert schema({"k": {"a": 1, "b": 2}}) == {"k": []}
+    assert schema({"k": [{"a": 1, "b": 2}]}) == {"k": []}
+    assert EnsureList(Remove({"a": int})).__probatio_needs_extra__() is True
+    assert EnsureList(Remove(int)).__probatio_needs_extra__() is False
 
 
 def test_ensure_list_item_hands_the_extra_policy_on() -> None:
