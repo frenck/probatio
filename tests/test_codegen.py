@@ -1469,6 +1469,22 @@ class _Field(StrEnum):
     E = "e"
 
 
+@pytest.mark.parametrize("validator", [Length(), All()], ids=["Length", "All"])
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_over_a_validator_that_checks_nothing_compiles(
+    validator: object, extra: int | None
+) -> None:
+    """A Remove whose value emits no check still generates valid source."""
+    options = {} if extra is None else {"extra": extra}
+    spec = {Remove("x"): validator, "a": int}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1, "a": 1}, {"a": 1}):
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
 _FIELD_NAMES = tuple(member.value for member in _Field)
 
 _FIELD_VALUES = {
@@ -1479,6 +1495,8 @@ _FIELD_VALUES = {
     "choice": In(["on", "off"]),
     "list": [str],
     "dict": dict,
+    # Emits no code at all, so a block around it can be left empty.
+    "no_op": Length(),
 }
 
 _PAYLOAD_VALUES = st.sampled_from(

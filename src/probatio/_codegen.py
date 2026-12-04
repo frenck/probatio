@@ -824,14 +824,20 @@ def _emit_remove(
     key needs nothing. ``seeded`` says ``out`` was copied from the input, so the
     key is in it and has to go.
     """
-    lines = [
+    body = _emit_store(index, candidate, namespace, None)
+    if seeded:
+        body.append(f"        del out[{key}]")
+
+    # A value nothing checks (``Length()``, an empty ``All``) under
+    # ``REMOVE_EXTRA``, where ``out`` never held the key: nothing to do.
+    if not body:
+        return []
+
+    return [
         f"    _v = data.get({key}, _MISSING)",
         "    if _v is not _MISSING:",
-        *_emit_store(index, candidate, namespace, None),
+        *body,
     ]
-    if seeded:
-        lines.append(f"        del out[{key}]")
-    return lines
 
 
 def _emit_field(  # noqa: PLR0913
