@@ -1490,6 +1490,23 @@ def test_remove_over_a_validator_that_checks_nothing_compiles(
         assert _outcome(compiled, data) == _outcome(interpreted, data)
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [{"m": Coerce(float)}, {Remove("m"): Coerce(float), "a": int}],
+    ids=["field", "Remove"],
+)
+def test_an_int_past_float_range_bails_instead_of_raising(
+    spec: dict[object, object],
+) -> None:
+    """``float()`` of a huge int raises OverflowError; the engine reports it instead."""
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+    data = {"m": 10**400, "a": 1}
+
+    assert _is_compiled(compiled)
+    assert _outcome(compiled, dict(data)) == _outcome(interpreted, dict(data))
+
+
 _FIELD_NAMES = tuple(member.value for member in _Field)
 
 _FIELD_VALUES = {

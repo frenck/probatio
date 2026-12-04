@@ -347,7 +347,12 @@ def _inline_coerce(
             "        if type(_v) is float:",
             "            pass",
             "        elif type(_v) is int:",
-            "            _v = float(_v)",
+            # An int past float's range raises OverflowError, which the
+            # interpreted ``Coerce`` reports as invalid: let it.
+            "            try:",
+            "                _v = float(_v)",
+            "            except OverflowError:",
+            "                raise _Bail",
             "        elif type(_v) is str:",
             "            try:",
             "                _v = float(_v)",
