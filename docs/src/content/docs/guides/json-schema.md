@@ -333,7 +333,8 @@ coverage](/reference/codec-coverage/) page.
 | `Self`                                 | a `$ref` (see [definitions](#definitions-self-and-ref))                                                                                             |
 
 A leading `EnsureList` renders as an `anyOf` of the forms it wraps beside the
-list. The scalar branch needs room for one item and an item a lone value can
+list. `EnsureList(item)` accepts what `All(EnsureList(), [item])` does, and
+renders the same way. The scalar branch needs room for one item and an item a lone value can
 be, and takes on a `contains` as well; the `null` branch needs room for an empty
 list, which `contains` never leaves. Anything the branches cannot be read off,
 a keyword asserting about the list as a whole among it, widens instead, which

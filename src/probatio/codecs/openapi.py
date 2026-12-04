@@ -70,6 +70,7 @@ from probatio.codecs._shared import (
     ensure_list_branches,
     exclusive_constraint,
     first_part_dropping_keys,
+    first_part_reshaping_list,
     forbid_listed_names,
     forbids_every_other_name,
     hoisted_reference,
@@ -112,6 +113,7 @@ from probatio.codecs._shared import (
     temporal_format,
     widenings,
     with_cross_type_twins,
+    wraps_items,
 )
 from probatio.codecs.jsonschema._decode import component_schemas
 from probatio.codecs.jsonschema._nodes import _DeferredRef, _json_equal, _unique_key
@@ -1640,6 +1642,8 @@ def _oa_combinator(
         return hoisted_scope(partial(_oa, node.validator, custom, version), node)
     if isinstance(node, Maybe):
         return _oa_maybe(node, custom, version, extra=extra)
+    if wraps_items(node):
+        return _oa_ensure_list(node, custom, version, extra=extra)
     # ``Union``/``Switch`` accept any branch (the discriminant is an optimization),
     # so they render like ``Any``, sharing its version-aware nullable handling.
     if isinstance(node, AnyValidator | UnionValidator):
@@ -1875,14 +1879,29 @@ def _oa_all(
     leading = head is not None and claimed is None
 
     rest = validators[1:] if head is not None else validators
+    # ``EnsureList(item)`` at the head is ``EnsureList()`` and then ``[item]``:
+    # its items run first, so they count as the first part of the pipeline.
+    items_head = head if leading and wraps_items(head) else None
+    pipeline = [items_head, *rest] if items_head is not None else rest
     # A part after one that drops keys validates a value the document never
     # sees, so it has no rendering against the input; it is left out.
-    cut = first_part_dropping_keys(rest, extra)
+    cut = first_part_dropping_keys(pipeline, extra)
     if cut is not None:
         _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
-        rest = rest[: cut + 1]
+        pipeline = pipeline[: cut + 1]
+    # The same goes for the parts after one that wraps the value in a list or
+    # drops items from it: they see the list it made, never the input.
+    reshaped = first_part_reshaping_list(pipeline, items_head=items_head is not None)
+    if reshaped is not None:
+        _open("the parts of an All after one that makes or thins out a list")
+        pipeline = pipeline[: reshaped + 1]
+    rest = pipeline[1:] if items_head is not None else pipeline
 
     chain = chain if chain is not None else UniqueChain()
+    listed = None
+    if items_head is not None:
+        listed = _oa_listed_items(items_head, custom, version, extra=extra)
+        chain.follow([items_head.validator])
     parts = pipeline_parts(
         rest,
         custom,
@@ -1893,6 +1912,8 @@ def _oa_all(
     )
     if claimed is not None:
         parts.insert(0, claimed)
+    if listed is not None:
+        parts.insert(0, listed)
     # A part with its own ``__call__`` never reaches ``_oa_all_part``, and nobody
     # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
     if any(overridden_base(member) is not None for member in rest):
@@ -2036,6 +2057,31 @@ def _with_type_scoped(
         merged.update(part)
 
     return merged
+
+
+def _oa_ensure_list(
+    node: EnsureList[Any], custom: Any, version: str, *, extra: int
+) -> dict[str, Any]:
+    """Render an ``EnsureList(item)``: one item, a list of them, or null.
+
+    It accepts exactly what ``All(EnsureList(), [item])`` accepts, so it renders
+    the way that does, through the same merge.
+    """
+    listed = _oa_listed_items(node, custom, version, extra=extra)
+    return _oa_merge_parts([listed], version, leading=True)
+
+
+def _oa_listed_items(
+    node: EnsureList[Any], custom: Any, version: str, *, extra: int
+) -> dict[str, Any]:
+    """Render the list an ``EnsureList(item)`` validates: an array of the item.
+
+    The item is a schema of its own, which a ``Self`` inside it refers to, so it
+    is rendered as one scope, as a ``Maybe`` renders what it wraps. The engine
+    rebinds the item under the enclosing extra policy, so it renders under it.
+    """
+    render_item = partial(_oa, node.validator, custom, version, extra=extra)
+    return {"type": "array", "items": hoisted_scope(render_item)}
 
 
 def _widen_for_ensure_list(

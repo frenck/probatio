@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeGuard, cast, get_args, get_origin
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._mapping_keys import KeyKind, literal_any_names
 from probatio.markers import (
+    UNDEFINED,
     Extra,
     Forbidden,
     Remove,
@@ -58,6 +59,7 @@ from probatio.validators import (
     Datetime,
     DefaultTo,
     EndsWith,
+    EnsureList,
     ExactlyOne,
     ExactSequence,
     Fqdn,
@@ -450,6 +452,16 @@ _ENSURE_LIST_READABLE = frozenset(
         "writeOnly",
     }
 )
+
+
+def wraps_items(node: Any) -> TypeGuard[EnsureList[Any]]:
+    """Whether ``node`` is an ``EnsureList`` holding an item schema.
+
+    That form validates each item, and a lone value as one, so it renders as
+    ``All(EnsureList(), [item])`` does. ``EnsureList()`` has no item schema and
+    keeps its own rendering.
+    """
+    return isinstance(node, EnsureList) and node.validator is not UNDEFINED
 
 
 def ensure_list_branches(
@@ -1219,7 +1231,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     if isinstance(node, All | AnyValidator | Union | SomeOf):
         return any(drops_keys(branch, extra) for branch in node.validators)
 
-    if isinstance(node, Maybe):
+    if isinstance(node, Maybe) or wraps_items(node):
         return drops_keys(node.validator, extra)
 
     if isinstance(node, Msg):
@@ -1245,6 +1257,54 @@ def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
             return index
 
     return None
+
+
+def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | None:
+    """Return where an ``All`` first hands on a list it made or thinned out.
+
+    That is the index of the first part, with another part after it, that wraps
+    its value in a list (an ``EnsureList``, or an ``All`` holding one) or drops
+    items from it (a list schema with a ``Remove`` element), or None when there
+    is none. The parts after it validate that list, not the input: ``All(int,
+    EnsureList(), Length(min=1))`` takes ``1``, and ``All([Remove(int)],
+    Length(max=0))`` takes ``[1]``, both of which a check on the input rejects.
+
+    With ``items_head``, the first part is the ``EnsureList(item)`` the encoders
+    read as the head: its wrapping is rendered, so only dropping items counts.
+    """
+    for index, part in enumerate(parts[:-1]):
+        at_head = items_head and index == 0
+        if (not at_head and _wraps_in_list(part)) or _drops_items(part):
+            return index
+
+    return None
+
+
+def _wraps_in_list(node: Any) -> bool:
+    """Whether ``node`` hands on its value wrapped by an ``EnsureList``.
+
+    A subclass with its own ``__call__`` may hand on anything; the encoders cut
+    after it for that reason, and name it.
+    """
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None
+
+    return isinstance(node, All) and any(
+        _wraps_in_list(member) for member in node.validators
+    )
+
+
+def _drops_items(node: Any) -> bool:
+    """Whether ``node`` hands on a list with the items a ``Remove`` matched dropped."""
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None and isinstance(node.validator, Remove)
+
+    if isinstance(node, list | tuple | set | frozenset):
+        return any(isinstance(element, Remove) for element in node)
+
+    return isinstance(node, All) and any(
+        _drops_items(member) for member in node.validators
+    )
 
 
 def some_of_after_dropped_keys(

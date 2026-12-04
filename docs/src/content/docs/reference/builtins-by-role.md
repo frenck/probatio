@@ -201,7 +201,7 @@ The type changes.
 | `Coerce`         | `type(value)`, the generic convert.       |
 | `Boolean`        | A string to a `bool`.                     |
 | `Set`            | An iterable to a `set`.                   |
-| `EnsureList`     | A scalar to a one-element `list`.         |
+| `EnsureList`     | One value or a list, to a `list`.         |
 | `AsDatetime`     | A string to a `datetime`.                 |
 | `AsDate`         | A string to a `date`.                     |
 | `AsTime`         | A string to a `time`.                     |

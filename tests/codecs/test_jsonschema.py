@@ -2019,6 +2019,201 @@ def test_a_leading_ensure_list_over_a_sequence_is_a_loss() -> None:
     }
 
 
+def _render_or_refuse(schema: Schema, **options: Any) -> object:
+    """Render a schema, or name the error the codec raised instead."""
+    try:
+        return to_json_schema(schema, **options)
+    except SchemaError as exc:
+        return f"SchemaError: {exc}"
+
+
+# Pairs of schemas that accept the same values: ``EnsureList(item)`` against the
+# ``All(EnsureList(), [item])`` it stands for.
+def _unknown_item(value: object) -> object:
+    """Pass anything, as a callable the codec cannot see into."""
+    return value
+
+
+_ENSURE_LIST_TWINS = {
+    "type": (
+        lambda: Schema(EnsureList(int)),
+        lambda: Schema(All(EnsureList(), [int])),
+    ),
+    "mapping": (
+        lambda: Schema(EnsureList({"a": int, Optional("b"): str})),
+        lambda: Schema(All(EnsureList(), [{"a": int, Optional("b"): str}])),
+    ),
+    "nullable_item": (
+        lambda: Schema(EnsureList(Maybe(int))),
+        lambda: Schema(All(EnsureList(), [Maybe(int)])),
+    ),
+    "list_item": (
+        lambda: Schema(EnsureList([int])),
+        lambda: Schema(All(EnsureList(), [[int]])),
+    ),
+    "open_item": (
+        lambda: Schema(EnsureList(_unknown_item)),
+        lambda: Schema(All(EnsureList(), [_unknown_item])),
+    ),
+    "at_the_head": (
+        lambda: Schema(All(EnsureList(int), Length(min=1), Unique())),
+        lambda: Schema(All(EnsureList(), [int], Length(min=1), Unique())),
+    ),
+    "dropping_keys_at_the_head": (
+        lambda: Schema(All(EnsureList({"a": int}), Length(min=1)), extra=REMOVE_EXTRA),
+        lambda: Schema(
+            All(EnsureList(), [{"a": int}], Length(min=1)), extra=REMOVE_EXTRA
+        ),
+    ),
+    "in_an_open_mapping": (
+        lambda: Schema({"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA),
+        lambda: Schema({"x": All(EnsureList(), [{"a": int}])}, extra=ALLOW_EXTRA),
+    ),
+}
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["lenient", "strict"])
+@pytest.mark.parametrize("name", list(_ENSURE_LIST_TWINS))
+def test_ensure_list_with_an_item_renders_as_its_all_twin(
+    name: str, *, strict: bool
+) -> None:
+    """EnsureList(item) renders, and refuses, exactly as All(EnsureList(), [item]).
+
+    Both accept the same values, so the document is the same one, and strict
+    reports the same widening for an item with no exact rendering.
+    """
+    item_form, all_form = _ENSURE_LIST_TWINS[name]
+
+    assert _render_or_refuse(item_form(), strict=strict) == _render_or_refuse(
+        all_form(), strict=strict
+    )
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(int, EnsureList(int), Length(min=1)),
+        All(int, EnsureList(), Length(min=1)),
+        All(int, EnsureList(), [int], Length(min=1)),
+        All(int, All(EnsureList(), [int]), Length(min=1)),
+        All(EnsureList(int), EnsureList(), Length(min=1)),
+        All(All(int, EnsureList(int)), Length(min=1)),
+        All(All(int, EnsureList()), Length(min=1)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_a_later_ensure_list_are_left_out(node: All[Any]) -> None:
+    """Parts after an EnsureList that is not first see a list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema(1) == [1]
+    jsonschema.Draft202012Validator(document).validate(1)
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All([Remove(int)], Length(max=0)),
+        All(EnsureList(), [Remove(int)], Length(max=0)),
+        All(EnsureList(Remove(int)), Length(max=0)),
+        All(All([Remove(int)]), Length(max=0)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_dropped_items_are_left_out(node: All[Any]) -> None:
+    """Parts after a Remove element see the thinned list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema([1]) == []
+    jsonschema.Draft202012Validator(document).validate([1])
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_json_schema(schema, strict=True)
+
+
+def test_ensure_list_with_an_item_offers_one_item_a_list_or_null() -> None:
+    """EnsureList(item) renders the item, a list of items, and null, exactly."""
+    assert to_json_schema(Schema(EnsureList(int)), strict=True) == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null"},
+            {"type": "array", "items": {"type": "integer"}},
+        ],
+    }
+
+
+def test_ensure_list_with_an_open_item_is_refused_by_strict() -> None:
+    """An item with no exact rendering widens, and strict says so."""
+    schema = Schema(EnsureList(_unknown_item))
+
+    assert to_json_schema(schema)["anyOf"][-1] == {"type": "array", "items": {}}
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(schema, strict=True)
+
+
+def test_ensure_list_with_an_unreadable_item_is_a_loss() -> None:
+    """A hook may render the item as something unreadable, and strict says so."""
+    item = {"a": int}
+
+    def hook(node: object) -> object:
+        return "anything" if node is item else UNSUPPORTED
+
+    schema = Schema(EnsureList(item))
+
+    assert to_json_schema(schema, custom_serializer=hook) == {}
+    with pytest.raises(SchemaError, match="a leading EnsureList over this list"):
+        to_json_schema(schema, strict=True, custom_serializer=hook)
+
+
+def test_a_custom_serializer_owns_an_ensure_list_with_an_item() -> None:
+    """An override for the node is the caller's answer, and it is asked once."""
+    claimed = EnsureList(int)
+    seen: list[object] = []
+
+    def hook(node: object) -> object:
+        seen.append(node)
+        return {"type": "string"} if node is claimed else UNSUPPORTED
+
+    assert to_json_schema(Schema(claimed), custom_serializer=hook) == {"type": "string"}
+    assert to_json_schema(
+        Schema(All(claimed, Length(min=1))), custom_serializer=hook
+    ) == {"minLength": 1, "type": "string"}
+    assert sum(1 for node in seen if node is claimed) == 2
+
+
+def test_ensure_list_with_an_item_scopes_self_to_the_item() -> None:
+    """A Self in the item refers to the item, so the item becomes the definition."""
+    schema = Schema(EnsureList({"name": str, Optional("children"): [Self]}))
+    node = {"$ref": "#/$defs/schema1"}
+
+    assert to_json_schema(schema, strict=True) == {
+        "anyOf": [
+            {"allOf": [node, {"not": {"type": "array"}}, {"not": {"type": "null"}}]},
+            {"type": "null"},
+            {"type": "array", "items": node},
+        ],
+        "$defs": {
+            "schema1": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "children": {"type": "array", "items": node},
+                },
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 def test_a_conditional_rule_names_each_key_once() -> None:
     """A ``required`` array holds unique names, so a repeated key is folded."""
     base = Schema({Optional(name): str for name in ("a", "b")})

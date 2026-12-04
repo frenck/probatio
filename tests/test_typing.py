@@ -21,7 +21,9 @@ from probatio import (
     All,
     Capitalize,
     Clamp,
+    Coerce,
     DataclassSchema,
+    EnsureList,
     ExactSequence,
     HexColor,
     In,
@@ -221,6 +223,33 @@ def test_sequence_validators_take_their_schemas() -> None:
     assert ExactSequence([int, str])([1, "a"]) == [1, "a"]
     assert ExactSequence((int, str))((1, "a")) == (1, "a")
     assert Unordered((int, str))(["a", 1]) == ["a", 1]
+
+
+def test_ensure_list_without_an_item_schema_keeps_the_element_type() -> None:
+    """``EnsureList()`` hands back the element type that went in, as it always did."""
+    wrap = EnsureList()
+
+    assert assert_type(wrap(None), list[Any]) == []
+    assert assert_type(wrap([1, 2]), list[int]) == [1, 2]
+    assert assert_type(wrap("a"), list[str]) == ["a"]
+
+
+def test_ensure_list_with_an_item_schema_returns_what_the_item_promises() -> None:
+    """``EnsureList(item)`` returns a list of what the item schema produces."""
+    numbers = assert_type(EnsureList(Coerce(int)), EnsureList[int])
+
+    assert assert_type(numbers("1"), list[int]) == [1]
+    assert assert_type(numbers(["1", "2"]), list[int]) == [1, 2]
+    assert assert_type(EnsureList(str)(["a"]), list[str]) == ["a"]
+
+
+def test_ensure_list_needs_no_type_argument() -> None:
+    """A bare ``EnsureList`` annotation takes either form under ``mypy --strict``."""
+    wrap: EnsureList = EnsureList()
+    numbers: EnsureList = EnsureList(int)
+
+    assert wrap(1) == [1]
+    assert numbers(1) == [1]
 
 
 @pytest.mark.parametrize(

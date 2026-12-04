@@ -60,19 +60,19 @@ fits none of them is a bug in the encoder.
 
 ## Summary
 
-323 rows in all.
+326 rows in all.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
-| exact              | 163         | 159         | 169         |
-| wider              | 61          | 76          | 66          |
+| exact              | 166         | 160         | 172         |
+| wider              | 61          | 78          | 66          |
 | narrower           | 26          | 18          | 18          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
 | open, exact        | 15          | 13          | 13          |
-| strict refuses     | 86          | 85          | 79          |
+| strict refuses     | 86          | 87          | 79          |
 
-The field list renders 168 rows, comes back empty on 16 and raises on 139.
+The field list renders 168 rows, comes back empty on 16 and raises on 142.
 
 ## Markers
 
@@ -305,30 +305,33 @@ The field list renders 168 rows, comes back empty on 16 and raises on 139.
 
 ## Converters
 
-| Schema                            | JSON Schema                   | OpenAPI 3.0                   | OpenAPI 3.1                   | Field list          |
-| --------------------------------- | ----------------------------- | ----------------------------- | ----------------------------- | ------------------- |
-| `Coerce(Color)`                   | exact                         | exact                         | exact                         | renders             |
-| `Coerce(bool)`                    | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
-| `Coerce(float)`                   | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
-| `Coerce(int)`                     | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
-| `Coerce(lambda v: v)`             | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | empty               |
-| `Coerce(str)`                     | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
-| `Boolean()`                       | narrower (`converts`)         | open; strict refuses          | open; strict refuses          | raises `ValueError` |
-| `Set()`                           | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
-| `EnsureList()`                    | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | empty               |
-| `AsDatetime()`                    | wider                         | wider                         | wider                         | renders             |
-| `AsDate()`                        | wider                         | wider                         | wider                         | renders             |
-| `AsTime()`                        | wider                         | wider                         | wider                         | renders             |
-| `AsTimedelta()`                   | narrower and wider (`parses`) | narrower and wider (`parses`) | narrower and wider (`parses`) | empty               |
-| `AsTimezone()`                    | wider                         | wider                         | wider                         | renders             |
-| `FromEpoch()`                     | wider                         | wider                         | wider                         | renders             |
-| `FromPercentage()`                | narrower (`second-spelling`)  | narrower (`second-spelling`)  | narrower (`second-spelling`)  | renders             |
-| `HexInt()`                        | open; strict refuses          | open; strict refuses          | open; strict refuses          | empty               |
-| `FromJSONString()`                | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
-| `DefaultTo(5)`                    | exact                         | exact                         | exact                         | raises `ValueError` |
-| `EmptyToNone()`                   | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | raises `ValueError` |
-| `Map({'on': True, 'off': False})` | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
-| `SetTo(5)`                        | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | raises `ValueError` |
+| Schema                                | JSON Schema                   | OpenAPI 3.0                   | OpenAPI 3.1                   | Field list          |
+| ------------------------------------- | ----------------------------- | ----------------------------- | ----------------------------- | ------------------- |
+| `Coerce(Color)`                       | exact                         | exact                         | exact                         | renders             |
+| `Coerce(bool)`                        | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
+| `Coerce(float)`                       | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
+| `Coerce(int)`                         | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
+| `Coerce(lambda v: v)`                 | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | empty               |
+| `Coerce(str)`                         | narrower (`converts`)         | narrower (`converts`)         | narrower (`converts`)         | renders             |
+| `Boolean()`                           | narrower (`converts`)         | open; strict refuses          | open; strict refuses          | raises `ValueError` |
+| `Set()`                               | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
+| `All(EnsureList(int), Length(min=1))` | exact                         | exact                         | exact                         | raises `ValueError` |
+| `EnsureList()`                        | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | empty               |
+| `EnsureList(int)`                     | exact                         | wider; strict refuses         | exact                         | raises `ValueError` |
+| `EnsureList({'a': int})`              | exact                         | wider; strict refuses         | exact                         | raises `ValueError` |
+| `AsDatetime()`                        | wider                         | wider                         | wider                         | renders             |
+| `AsDate()`                            | wider                         | wider                         | wider                         | renders             |
+| `AsTime()`                            | wider                         | wider                         | wider                         | renders             |
+| `AsTimedelta()`                       | narrower and wider (`parses`) | narrower and wider (`parses`) | narrower and wider (`parses`) | empty               |
+| `AsTimezone()`                        | wider                         | wider                         | wider                         | renders             |
+| `FromEpoch()`                         | wider                         | wider                         | wider                         | renders             |
+| `FromPercentage()`                    | narrower (`second-spelling`)  | narrower (`second-spelling`)  | narrower (`second-spelling`)  | renders             |
+| `HexInt()`                            | open; strict refuses          | open; strict refuses          | open; strict refuses          | empty               |
+| `FromJSONString()`                    | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
+| `DefaultTo(5)`                        | exact                         | exact                         | exact                         | raises `ValueError` |
+| `EmptyToNone()`                       | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | raises `ValueError` |
+| `Map({'on': True, 'off': False})`     | open; strict refuses          | open; strict refuses          | open; strict refuses          | raises `ValueError` |
+| `SetTo(5)`                            | open, exact; strict refuses   | open, exact; strict refuses   | open, exact; strict refuses   | raises `ValueError` |
 
 ## Normalizers
 

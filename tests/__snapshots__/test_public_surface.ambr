@@ -457,6 +457,7 @@
     'EnsureList': dict({
       'kind': 'class',
       'signature': list([
+        'validator POSITIONAL_OR_KEYWORD <Undefined>',
       ]),
     }),
     'EnumInvalid': dict({

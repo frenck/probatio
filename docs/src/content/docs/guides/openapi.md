@@ -147,7 +147,7 @@ to_openapi(schema, openapi_version="3.1.0")["dependentRequired"]
 ```
 
 A leading `EnsureList` offers the forms it wraps beside the list, null among
-them. On 3.1 that is a `{"type": "null"}` branch. On 3.0 it is the nullable
+them, and `EnsureList(item)` renders as `All(EnsureList(), [item])` does. On 3.1 that is a `{"type": "null"}` branch. On 3.0 it is the nullable
 object above, as a branch of its own, and here strict refuses it. Where the scalar
 form would have to say "not null", which 3.0 has no way to spell, the whole
 rendering widens rather than writing a branch that admits one value too many, so

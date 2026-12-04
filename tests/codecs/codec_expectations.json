@@ -614,6 +614,15 @@
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
   },
+  "EnsureList :: All(EnsureList(int), Length(min=1))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "EnsureList :: EnsureList()": {
     "field_list": "empty",
     "json_schema": "open=exact",
@@ -622,6 +631,24 @@
     "openapi_3.0_strict": "refuses",
     "openapi_3.1": "open=exact",
     "openapi_3.1_strict": "refuses"
+  },
+  "EnsureList :: EnsureList(int)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "EnsureList :: EnsureList({'a': int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "Equal :: Equal(5)": {
     "field_list": "raises:ValueError",
