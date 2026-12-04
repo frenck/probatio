@@ -35,12 +35,22 @@ calls it as an opaque validator, so through a chain of separately compiled schem
 each level bails and re-validates the subtree below it, a failure cost that doubles
 with every level.
 
+Keys are string literals: an exact ``str``, or a ``str`` subclass that keeps the
+``str`` hash and equality, such as a ``StrEnum`` member. Such a member is bound into
+the namespace by name, since its ``repr`` is not source. A literal ``Remove`` key
+validates its value and is dropped; a value it rejects bails, because the extra-key
+policy decides what happens to it. ``Exclusive`` and ``Inclusive`` groups are
+counted after the keys, and a group that does not hold bails.
+
 Anything it does not handle makes ``compile_mapping`` or ``compile_sequence``
-return ``None``, and the schema stays interpreted: a key that is not an exact
-``str`` (a type, a callable, an ``int``, a ``StrEnum`` member), ``Exclusive`` and
-``Inclusive`` groups, aliases, ``Remove``/``Forbidden``, complex keys, ``Self``
-recursion or a value that can reach a recursive ``$ref``, an ``ALLOW_EXTRA``
-dataclass, and a sequence whose schema is not a single element that inlines.
+return ``None``, and the schema stays interpreted: a key that is not a string
+literal (a type, a callable, an ``int``, a ``str`` subclass with its own equality
+or hash), an ``Exclusive`` group with a default, a ``Remove`` that is also
+required, defaulted, or grouped, or that matches by type, two candidates for one
+key, aliases, ``Forbidden``, complex keys, ``Self`` recursion or a value that can
+reach a recursive ``$ref``, an ``ALLOW_EXTRA`` dataclass, a dataclass with a
+``StrEnum`` key, a ``Remove``, or a group (those compile in a plain mapping only),
+and a sequence whose schema is not a single element that inlines.
 """
 
 from __future__ import annotations
@@ -220,28 +230,92 @@ def _reaches_recursive_ref(values: list[Any]) -> bool:
     return False
 
 
-def _is_generatable(validator: _MappingValidator) -> bool:
-    """Report whether ``validator`` is the simple mapping shape the generator handles."""
-    if validator._has_groups or validator._alias_lookup or validator._validators:  # noqa: SLF001
+def _is_string_key(key: Any) -> bool:
+    """Report whether ``key`` matches input keys exactly the way a plain ``str`` does.
+
+    An exact ``str`` does, of course. So does a ``str`` subclass that keeps the
+    ``str`` hash and equality, which covers a ``StrEnum`` member: the engine finds
+    it with a dict lookup, so ``"turn_on"`` in the input finds ``Svc.TURN_ON`` in
+    the schema, and the generated lookups do the same. A subclass that brings its
+    own ``__eq__`` or ``__hash__`` could match differently from one lookup to the
+    next, so it stays interpreted.
+    """
+    if type(key) is str:
+        return True
+
+    # ``Any``, because the class attributes are compared as plain objects here.
+    key_type: Any = type(key)
+    return (
+        isinstance(key, str)
+        and key_type.__eq__ is str.__eq__
+        and key_type.__hash__ is str.__hash__
+    )
+
+
+def _is_generatable(validator: _MappingValidator, *, constructing: bool) -> bool:
+    """Report whether ``validator`` is the simple mapping shape the generator handles.
+
+    ``constructing`` is the fused dataclass path. It splats every key into the
+    constructor as a keyword, so it takes only plain ``str`` keys, and leaves
+    ``Remove`` and groups to the interpreted engine.
+    """
+    if validator._alias_lookup or validator._validators:  # noqa: SLF001
         return False
     if validator._extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):  # noqa: SLF001
         return False
-    return all(
-        candidate.is_literal
-        and not candidate.forbidden
-        and not candidate.remove
-        and candidate.complex_keys is None
-        and candidate.exclusive_group is None
-        and candidate.inclusive_group is None
-        and not candidate.alias_input_names
-        # An exact ``str``, not a subclass: a ``StrEnum`` member is a ``str`` whose
-        # ``repr`` (``<Svc.TURN_ON: 'turn_on'>``) is not valid source to emit, so it
-        # stays interpreted (the engine handles it).
-        and type(candidate.key_schema) is str
-        for candidate in validator._candidates  # noqa: SLF001
-    ) and not _reaches_recursive_ref(
-        [candidate.value_schema for candidate in validator._candidates]  # noqa: SLF001
+
+    candidates = validator._candidates  # noqa: SLF001
+    if not all(
+        _is_generatable_candidate(candidate, constructing=constructing)
+        for candidate in candidates
+    ):
+        return False
+
+    # Every key is a string by now, so this cannot meet an unhashable one.
+    # ``Remove`` hashes by identity, so ``{Remove("a"): int, "a": str}`` holds two
+    # candidates for one key. The engine settles that by its own rules; a generated
+    # block per candidate would not, so it stays interpreted.
+    keys = {candidate.key_schema for candidate in candidates}
+    if len(keys) != len(candidates):
+        return False
+
+    return not _reaches_recursive_ref(
+        [candidate.value_schema for candidate in candidates]
     )
+
+
+def _is_generatable_candidate(candidate: _Candidate, *, constructing: bool) -> bool:
+    """Report whether the generator handles one key of a mapping."""
+    if (
+        not candidate.is_literal
+        or candidate.forbidden
+        or candidate.complex_keys is not None
+        or candidate.alias_input_names
+        or not _is_string_key(candidate.key_schema)
+    ):
+        return False
+
+    grouped = (
+        candidate.exclusive_group is not None or candidate.inclusive_group is not None
+    )
+    if constructing:
+        # The key becomes a keyword argument, spelled from the key itself.
+        return type(candidate.key_schema) is str and not (candidate.remove or grouped)
+
+    if candidate.remove:
+        # A literal ``Remove`` validates its value and drops the key. One that is
+        # also required, defaulted, or grouped is a composition the generator does
+        # not model.
+        return (
+            not candidate.required and candidate.default_marker is None and not grouped
+        )
+
+    if candidate.exclusive_group is not None:
+        # An Exclusive default fills the group when it is empty, in a pass of its
+        # own after every other default. Not modeled: a group with a default stays
+        # interpreted, and so does a key in two groups at once.
+        return candidate.default_marker is None and candidate.inclusive_group is None
+    return True
 
 
 def _inline_coerce(
@@ -273,7 +347,12 @@ def _inline_coerce(
             "        if type(_v) is float:",
             "            pass",
             "        elif type(_v) is int:",
-            "            _v = float(_v)",
+            # An int past float's range raises OverflowError, which the
+            # interpreted ``Coerce`` reports as invalid: let it.
+            "            try:",
+            "                _v = float(_v)",
+            "            except OverflowError:",
+            "                raise _Bail",
             "        elif type(_v) is str:",
             "            try:",
             "                _v = float(_v)",
@@ -678,48 +757,113 @@ def _maybe_compile_nested(check_value: Any) -> Any:
     return generated if generated is not None else check_value
 
 
-def _emit_field(
+def _key_source(index: int, key: str, namespace: dict[str, Any]) -> str:
+    """Return the source that spells ``key`` in generated code.
+
+    An exact ``str`` is emitted as its ``repr``, a constant. Any other string key (a
+    ``StrEnum`` member) has a ``repr`` that is not source, so the key itself is bound
+    into the namespace and the generated code names it. A key stored on a miss (a
+    default) is then the schema's own member, as the engine stores it, and a key the
+    input supplies keeps the input's object, because writing to a dict key that is
+    already there leaves the key alone.
+    """
+    if type(key) is str:
+        return repr(key)
+
+    name = f"_key{index}"
+    namespace[name] = key
+    return name
+
+
+def _emit_store(
+    index: int, candidate: _Candidate, namespace: dict[str, Any], target: str | None
+) -> list[str]:
+    """Emit the lines validating ``_v`` for one key and storing it into ``target``.
+
+    With ``target`` as ``None`` the value is validated and nothing is stored, which
+    is what a ``Remove`` key needs before it is dropped.
+    """
+    value_type = candidate.value_type
+    if value_type is not None:
+        namespace[f"_t{index}"] = value_type
+        if target is None:
+            return [
+                f"        if not isinstance(_v, _t{index}):",
+                "            raise _Bail",
+            ]
+        return [
+            f"        if isinstance(_v, _t{index}):",
+            f"            {target} = _v",
+            "        else:",
+            "            raise _Bail",
+        ]
+
+    inline = _inline_value(candidate.value_schema, namespace, str(index))
+    if inline is not None:
+        return inline if target is None else [*inline, f"        {target} = _v"]
+
+    namespace[f"_c{index}"] = _maybe_compile_nested(candidate.check_value)
+    call = f"_c{index}(_v)" if target is None else f"{target} = _c{index}(_v)"
+    return [
+        "        try:",
+        f"            {call}",
+        "        except _Invalid:",
+        "            raise _Bail",
+    ]
+
+
+def _emit_remove(
     index: int,
     candidate: _Candidate,
     namespace: dict[str, Any],
+    key: str,
+    *,
+    seeded: bool,
+) -> list[str]:
+    """Emit the fast-path lines for a literal ``Remove`` key.
+
+    The engine validates a ``Remove`` value and drops the key when it passes. One
+    that fails is not consumed: it falls to the extra-key policy, which keeps it,
+    drops it, or reports it. That is three outcomes to reproduce for a value that
+    is wrong anyway, so a failing value bails and the engine settles it. An absent
+    key needs nothing. ``seeded`` says ``out`` was copied from the input, so the
+    key is in it and has to go.
+    """
+    body = _emit_store(index, candidate, namespace, None)
+    if seeded:
+        body.append(f"        del out[{key}]")
+
+    # A value nothing checks (``Length()``, an empty ``All``) under
+    # ``REMOVE_EXTRA``, where ``out`` never held the key: nothing to do.
+    if not body:
+        return []
+
+    return [
+        f"    _v = data.get({key}, _MISSING)",
+        "    if _v is not _MISSING:",
+        *body,
+    ]
+
+
+def _emit_field(  # noqa: PLR0913
+    index: int,
+    candidate: _Candidate,
+    namespace: dict[str, Any],
+    key: str,
     target: str,
     *,
     constructing: bool,
 ) -> list[str]:
     """Emit the fast-path lines for one literal key, storing into ``target``.
 
-    ``target`` is the left-hand side the validated value is assigned to: ``out[k]``
-    for a plain mapping, or a local ``_a{i}`` when the result is splatted straight
-    into a dataclass constructor (so no intermediate dict is built). When
+    ``key`` is the source spelling of the key (see ``_key_source``). ``target`` is
+    the left-hand side the validated value is assigned to: ``out[k]`` for a plain
+    mapping, or a local ``_a{i}`` when the result is splatted straight into a
+    dataclass constructor (so no intermediate dict is built). When
     ``constructing``, every local must end up assigned, so a key left without a
     value bails instead of being skipped.
     """
-    krepr = repr(candidate.key_schema)
-    value_type = candidate.value_type
-    inline = (
-        None
-        if value_type is not None
-        else _inline_value(candidate.value_schema, namespace, str(index))
-    )
-
-    if value_type is not None:
-        namespace[f"_t{index}"] = value_type
-        store = [
-            f"        if isinstance(_v, _t{index}):",
-            f"            {target} = _v",
-            "        else:",
-            "            raise _Bail",
-        ]
-    elif inline is not None:
-        store = [*inline, f"        {target} = _v"]
-    else:
-        namespace[f"_c{index}"] = _maybe_compile_nested(candidate.check_value)
-        store = [
-            "        try:",
-            f"            {target} = _c{index}(_v)",
-            "        except _Invalid:",
-            "            raise _Bail",
-        ]
+    store = _emit_store(index, candidate, namespace, target)
 
     # A missing key that ends up with no value: a required one is the failure
     # path, and so is a field the dataclass constructor needs a value for. An
@@ -763,7 +907,7 @@ def _emit_field(
         # failure path (it bails to the interpreted engine) or a default.
         return [
             "    try:",
-            f"        _v = data[{krepr}]",
+            f"        _v = data[{key}]",
             "    except KeyError:",
             *absent,
             "    else:",
@@ -771,7 +915,7 @@ def _emit_field(
         ]
 
     return [
-        f"    _v = data.get({krepr}, _MISSING)",
+        f"    _v = data.get({key}, _MISSING)",
         "    if _v is _MISSING:",
         *absent,
         "    else:",
@@ -780,7 +924,7 @@ def _emit_field(
 
 
 def _emit_seed(
-    extra: int, allowed: frozenset[Any], namespace: dict[str, Any]
+    extra: int, kept: frozenset[Any], namespace: dict[str, Any]
 ) -> list[str]:
     """Emit the lines creating ``out``, seeded so its key order is the input's.
 
@@ -797,13 +941,15 @@ def _emit_seed(
         # the input's values are not worth copying: a seeded key is by construction a
         # schema key that is present, so the field lines below always overwrite it (or
         # bail, and then this dict is thrown away). Placeholders reserve the slot for
-        # a third of what carrying the real value over costs.
-        namespace["_allowed"] = allowed
+        # a third of what carrying the real value over costs. ``kept`` leaves out
+        # the ``Remove`` keys, which are dropped as well.
+        namespace["_allowed"] = kept
         return ["    out = {_k: None for _k in data if _k in _allowed}"]
 
     # ALLOW_EXTRA keeps an unknown key with its input value, which is exactly what
     # the seed leaves behind untouched. PREVENT_EXTRA bails on one (below), so there
-    # every seeded key is a schema key that the field lines overwrite.
+    # every seeded key is a schema key that the field lines overwrite, or a
+    # ``Remove`` key that its own lines delete again.
     # The seed reads them up front, where the engine reads each as it walks the input.
     # Only a validator that rewrites its own input can tell, which is undefined here.
     return ["    out = dict(data)"]
@@ -824,6 +970,34 @@ def _emit_extra(
         namespace["_issuperset"] = allowed.issuperset
         return ["    if not _issuperset(data.keys()):", "        raise _Bail"]
     return []
+
+
+def _emit_groups(validator: _MappingValidator, keys: list[str]) -> list[str]:
+    """Emit a bail for every ``Exclusive`` and ``Inclusive`` group that does not hold.
+
+    The engine checks the groups after every key, counting the members the input
+    holds. A group that does not hold is an error, so it bails, and the engine
+    reports it in its own place among the other errors. A group that holds needs
+    nothing more: the generator takes no group with a default (``_is_generatable``),
+    so the only thing an empty group can do is fail a ``required`` group.
+    """
+    candidates = validator._candidates  # noqa: SLF001
+    lines: list[str] = []
+
+    for _, members in validator._exclusive_groups:  # noqa: SLF001
+        present = " + ".join(f"({keys[index]} in data)" for index in members)
+        # At most one member, or exactly one when the group is required.
+        if any(candidates[index].exclusive_required for index in members):
+            lines += [f"    if {present} != 1:", "        raise _Bail"]
+        else:
+            lines += [f"    if {present} > 1:", "        raise _Bail"]
+
+    for _, members in validator._inclusive_groups:  # noqa: SLF001
+        # All members or none.
+        present = " + ".join(f"({keys[index]} in data)" for index in members)
+        lines += [f"    if 0 < {present} < {len(members)}:", "        raise _Bail"]
+
+    return lines
 
 
 def compile_mapping(
@@ -855,9 +1029,10 @@ def compile_mapping(
     whole tree now takes the interpreted run, not just this mapping, which also
     calls the validators of the enclosing mappings a second time.
     """
-    if not _is_generatable(validator):
+    constructing = construct is not None
+    if not _is_generatable(validator, constructing=constructing):
         return None
-    if construct is not None and validator._extra == ALLOW_EXTRA:  # noqa: SLF001
+    if constructing and validator._extra == ALLOW_EXTRA:  # noqa: SLF001
         return None
 
     candidates = validator._candidates  # noqa: SLF001
@@ -869,8 +1044,15 @@ def compile_mapping(
         "_interpreted": validator if fallback is None else fallback,
         "_Type": construct,
     }
+    keys = [
+        _key_source(index, candidate.key_schema, namespace)
+        for index, candidate in enumerate(candidates)
+    ]
     allowed = frozenset(candidate.key_schema for candidate in candidates)
-    if construct is None:
+    kept = frozenset(
+        candidate.key_schema for candidate in candidates if not candidate.remove
+    )
+    if not constructing:
         # Only an exact dict, the case nearly every call is, takes the generated
         # path, for one identity test. A dict subclass defers to the engine, which
         # rebuilds the result as that subclass through its ``__setitem__``, and so
@@ -881,7 +1063,7 @@ def compile_mapping(
         prologue = [
             "    if type(data) is not dict:",
             "        raise _Bail" if nested else "        return _interpreted(data)",
-            *_emit_seed(validator._extra, allowed, namespace),  # noqa: SLF001
+            *_emit_seed(validator._extra, kept, namespace),  # noqa: SLF001
         ]
     else:
         # The fused constructor path builds no out dict; just guard the type.
@@ -894,16 +1076,26 @@ def compile_mapping(
     # inside the ``try`` here, so they are shifted one level deeper.
     body: list[str] = []
     kwargs: list[str] = []
-    for index, candidate in enumerate(candidates):
-        if construct is None:
-            target = f"out[{candidate.key_schema!r}]"
+    for index, (candidate, key) in enumerate(zip(candidates, keys, strict=True)):
+        if candidate.remove:
+            field_lines = _emit_remove(
+                index,
+                candidate,
+                namespace,
+                key,
+                seeded=validator._extra != REMOVE_EXTRA,  # noqa: SLF001
+            )
         else:
-            target = f"_a{index}"
-            kwargs.append(f"{candidate.key_schema}=_a{index}")
-        field_lines = _emit_field(
-            index, candidate, namespace, target, constructing=construct is not None
-        )
+            if constructing:
+                target = f"_a{index}"
+                kwargs.append(f"{candidate.key_schema}=_a{index}")
+            else:
+                target = f"out[{key}]"
+            field_lines = _emit_field(
+                index, candidate, namespace, key, target, constructing=constructing
+            )
         body += ["    " + line for line in field_lines]
+    body += ["    " + line for line in _emit_groups(validator, keys)]
     body += [
         "    " + line
         for line in _emit_extra(validator._extra, allowed, namespace)  # noqa: SLF001

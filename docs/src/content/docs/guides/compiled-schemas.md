@@ -128,11 +128,21 @@ inlines the validators that show up most: `Coerce` to `int`/`float`, numeric
 validated value), and `All`/`Any` chains of those. A subclass of one of these that
 overrides `__call__` is not inlined: its override always runs, compiled or not.
 
+Keys are string literals, plain `str` or a `StrEnum` member. In a plain mapping
+schema, a literal `Remove` key, an `Inclusive` group, and an `Exclusive` group
+without a default compile too, so a Home Assistant entity service schema
+(`Remove("metadata")`, `StrEnum` field names, a brightness group) runs generated.
+A dataclass compiles with plain `str` keys only.
+
 Anything it does not handle is simply left interpreted. A recursive schema (`Self`
-or a recursive JSON Schema `$ref`), an exclusive or inclusive group, a multi-element
-list (an "each item matches one of these" union), a list whose element does not
-inline, an exotic key: the schema works exactly as before, just without the speedup.
-You never lose correctness by compiling; at worst you do not gain speed.
+or a recursive JSON Schema `$ref`), an `Exclusive` group with a default, a
+`Remove` that is also required, defaulted, grouped, or matches by type, a
+dataclass with a `Remove`, a group, or a `StrEnum` key, a `str` subclass key with
+its own equality or hash, a multi-element list (an "each item matches one of
+these" union), a list whose element does not inline, an exotic key (a type, a
+validator, an `Alias`, `Forbidden`): the schema works exactly as before, just
+without the speedup. You never lose
+correctness by compiling; at worst you do not gain speed.
 
 This is the heart of the design. The generated function is a fast **success path
 only**. The moment anything is off (a missing required key, a type mismatch, a

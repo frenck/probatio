@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
 from types import MappingProxyType
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -32,7 +32,9 @@ from probatio import (
     Exclusive,
     Forbidden,
     In,
+    Inclusive,
     Invalid,
+    Key,
     Latitude,
     Length,
     Longitude,
@@ -408,12 +410,24 @@ def test_compiled_membership_reflects_a_mutated_container() -> None:
 @pytest.mark.parametrize(
     "builder",
     [
-        lambda: Schema({Exclusive("a", "g"): int, Exclusive("b", "g"): int}),
         lambda: Schema({Required(Any("a", "b")): int}),
         lambda: Schema({str: int}),
-        lambda: Schema({Remove("a"): int}),
         lambda: Schema({Forbidden("a"): int}),
         lambda: Schema({1: int}),
+        # An Exclusive default fills an empty group in a pass of its own.
+        lambda: Schema({Exclusive("a", "g", default=1): int, Exclusive("b", "g"): int}),
+        # A key in two groups at once, through a marker that is both.
+        lambda: Schema({_BothGroups("a"): int, "b": int}),
+        # A Remove that is also required or grouped, or that matches by type.
+        lambda: Schema({_RequiredRemove("a"): int}),
+        lambda: Schema({_ExclusiveRemove("a"): int, Exclusive("b", "g"): int}),
+        lambda: Schema({Remove(str): int}),
+        # Two candidates for one key: Remove hashes by identity.
+        lambda: Schema({Remove("a"): int, "a": str}),
+        lambda: Schema({Remove(_Svc.ON): int, "on": str}),
+        # A str subclass with its own equality or hash.
+        lambda: Schema({_LooseKey("a"): int}),
+        lambda: Schema({_HashedKey("a"): int}),
     ],
 )
 def test_unsupported_shapes_stay_interpreted(builder: object) -> None:
@@ -470,11 +484,71 @@ def test_key_validator_mapping_stays_interpreted(mapping: dict) -> None:
         assert _outcome(interpreted, dict(data)) == _outcome(compiled, dict(data))
 
 
-def test_strenum_key_stays_interpreted() -> None:
-    """A StrEnum key is a str, but its repr is not source to emit, so it bails."""
-    schema = Schema({_Svc.ON: int}, compile=True).compile()
-    assert not _is_compiled(schema)
-    assert schema({_Svc.ON: 1}) == {_Svc.ON: 1}
+class _BothGroups(Exclusive, Inclusive):
+    """A marker that puts its key in an exclusive and an inclusive group."""
+
+    def __init__(self, key: str) -> None:
+        """Join exclusive group ``e`` and inclusive group ``i``, with no default."""
+        Exclusive.__init__(self, key, "e")
+        self.group_of_inclusion = "i"
+        # ``Exclusive`` hands its arguments on positionally, so through this MRO
+        # they land in ``Inclusive``'s slots and leave a default and a message
+        # behind. Reset both, so the double group is the only thing that differs.
+        self.default = UNDEFINED
+        self.msg = None
+
+
+class _RequiredRemove(Remove, Required):
+    """A marker that is a Remove and a Required at once."""
+
+
+class _ExclusiveRemove(Remove, Exclusive):
+    """A marker that is a Remove and an Exclusive member of group ``g`` at once."""
+
+    def __init__(self, key: str) -> None:
+        """Join exclusive group ``g``."""
+        Exclusive.__init__(self, key, "g")
+
+
+class _LooseKey(str):
+    """A str whose equality is its own, so a lookup may match what str would not."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        """Compare case-insensitively."""
+        return isinstance(other, str) and self.lower() == other.lower()
+
+    __hash__ = str.__hash__
+
+
+class _HashedKey(str):
+    """A str whose hash is its own."""
+
+    __slots__ = ()
+
+    def __hash__(self) -> int:
+        """Hash by length only."""
+        return len(self)
+
+
+def test_strenum_key_is_compiled_and_keeps_the_engines_key_objects() -> None:
+    """A StrEnum key compiles, bound by name, and stores the key the engine stores.
+
+    A key the input supplies keeps the input's object (a plain str stays a plain
+    str); a key filled by a default is the schema's own member.
+    """
+    spec = {Required(_Svc.ON): int, Optional(_Svc.OFF, default=0): int}
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+
+    assert _is_compiled(compiled)
+    for data in ({"on": 1}, {_Svc.ON: 1}, {"on": 1, "off": 2}, {_Svc.OFF: 2}, {}):
+        expected = interpreted(data) if _outcome(interpreted, data)[0] == "ok" else None
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+        if expected is not None:
+            result = compiled(data)
+            assert [type(key) for key in result] == [type(key) for key in expected]
 
 
 def test_recursive_ref_mapping_is_not_generatable() -> None:
@@ -767,6 +841,25 @@ def test_compiled_dataclass_post_init_error_matches_interpreted() -> None:
     assert _is_compiled(compiled)
     for data in ({"weight": -1.0}, {"weight": 1.0}):
         assert _outcome(interpreted, dict(data)) == _outcome(compiled, dict(data))
+
+
+@dataclass
+class _Grouped:
+    x: Annotated[int, Key(inclusive="xy")] = 0
+    y: Annotated[int, Key(inclusive="xy")] = 0
+
+
+@dataclass
+class _Exclusive:
+    token: Annotated[str, Key(exclusive="auth")] = ""
+    secret: Annotated[str, Key(exclusive="auth")] = ""
+
+
+@pytest.mark.parametrize("dataclass_type", [_Grouped, _Exclusive])
+def test_dataclass_with_a_group_stays_interpreted(dataclass_type: type) -> None:
+    """A group compiles in a plain mapping, but the fused dataclass path leaves it."""
+    schema = DataclassSchema(dataclass_type, compile=True).compile()
+    assert not _is_compiled(schema)
 
 
 def test_zero_field_dataclass_with_remove_extra_compiles() -> None:
@@ -1307,3 +1400,233 @@ def test_a_nested_dict_subclass_keeps_its_type() -> None:
 
     assert _is_compiled(compiled)
     assert type(result["child"]) is Settings
+
+
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_compiles_and_a_failing_value_falls_to_the_extra_policy(
+    extra: int | None,
+) -> None:
+    """A literal Remove compiles; a value it rejects is kept, dropped, or reported.
+
+    The engine does not consume a Remove key whose value fails, so the extra-key
+    policy decides it. The generated code bails on it and lets the engine do that.
+    """
+    options = {} if extra is None else {"extra": extra}
+    spec = {Remove("metadata"): dict, "a": int}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    assert compiled({"metadata": {}, "a": 1}) == {"a": 1}
+    for data in (
+        {"metadata": {}, "a": 1},
+        {"a": 1, "metadata": "not a dict"},
+        {"metadata": {}},
+        {"a": 1},
+        {"metadata": {}, "a": 1, "zz": 2},
+    ):
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
+def test_home_assistant_entity_service_schema_compiles() -> None:
+    """A light.turn_on style schema (Remove, StrEnum keys, groups) compiles."""
+    spec = {
+        Optional("entity_id"): [str],
+        Remove("metadata"): dict,
+        Exclusive(_Field.A, "brightness"): All(Coerce(int), Range(min=0, max=255)),
+        Exclusive(_Field.B, "brightness"): All(Coerce(float), Range(min=0, max=100)),
+        Exclusive(_Field.C, "color", required=True): int,
+        Exclusive(_Field.D, "color", required=True): [int],
+        Inclusive(_Field.E, "effect"): str,
+        Inclusive("speed", "effect", default="slow"): str,
+    }
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+
+    assert _is_compiled(compiled)
+    for data in (
+        {"entity_id": ["light.a"], "metadata": {}, "a": "10", "c": 1},
+        {"a": 1, "b": 2, "c": 1},
+        {"a": 1},
+        {"c": 1, "d": [1]},
+        {"c": 1, "e": "rainbow"},
+        {"c": 1, "e": "rainbow", "speed": "fast"},
+        {"c": 1, "speed": "fast"},
+        {_Field.C: 1, _Field.E: "rainbow", "speed": "fast"},
+    ):
+        assert _strict_outcome(compiled, data) == _strict_outcome(interpreted, data)
+
+
+# The differential for the key shapes added to the generator: literal ``Remove``,
+# ``StrEnum`` keys, and ``Exclusive``/``Inclusive`` groups, mixed with ``Required``
+# and ``Optional`` (with and without a default), a nested mapping, and every extra
+# policy. Each generated schema must compile, and must then answer every payload
+# exactly as the interpreted engine does.
+
+
+class _Field(StrEnum):
+    """Service-style field names, the way Home Assistant spells its keys."""
+
+    A = "a"
+    B = "b"
+    C = "c"
+    D = "d"
+    E = "e"
+
+
+@pytest.mark.parametrize("validator", [Length(), All()], ids=["Length", "All"])
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_over_a_validator_that_checks_nothing_compiles(
+    validator: object, extra: int | None
+) -> None:
+    """A Remove whose value emits no check still generates valid source."""
+    options = {} if extra is None else {"extra": extra}
+    spec = {Remove("x"): validator, "a": int}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1, "a": 1}, {"a": 1}):
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [{"m": Coerce(float)}, {Remove("m"): Coerce(float), "a": int}],
+    ids=["field", "Remove"],
+)
+def test_an_int_past_float_range_bails_instead_of_raising(
+    spec: dict[object, object],
+) -> None:
+    """``float()`` of a huge int raises OverflowError; the engine reports it instead."""
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+    data = {"m": 10**400, "a": 1}
+
+    assert _is_compiled(compiled)
+    assert _outcome(compiled, dict(data)) == _outcome(interpreted, dict(data))
+
+
+_FIELD_NAMES = tuple(member.value for member in _Field)
+
+_FIELD_VALUES = {
+    "int": int,
+    "str": str,
+    "coerce": Coerce(int),
+    "ranged": All(Coerce(int), Range(min=0, max=10)),
+    "choice": In(["on", "off"]),
+    "list": [str],
+    "dict": dict,
+    # Emits no code at all, so a block around it can be left empty.
+    "no_op": Length(),
+}
+
+_PAYLOAD_VALUES = st.sampled_from(
+    [0, 5, 11, -1, "3", "x", "on", 1.5, None, True, ["s"], [1], {}, {"a": 1}]
+)
+
+
+@st.composite
+def _new_shape_specs(draw: st.DrawFn, *, nested: bool = True) -> dict[object, object]:
+    """Draw a mapping spec built from the shapes the generator now compiles."""
+    spec: dict[object, object] = {}
+    for name in draw(st.lists(st.sampled_from(_FIELD_NAMES), unique=True, max_size=5)):
+        key: str = _Field(name) if draw(st.booleans()) else name
+        kind = draw(
+            st.sampled_from(
+                [
+                    "bare",
+                    "required",
+                    "required_default",
+                    "optional",
+                    "optional_default",
+                    "remove",
+                    "exclusive",
+                    "exclusive_required",
+                    "inclusive",
+                    "inclusive_default",
+                ]
+            )
+        )
+        value_name = draw(st.sampled_from(sorted(_FIELD_VALUES)))
+        value: object = _FIELD_VALUES[value_name]
+        if nested and value_name == "dict" and draw(st.booleans()):
+            value = draw(_new_shape_specs(nested=False))
+        default = {"int": 1, "coerce": "2", "ranged": 3, "choice": "on"}.get(
+            value_name, "s"
+        )
+
+        marked: object = {
+            "bare": key,
+            "required": Required(key),
+            "required_default": Required(key, default=default),
+            "optional": Optional(key),
+            "optional_default": Optional(key, default=default),
+            "remove": Remove(key),
+            "exclusive": Exclusive(key, "x"),
+            "exclusive_required": Exclusive(key, "x", required=True),
+            "inclusive": Inclusive(key, "i"),
+            "inclusive_default": Inclusive(key, "i", default=default),
+        }[kind]
+        spec[marked] = value
+    return spec
+
+
+@st.composite
+def _new_shape_payloads(draw: st.DrawFn) -> dict:
+    """Draw a payload: some field names, maybe an unknown key, mixed values."""
+    payload: dict[object, object] = {}
+    for name in draw(st.lists(st.sampled_from(_FIELD_NAMES), unique=True, max_size=5)):
+        # The input spells a key as a plain str or as the member, either way.
+        key = _Field(name) if draw(st.booleans()) else name
+        payload[key] = draw(_PAYLOAD_VALUES)
+    if draw(st.booleans()):
+        payload["zz"] = draw(_PAYLOAD_VALUES)
+    return payload
+
+
+def _strict_outcome(schema: Schema, data: dict) -> object:
+    """Like ``_outcome``, plus each error's class and every key's own type."""
+    try:
+        result = schema(data)
+    except MultipleInvalid as err:
+        return (
+            "err",
+            str(err),
+            tuple((tuple(error.path), type(error).__name__) for error in err.errors),
+            tuple(
+                tuple(type(part).__name__ for part in error.path)
+                for error in err.errors
+            ),
+            tuple(error.code for error in err.errors),
+        )
+    return ("ok", result, _key_order(result), _key_types(result))
+
+
+def _key_types(value: object) -> object:
+    """Capture the type of every key in a result, recursively."""
+    if isinstance(value, dict):
+        return tuple(
+            (type(key).__name__, _key_types(item)) for key, item in value.items()
+        )
+    return None
+
+
+@given(data=st.data())
+@settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_compiled_matches_interpreted_for_remove_strenum_and_groups(
+    extra: int | None, data: st.DataObject
+) -> None:
+    """Remove, StrEnum keys and groups compile, and agree with the engine on all data."""
+    spec = data.draw(_new_shape_specs())
+    options = {} if extra is None else {"extra": extra}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    for _ in range(8):
+        payload = data.draw(_new_shape_payloads())
+        assert _strict_outcome(compiled, dict(payload)) == _strict_outcome(
+            interpreted, dict(payload)
+        )
