@@ -134,17 +134,18 @@ class Coerce[T](_SafeValidator):
 
 
 @message("expected boolean", cls=BooleanInvalid, translation_key="expected_boolean")
-def Boolean(value: typing.Any) -> bool:
+def Boolean(v: typing.Any) -> bool:
     """Read common truthy/falsy strings (and other values) as a boolean.
 
     Decorated with ``message``, so ``Boolean`` is a factory: ``Boolean()`` builds
     the validator, matching voluptuous (``Schema(Boolean())``). The message and
-    error class can be overridden, like ``Boolean("not a flag")``.
+    error class can be overridden, like ``Boolean("not a flag")``. The parameter is
+    named ``v``, as in voluptuous, so ``Boolean()(v="yes")`` ports over unchanged.
     """
-    if isinstance(value, str):
+    if isinstance(v, str):
         # No surrounding-whitespace stripping, matching voluptuous: " true " is
         # not a boolean string.
-        lowered = value.lower()
+        lowered = v.lower()
         if lowered in _TRUE_STRINGS:
             return True
         if lowered in _FALSE_STRINGS:
@@ -152,7 +153,7 @@ def Boolean(value: typing.Any) -> bool:
         raise ValueError
 
     try:
-        return bool(value)
+        return bool(v)
     except Exception as exc:
         # Surface as ValueError so the ``message`` wrapper renders it as the
         # configured BooleanInvalid rather than letting the dunder error escape.
@@ -201,6 +202,16 @@ class Number(_SafeValidator):
         self.msg = msg
         self.yield_decimal = yield_decimal
 
+    def __repr__(self) -> str:
+        """Render as a constructor call, matching voluptuous.
+
+        Like voluptuous, the message is unquoted and ``yield_decimal`` is left out.
+        """
+        return (
+            f"Number(precision={self.precision!r}, scale={self.scale!r}, "
+            f"msg={self.msg})"
+        )
+
     def __call__(self, value: typing.Any) -> typing.Any:
         """Return the number (or its Decimal) if precision/scale match."""
         try:
@@ -245,17 +256,31 @@ class DefaultTo(_SafeValidator):
 
     def __init__(self, default: typing.Any, msg: str | None = None) -> None:
         """Store the default for a None value, as a zero-argument factory."""
-        self.default = _value_factory(default)
+        self.default_value = _value_factory(default)
         self.msg = msg
+
+    @property
+    def default(self) -> Callable[[], typing.Any]:
+        """Return the default's factory, the same callable as ``default_value``.
+
+        ``default_value`` is the name voluptuous uses, so code that reads or
+        replaces it ports over. ``default`` is the name the codecs read.
+        """
+        return self.default_value
+
+    @default.setter
+    def default(self, factory: Callable[[], typing.Any]) -> None:
+        """Replace the default's factory, as assigning ``default_value`` does."""
+        self.default_value = factory
 
     def __repr__(self) -> str:
         """Render as a constructor call showing the default, matching voluptuous."""
-        return f"DefaultTo({self.default()})"
+        return f"DefaultTo({self.default_value()})"
 
     def __call__(self, value: typing.Any) -> typing.Any:
         """Return the default when the value is None, else the value."""
         if value is None:
-            return self.default()
+            return self.default_value()
         return value
 
 
