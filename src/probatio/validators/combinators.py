@@ -859,7 +859,9 @@ class SomeOf(_Combinator):
             raise ValueError(message)
         self.validators = list(validators)
         self.min_valid = min_valid or 0
-        self.max_valid = max_valid if max_valid is not None else len(self.validators)
+        # A falsy ``max_valid`` (0 included) means no upper bound, as in voluptuous:
+        # ``SomeOf(..., max_valid=0)`` caps at the number of validators.
+        self.max_valid = max_valid or len(self.validators)
         self.msg = msg
         self.required = required
         self._extra = PREVENT_EXTRA
@@ -868,6 +870,17 @@ class SomeOf(_Combinator):
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
         self._compiled = self._compile_validators()
+
+    def __repr__(self) -> str:
+        """Render as a constructor call, in voluptuous's keyword order.
+
+        The bounds shown are the resolved ones, so an omitted ``max_valid`` reads
+        as the validator count, as it does in voluptuous.
+        """
+        return (
+            f"SomeOf(min_valid={self.min_valid!r}, validators={self.validators!r}, "
+            f"max_valid={self.max_valid!r}, msg={self.msg!r})"
+        )
 
     def __call__(self, value: typing.Any) -> typing.Any:
         """Run every validator, returning the value if the pass count is in range.

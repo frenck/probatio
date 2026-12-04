@@ -173,7 +173,7 @@
     'Boolean': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'BooleanInvalid': dict({
@@ -212,7 +212,7 @@
     'Capitalize': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Check': dict({
@@ -993,7 +993,7 @@
     'Lower': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'MacAddress': dict({
@@ -1576,7 +1576,7 @@
     'Strip': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Switch': dict({
@@ -1660,7 +1660,7 @@
     'Title': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'TooManyValid': dict({
@@ -1769,7 +1769,7 @@
     'Upper': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Url': dict({

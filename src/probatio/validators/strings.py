@@ -279,29 +279,31 @@ class Match(_SafeValidator):
         return value
 
 
-def Lower(value: str) -> str:
+# The case and whitespace helpers name their parameter ``v``, as voluptuous does,
+# so a keyword call like ``Upper(v="x")`` ports over unchanged.
+def Lower(v: str) -> str:
     """Lower-case the value (coercing to a string first)."""
-    return str(value).lower()
+    return str(v).lower()
 
 
-def Upper(value: str) -> str:
+def Upper(v: str) -> str:
     """Upper-case the value (coercing to a string first)."""
-    return str(value).upper()
+    return str(v).upper()
 
 
-def Capitalize(value: str) -> str:
+def Capitalize(v: str) -> str:
     """Capitalize the value (coercing to a string first)."""
-    return str(value).capitalize()
+    return str(v).capitalize()
 
 
-def Title(value: str) -> str:
+def Title(v: str) -> str:
     """Title-case the value (coercing to a string first)."""
-    return str(value).title()
+    return str(v).title()
 
 
-def Strip(value: str) -> str:
+def Strip(v: str) -> str:
     """Strip surrounding whitespace (coercing to a string first)."""
-    return str(value).strip()
+    return str(v).strip()
 
 
 _EMAIL_LOCAL_CHARS = frozenset(

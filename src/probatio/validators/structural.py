@@ -129,6 +129,10 @@ class Unique(_SafeValidator):
         """Store an optional custom message."""
         self.msg = msg
 
+    def __repr__(self) -> str:
+        """Render as ``Unique()``, leaving out the message as voluptuous does."""
+        return "Unique()"
+
     @typing.overload
     def __call__[T: Collection[typing.Any]](self, value: T) -> T: ...
 
@@ -201,6 +205,10 @@ class Set(_SafeValidator):
         """Store an optional custom message."""
         self.msg = msg
 
+    def __repr__(self) -> str:
+        """Render as ``Set()``, leaving out the message as voluptuous does."""
+        return "Set()"
+
     @typing.overload
     def __call__[T](self, value: Iterable[T]) -> set[T]: ...
 
@@ -238,6 +246,10 @@ class Unordered(_SafeValidator):
         self.validators = list(validators)
         self.msg = msg
         self._schemas = [Schema(validator, **kwargs) for validator in self.validators]
+
+    def __repr__(self) -> str:
+        """Render as a constructor call without the message, matching voluptuous."""
+        return f"Unordered({self.validators!r})"
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
         """Return the raw element schemas this wraps, for ``Self`` detection."""
@@ -434,7 +446,22 @@ class Msg[T](_SafeValidator):
         self.validator = validator
         self.msg = msg
         self.cls = cls
-        self._schema = Schema(validator)
+        # Named ``schema`` as in voluptuous, where code reads it and may replace
+        # it. Validation calls whatever it holds, so a replacement takes effect.
+        self.schema: typing.Any = Schema(validator)
+
+    @property
+    def _schema(self) -> typing.Any:
+        """Return the wrapped schema as given, which voluptuous keeps here."""
+        return self.validator
+
+    def __repr__(self) -> str:
+        """Render as a constructor call, matching voluptuous.
+
+        voluptuous formats each part with ``str``, so the message is unquoted and
+        a wrapped ``Schema`` shows as its contents.
+        """
+        return f"Msg({self.validator}, {self.msg}, cls={self.cls})"
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
         """Return the single wrapped schema, for ``Self`` detection."""
@@ -443,7 +470,7 @@ class Msg[T](_SafeValidator):
     def __call__(self, value: typing.Any) -> T:
         """Validate, re-raising any failure with the replacement message."""
         try:
-            validated: T = self._schema(value)
+            validated: T = self.schema(value)
         except Invalid as exc:
             error_cls = self.cls or Invalid
             raise error_cls(self.msg) from exc

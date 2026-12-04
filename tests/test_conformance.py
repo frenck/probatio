@@ -721,3 +721,109 @@ def test_clsoverride_that_needs_more_than_the_message_fails_alike(
 
         with pytest.raises(TypeError):
             schema({"k": value})
+
+
+# --- Introspection: reprs and the attributes code reads off a validator -------
+
+
+_REPR_CASES = {
+    "Msg": lambda lib: lib.Msg(int, "bad"),
+    "Msg with cls": lambda lib: lib.Msg(int, "bad", cls=lib.RangeInvalid),
+    "Msg quoting": lambda lib: lib.Msg(int, "it's"),
+    "Msg without message": lambda lib: lib.Msg(int, None),
+    "Msg of a dict": lambda lib: lib.Msg({"a": int}, "m"),
+    "Msg of a Schema": lambda lib: lib.Msg(lib.Schema({"a": int}), "m"),
+    "Msg of a nested Schema": lambda lib: lib.Msg(lib.Schema(lib.Schema(int)), "m"),
+    "Msg of a validator": lambda lib: lib.Msg(lib.Any(int, str), "m"),
+    "Msg of a literal": lambda lib: lib.Msg("abc", "m"),
+    "Msg of a list": lambda lib: lib.Msg(["a", 1], "m"),
+    "Number": lambda lib: lib.Number(),
+    "Number with bounds": lambda lib: lib.Number(precision=6, scale=2),
+    "Number with msg": lambda lib: lib.Number(
+        precision=6, scale=2, msg="x", yield_decimal=True
+    ),
+    "Number with empty msg": lambda lib: lib.Number(msg=""),
+    "Set": lambda lib: lib.Set(),
+    "Set with msg": lambda lib: lib.Set(msg="x"),
+    "Unique": lambda lib: lib.Unique(),
+    "Unique with msg": lambda lib: lib.Unique(msg="x"),
+    "SomeOf min": lambda lib: lib.SomeOf([int, str], min_valid=1),
+    "SomeOf max with msg": lambda lib: lib.SomeOf([int, str], max_valid=1, msg="x"),
+    "SomeOf both": lambda lib: lib.SomeOf([int, str], min_valid=0, max_valid=1),
+    "SomeOf max zero": lambda lib: lib.SomeOf([int, str], min_valid=0, max_valid=0),
+    "SomeOf tuple": lambda lib: lib.SomeOf((int, str), min_valid=1),
+    "SomeOf of a dict": lambda lib: lib.SomeOf(
+        [{"a": int}, lib.Range(min=1)], min_valid=1, msg="it's"
+    ),
+    "Unordered": lambda lib: lib.Unordered([int, str]),
+    "Unordered with msg": lambda lib: lib.Unordered([int, str], msg="x"),
+    "Unordered tuple": lambda lib: lib.Unordered((int, str)),
+    "Unordered of a dict": lambda lib: lib.Unordered([{"a": int}, lib.Coerce(int)]),
+}
+
+
+@pytest.mark.parametrize("build", _REPR_CASES.values(), ids=_REPR_CASES)
+def test_repr_matches_voluptuous(build: Any) -> None:
+    """The validator reprs the same as voluptuous, up to the error module's name."""
+    ours = repr(build(probatio)).replace("probatio.error.", "voluptuous.error.")
+
+    assert ours == repr(build(voluptuous))
+
+
+def test_default_to_exposes_default_value_like_voluptuous() -> None:
+    """``DefaultTo.default_value`` is the factory, and replacing it changes the default."""
+    for lib in (voluptuous, probatio):
+        default_to = lib.DefaultTo(list)
+        assert default_to.default_value() == []
+        assert default_to.default_value() is not default_to.default_value()
+
+        default_to.default_value = lambda: 9
+        assert default_to(None) == 9
+        assert repr(default_to) == "DefaultTo(9)"
+
+
+def test_default_to_keeps_default_in_step_with_default_value() -> None:
+    """``default`` and ``default_value`` are one factory, whichever is assigned."""
+    default_to = probatio.DefaultTo(5)
+    assert default_to.default is default_to.default_value
+
+    default_to.default = lambda: 7
+    assert default_to.default_value() == 7
+    assert default_to(None) == 7
+
+
+def test_msg_exposes_schema_like_voluptuous() -> None:
+    """``Msg.schema`` is the compiled Schema, and ``_schema`` the one given."""
+    for lib in (voluptuous, probatio):
+        wrapped = lib.Msg(int, "bad")
+        assert isinstance(wrapped.schema, lib.Schema)
+        assert wrapped.schema.schema is int
+        assert wrapped._schema is int
+
+        given = lib.Schema(int)
+        assert lib.Msg(given, "bad").schema.schema is given
+        assert lib.Msg(given, "bad")._schema is given
+
+
+def test_assigning_msg_schema_changes_validation_like_voluptuous() -> None:
+    """A replaced ``Msg.schema`` is what validation then runs, in both libraries."""
+    for lib in (voluptuous, probatio):
+        wrapped = lib.Msg(int, "bad")
+        wrapped.schema = lib.Schema(str)
+
+        assert wrapped("x") == "x"
+        with pytest.raises(lib.Invalid, match="bad"):
+            wrapped(1)
+
+
+def test_some_of_with_max_valid_zero_has_no_upper_bound_like_voluptuous() -> None:
+    """``SomeOf(..., max_valid=0)`` caps at the number of validators, not at zero."""
+    for lib in (voluptuous, probatio):
+        schema = lib.Schema(lib.SomeOf([int, lib.Range(min=0)], max_valid=0))
+        assert schema(5) == 5
+
+
+def test_boolean_takes_its_value_by_keyword_like_voluptuous() -> None:
+    """``Boolean()(v="yes")`` reads the keyword the same in both libraries."""
+    for lib in (voluptuous, probatio):
+        assert lib.Boolean()(v="yes") is True

@@ -537,11 +537,12 @@ Probatio does.
   close matches on `.candidates`. The stable `code` stays `extra_keys_not_allowed`,
   so code matching on it is unaffected; only the rendered string changed.
 - **Keyword parameter names.** Probatio renames a few of voluptuous's parameters
-  for clarity: `Lower`, `Upper`, `Capitalize`, `Title`, `Strip` take
-  `value` (voluptuous `v`); `Marker`/`Remove` take `schema` (voluptuous `schema_`);
-  `Msg` takes `validator` (voluptuous `schema`); `DefaultTo` takes `default`
-  (voluptuous `default_value`). Positional calls are unaffected; only keyword
-  callers using the old names need to update.
+  for clarity: `Marker`/`Remove` take `schema` (voluptuous `schema_`); `Msg` takes
+  `validator` (voluptuous `schema`); `DefaultTo` takes `default` (voluptuous
+  `default_value`). Positional calls are unaffected; only keyword callers using
+  the old names need to update. The attributes keep voluptuous's names too:
+  `Msg(...).schema` and `DefaultTo(...).default_value` read and assign as they do
+  there.
 - **A `clsoverride` that is not an `Invalid` subclass.** `IsTrue`, `IsFalse`,
   `Boolean`, `Email`, `Url`, `FqdnUrl`, `IsFile`, `IsDir`, `PathExists`, and the
   functions you decorate with `message` take a `clsoverride` keyword that sets the
