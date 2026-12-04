@@ -80,7 +80,13 @@ validated exactly as before, and `__call__` gains no frame.
 - Code that takes a schema can be typed `Schema[C]` and accept a derived schema
   or a promised one alike.
 - `Schema[Config](...)` sets `__orig_class__` on the instance, as any generic
-  alias call does. Validation, `repr`, equality, copying, and pickling ignore it.
+  alias call does. Validation, `repr`, and equality ignore it. Copying and
+  pickling carry it along as ordinary instance state, the same as for any
+  `Generic` class, so the type argument must be picklable too: a `Config`
+  defined inside a function makes `pickle.dumps(Schema[Config](...))` fail where
+  `Schema(...)` would not. Annotate the variable instead
+  (`schema: Schema[Config] = Schema(...)`) when that matters; the annotation sets
+  nothing on the instance.
 - A subclass declared with its own type parameters, like `DataclassSchema[T]`,
   has `Generic` in its MRO through Python's PEP 695 class syntax. For those,
   `Schema.__class_getitem__` hands the subscription to `Generic`, so
