@@ -515,6 +515,8 @@ def test_a_claimed_root_wrapper_is_not_looked_inside(
 # and every look-ahead that follows descriptions must stop there too.
 SELF_WRAPPING: dict[str, Callable[[Any], Any]] = {
     "msg": lambda node: Msg(node, "bad"),
+    "list": lambda node: [node],
+    "remove-list": lambda node: Remove([node]),
     "all": All,
     "maybe": Maybe,
     "schema": Schema,
@@ -547,9 +549,9 @@ def test_a_description_wrapping_its_own_node_renders_as_written(
 
     for name, encode in ENCODERS.items():
         actual = _within_seconds(lambda: _outcome(encode, place(described)))  # noqa: B023
-        if shape == "schema" and context in KEY_CONTEXTS:
-            # A ``Schema`` is unhashable, so it cannot be written as a key to
-            # compare with: terminating is the property here.
+        if shape in {"schema", "list", "remove-list"} and context in KEY_CONTEXTS:
+            # A ``Schema`` and a list are unhashable, so they cannot be written
+            # as a key to compare with: terminating is the property here.
             continue
 
         written = wrap(plain)

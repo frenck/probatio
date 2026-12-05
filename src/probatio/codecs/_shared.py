@@ -30,6 +30,7 @@ from probatio.codecs._describe import (
     defined_by_probatio,
     describing,
     describing_all,
+    describing_chain,
     description_of,
     encoded_as,
 )
@@ -1210,15 +1211,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         return any(drops_keys(value, extra) for value in node.values())
 
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps, also when an
-        # element is described as one.
-        elements = [encoded_as(element) for element in node]
-        return any(
-            drops_keys(
-                element.schema if isinstance(element, Remove) else element, extra
-            )
-            for element in elements
-        )
+        return any(_element_drops_keys(element, extra) for element in node)
 
     if node is Self:
         return extra == REMOVE_EXTRA
@@ -1292,6 +1285,20 @@ def _wraps_in_list(node: Any) -> bool:
     return isinstance(node, All) and any(
         _wraps_in_list(member) for member in node.validators
     )
+
+
+def _element_drops_keys(element: Any, extra: int) -> bool:
+    """Whether a sequence element can drop keys, read as what it is described as.
+
+    A ``Remove`` element compiles as the schema it wraps, also when an element
+    is described as one. The described nodes on the way stay marked while the
+    element is walked, so a description that holds its own node finds it opaque.
+    """
+    resolved = encoded_as(element)
+    with describing_chain(element):
+        return drops_keys(
+            resolved.schema if isinstance(resolved, Remove) else resolved, extra
+        )
 
 
 def _drops_items(node: Any) -> bool:
