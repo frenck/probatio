@@ -2297,19 +2297,27 @@ def root_wrappers(schema: Any) -> frozenset[int]:
         return frozenset()
 
     wrappers: set[int] = set()
-    seen: set[int] = set()
-    # A wrapper that holds itself would never end; the encoder reports that cycle
-    # once it recurses into it. A cycle of descriptions ends the same way.
-    while id(schema) not in seen:
-        seen.add(id(schema))
-        description = description_of(schema)
-        if description is not None:
-            schema = description
-            continue
+    # Walk the way rendering does: a node whose description is being rendered is
+    # taken as written when a cycle of descriptions comes back to it, so a
+    # wrapper reached that way is unwrapped, and is a root wrapper too.
+    describing: set[int] = set()
+    while True:
+        if id(schema) not in describing:
+            description = description_of(schema)
+            if description is not None:
+                describing.add(id(schema))
+                schema = description
+                continue
 
         # A wrapper the serializer claims renders as its answer, so nothing
-        # inside it is reached, and nothing inside it is read.
-        if not isinstance(schema, Schema | Msg) or claimed(schema):
+        # inside it is reached, and nothing inside it is read. A wrapper that
+        # holds itself would never end; the encoder reports that cycle once it
+        # recurses into it.
+        if (
+            not isinstance(schema, Schema | Msg)
+            or id(schema) in wrappers
+            or claimed(schema)
+        ):
             break
 
         wrappers.add(id(schema))

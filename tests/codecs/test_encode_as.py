@@ -1083,6 +1083,20 @@ def test_a_schema_at_its_own_cycle_edge_renders_as_undescribed() -> None:
     assert to_openapi(wrapper) == to_openapi({"child": Schema(str)})
 
 
+@pytest.mark.parametrize("encoder", [name for name in ENCODERS if name != "field-list"])
+def test_a_root_schema_back_from_a_description_cycle_keeps_its_self(
+    encoder: str,
+) -> None:
+    """A root ``Schema`` a description cycle comes back to still owns its ``Self``."""
+    recursive = Schema({"child": Self})
+    plain = Schema({"child": Self})
+    alias = _Plain()
+    alias.__probatio_encode_as__ = recursive  # type: ignore[attr-defined]
+    recursive.__probatio_encode_as__ = alias  # type: ignore[attr-defined]
+
+    assert ENCODERS[encoder](recursive) == ENCODERS[encoder](plain)
+
+
 def test_a_cycle_in_a_field_list_terminates() -> None:
     """A cycle of described callables in a field list ends in the usual error."""
     first, _second = _cycle()
