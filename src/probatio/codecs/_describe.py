@@ -290,6 +290,21 @@ def _answer(state: _Descriptions, node: Any) -> _Answer:
     return known
 
 
+def claimed(node: Any) -> bool:
+    """Tell whether the custom serializer claims ``node``, when it may describe itself.
+
+    Only such a node is offered to the serializer before it is unwrapped, so
+    only such a node can stop the encoders from looking inside it. The
+    serializer is asked once, and its answer is kept for when the node is
+    rendered (see ``custom_field``).
+    """
+    state = _DESCRIPTIONS.get()
+    if state is None or state.custom is None or not _carries(state, node):
+        return False
+
+    return _answer(state, node).claimed
+
+
 def has_its_own_say(node: Any) -> bool:
     """Whether the custom serializer claims ``node``, or the node describes itself.
 

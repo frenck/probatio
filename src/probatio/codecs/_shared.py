@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._describe import (
+    claimed,
     claimed_on_the_way,
     defined_by_probatio,
     describing,
@@ -2306,7 +2307,9 @@ def root_wrappers(schema: Any) -> frozenset[int]:
             schema = description
             continue
 
-        if not isinstance(schema, Schema | Msg):
+        # A wrapper the serializer claims renders as its answer, so nothing
+        # inside it is reached, and nothing inside it is read.
+        if not isinstance(schema, Schema | Msg) or claimed(schema):
             break
 
         wrappers.add(id(schema))

@@ -484,6 +484,24 @@ def test_a_claimed_node_renders_as_any_claimed_callable(
         assert _same_outcome(actual, expected, described), (name, actual, expected)
 
 
+@pytest.mark.parametrize("wrap", [Schema, lambda node: Msg(node, "bad")])
+@pytest.mark.parametrize("encoder", ENCODERS)
+def test_a_claimed_root_wrapper_is_not_looked_inside(
+    encoder: str, wrap: Callable[[Any], Any]
+) -> None:
+    """A described root wrapper the serializer claims renders as the claim, unread inside."""
+    wrapper = wrap(_Unreadable())
+    wrapper.__probatio_encode_as__ = int  # type: ignore[union-attr]
+
+    claim = {"x-claimed": True}
+
+    result = ENCODERS[encoder](
+        wrapper, lambda seen: dict(claim) if seen is wrapper else UNSUPPORTED
+    )
+
+    assert result == claim
+
+
 # Descriptions that wrap the very node they describe. Rendering marks the node
 # while its description renders, so the inner one is the opaque callable it is,
 # and every look-ahead that follows descriptions must stop there too.
