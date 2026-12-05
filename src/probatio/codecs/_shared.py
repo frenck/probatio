@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, TypeGuard, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeGuard, get_args, get_origin
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
@@ -24,6 +24,12 @@ if TYPE_CHECKING:
     from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
 
 from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio.codecs._describe import (
+    claimed_on_the_way,
+    describing,
+    description_of,
+    encoded_as,
+)
 from probatio.codecs._mapping_keys import KeyKind, literal_any_names
 from probatio.markers import (
     UNDEFINED,
@@ -98,20 +104,6 @@ from probatio.validators import (
 )
 from probatio.validators import Any as AnyValidator
 
-
-class _Unsupported:
-    """Sentinel a custom serializer returns to defer to the default handling."""
-
-    def __repr__(self) -> str:
-        """Render clearly in debug output."""
-        return "UNSUPPORTED"
-
-
-# Returned from a ``custom_serializer`` to mean "I do not handle this node, fall
-# back to the default". Shared by ``to_field_list`` and ``to_openapi``.
-UNSUPPORTED = _Unsupported()
-
-
 # Returned from ``json_safe`` for a value with no JSON representation, so the
 # caller can omit the offending keyword rather than emit an unserializable dict.
 UNREPRESENTABLE = object()
@@ -178,152 +170,6 @@ def _defined_by_probatio(cls: type) -> bool:
 def overridden_call(node: Any, base: type) -> str:
     """Describe a subclass with its own ``__call__``, for the report of its widening."""
     return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
-
-
-_ENCODE_AS = "__probatio_encode_as__"
-
-
-@dataclass
-class _Descriptions:
-    """What one encoder call learned about the ``__probatio_encode_as__`` hook.
-
-    ``read`` holds each node's description, read once: the hook may be a
-    ``property`` that is costly, or builds a new schema on every read. It is
-    keyed by ``id()``, since a schema node may be unhashable, and holds the node
-    beside its description, so the node stays alive and its ``id()`` cannot be
-    handed to another object while the call runs. ``active`` holds the nodes
-    whose description is being rendered right now.
-    """
-
-    read: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    active: set[int] = field(default_factory=set)
-
-
-# The descriptions of the active encoder call. Each encoder sets a fresh one on
-# entry (see ``describing_scope``), so a call a custom serializer makes from
-# inside another one reads the hook again rather than seeing the outer state.
-_DESCRIPTIONS: contextvars.ContextVar[_Descriptions | None] = contextvars.ContextVar(
-    "_DESCRIPTIONS", default=None
-)
-
-
-@contextmanager
-def describing_scope() -> Generator[None]:
-    """Give one encoder call its own record of the descriptions it reads."""
-    token = _DESCRIPTIONS.set(_Descriptions())
-    try:
-        yield
-    finally:
-        _DESCRIPTIONS.reset(token)
-
-
-def description_of(node: Any) -> Any:
-    """Return the schema ``node`` asks the encoders to render in its place, or None.
-
-    That is the node's ``__probatio_encode_as__`` (see ``EncodeAsHook``). A node
-    whose description is being rendered has none until that is done: a
-    description that holds its own node, directly or through a cycle of
-    described callables, then renders that node as the opaque callable it is,
-    instead of looping.
-    """
-    state = _DESCRIPTIONS.get()
-    if state is None:
-        # Outside an encoder call there is nothing to remember it for.
-        return _read_description(node)
-
-    key = id(node)
-    if key in state.active:
-        return None
-
-    known = state.read.get(key)
-    if known is None:
-        known = (node, _read_description(node))
-        state.read[key] = known
-
-    return known[1]
-
-
-def _read_description(node: Any) -> Any:
-    """Read ``__probatio_encode_as__`` off a node, the way the hook is defined.
-
-    A class used as a schema only counts a value it, or a base, sets in its own
-    namespace: a metaclass attribute describes the classes, not this one. A
-    ``property`` there is for the instances, so on the class itself it is no
-    description. The namespaces are read through ``type``'s own descriptors,
-    so no hook of the class or its metaclass runs.
-    """
-    if not isinstance(node, type):
-        return getattr(node, _ENCODE_AS, None)
-
-    for klass in MRO_OF.__get__(node):
-        namespace = NAMESPACE_OF.__get__(klass)
-        if _ENCODE_AS in namespace:
-            value = namespace[_ENCODE_AS]
-            return None if isinstance(value, property) else value
-
-    return None
-
-
-@contextmanager
-def describing(node: Any) -> Generator[None]:
-    """Mark ``node`` as having its description rendered, until the block ends."""
-    state = _DESCRIPTIONS.get()
-    if state is None:
-        with describing_scope(), describing(node):
-            yield
-        return
-
-    active = state.active
-    key = id(node)
-    active.add(key)
-    try:
-        yield
-    finally:
-        active.discard(key)
-
-
-def encoded_as(node: Any) -> Any:
-    """Return what the encoders render in place of ``node``.
-
-    The description of its description, and so on, down to a node with none.
-    For the checks that look at a node before rendering it (is this an
-    ``EnsureList``, does it drop keys), so they see what the document will hold.
-    Rendering goes through ``description_of`` instead, one step at a time, so a
-    custom serializer is offered every node on the way. A cycle stops at the
-    first node seen twice, which renders opaque.
-    """
-    seen: set[int] = set()
-    while id(node) not in seen:
-        description = description_of(node)
-        if description is None:
-            return node
-
-        seen.add(id(node))
-        node = description
-
-    return node
-
-
-def claimed_on_the_way(node: Any, custom: Any) -> dict[str, Any] | None:
-    """Offer the custom hook ``node`` and each description down from it, in turn.
-
-    Returns the first answer it gives, or None when it defers on all of them.
-    Each node is offered once, as rendering would.
-    """
-    seen: set[int] = set()
-    while id(node) not in seen:
-        claimed = custom_field(node, custom)
-        if claimed is not None:
-            return claimed
-
-        description = description_of(node)
-        if description is None:
-            return None
-
-        seen.add(id(node))
-        node = description
-
-    return None
 
 
 def pipeline_parts(
@@ -560,21 +406,6 @@ def is_one_of(node: Any, known: Container[Any]) -> bool:
     these.
     """
     return isinstance(node, Hashable) and node in known
-
-
-def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
-    """Return what the custom hook renders for this node, or None if it defers.
-
-    Shared so every codec asks the hook the same way, and asks it once.
-    """
-    if custom is None:
-        return None
-
-    result = custom(node)
-    if result is UNSUPPORTED:
-        return None
-
-    return cast("dict[str, Any]", result)
 
 
 # What an array schema may say that a one-item or empty list can be judged
@@ -1006,8 +837,10 @@ def covers_every_property_name(key: Any) -> bool:
     # match far less than what it wraps, and unwrapping one to ``str`` would call
     # it universal and keep a value schema that rejects keys the mapping accepts.
     # ``DataclassSchema`` and ``TypedDictSchema`` are two such subclasses already.
+    # A described key matches what its description matches, so it is read as that.
+    key = encoded_as(key)
     while type(key) in (Msg, Schema):
-        key = key.validator if type(key) is Msg else key.schema
+        key = encoded_as(key.validator if type(key) is Msg else key.schema)
 
     return key is Extra or key is str or key is object
 
@@ -2061,8 +1894,12 @@ class UniqueChain:
     changed: bool = False
 
     def follow(self, node: Any) -> None:
-        """Account for a part that ran: a plain item type, a pure check, or else."""
-        node = encoded_as(node)
+        """Account for a part that ran: a plain item type, a pure check, or else.
+
+        A part is judged as written. A described callable is never a plain item
+        type or a pure check, whatever its description says: the description
+        says what it hands on, not that it hands on the items it got.
+        """
         if _plain_item_sequence(node):
             self.typed = True
         elif node is not list and not isinstance(node, Length | NonEmpty):
@@ -2086,7 +1923,7 @@ def _plain_item_sequence(node: Any) -> bool:
     if type(node) is not list or len(node) != 1:
         return False
 
-    item = encoded_as(node[0])
+    item = node[0]
     return item is None or any(item is item_type for item_type in _SET_ALIKE_ITEM_TYPES)
 
 
@@ -2446,11 +2283,24 @@ def root_wrappers(schema: Any) -> frozenset[int]:
     validates the same document as the outer one, so for the document root they
     are one scope. A subclass counts, the way the encoders unwrap it: a
     ``Schema`` subclass at the top is still the document root.
+
+    A described node renders as its description in its place, so a wrapper it
+    is described as is one of these too.
     """
     wrappers: set[int] = set()
+    seen: set[int] = set()
     # A wrapper that holds itself would never end; the encoder reports that cycle
-    # once it recurses into it.
-    while isinstance(schema, Schema | Msg) and id(schema) not in wrappers:
+    # once it recurses into it. A cycle of descriptions ends the same way.
+    while id(schema) not in seen:
+        seen.add(id(schema))
+        description = description_of(schema)
+        if description is not None:
+            schema = description
+            continue
+
+        if not isinstance(schema, Schema | Msg):
+            break
+
         wrappers.add(id(schema))
         schema = schema.schema if isinstance(schema, Schema) else schema.validator
 

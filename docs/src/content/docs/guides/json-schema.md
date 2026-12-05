@@ -182,8 +182,9 @@ the hook's result in the key's facets.
 
 ### Describing a callable
 
-A plain function is a black box to every encoder: `to_json_schema` and
-`to_openapi` render it open (and strict refuses it), `to_field_list` raises.
+A plain function is a black box to the encoders: `to_json_schema` renders it
+open (and strict refuses it), `to_field_list` raises, and `to_openapi` does the
+same unless the function's first parameter has a type hint it can read.
 The person who wrote the function knows what it validates to, though, and can
 say so once, on the function, with `__probatio_encode_as__`. It holds a Probatio
 schema (anything `Schema()` accepts), and every encoder renders that schema in
@@ -211,16 +212,19 @@ to_field_list(schema)
 ```
 
 The description follows [the contract](#the-contract) like everything else the
-encoders render: it describes the validated output, the values to send. `port`
-also takes the string `"8080"`, and the document asks for the number, the same
-as for `Coerce(int)`. Nothing checks a description against the function, so a
+encoders render: the document describes the values to send, and the description
+is rendered by the same rules as anything written in its place. `port` also takes
+the string `"8080"`, and the document asks for the number, the same as for
+`Coerce(int)`. A description that parses, like `AsDatetime()`, asks for the form
+it reads, a date-time string, not the `datetime` it returns. Nothing checks a description against the function, so a
 wrong one gives a wrong document.
 
 Because the description is a schema and not a finished document, each encoder
 applies its own rules to it: both OpenAPI versions, the field list, strict mode
 (a description holding something with no form is refused like it would be
 anywhere), and merging with its neighbors in an `All`. A function is not the
-only thing that can carry it:
+only thing that can carry it. Any node may, callable or not, the way any node
+may carry `__probatio_json_format__`:
 
 - A validator instance can set it as a class attribute, or as a `property` that
   builds the schema from the instance's own settings. It is read once per
@@ -231,9 +235,16 @@ only thing that can carry it:
 - A subclass of a Probatio validator with its own `__call__`, which otherwise
   renders open (see [strict mode](#strict-mode)), renders its description.
 
+In one place a description is not quite the same as writing it in place. A
+`Unique` after a plain `[str]` in an `All` renders exactly, since nothing before
+it changed the items. A described step says what it hands on, not that it kept
+the items it got, so a `Unique` after one is the usual approximation, and strict
+mode refuses it.
+
 `None` means no description. A description that holds its own node (directly,
-or through other described callables) renders that inner node as the opaque
-callable it is, instead of looping.
+or through other described callables) renders that inner node as if it had no
+description, instead of looping: a plain function there is the opaque callable
+it is, a built-in validator its usual rendering.
 
 `__probatio_encode_as__` is for the author of a validator, `custom_serializer`
 for the consumer of a schema: the hook says what a callable is, once, wherever

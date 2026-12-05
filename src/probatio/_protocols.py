@@ -100,7 +100,7 @@ class SelfValidateHook(Protocol):
 class EncodeAsHook(Protocol):
     """A node's ``__probatio_encode_as__``: the schema the encoders render for it.
 
-    Unlike the hooks above it is no method but a plain attribute, holding a
+    Unlike the hooks above it is no method but an attribute, holding a
     Probatio schema (anything ``Schema()`` accepts). A callable the encoders
     cannot see into (a function, a closure, a validator instance) sets it to say
     what it validates to, and ``to_json_schema``, ``to_openapi`` and
@@ -111,11 +111,17 @@ class EncodeAsHook(Protocol):
     On an instance it may be a class attribute or a ``property``. On a class
     used as a schema only a value in the namespace of the class or one of its
     bases counts, and a ``property`` there (which is for the instances) does
-    not. Read by ``codecs._shared.description_of``, once per node per encoder
+    not. Read by ``codecs._describe.description_of``, once per node per encoder
     call; validation, compilation and the decoders never read it.
+
+    Declared read-only, so a stored attribute and a read-only ``property`` both
+    satisfy it: the encoders only ever read it.
     """
 
-    __probatio_encode_as__: Any
+    @property
+    def __probatio_encode_as__(self) -> Any:
+        """Return the schema the encoders render in this node's place, or None."""
+        ...
 
 
 def child_schemas(node: object) -> tuple[Any, ...]:

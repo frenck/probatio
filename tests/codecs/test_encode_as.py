@@ -33,9 +33,11 @@ from probatio import (
     NonEmpty,
     Optional,
     Range,
+    Remove,
     Required,
     Schema,
     SchemaError,
+    Self,
     SomeOf,
     Unique,
     Url,
@@ -90,10 +92,13 @@ DESCRIPTIONS: dict[str, Any] = {
     "schema-remove-extra": Schema({"host": str}, extra=REMOVE_EXTRA),
     "list": [int],
     "list-str": [str],
+    "list-remove": [Remove(int)],
     "ensure-list": EnsureList(int),
     "enum": _Color,
     "unique": Unique(),
     "opaque": _opaque,
+    "schema-self": Schema({Optional("children"): [Self]}),
+    "mapping-self": {Optional("children"): [Self]},
 }
 
 
@@ -109,6 +114,7 @@ CONTEXTS: dict[str, Callable[[Any], Any]] = {
     "all-first-length": lambda node: All(node, Length(min=1)),
     "all-middle": lambda node: All(str, node, Length(max=9)),
     "all-last": lambda node: All(Range(min=0), node),
+    "all-after-range": lambda node: All(Range(min=10), node),
     "all-after-type": lambda node: All(int, node),
     "all-before-unique": lambda node: All(node, Unique()),
     "all-nested": lambda node: All(int, All(node, Range(max=50))),
@@ -120,6 +126,7 @@ CONTEXTS: dict[str, Callable[[Any], Any]] = {
     "some-of": lambda node: SomeOf([node, int], min_valid=1),
     "ensure-list-item": EnsureList,
     "nested-mapping": lambda node: {"outer": {Required("inner"): node}},
+    "any-key-value": lambda node: {Required(AnyOf("a", "b")): node},
     "allow-extra-value": lambda node: Schema(
         {Required("key"): node}, extra=ALLOW_EXTRA
     ),
@@ -132,20 +139,76 @@ CONTEXTS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-# Every encoder and mode the hook is honored by.
-ENCODERS: dict[str, Callable[[Any], Any]] = {
-    "json-schema": to_json_schema,
-    "json-schema-strict": lambda schema: to_json_schema(schema, strict=True),
-    "openapi-3.0": lambda schema: to_openapi(schema, openapi_version="3.0"),
-    "openapi-3.0-strict": lambda schema: to_openapi(
-        schema, openapi_version="3.0", strict=True
-    ),
-    "openapi-3.1": lambda schema: to_openapi(schema, openapi_version="3.1.0"),
-    "openapi-3.1-strict": lambda schema: to_openapi(
-        schema, openapi_version="3.1.0", strict=True
-    ),
-    "field-list": to_field_list,
+# The descriptions a mapping key can have: what a key may be written as.
+KEY_DESCRIPTIONS: dict[str, Any] = {
+    "str": str,
+    "int": int,
+    "object": object,
+    "name": "host",
+    "number": 5,
+    "names": AnyOf("a", "b"),
+    "shapes": AnyOf(str, int),
+    "match": Match(r"^a"),
+    "coerce": Coerce(str),
+    "msg-str": Msg(str, "not a name"),
 }
+
+
+# The places a mapping key can stand, under each extra-key policy.
+KEY_CONTEXTS: dict[str, Callable[[Any], Any]] = {
+    "key-bare": lambda key: {key: int},
+    "key-required": lambda key: {Required(key): int},
+    "key-optional-default": lambda key: {Optional(key, default=1): int},
+    "key-beside-name": lambda key: {"a": str, key: int},
+    "key-remove-marker": lambda key: {Remove(key): int, "a": str},
+    "key-allow": lambda key: Schema({key: int}, extra=ALLOW_EXTRA),
+    "key-remove": lambda key: Schema({key: int}, extra=REMOVE_EXTRA),
+    "key-object-value": lambda key: {Required(key): object},
+    "key-all-length": lambda key: All({key: int}, Length(min=1)),
+    "key-allow-all-length": lambda key: Schema(
+        All({key: int}, Length(min=1)), extra=ALLOW_EXTRA
+    ),
+    "key-remove-all-length": lambda key: Schema(
+        All({key: int}, Length(min=1)), extra=REMOVE_EXTRA
+    ),
+}
+
+
+def _encode_with(encode: Callable[..., Any], **options: Any) -> Callable[..., Any]:
+    """Return an encoder call with these options, taking an optional serializer."""
+
+    def call(schema: Any, custom: Any = None) -> Any:
+        if custom is not None:
+            return encode(schema, custom_serializer=custom, **options)
+        return encode(schema, **options)
+
+    return call
+
+
+# Every encoder and mode the hook is honored by.
+ENCODERS: dict[str, Callable[..., Any]] = {
+    "json-schema": _encode_with(to_json_schema),
+    "json-schema-strict": _encode_with(to_json_schema, strict=True),
+    "openapi-3.0": _encode_with(to_openapi, openapi_version="3.0"),
+    "openapi-3.0-strict": _encode_with(to_openapi, openapi_version="3.0", strict=True),
+    "openapi-3.1": _encode_with(to_openapi, openapi_version="3.1.0"),
+    "openapi-3.1-strict": _encode_with(
+        to_openapi, openapi_version="3.1.0", strict=True
+    ),
+    "field-list": _encode_with(to_field_list),
+}
+
+
+class _DescribedSchema(Schema):
+    """A ``Schema`` subclass, to carry a description on a ``Schema`` instance."""
+
+
+class _CallableDict(dict[str, Any]):
+    """A callable ``dict`` subclass, to carry a description on a mapping."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
 
 
 def _described(description: Any) -> Callable[[Any], Any]:
@@ -158,12 +221,73 @@ def _described(description: Any) -> Callable[[Any], Any]:
     return described
 
 
-def _outcome(encode: Callable[[Any], Any], schema: Any) -> tuple[Any, ...]:
+def _described_schema(description: Any) -> Any:
+    """Return a ``Schema`` around ``str``, described as ``description``."""
+    carrier = _DescribedSchema(str)
+    carrier.__probatio_encode_as__ = description  # type: ignore[attr-defined]
+    return carrier
+
+
+def _described_mapping(description: Any) -> Any:
+    """Return a callable mapping of its own, described as ``description``."""
+    carrier = _CallableDict({"old": str})
+    carrier.__probatio_encode_as__ = description  # type: ignore[attr-defined]
+    return carrier
+
+
+# What can carry a description: each must render as its description alone.
+CARRIERS: dict[str, Callable[[Any], Any]] = {
+    "function": _described,
+    "schema": _described_schema,
+    "mapping": _described_mapping,
+}
+
+
+# The cells where ``C[f]`` and ``C[X]`` differ by design. A ``Unique`` after a
+# plain item type is exempt from strict mode's refusal because nothing changed
+# the items. A described step may have changed them (its description says what
+# it hands on, not that it kept them), so it never grants the exemption, and
+# strict mode refuses where the description written in place passes.
+_UNIQUE_EXEMPTIONS = {
+    ("list", "all-before-unique"),
+    ("list-str", "all-before-unique"),
+    ("ensure-list", "all-before-unique"),
+}
+
+
+def _outcome(
+    encode: Callable[..., Any], schema: Any, custom: Any = None
+) -> tuple[Any, ...]:
     """Encode a schema, and say what came out: the document, or the error."""
     try:
-        return ("document", encode(schema))
+        return ("document", encode(schema, custom))
     except (SchemaError, ValueError) as error:
         return ("error", type(error), str(error))
+
+
+# What a document is built from; anything else in one is compared by ``repr``.
+_DOCUMENT_TYPES = (dict, list, tuple, str, int, float, bool, type(None))
+
+
+def _strictly_equal(left: Any, right: Any) -> bool:
+    """Compare two documents with their types: ``1``, ``True`` and ``1.0`` differ."""
+    # A field list names a key by the key itself, which may be any object, and
+    # the nodes compared print the same.
+    if not isinstance(left, _DOCUMENT_TYPES) or not isinstance(right, _DOCUMENT_TYPES):
+        return repr(left) == repr(right)
+
+    if type(left) is not type(right):
+        return False
+
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _strictly_equal(value, right[key]) for key, value in left.items()
+        )
+
+    if isinstance(left, list | tuple):
+        return len(left) == len(right) and all(map(_strictly_equal, left, right))
+
+    return bool(left == right)
 
 
 def _same_outcome(
@@ -174,27 +298,191 @@ def _same_outcome(
     An error that prints a container holding the described node prints the
     node, not what it renders as. That is the one way the two can differ.
     """
-    if actual[0] != "error" or expected[0] != "error" or repr(node) not in actual[2]:
+    if actual[0] != expected[0]:
+        return False
+
+    if actual[0] == "document":
+        return _strictly_equal(actual[1], expected[1])
+
+    names = [name for name in _names_of(node) if name in actual[2]]
+    if not names:
         return actual == expected
 
-    prefix = actual[2][: actual[2].index(repr(node))]
+    prefix = actual[2][: min(actual[2].index(name) for name in names)]
     return actual[1] is expected[1] and expected[2].startswith(prefix)
+
+
+def _names_of(node: Any) -> list[str]:
+    """Return how an error message may print ``node``.
+
+    Its ``repr``, and for a ``Schema`` what it wraps, which is how a ``Msg``
+    around one prints it.
+    """
+    names = [repr(node)]
+    if isinstance(node, Schema):
+        names.append(repr(node.schema))
+    return names
+
+
+def _assert_renders_as_written(
+    place: Callable[[Any], Any],
+    description: Any,
+    carrier: Callable[[Any], Any],
+    *,
+    custom: Any = None,
+    unique_exemption: bool = False,
+) -> None:
+    """Assert every encoder renders the carrier in place as the description in place."""
+    for name, encode in ENCODERS.items():
+        described = carrier(description)
+        expected = _outcome(encode, place(description), custom)
+        actual = _outcome(encode, place(described), custom)
+
+        if unique_exemption and name.endswith("-strict"):
+            assert actual[0] == "error", name
+            assert "Unique" in actual[2], (name, actual)
+            continue
+
+        assert _same_outcome(actual, expected, described), (name, actual, expected)
 
 
 @pytest.mark.parametrize("context", CONTEXTS)
 @pytest.mark.parametrize("description", DESCRIPTIONS)
-def test_described_callable_encodes_as_its_description(
+def test_described_node_encodes_as_its_description(
     description: str, context: str
 ) -> None:
-    """Every encoder renders C[f] exactly as C[X], when f is described as X."""
-    place = CONTEXTS[context]
-    schema = DESCRIPTIONS[description]
+    """Every encoder renders C[f] exactly as C[X], for every carrier described as X."""
+    for carrier in CARRIERS.values():
+        _assert_renders_as_written(
+            CONTEXTS[context],
+            DESCRIPTIONS[description],
+            carrier,
+            unique_exemption=(description, context) in _UNIQUE_EXEMPTIONS,
+        )
+
+
+@pytest.mark.parametrize("context", KEY_CONTEXTS)
+@pytest.mark.parametrize("description", KEY_DESCRIPTIONS)
+def test_described_key_encodes_as_its_description(
+    description: str, context: str
+) -> None:
+    """Every encoder renders a described mapping key as its description in place."""
+    _assert_renders_as_written(
+        KEY_CONTEXTS[context], KEY_DESCRIPTIONS[description], _described
+    )
+
+
+_CLAIMED = {"x-claimed": True, "valueMin": 1}
+
+
+class _Unreadable:
+    """A validator whose description raises when anything reads it."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+    def __repr__(self) -> str:
+        """Print the same as the plain callable it is compared with."""
+        return "<node>"
+
+    @property
+    def __probatio_encode_as__(self) -> Any:
+        message = "the description of a claimed node was read"
+        raise AssertionError(message)
+
+
+class _Plain:
+    """A plain callable with no description, claimed the same way."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+    def __repr__(self) -> str:
+        """Print the same as the described callable it is compared with."""
+        return "<node>"
+
+
+def _readable(description: Any) -> Callable[[], Any]:
+    """Return a factory of callables described as ``description``."""
+
+    def build() -> Any:
+        carrier = _Plain()
+        carrier.__probatio_encode_as__ = description  # type: ignore[attr-defined]
+        return carrier
+
+    return build
+
+
+# The described nodes a serializer claims: one per description, and one whose
+# description raises when read.
+CLAIMED_NODES: dict[str, Callable[[], Any]] = {
+    "unreadable": _Unreadable,
+    **{name: _readable(description) for name, description in DESCRIPTIONS.items()},
+}
+
+
+@pytest.mark.parametrize("context", [*CONTEXTS, *KEY_CONTEXTS])
+@pytest.mark.parametrize("node", CLAIMED_NODES)
+def test_a_claimed_node_renders_as_any_claimed_callable(
+    node: str, context: str
+) -> None:
+    """Once the serializer claims a node, its description does not matter at all."""
+    place = {**CONTEXTS, **KEY_CONTEXTS}[context]
+    described = CLAIMED_NODES[node]()
+    plain = _Plain()
 
     for name, encode in ENCODERS.items():
-        described = _described(schema)
-        expected = _outcome(encode, place(schema))
-        actual = _outcome(encode, place(described))
+        expected = _outcome(
+            encode,
+            place(plain),
+            lambda seen: _CLAIMED if seen is plain else UNSUPPORTED,
+        )
+        actual = _outcome(
+            encode,
+            place(described),
+            lambda seen: _CLAIMED if seen is described else UNSUPPORTED,
+        )
         assert _same_outcome(actual, expected, described), (name, actual, expected)
+
+
+def _claims_the_builtins(node: Any) -> Any:
+    """Claim ``int`` and ``str``, and defer on everything else."""
+    if node is int:
+        return {"x-int": True}
+    if node is str:
+        return {"x-str": True, "valueMin": 2}
+    return UNSUPPORTED
+
+
+@pytest.mark.parametrize("context", CONTEXTS)
+@pytest.mark.parametrize("description", DESCRIPTIONS)
+def test_a_claim_inside_the_description_renders_as_written(
+    description: str, context: str
+) -> None:
+    """A serializer claiming a node inside the description sees it as written in place."""
+    _assert_renders_as_written(
+        CONTEXTS[context],
+        DESCRIPTIONS[description],
+        _described,
+        custom=_claims_the_builtins,
+        unique_exemption=(description, context) in _UNIQUE_EXEMPTIONS,
+    )
+
+
+@pytest.mark.parametrize("context", KEY_CONTEXTS)
+@pytest.mark.parametrize("description", KEY_DESCRIPTIONS)
+def test_a_claim_inside_a_key_description_renders_as_written(
+    description: str, context: str
+) -> None:
+    """A serializer claiming part of a key's description sees it as written in place."""
+    _assert_renders_as_written(
+        KEY_CONTEXTS[context],
+        KEY_DESCRIPTIONS[description],
+        _described,
+        custom=_claims_the_builtins,
+    )
 
 
 @pytest.mark.parametrize("encode", ENCODERS.values(), ids=ENCODERS)
@@ -358,6 +646,79 @@ def test_a_cycle_through_a_part_with_its_own_call_terminates() -> None:
     assert to_json_schema(All(part, Range(max=9)), custom_serializer=custom) == {}
     assert part in offered
     assert looping in offered
+
+
+def test_custom_serializer_sees_a_described_node_once_per_call() -> None:
+    """Looking ahead at a described node and rendering it ask the serializer once."""
+    part = _described(EnsureList(int))
+    seen: list[Any] = []
+
+    def custom(node: Any) -> Any:
+        seen.append(node)
+        return UNSUPPORTED
+
+    for encode in (to_json_schema, to_openapi):
+        seen.clear()
+        encode(All(part, Length(min=1)), custom_serializer=custom)
+        assert sum(node is part for node in seen) == 1
+
+
+def test_custom_serializer_claims_a_wildcard_value() -> None:
+    """A claimed ``object`` value under a required ``Any`` key keeps the claim."""
+    described = _described(object)
+
+    def custom(node: Any) -> Any:
+        return {"type": "string"} if node in (object, described) else UNSUPPORTED
+
+    for value in (object, described):
+        rendered = to_openapi(
+            {Required(AnyOf("a", "b")): value}, custom_serializer=custom
+        )
+        assert rendered["properties"] == {
+            "a": {"type": "string"},
+            "b": {"type": "string"},
+        }
+
+
+class _UnreadableSchema(Schema):
+    """A ``Schema`` whose description raises when anything reads it."""
+
+    @property
+    def __probatio_encode_as__(self) -> Any:
+        message = "the description of a claimed Schema was read"
+        raise AssertionError(message)
+
+
+def test_custom_serializer_claims_a_described_schema() -> None:
+    """A claimed ``Schema`` carrying a description renders the claim, unread."""
+    wrapper = _UnreadableSchema(str)
+
+    def custom(node: Any) -> Any:
+        return {"type": "integer"} if node is wrapper else UNSUPPORTED
+
+    assert to_json_schema(wrapper, custom_serializer=custom) == {"type": "integer"}
+    assert to_openapi(wrapper, custom_serializer=custom) == {"type": "integer"}
+    assert to_json_schema({"key": wrapper}, custom_serializer=custom)["properties"] == {
+        "key": {"type": "integer"}
+    }
+    assert to_field_list(wrapper, custom_serializer=custom) == {"type": "integer"}
+
+
+def test_a_node_hiding_its_dict_has_no_description() -> None:
+    """A node whose ``__dict__`` cannot be read carries no description."""
+
+    class Hidden:
+        """A callable that hides its instance dictionary."""
+
+        def __call__(self, value: Any) -> Any:
+            return value
+
+        @property
+        def __dict__(self) -> Any:  # type: ignore[override]
+            message = "no dictionary here"
+            raise AttributeError(message)
+
+    assert to_json_schema({"key": Hidden()})["properties"]["key"] == {}
 
 
 def test_a_class_level_property_is_read_once_per_call() -> None:
@@ -547,6 +908,39 @@ def test_a_self_referencing_description_renders_the_inner_node_open() -> None:
     }
 
 
+def test_a_leading_ensure_list_keeps_its_description_in_force() -> None:
+    """A head described as an EnsureList of itself renders its item opaque."""
+    head = _described(None)
+    head.__probatio_encode_as__ = EnsureList(head)  # type: ignore[attr-defined]
+
+    rendered = to_json_schema(All(head, Length(min=1)))
+
+    assert rendered["anyOf"][-1] == {"type": "array", "items": {}, "minItems": 1}
+    for openapi_version in ("3.0", "3.1.0"):
+        rendered = to_openapi(All(head, Length(min=1)), openapi_version=openapi_version)
+        assert rendered["anyOf"][-1]["items"] == {}
+
+
+def test_a_leading_ensure_list_in_a_description_cycle_terminates() -> None:
+    """A leading EnsureList that is part of a description cycle renders and stops."""
+    head = EnsureList(int)
+    back = _described(head)
+    head.__probatio_encode_as__ = back  # type: ignore[attr-defined]
+
+    assert to_json_schema(All(head, Length(min=1))) == to_json_schema(
+        All(EnsureList(int), Length(min=1))
+    )
+
+
+def test_a_schema_at_its_own_cycle_edge_renders_as_undescribed() -> None:
+    """A described ``Schema`` inside its own description renders as it would undescribed."""
+    wrapper = _DescribedSchema(str)
+    wrapper.__probatio_encode_as__ = {"child": wrapper}  # type: ignore[attr-defined]
+
+    assert to_json_schema(wrapper) == to_json_schema({"child": Schema(str)})
+    assert to_openapi(wrapper) == to_openapi({"child": Schema(str)})
+
+
 def test_a_cycle_in_a_field_list_terminates() -> None:
     """A cycle of described callables in a field list ends in the usual error."""
     first, _second = _cycle()
@@ -591,7 +985,7 @@ def test_validation_calls_the_callable_and_never_reads_the_hook() -> None:
 
 def test_the_hook_is_read_outside_an_encoder_call() -> None:
     """The shared reader works without an encoder call around it."""
-    from probatio.codecs._shared import describing, description_of  # noqa: PLC0415
+    from probatio.codecs._describe import describing, description_of  # noqa: PLC0415
 
     described = _described(int)
 

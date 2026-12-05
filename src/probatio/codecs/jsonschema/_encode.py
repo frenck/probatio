@@ -17,6 +17,16 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+from probatio.codecs._describe import (
+    claimed_on_the_way,
+    custom_field,
+    describing,
+    describing_chain,
+    describing_scope,
+    description_of,
+    encoded_as,
+    has_its_own_say,
+)
 from probatio.codecs._mapping_keys import (
     KeyKind,
     MappingKey,
@@ -28,26 +38,19 @@ from probatio.codecs._shared import (
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
-    UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
     TypeScoped,
     UniqueChain,
     bare_bounds,
-    claimed_on_the_way,
     compared_members,
     conditional_required_constraint,
     covers_every_property_name,
-    custom_field,
     decoded_renderer,
     default_to_schema,
-    describing,
-    describing_scope,
-    description_of,
     drop_unfit_default,
     ecma_pattern,
     either,
-    encoded_as,
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
@@ -210,7 +213,7 @@ def to_json_schema(
     """
     token = _OPTIONS.set(_Options(strict=strict, custom=custom_serializer))
     try:
-        with describing_scope():
+        with describing_scope(custom_serializer):
             return _convert_document(schema)
     except RecursionError as exc:
         message = (
@@ -307,11 +310,12 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
     """
     # A ``Schema`` subclass with its own ``__call__`` is not unwrapped: the
     # override decides what it accepts, and the gate below widens it once the
-    # custom hook has had its say. Nor is one that describes itself.
+    # custom hook has had its say. Nor is one the custom hook claims, or that
+    # describes itself.
     if (
         isinstance(node, Schema)
         and overridden_base(node) is None
-        and description_of(node) is None
+        and not has_its_own_say(node)
     ):
         return hoisted_scope(
             lambda: _convert(
@@ -327,9 +331,9 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
 
     custom = _options().custom
     if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
 
     # The author's description of the node comes before anything read off the
     # node itself, and renders as if it were written here.
@@ -1141,8 +1145,13 @@ def _convert_all(
     chain = chain if chain is not None else UniqueChain()
     listed = None
     if items_head is not None:
-        listed = _listed_items(items_head, extra=extra)
+        # A head read through its description renders its item with that
+        # description still in force, as rendering it in place would.
+        with describing_chain(first):
+            listed = _listed_items(items_head, extra=extra)
         chain.follow([items_head.validator])
+        if items_head is not first:
+            chain.changed = True
     parts = pipeline_parts(
         members,
         _options().custom,
@@ -1264,24 +1273,24 @@ def _all_part(
     """
     chain = chain if chain is not None else UniqueChain()
     custom = _options().custom
+    # A description is only there when the custom hook deferred on the node.
     description = description_of(node)
     if description is not None:
-        claimed = custom_field(node, custom)
-        if claimed is not None:
-            chain.follow(node)
-            return claimed
-
         with describing(node):
-            return _all_part(description, extra=extra, chain=chain)
+            rendered = _all_part(description, extra=extra, chain=chain)
+        # The description says what the part hands on, not that it keeps the
+        # items it got, so a ``Unique`` after it has no exemption to claim.
+        chain.changed = True
+        return rendered
 
     if not (is_bounds_validator(node) or isinstance(node, Unique | All)):
         rendered = _branch(node, extra=extra)
         chain.follow(node)
         return rendered
 
-    override = custom(node) if custom is not None else UNSUPPORTED
-    if override is not UNSUPPORTED:
-        return cast("dict[str, Any]", override)
+    override = custom_field(node, custom)
+    if override is not None:
+        return override
 
     if isinstance(node, All):
         return _convert_all(node, extra=extra, chain=chain)

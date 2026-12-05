@@ -18,13 +18,15 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from probatio._compile import matching_rank
+from probatio.codecs._describe import encoded_as
 from probatio.markers import (
     Alias,
     Extra,
     Forbidden,
+    Marker,
     Optional,
     Remove,
     Required,
@@ -32,9 +34,6 @@ from probatio.markers import (
     resolve_key,
 )
 from probatio.validators import Any as AnyValidator
-
-if TYPE_CHECKING:
-    from probatio.markers import Marker
 
 
 class KeyKind(Enum):
@@ -141,7 +140,10 @@ def classify_mapping(node: dict[Any, Any], *, required_default: bool) -> Mapping
     tried = tuple(
         sorted(
             (entry for entry in entries if _is_tried(entry.name)),
-            key=lambda entry: matching_rank(entry.key, catches_all=entry.name is Extra),
+            key=lambda entry: matching_rank(
+                entry.key if isinstance(entry.key, Marker) else entry.name,
+                catches_all=entry.name is Extra,
+            ),
         )
     )
     contested = _contested(entries)
@@ -165,7 +167,8 @@ def _classify_key(key: Any, value: Any, *, required_default: bool) -> MappingKey
     """Read one key: resolve its marker chain, then sort it into a ``KeyKind``."""
     facets = resolve_key(key)
     marker = facets.marker
-    name = facets.key
+    # A described key matches what its description matches (see ``encoded_as``).
+    name = encoded_as(facets.key)
 
     names: list[str] = []
     if isinstance(name, str):

@@ -42,13 +42,22 @@ if TYPE_CHECKING:
 
     from probatio.codecs._shared import _EncodingState
 
+from probatio.codecs._describe import (
+    claimed_on_the_way,
+    custom_field,
+    describing,
+    describing_chain,
+    describing_scope,
+    description_of,
+    encoded_as,
+    has_its_own_say,
+)
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
     COMPONENTS_POINTER,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
-    UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
     RawNumber,
@@ -56,21 +65,15 @@ from probatio.codecs._shared import (
     UniqueChain,
     bare_bounds,
     can_hoist,
-    claimed_on_the_way,
     compared_members,
     conditional_required_constraint,
     count_polarity_narrowing,
     covers_every_property_name,
-    custom_field,
     decoded_renderer,
     default_to_schema,
-    describing,
-    describing_scope,
-    description_of,
     drop_unfit_default,
     ecma_pattern,
     either,
-    encoded_as,
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
@@ -302,7 +305,7 @@ def to_openapi(
     token = _STRICT.set(strict)
     try:
         with (
-            describing_scope(),
+            describing_scope(custom_serializer),
             encoding_root(
                 schema,
                 pointer=None if existing is None else COMPONENTS_POINTER,
@@ -758,11 +761,11 @@ def _oa(
     # every layer: the innermost one does the validation, so its policy wins. A
     # subclass with its own ``__call__`` is not unwrapped: the override decides
     # what it accepts, and the gate below widens it once the custom hook has had
-    # its say. Nor is one that describes itself.
+    # its say. Nor is one the custom hook claims, or that describes itself.
     if (
         isinstance(node, Schema)
         and overridden_base(node) is None
-        and description_of(node) is None
+        and not has_its_own_say(node)
     ):
         return hoisted_scope(
             partial(
@@ -777,9 +780,9 @@ def _oa(
         )
 
     if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
 
     # The author's description of the node comes before anything read off the
     # node itself, and renders as if it were written here.
@@ -1037,6 +1040,9 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             required_default=required_default,
             extra=extra,
         )
+        # The wildcard shortcut below is about what the value rendered as: an
+        # ``object`` a custom serializer answered for constrains what it says.
+        wildcard = not pval and encoded_as(entry.value) is object
         if entry.description:
             pval["description"] = entry.description
         # User code, possibly one-shot or stateful: ask it once, read it twice.
@@ -1075,7 +1081,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 entry.names,
                 pval,
                 required=entry.demands,
-                wildcard=encoded_as(entry.value) is object,
+                wildcard=wildcard,
             )
             # A name an alias claims is dropped before this key could match it,
             # so it stays the open property the alias declares.
@@ -1928,8 +1934,13 @@ def _oa_all(
     chain = chain if chain is not None else UniqueChain()
     listed = None
     if items_head is not None:
-        listed = _oa_listed_items(items_head, custom, version, extra=extra)
+        # A head read through its description renders its item with that
+        # description still in force, as rendering it in place would.
+        with describing_chain(first):
+            listed = _oa_listed_items(items_head, custom, version, extra=extra)
         chain.follow([items_head.validator])
+        if items_head is not first:
+            chain.changed = True
     parts = pipeline_parts(
         rest,
         custom,
@@ -2224,24 +2235,26 @@ def _oa_all_part(
     gets here: ``pipeline_parts`` widens it.
     """
     chain = chain if chain is not None else UniqueChain()
+    # A description is only there when the custom hook deferred on the node.
     description = description_of(validator)
     if description is not None:
-        claimed = custom_field(validator, custom)
-        if claimed is not None:
-            chain.follow(validator)
-            return claimed
-
         with describing(validator):
-            return _oa_all_part(description, custom, version, extra=extra, chain=chain)
+            rendered = _oa_all_part(
+                description, custom, version, extra=extra, chain=chain
+            )
+        # The description says what the part hands on, not that it keeps the
+        # items it got, so a ``Unique`` after it has no exemption to claim.
+        chain.changed = True
+        return rendered
 
     if not (is_bounds_validator(validator) or isinstance(validator, Unique | All)):
         rendered = _oa(validator, custom, version, extra=extra)
         chain.follow(validator)
         return rendered
 
-    override = custom(validator) if custom is not None else UNSUPPORTED
-    if override is not UNSUPPORTED:
-        return cast("dict[str, Any]", override)
+    override = custom_field(validator, custom)
+    if override is not None:
+        return override
 
     if isinstance(validator, All):
         return _oa_all(validator, custom, version, extra=extra, chain=chain)

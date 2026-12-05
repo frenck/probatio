@@ -18,17 +18,17 @@ from __future__ import annotations
 
 import enum
 from collections.abc import Hashable, Iterator, Mapping
-from typing import Any, cast
+from typing import Any
 
-from probatio.codecs._shared import (
-    UNSUPPORTED,
+from probatio.codecs._describe import (
     custom_field,
     describing,
     describing_scope,
     description_of,
     encoded_as,
-    wraps_items,
+    has_its_own_say,
 )
+from probatio.codecs._shared import wraps_items
 from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
@@ -221,27 +221,26 @@ def to_field_list(schema: Any, *, custom_serializer: Any = None) -> _Serialized:
     is called first for each node and may return a dict to override the default,
     or ``UNSUPPORTED`` to defer.
     """
-    with describing_scope():
+    with describing_scope(custom_serializer):
         return _serialize_schema(schema, custom_serializer)
 
 
 def _serialize_schema(schema: Any, custom: Any) -> _Serialized:
     """Render the top of a schema, a ``Schema`` or what it wraps.
 
-    A node described as a ``Schema`` is read as one here, where a ``Schema`` is
-    looked into, unless the custom hook renders the node itself.
+    A described node is read as its description here too, so one described as a
+    ``Schema`` is looked into, and a ``Schema`` described as something else is
+    not. One the custom hook claims is the hook's to render.
     """
-    if not isinstance(schema, Schema) and isinstance(encoded_as(schema), Schema):
-        claimed = custom_field(schema, custom)
-        if claimed is not None:
-            return claimed
-
-        description = description_of(schema)
+    description = description_of(schema)
+    if description is not None:
         with describing(schema):
             return _serialize_schema(description, custom)
 
     required = False
     if isinstance(schema, Schema):
+        if has_its_own_say(schema):
+            return _serialize_value(schema, custom)
         # ``Schema(..., required=True)`` makes every bare key required, so the
         # field list has to say so too.
         required = schema.required
@@ -254,19 +253,19 @@ def _serialize_schema(schema: Any, custom: Any) -> _Serialized:
 def _serialize_node(node: Any, custom: Any, *, required: bool) -> _Serialized:
     """Render a mapping as a field list, or any other node as a value dict.
 
-    A node that describes itself as a mapping is a field list too, unless the
-    custom hook renders the node itself.
+    A node that describes itself as a mapping is a field list too, and a mapping
+    described as anything else is a value, unless the custom hook renders the
+    node itself.
     """
-    if not isinstance(node, dict) and isinstance(encoded_as(node), dict):
-        claimed = custom_field(node, custom)
-        if claimed is not None:
-            return claimed
+    description = description_of(node)
+    if description is not None:
+        if not isinstance(encoded_as(node), dict):
+            return _serialize_value(node, custom)
 
-        description = description_of(node)
         with describing(node):
             return _serialize_node(description, custom, required=required)
 
-    if isinstance(node, dict):
+    if isinstance(node, dict) and not has_its_own_say(node):
         # A Forbidden key is a prohibition, not an input field, so it is left out
         # of the field list a frontend would render.
         return [
@@ -290,7 +289,8 @@ def _serialize_field(
     marker = facets.marker
 
     field = dict(_serialize_value(value, custom))
-    field["name"] = facets.key
+    # A described key is named by what it stands for.
+    field["name"] = encoded_as(facets.key)
     if facets.description is not None:
         field["description"] = facets.description
     field["required"] = isinstance(marker, Required) or (marker is None and required)
@@ -324,10 +324,9 @@ def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
 
 def _value_field(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0911
     """Render a single value schema as a value dict, or None if it has no form."""
-    if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+    claimed = custom_field(node, custom)
+    if claimed is not None:
+        return claimed
 
     # The author's description of the node comes before anything read off the
     # node itself, and renders as if it were written here.

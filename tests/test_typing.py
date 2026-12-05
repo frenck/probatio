@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Self, TypedDict, assert_type, get_type_hints
+from typing import TYPE_CHECKING, Any, Self, TypedDict, assert_type, get_type_hints
 
 import pytest
 
@@ -43,6 +43,9 @@ from probatio import (
     Upper,
 )
 from probatio.markers import Undefined
+
+if TYPE_CHECKING:
+    from probatio._protocols import EncodeAsHook
 
 
 class _CustomSchema(Schema):
@@ -275,3 +278,27 @@ def test_ensure_list_needs_no_type_argument() -> None:
 def test_narrowed_signatures_resolve_their_hints(function: Callable[..., Any]) -> None:
     """``get_type_hints`` resolves every narrowed annotation at runtime."""
     assert get_type_hints(function)
+
+
+class _StoredDescription:
+    """A validator describing itself with a plain class attribute."""
+
+    __probatio_encode_as__: Any = int
+
+
+class _ComputedDescription:
+    """A validator describing itself with a read-only property."""
+
+    @property
+    def __probatio_encode_as__(self) -> Any:
+        """Return the schema this validator renders as."""
+        return All(int, Range(min=1))
+
+
+def test_encode_as_hook_takes_an_attribute_or_a_read_only_property() -> None:
+    """Both a stored attribute and a read-only property satisfy ``EncodeAsHook``."""
+    stored: EncodeAsHook = _StoredDescription()
+    computed: EncodeAsHook = _ComputedDescription()
+
+    assert stored.__probatio_encode_as__ is int
+    assert probatio.to_json_schema(computed) == {"type": "integer", "minimum": 1}
