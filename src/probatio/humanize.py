@@ -29,14 +29,15 @@ _REDACTED = "<redacted>"
 def _nested_getitem(data: Any, path: list[Any]) -> Any:
     """Follow ``path`` into ``data``, returning None if it cannot be reached.
 
-    A group segment (an ``Exclusive`` or ``Inclusive`` group name) ends the walk:
-    it names no key in the data, and looking it up would find the value of a
-    real key that happens to share the group's name. The error is about the
-    mapping that holds the group, so that mapping is the value shown.
+    A group segment (an ``Exclusive`` or ``Inclusive`` group name) names no key
+    in the data, so it reaches nothing: looking it up would find the value of a
+    real key that happens to share the group's name. Nor is the mapping holding
+    the group shown in its place, because that prints every sibling's value,
+    a ``Secret`` one included.
     """
     for item in path:
         if isinstance(item, VirtualPathComponent):
-            break
+            return None
         try:
             data = data[item]
         except (KeyError, IndexError, TypeError):
