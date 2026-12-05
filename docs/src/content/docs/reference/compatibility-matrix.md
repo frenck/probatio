@@ -458,6 +458,17 @@ Probatio does.
   the same as with plain string members. The structured placeholders hold the same
   plain `str` values, so a translation renders them the same way. Only the sentence
   changes: validation results, error classes, and paths are unaffected.
+- **A `(str, Enum)` member as an `Inclusive` or `Exclusive` group name
+  (`Exclusive("to", Field.TO)`).** voluptuous formats the group with `str()`, which
+  for a `(str, Enum)` mixin is the member name, in the message and in the path
+  segment: `two or more values in the same group of exclusion 'Field.TO'` at
+  `<Field.TO>`. Probatio shows a `str` subclass by its value in both places, so the
+  message reads `... group of exclusion 'to'` and the path segment is `<to>`, the
+  same as with a plain string group. The `group` placeholder holds that plain
+  `str`, and the path segment compares equal to the group's value (`"to"`). The
+  same segment is used for the `Exclusive(..., required=True)` error of an empty
+  group. A `StrEnum` group reads `'to'` and `<to>` in both libraries. Which keys
+  share a group and the error classes are unaffected.
 - **`Coerce(T)` on a value already of type `T` whose constructor rejects it
   (`Coerce(uuid.UUID)(a_uuid)`).** `uuid.UUID(a_uuid)` raises, so voluptuous reports a
   `CoerceInvalid`. Probatio returns the value unchanged, making `Coerce` idempotent, so

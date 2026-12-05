@@ -267,6 +267,18 @@ def plain_strings(values: Iterable[Any]) -> list[Any]:
     ]
 
 
+def plain_string(value: Any) -> Any:
+    """Return one placeholder value, with a ``str`` subclass as ``str``.
+
+    The single-value form of ``plain_strings``, for a placeholder a template
+    formats with ``!r``: a ``StrEnum`` group name then reads ``'to'``, like a
+    plain string, not ``<Field.TO: 'to'>``.
+    """
+    if type(value) is str or not isinstance(value, str):
+        return value
+    return str.__str__(value)
+
+
 def render(key: str, placeholders: dict[str, Any] | None) -> str:
     """Render the catalog template for ``key`` with the given placeholders."""
     template = CATALOG[key]
