@@ -31,7 +31,7 @@ from difflib import get_close_matches
 from enum import Enum
 from typing import Any, cast
 
-from probatio._messages import render
+from probatio._messages import render, safe_repr
 
 # A single rendered path segment is capped at this length, so an error string
 # cannot be blown up by a huge attacker-controlled mapping key. Far longer than
@@ -70,7 +70,7 @@ class Location:
 
 def _render_segment(segment: Any) -> str:
     """Render one path segment, truncating an unreasonably long repr."""
-    text = repr(segment)
+    text = safe_repr(segment)
     if len(text) > _MAX_PATH_SEGMENT_LENGTH:
         return text[: _MAX_PATH_SEGMENT_LENGTH - 3] + "..."
     return text
@@ -110,7 +110,11 @@ def render_path(path: list[Any]) -> str:
                 parts.append(f".{text}" if parts else text)
                 continue
         elif isinstance(segment, int) and not isinstance(segment, bool):
-            parts.append(f"[{segment}]")
+            try:
+                parts.append(f"[{segment}]")
+            except ValueError:
+                # An integer key too long to print in decimal (see ``safe_repr``).
+                parts.append(f"[{safe_repr(int.__int__(segment))}]")
             continue
         parts.append(f"[{_render_segment(segment)}]")
     return "".join(parts)
