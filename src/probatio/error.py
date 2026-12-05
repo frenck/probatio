@@ -139,15 +139,17 @@ def _int_text(value: int) -> str:
         return hex(value)
 
 
-def _text(value: Any) -> str:
-    """Return ``str(value)``, or the type's name when that conversion refuses.
+def _text(value: Any, convert: Any = str) -> str:
+    """Return ``convert(value)``, or the type's name when that conversion fails.
 
-    A container that holds an integer past the digit limit (a tuple key
-    ``(10**5000,)``) refuses ``str()`` the same way the integer does.
+    ``as_dict`` must not raise on a value it was handed. A container that holds
+    an integer past the digit limit (a tuple key ``(10**5000,)``) refuses
+    ``str()`` and ``repr()`` the way the integer does, and an object of the
+    caller's own can raise anything from its ``__str__``.
     """
     try:
-        return str(value)
-    except ValueError:
+        return cast("str", convert(value))
+    except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything
         return f"<{type(value).__name__}>"
 
 
@@ -277,7 +279,7 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
         return _json_mapping(value, ancestors)
     if isinstance(value, (set, frozenset)):
         # A set has no order of its own; sorting keeps the output stable.
-        value = sorted(value, key=repr)
+        value = sorted(value, key=lambda item: _text(item, repr))
     return [_json_value(item, ancestors) for item in value]
 
 

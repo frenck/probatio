@@ -243,6 +243,28 @@ def test_container_past_the_digit_limit_renders_its_type_name() -> None:
     assert decoded["context"] == {"<tuple>": [hex(10**5000)]}
 
 
+class _Unprintable:
+    """An object whose str() and repr() both raise."""
+
+    def __str__(self) -> str:
+        """Refuse to render."""
+        raise RuntimeError
+
+    def __repr__(self) -> str:
+        """Refuse to render."""
+        raise RuntimeError
+
+
+def test_unrenderable_values_render_their_type_name() -> None:
+    """A value whose str() or repr() raises renders as its type name instead."""
+    context = {"object": _Unprintable(), "set": {10**5000, 1}}
+    decoded = _roundtrip(Invalid("bad", context=context).as_dict())
+    assert decoded["context"]["object"] == "<_Unprintable>"
+    assert sorted(decoded["context"]["set"], key=str) == sorted(
+        [1, hex(10**5000)], key=str
+    )
+
+
 def test_required_exclusive_group_keeps_its_name() -> None:
     """An empty required Exclusive group names the group in its placeholders."""
     schema = Schema({Exclusive("a", "g", required=True): int, Exclusive("b", "g"): int})
