@@ -132,8 +132,11 @@ _PLAIN_DICT_SUBCLASS_IDS: set[int] = set()
 def _is_plain_dict_subclass(cls: type) -> bool:
     """Report whether ``cls`` is a dict subclass the generated mapping code can serve.
 
-    That is one overriding none of the dict methods either side observes, with no
-    ``__missing__`` (which would turn a missing key into a value), and built by a
+    That is one where no class ahead of ``dict`` in its MRO defines any of the dict
+    methods either side observes, read from each class's own namespace so a
+    descriptor (a ``staticmethod``, say) counts as the override it is. It also has
+    no ``__missing__`` (which would turn a missing key into a value), no ``__del__``
+    (which would see the instance thrown away when the engine takes over), and a
     metaclass that leaves instance creation to ``type``. Anything else, an
     ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
 
@@ -150,9 +153,12 @@ def _is_plain_dict_subclass(cls: type) -> bool:
     verdict = (
         issubclass(cls, dict)
         and not hasattr(cls, "__missing__")
+        and not hasattr(cls, "__del__")
         and type(cls).__call__ is type.__call__
-        and all(
-            getattr(cls, name) is getattr(dict, name) for name in _OBSERVED_DICT_METHODS
+        and not any(
+            name in vars(base)
+            for base in cls.__mro__[: cls.__mro__.index(dict)]
+            for name in _OBSERVED_DICT_METHODS
         )
     )
 

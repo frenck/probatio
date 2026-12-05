@@ -1696,6 +1696,19 @@ class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
     """A dict subclass whose metaclass takes part in building it."""
 
 
+class _StaticGet(dict[object, object]):
+    """A dict subclass whose ``get`` is dict's own, rebound as a ``staticmethod``."""
+
+    get = staticmethod(dict.get)  # type: ignore[assignment]
+
+
+class _OwnDel(dict[object, object]):
+    """A dict subclass with a finalizer, which sees every instance thrown away."""
+
+    def __del__(self) -> None:
+        """Do nothing; defining the hook is what counts."""
+
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -1708,6 +1721,8 @@ class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
         _OwnGetAttribute,
         _MetaBuilt,
         _NeedsArgument,
+        _StaticGet,
+        _OwnDel,
         OrderedDict,
         Counter,
         lambda data: defaultdict(int, data),
@@ -1722,6 +1737,8 @@ class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
         "getattribute",
         "metaclass",
         "init",
+        "staticmethod",
+        "del",
         "ordereddict",
         "counter",
         "defaultdict",
