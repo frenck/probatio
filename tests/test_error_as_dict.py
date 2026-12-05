@@ -1,0 +1,421 @@
+"""Tests for ``Invalid.as_dict``: the structured layer, safe to JSON-encode."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date
+from decimal import Decimal
+from enum import Enum, IntEnum, StrEnum
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from probatio import (
+    All,
+    Boolean,
+    Coerce,
+    Contains,
+    Date,
+    Email,
+    ExactSequence,
+    Exclusive,
+    In,
+    Inclusive,
+    Length,
+    Match,
+    MultipleInvalid,
+    NotIn,
+    Range,
+    Required,
+    Schema,
+    Secret,
+    Url,
+)
+from probatio import (
+    Any as AnyOf,
+)
+from probatio.error import (
+    Invalid,
+    RangeInvalid,
+    TypeInvalid,
+    _json_value,
+)
+from probatio.markers import VirtualPathComponent
+
+
+class Color(Enum):
+    """A plain enum, whose members JSON cannot encode."""
+
+    RED = "red"
+    BLUE = "blue"
+
+
+class Level(IntEnum):
+    """An integer enum."""
+
+    LOW = 1
+
+
+class Mode(StrEnum):
+    """A string enum."""
+
+    AUTO = "auto"
+
+
+class Port(int):
+    """An int subclass that is not an enum."""
+
+
+class Opaque:
+    """An object JSON knows nothing about, with a readable ``str``."""
+
+    def __str__(self) -> str:
+        """Render a fixed name."""
+        return "opaque"
+
+
+def _errors(schema: Schema, data: Any) -> list[Invalid]:
+    """Validate data that must fail, and return the collected errors."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    return caught.value.errors
+
+
+def _roundtrip(rendered: dict[str, Any]) -> Any:
+    """Encode strictly (no NaN or Infinity) and decode again."""
+    return json.loads(json.dumps(rendered, allow_nan=False))
+
+
+def test_enum_key_path_is_its_value() -> None:
+    """An enum key in the path renders as the member's value."""
+    (error,) = _errors(Schema({Color.RED: int}), {Color.RED: "x"})
+    assert error.path == [Color.RED]
+    assert _roundtrip(error.as_dict())["path"] == ["red"]
+
+
+def test_enum_placeholder_is_its_value() -> None:
+    """An enum placeholder renders as the member's value."""
+    error = Invalid("bad", placeholders={"color": Color.BLUE, "level": Level.LOW})
+    assert _roundtrip(error.as_dict())["placeholders"] == {"color": "blue", "level": 1}
+    assert error.placeholders["color"] is Color.BLUE
+
+
+def test_date_placeholder_is_text() -> None:
+    """A date bound reaches the placeholders as text."""
+    (error,) = _errors(
+        Schema({"d": Range(min=date(2020, 1, 1))}), {"d": date(2019, 1, 1)}
+    )
+    rendered = _roundtrip(error.as_dict())
+    assert rendered["placeholders"]["min"] == "2020-01-01"
+    assert error.placeholders["min"] == date(2020, 1, 1)
+
+
+def test_tuple_key_path_is_text() -> None:
+    """A tuple key renders as one text segment, not a nested JSON list."""
+    (error,) = _errors(Schema({tuple: int}), {(1, 2): "x"})
+    assert _roundtrip(error.as_dict())["path"] == ["(1, 2)"]
+
+
+@pytest.mark.parametrize(
+    ("segment", "expected"),
+    [
+        (2**64 - 1, 2**64 - 1),
+        (-(2**63), -(2**63)),
+        (2**64, str(2**64)),
+        (2**70, str(2**70)),
+        (-(2**63) - 1, str(-(2**63) - 1)),
+        (True, True),
+        (False, False),
+        (1.5, "1.5"),
+        (None, "None"),
+        (Opaque(), "opaque"),
+        (Level.LOW, 1),
+        (Mode.AUTO, "auto"),
+    ],
+)
+def test_path_segment_conversion(segment: Any, expected: Any) -> None:
+    """A path segment becomes a str, a 64-bit int, or a bool."""
+    rendered = TypeInvalid("bad", path=["a", segment, 0]).as_dict()
+    assert rendered["path"] == ["a", expected, 0]
+    assert type(rendered["path"][1]) is type(expected)
+
+
+def test_large_integer_key_is_text() -> None:
+    """A key past 64 bits renders as text through a real schema."""
+    (error,) = _errors(Schema({int: str}), {2**70: 1})
+    assert _roundtrip(error.as_dict())["path"] == [str(2**70)]
+
+
+def test_str_subclass_segment_is_plain_str() -> None:
+    """A str subclass in the path (not trailing a group) becomes a plain str."""
+    rendered = Invalid("bad", path=[VirtualPathComponent("g"), "x"]).as_dict()
+    assert rendered["path"] == ["g", "x"]
+    assert type(rendered["path"][0]) is str
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (math.nan, "nan"),
+        (math.inf, "inf"),
+        (-math.inf, "-inf"),
+        (1.5, 1.5),
+        (2**70, str(2**70)),
+        (True, True),
+        (None, None),
+        (Mode.AUTO, "auto"),
+        (VirtualPathComponent("g"), "g"),
+        (Port(8080), 8080),
+        (Port(2**70), str(2**70)),
+        (Decimal("1.10"), "1.10"),
+        ((1, (2, 3)), [1, [2, 3]]),
+        ({"b", "a", "c"}, ["a", "b", "c"]),
+        (frozenset({3, 1, 2}), [1, 2, 3]),
+    ],
+)
+def test_placeholder_value_conversion(value: Any, expected: Any) -> None:
+    """A placeholder value is converted to something strict JSON carries."""
+    rendered = Invalid("bad", placeholders={"value": value}).as_dict()
+    assert _roundtrip(rendered)["placeholders"]["value"] == expected
+
+
+def test_set_order_is_stable() -> None:
+    """A set renders in repr order, whatever order it iterates in."""
+    first = Invalid("bad", context={"s": {"zeta", "alpha", "mu"}}).as_dict()
+    second = Invalid("bad", context={"s": {"mu", "zeta", "alpha"}}).as_dict()
+    assert first["context"]["s"] == ["alpha", "mu", "zeta"]
+    assert first == second
+
+
+def test_nested_mapping_keys_become_str() -> None:
+    """Keys of a nested mapping become str, an enum key as its value."""
+    context = {"by_color": {Color.RED: 1, 2: {Level.LOW: date(2020, 1, 1)}}}
+    rendered = _roundtrip(Invalid("bad", context=context).as_dict())
+    assert rendered["context"] == {"by_color": {"red": 1, "2": {"1": "2020-01-01"}}}
+    assert Color.RED in context["by_color"]
+
+
+def test_self_referencing_container_renders_a_marker() -> None:
+    """A container inside itself renders as a marker instead of recursing."""
+    loop: list[Any] = [1]
+    loop.append(loop)
+    mapping: dict[str, Any] = {"a": 1}
+    mapping["self"] = mapping
+    rendered = Invalid("bad", context={"loop": loop, "map": mapping}).as_dict()
+    assert _roundtrip(rendered)["context"] == {
+        "loop": [1, "..."],
+        "map": {"a": 1, "self": "..."},
+    }
+
+
+def test_shared_container_is_not_a_cycle() -> None:
+    """The same container twice side by side renders twice, not as a marker."""
+    shared = [1, 2]
+    rendered = Invalid("bad", context={"pair": [shared, shared]}).as_dict()
+    assert rendered["context"]["pair"] == [[1, 2], [1, 2]]
+
+
+_EXCLUSIVE = {Exclusive("a", "g"): int, Exclusive("b", "g"): int}
+
+
+@pytest.mark.parametrize(
+    ("schema", "data", "path", "rendered_at"),
+    [
+        (Schema(_EXCLUSIVE), {"a": 1, "b": 2}, [], "at '<g>'"),
+        (Schema({"n": _EXCLUSIVE}), {"n": {"a": 1, "b": 2}}, ["n"], "at 'n.<g>'"),
+    ],
+)
+def test_exclusive_group_segment_is_dropped(
+    schema: Schema, data: Any, path: list[str], rendered_at: str
+) -> None:
+    """An Exclusive failure points at the mapping, not at a fake key."""
+    (error,) = _errors(schema, data)
+    rendered = _roundtrip(error.as_dict())
+    assert rendered["path"] == path
+    assert rendered["placeholders"]["group"] == "g"
+    assert isinstance(error.path[-1], VirtualPathComponent)
+    assert str(error).endswith(rendered_at)
+
+
+def test_inclusive_group_segment_is_dropped() -> None:
+    """An Inclusive failure in a nested mapping points at that mapping."""
+    schema = Schema({"n": {Inclusive("a", "g"): int, Inclusive("b", "g"): int}})
+    (error,) = _errors(schema, {"n": {"a": 1}})
+    assert _roundtrip(error.as_dict())["path"] == ["n"]
+    assert error.path == ["n", "g"]
+    assert str(error).endswith("at 'n.<g>'")
+
+
+def test_only_a_trailing_group_segment_is_dropped() -> None:
+    """A group segment in the middle of a path stays, as plain text."""
+    group = VirtualPathComponent("g")
+    assert Invalid("bad", path=[group, 1]).as_dict()["path"] == ["g", 1]
+    assert Invalid("bad", path=["n", group]).as_dict()["path"] == ["n"]
+
+
+def test_path_argument_relocates_without_mutating() -> None:
+    """path= renders the error elsewhere, converted, and leaves it as it was."""
+    error = TypeInvalid("bad", path=["a", 1])
+    rendered = error.as_dict(path=["outer", Color.RED, (1, 2), 2**70])
+    assert rendered["path"] == ["outer", "red", "(1, 2)", str(2**70)]
+    assert error.path == ["a", 1]
+    assert error.as_dict(path=("x", VirtualPathComponent("g")))["path"] == ["x"]
+
+
+def test_path_argument_empty_is_the_root() -> None:
+    """path=[] renders at the root, while None keeps the error's own path."""
+    error = TypeInvalid("bad", path=["a"])
+    assert error.as_dict(path=[])["path"] == []
+    assert error.as_dict(path=None)["path"] == ["a"]
+
+
+def test_raw_values_are_left_alone() -> None:
+    """as_dict converts a copy; path, context, and placeholders keep the objects."""
+    bound = date(2020, 1, 1)
+    error = RangeInvalid(
+        "bad", path=[Color.RED], context={"min": bound}, placeholders={"min": bound}
+    )
+    error.as_dict()
+    assert error.path == [Color.RED]
+    assert error.context == {"min": bound}
+    assert error.placeholders == {"min": bound}
+
+
+def test_multiple_invalid_flattens_nested_collections() -> None:
+    """Nested collections flatten depth first, in order; empty ones add nothing."""
+    collection = MultipleInvalid(
+        [
+            TypeInvalid("first", path=["a"]),
+            MultipleInvalid(
+                [
+                    TypeInvalid("second", path=["b"]),
+                    MultipleInvalid([TypeInvalid("third", path=[Color.RED])]),
+                ]
+            ),
+            MultipleInvalid([]),
+            TypeInvalid("fourth", path=["d"]),
+        ]
+    )
+    rendered = _roundtrip(collection.as_dict())
+    assert [entry["message"] for entry in rendered["errors"]] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+    ]
+    assert rendered["errors"][2]["path"] == ["red"]
+    assert MultipleInvalid([]).as_dict() == {"errors": []}
+
+
+def test_multiple_invalid_path_applies_to_every_error() -> None:
+    """A path given to a collection renders every error in it at that path."""
+    collection = MultipleInvalid(
+        [
+            TypeInvalid("first", path=["a"]),
+            MultipleInvalid([TypeInvalid("second", path=["b", 1])]),
+        ]
+    )
+    rendered = _roundtrip(collection.as_dict(path=["request", Color.RED]))
+    assert [entry["path"] for entry in rendered["errors"]] == [
+        ["request", "red"],
+        ["request", "red"],
+    ]
+    assert collection.errors[0].path == ["a"]
+
+
+def test_suggestion_candidates_reach_the_context() -> None:
+    """The close matches of an In near miss appear in the context."""
+    (error,) = _errors(Schema({"m": In([Mode.AUTO, "manual"])}), {"m": "atuo"})
+    assert _roundtrip(error.as_dict())["context"]["candidates"] == ["auto"]
+
+
+def test_secret_error_dict_is_scrubbed() -> None:
+    """A secret error renders the generic message with nothing that quotes it."""
+    schema = Schema({Required(Secret("password")): In(["hunter2"])})
+    (error,) = _errors(schema, {"password": "hunter3"})
+    assert _roundtrip(error.as_dict()) == {
+        "code": "not_in_list",
+        "message": "not a valid value",
+        "path": ["password"],
+        "secret": True,
+        "context": {},
+        "translation_key": "not_a_valid_value",
+        "placeholders": {},
+    }
+
+
+# A failing input for a broad set of the built-in validators, wrapped in a
+# mapping under awkward keys, so every error and its path pass through as_dict.
+_FAILURES: list[tuple[Any, Any]] = [
+    (int, "x"),
+    (Coerce(int), "x"),
+    (Range(min=date(2020, 1, 1)), date(2019, 1, 1)),
+    (Range(min=1.5, max=2.5), 3.0),
+    (Length(min=2), [1]),
+    (Match(r"^a"), "b"),
+    (In({Color.RED, Color.BLUE}), "green"),
+    (In(["auto", "manual"]), "atuo"),
+    (NotIn([Color.RED]), Color.RED),
+    (Contains(Color.RED), [Color.BLUE]),
+    (ExactSequence([int, str]), ["x", 1]),
+    (AnyOf(int, Color), "x"),
+    (All(str, Length(max=1)), "long"),
+    (Boolean(), "maybe"),
+    (Date(), "not a date"),
+    (Email(), "not an email"),
+    (Url(), "not a url"),
+    (Color, "green"),
+    ({"inner": int}, {"inner": "x"}),
+    ({"inner": int}, {"extra": 1}),
+    ([int], [1, "x"]),
+    (frozenset, [1]),
+]
+
+
+@pytest.mark.parametrize(("validator", "value"), _FAILURES)
+@pytest.mark.parametrize("key", ["plain", Color.RED, (1, 2), 2**70, None])
+def test_built_in_failures_encode(validator: Any, value: Any, key: Any) -> None:
+    """Every error a built-in validator raises encodes as strict JSON."""
+    schema = Schema({key: validator})
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({key: value})
+    _roundtrip(caught.value.as_dict())
+    for error in caught.value.errors:
+        _roundtrip(error.as_dict())
+
+
+# Values JSON knows nothing about, nested in every container shape.
+_awkward = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats()
+    | st.text()
+    | st.dates()
+    | st.decimals()
+    | st.sampled_from([Color.RED, Level.LOW, Mode.AUTO, Opaque()])
+    | st.binary(),
+    lambda children: (
+        st.lists(children)
+        | st.tuples(children, children)
+        | st.frozensets(st.integers() | st.text())
+        | st.dictionaries(
+            st.text() | st.integers() | st.sampled_from([Color.RED, Level.LOW]),
+            children,
+        )
+    ),
+    max_leaves=20,
+)
+
+
+@given(_awkward)
+def test_any_value_encodes(value: Any) -> None:
+    """Whatever a caller puts in context or placeholders encodes as strict JSON."""
+    error = Invalid(
+        "bad", path=[value], context={"v": value}, placeholders={"v": value}
+    )
+    _roundtrip(error.as_dict())
+    json.dumps(_json_value(value, frozenset()), allow_nan=False)

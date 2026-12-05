@@ -23,9 +23,12 @@ the rendered string promises readability, not stability.
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
+from enum import Enum
 from typing import Any, cast
 
 from probatio._messages import render
@@ -111,6 +114,115 @@ def render_path(path: list[Any]) -> str:
             continue
         parts.append(f"[{_render_segment(segment)}]")
     return "".join(parts)
+
+
+# The integers every JSON library takes as a number: orjson stops at 64 bits
+# (signed below zero, unsigned above), and JavaScript loses precision well
+# before either end. ``as_dict`` renders anything outside this range as text.
+_JSON_INT_MIN = -(2**63)
+_JSON_INT_MAX = 2**64 - 1
+
+# What ``as_dict`` renders in place of a container found inside itself.
+_JSON_RECURSION_MARKER = "..."
+
+
+def _json_int(value: int) -> int | str:
+    """Return an integer as a plain ``int`` when JSON can carry it, else as text."""
+    if _JSON_INT_MIN <= value <= _JSON_INT_MAX:
+        return int(value)
+    return str(value)
+
+
+def _json_key(key: Any) -> str:
+    """Return a mapping key as a plain ``str``, the only key type JSON has."""
+    if isinstance(key, Enum):
+        key = key.value
+    if isinstance(key, str):
+        # ``str.__str__`` copies the characters, ignoring a subclass's ``__str__``.
+        return str.__str__(key)
+    return str(key)
+
+
+def _json_path_segment(segment: Any) -> str | int | bool:
+    """Return one path segment as a ``str``, an ``int``, or a ``bool``.
+
+    A ``bool`` stays a ``bool``: ``True`` is a real mapping key, and JSON
+    carries it as ``true``.
+    """
+    segment_type = type(segment)
+    if segment_type is str or segment_type is bool:
+        return cast("str | bool", segment)
+    if isinstance(segment, Enum):
+        return _json_path_segment(segment.value)
+    if isinstance(segment, str):
+        return str.__str__(segment)
+    if isinstance(segment, int):
+        return _json_int(segment)
+    return str(segment)
+
+
+def _json_path(path: Sequence[Any]) -> list[str | int | bool]:
+    """Return an error path with every segment JSON-safe, minus a trailing group.
+
+    A group segment (``VirtualPathComponent``) names no key in the data, and
+    as JSON it would read as a real key of the same name. The error is about
+    the mapping that holds the group, and the group name is already in the
+    error's ``placeholders``, so the trailing group segment is dropped.
+    """
+    # Imported here: ``probatio.markers`` imports this module.
+    from probatio.markers import VirtualPathComponent  # noqa: PLC0415
+
+    segments = list(path)
+    if segments and isinstance(segments[-1], VirtualPathComponent):
+        segments.pop()
+
+    return [_json_path_segment(segment) for segment in segments]
+
+
+def _json_mapping(
+    mapping: Mapping[Any, Any], ancestors: frozenset[int]
+) -> dict[str, Any]:
+    """Return a mapping as a dict with ``str`` keys and JSON-safe values."""
+    return {
+        _json_key(key): _json_value(value, ancestors) for key, value in mapping.items()
+    }
+
+
+def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 - one return per value shape
+    """Return a value as something ``json.dumps`` (and orjson) accepts.
+
+    ``ancestors`` holds the ids of the containers being converted around this
+    value, so a container found inside itself renders as a marker instead of
+    recursing forever.
+    """
+    value_type = type(value)
+    if value is None or value_type is str or value_type is bool:
+        return value
+    if value_type is int:
+        return _json_int(value)
+    if isinstance(value, Enum):
+        return _json_value(value.value, ancestors)
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return _json_int(value)
+    if isinstance(value, float):
+        # JSON has no ``NaN`` or ``Infinity``; ``json.dumps`` writes them anyway,
+        # and every strict parser rejects the result.
+        return float(value) if math.isfinite(value) else str(value)
+    if not isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        return str(value)
+
+    if id(value) in ancestors:
+        return _JSON_RECURSION_MARKER
+    ancestors = ancestors | {id(value)}
+
+    if isinstance(value, Mapping):
+        return _json_mapping(value, ancestors)
+    if isinstance(value, (set, frozenset)):
+        # A set has no order of its own; sorting keeps the output stable.
+        value = sorted(value, key=repr)
+    return [_json_value(item, ancestors) for item in value]
 
 
 class Error(Exception):
@@ -358,16 +470,30 @@ class Invalid(Error):
         """Grow the path from the front, as the error bubbles up the schema."""
         self._path = [*path, *self._path]
 
-    def as_dict(self) -> dict[str, Any]:
-        """Render the error as a structured, serializable dictionary."""
+    def as_dict(self, *, path: Sequence[Any] | None = None) -> dict[str, Any]:
+        """Render the error as a structured dictionary that is safe to JSON-encode.
+
+        The raw ``path``, ``context``, and ``placeholders`` can hold any Python
+        object (an enum key, a ``date`` bound, a tuple key), so they are
+        converted on the way out: an enum becomes its value, a path segment
+        becomes a ``str``, an ``int``, or a ``bool``, an integer past 64 bits
+        and a non-finite float become text, a list, tuple, or set becomes a
+        list (a set sorted by ``repr``), a mapping gets ``str`` keys, and
+        anything else becomes ``str(value)``. A trailing group segment is
+        dropped from the path (the group is named in ``placeholders``). The
+        error itself is left untouched.
+
+        ``path`` renders the error as if it sat there instead, converted the
+        same way: ``[]`` is the root, ``None`` keeps the error's own path.
+        """
         return {
             "code": self.code,
             "message": self.error_message,
-            "path": list(self.path),
+            "path": _json_path(self.path if path is None else path),
             "secret": self.secret,
-            "context": dict(self.context),
+            "context": _json_mapping(self.context, frozenset()),
             "translation_key": self.translation_key,
-            "placeholders": dict(self.placeholders),
+            "placeholders": _json_mapping(self.placeholders, frozenset()),
         }
 
 
@@ -781,9 +907,26 @@ class MultipleInvalid(Invalid):
         """Render the first error (a clear note when the collection is empty)."""
         return str(self.errors[0]) if self.errors else "no validation errors"
 
-    def as_dict(self) -> dict[str, Any]:
-        """Render every wrapped error as a structured dictionary."""
-        return {"errors": [error.as_dict() for error in self.errors]}
+    def as_dict(self, *, path: Sequence[Any] | None = None) -> dict[str, Any]:
+        """Render every wrapped error as a structured dictionary, under ``errors``.
+
+        A collection nested inside this one is flattened into the list, depth
+        first and in order, so every entry has the shape ``Invalid.as_dict``
+        gives. ``path`` means what it means there, for every error: each one
+        renders as if it sat at that path.
+        """
+        return {
+            "errors": [error.as_dict(path=path) for error in _leaf_errors(self.errors)],
+        }
+
+
+def _leaf_errors(errors: list[Invalid]) -> Iterator[Invalid]:
+    """Yield the errors of a collection, descending into nested collections."""
+    for error in errors:
+        if isinstance(error, MultipleInvalid):
+            yield from _leaf_errors(error.errors)
+        else:
+            yield error
 
 
 class RequiredFieldInvalid(Invalid):
