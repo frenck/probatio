@@ -70,7 +70,11 @@ class Location:
 
 def _render_segment(segment: Any) -> str:
     """Render one path segment, truncating an unreasonably long repr."""
-    text = safe_repr(segment)
+    return _capped(safe_repr(segment))
+
+
+def _capped(text: str) -> str:
+    """Truncate a rendered path segment to ``_MAX_PATH_SEGMENT_LENGTH``."""
     if len(text) > _MAX_PATH_SEGMENT_LENGTH:
         return text[: _MAX_PATH_SEGMENT_LENGTH - 3] + "..."
     return text
@@ -111,10 +115,12 @@ def render_path(path: list[Any]) -> str:
                 continue
         elif isinstance(segment, int) and not isinstance(segment, bool):
             try:
-                parts.append(f"[{segment}]")
+                text = f"{segment}"
             except ValueError:
                 # An integer key too long to print in decimal (see ``safe_repr``).
-                parts.append(f"[{safe_repr(int.__int__(segment))}]")
+                text = safe_repr(int.__int__(segment))
+            # Capped like any other segment: an integer key is input too.
+            parts.append(f"[{_capped(text)}]")
             continue
         parts.append(f"[{_render_segment(segment)}]")
     return "".join(parts)

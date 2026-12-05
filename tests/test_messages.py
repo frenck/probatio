@@ -192,7 +192,7 @@ _HUGE_HEX = hex(_HUGE)
     [
         pytest.param(Schema(Unique()), [_HUGE, _HUGE], f"[{_HUGE_HEX}]", id="list"),
         pytest.param(Schema(Range(max=_HUGE)), _HUGE * 10, _HUGE_HEX, id="bound"),
-        pytest.param(Schema({int: str}), {_HUGE: 1}, f"[{_HUGE_HEX}]", id="path"),
+        pytest.param(Schema({int: str}), {_HUGE: 1}, f"[{_HUGE_HEX[:100]}", id="path"),
     ],
 )
 def test_an_integer_too_long_to_print_renders_in_hex(
@@ -208,6 +208,16 @@ def test_an_integer_too_long_to_print_renders_in_hex(
     # Neither of these may raise either; repr leaves the path out.
     repr(error)
     error.as_dict()
+
+
+@pytest.mark.parametrize("key", [_HUGE, 10**1000], ids=["hex", "decimal"])
+def test_an_integer_path_segment_is_capped(key: int) -> None:
+    """A long integer key is capped in the rendered path like any segment."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema({int: str})({key: 1})
+    rendered = str(caught.value)
+    assert rendered.endswith("...]'")
+    assert len(rendered) < 600
 
 
 def test_humanize_shows_a_too_long_integer_in_hex() -> None:
