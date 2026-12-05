@@ -375,9 +375,12 @@ def test_detector_reads_deep_nesting_without_recursion() -> None:
 
 def test_detector_indexes_long_patterns() -> None:
     """A long pattern searches through an index, so unclosed classes stay linear."""
+    # About 0.15s locally, but a busy CI runner has taken over a second, so the
+    # budget is wide. It only has to tell linear from quadratic: rescanning the
+    # rest of the pattern per unclosed ``[`` in Python takes some 40s here.
     start = time.perf_counter()
     assert is_catastrophic("[" * 100_000) is False
-    assert time.perf_counter() - start < 1.0
+    assert time.perf_counter() - start < 10.0
 
     padding = "x" * 1000
     assert is_catastrophic(padding + "[ab]+[ab]+") is True
