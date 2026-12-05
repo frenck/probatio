@@ -1210,12 +1210,14 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         return any(drops_keys(value, extra) for value in node.values())
 
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps.
+        # A ``Remove`` element compiles as the schema it wraps, also when an
+        # element is described as one.
+        elements = [encoded_as(element) for element in node]
         return any(
             drops_keys(
                 element.schema if isinstance(element, Remove) else element, extra
             )
-            for element in node
+            for element in elements
         )
 
     if node is Self:
@@ -1299,11 +1301,15 @@ def _drops_items(node: Any) -> bool:
         with describing(node):
             return _drops_items(description)
 
+    # An element described as a ``Remove`` drops items the same as one written
+    # in place.
     if isinstance(node, EnsureList):
-        return overridden_base(node) is None and isinstance(node.validator, Remove)
+        return overridden_base(node) is None and isinstance(
+            encoded_as(node.validator), Remove
+        )
 
     if isinstance(node, list | tuple | set | frozenset):
-        return any(isinstance(element, Remove) for element in node)
+        return any(isinstance(encoded_as(element), Remove) for element in node)
 
     return isinstance(node, All) and any(
         _drops_items(member) for member in node.validators

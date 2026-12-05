@@ -97,6 +97,8 @@ DESCRIPTIONS: dict[str, Any] = {
     "list": [int],
     "list-str": [str],
     "list-remove": [Remove(int)],
+    "remove": Remove(int),
+    "remove-mapping": Remove({"a": int}),
     "ensure-list": EnsureList(int),
     "enum": _Color,
     "unique": Unique(),
@@ -129,6 +131,12 @@ CONTEXTS: dict[str, Callable[[Any], Any]] = {
     "msg": lambda node: Msg(node, "not that"),
     "some-of": lambda node: SomeOf([node, int], min_valid=1),
     "ensure-list-item": EnsureList,
+    "ensure-list-item-length": lambda node: All(EnsureList(node), Length(min=1)),
+    "list-item-length": lambda node: All([node, str], Length(min=1)),
+    "list-item-unique": lambda node: All([node, int], Unique()),
+    "list-item-remove-extra": lambda node: Schema(
+        All([node], Length(min=1)), extra=REMOVE_EXTRA
+    ),
     "nested-mapping": lambda node: {"outer": {Required("inner"): node}},
     "any-key-value": lambda node: {Required(AnyOf("a", "b")): node},
     "allow-extra-value": lambda node: Schema(
