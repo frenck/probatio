@@ -226,13 +226,14 @@ def test_secret_missing_required_key_keeps_its_message() -> None:
     assert humanize_error({}, error) == "required key not provided at 'pw'. Got None"
 
 
-def test_secret_forbidden_key_keeps_its_message() -> None:
-    """A forbidden secret key is about the key's presence, so it is not redacted."""
+def test_secret_forbidden_key_is_redacted() -> None:
+    """A forbidden secret key is present, so its error is redacted like any other."""
     schema = Schema({Secret(Forbidden("pw", msg="do not send the password")): str})
     error = _single_error(schema, {"pw": LEAKED})
 
-    assert error.msg == "do not send the password"
-    assert error.secret is False
+    assert error.secret is True
+    assert error.code == "forbidden_key"
+    assert LEAKED not in humanize_error({"pw": LEAKED}, error)
 
 
 def test_secret_marker_msg_does_not_reach_a_value_error() -> None:

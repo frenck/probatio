@@ -71,22 +71,16 @@ _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
 def _carries_no_value(error: Invalid) -> bool:
-    """Whether an error under a secret key is about the key, not its value.
+    """Whether an error under a secret key is about a missing key, not a value.
 
-    A missing required key and a present forbidden key are reported at exactly
-    ``[key]`` by the engine itself, and say nothing about a value (there may not
-    be one). Their message is the schema author's (a marker ``msg``) or the
-    catalog's, so it stays readable instead of being scrubbed down to "not a
-    valid value", and the error is not marked secret.
+    A missing required key is reported at exactly ``[key]`` by the engine
+    itself, and there is no value to hide. Its message is the schema author's
+    (a marker ``msg``) or the catalog's, so it stays readable instead of being
+    scrubbed down to "not a valid value", and the error is not marked secret.
+    A forbidden key is marked like any other: the key is present, and
+    ``humanize_error`` would otherwise print its value.
     """
-    if len(error.path) != 1:
-        return False
-    # The forbidden error is a plain ``Invalid`` (see ``_forbidden_error``); asking
-    # for that exact type keeps a collection, whose code is its first error's,
-    # from passing as one.
-    return isinstance(error, RequiredFieldInvalid) or (
-        type(error) is Invalid and error.code == "forbidden_key"
-    )
+    return len(error.path) == 1 and isinstance(error, RequiredFieldInvalid)
 
 
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
