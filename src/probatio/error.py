@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
 from enum import Enum
@@ -169,23 +169,45 @@ def _json_path(path: Sequence[Any]) -> list[str | int | bool]:
     the mapping that holds the group, and the group name is already in the
     error's ``placeholders``, so the trailing group segment is dropped.
     """
-    # Imported here: ``probatio.markers`` imports this module.
-    from probatio.markers import VirtualPathComponent  # noqa: PLC0415
-
     segments = list(path)
-    if segments and isinstance(segments[-1], VirtualPathComponent):
-        segments.pop()
+    if segments and type(segments[-1]) is not str:
+        # Imported here: ``probatio.markers`` imports this module. Only a path
+        # that does not end in a plain ``str`` key can end in a group segment.
+        from probatio.markers import VirtualPathComponent  # noqa: PLC0415
 
-    return [_json_path_segment(segment) for segment in segments]
+        if isinstance(segments[-1], VirtualPathComponent):
+            segments.pop()
+
+    # Nearly every segment is a plain ``str`` key or a small index; those are
+    # taken as they are, and only the rest pay for the full conversion.
+    converted: list[str | int | bool] = []
+    for segment in segments:
+        segment_type = type(segment)
+        if segment_type is str or (
+            segment_type is int and _JSON_INT_MIN <= segment <= _JSON_INT_MAX
+        ):
+            converted.append(segment)
+        else:
+            converted.append(_json_path_segment(segment))
+    return converted
 
 
 def _json_mapping(
-    mapping: Mapping[Any, Any], ancestors: frozenset[int]
+    mapping: Mapping[Any, Any], ancestors: frozenset[int] = frozenset()
 ) -> dict[str, Any]:
     """Return a mapping as a dict with ``str`` keys and JSON-safe values."""
-    return {
-        _json_key(key): _json_value(value, ancestors) for key, value in mapping.items()
-    }
+    if not mapping:
+        return {}
+
+    converted: dict[str, Any] = {}
+    for key, value in mapping.items():
+        # The common entry, a ``str`` key holding a ``str`` (an expected type
+        # name, a group name), is already JSON-safe and copied as it is.
+        if type(key) is str and type(value) is str:
+            converted[key] = value
+        else:
+            converted[_json_key(key)] = _json_value(value, ancestors)
+    return converted
 
 
 def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 - one return per value shape
@@ -491,9 +513,9 @@ class Invalid(Error):
             "message": self.error_message,
             "path": _json_path(self.path if path is None else path),
             "secret": self.secret,
-            "context": _json_mapping(self.context, frozenset()),
+            "context": _json_mapping(self.context),
             "translation_key": self.translation_key,
-            "placeholders": _json_mapping(self.placeholders, frozenset()),
+            "placeholders": _json_mapping(self.placeholders),
         }
 
 
@@ -920,13 +942,22 @@ class MultipleInvalid(Invalid):
         }
 
 
-def _leaf_errors(errors: list[Invalid]) -> Iterator[Invalid]:
-    """Yield the errors of a collection, descending into nested collections."""
+def _leaf_errors(errors: list[Invalid]) -> list[Invalid]:
+    """Return the errors of a collection, descending into nested collections.
+
+    The engine already raises flat collections, so the list is returned as it
+    is unless a collection was nested by hand.
+    """
+    if not any(isinstance(error, MultipleInvalid) for error in errors):
+        return errors
+
+    leaves: list[Invalid] = []
     for error in errors:
         if isinstance(error, MultipleInvalid):
-            yield from _leaf_errors(error.errors)
+            leaves.extend(_leaf_errors(error.errors))
         else:
-            yield error
+            leaves.append(error)
+    return leaves
 
 
 class RequiredFieldInvalid(Invalid):
