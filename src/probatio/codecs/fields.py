@@ -267,11 +267,11 @@ def _serialize_node(node: Any, custom: Any, *, required: bool) -> _Serialized:
 
     if isinstance(node, dict) and not has_its_own_say(node):
         # A Forbidden key is a prohibition, not an input field, so it is left out
-        # of the field list a frontend would render.
+        # of the field list a frontend would render. A key described as one is too.
         return [
             _serialize_field(key, value, custom, required=required)
             for key, value in node.items()
-            if not isinstance(key, Forbidden)
+            if not isinstance(resolve_described_key(key)[0].marker, Forbidden)
         ]
     return _serialize_value(node, custom)
 

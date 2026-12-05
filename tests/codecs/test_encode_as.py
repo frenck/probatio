@@ -26,6 +26,7 @@ from probatio import (
     Email,
     EnsureList,
     Exclusive,
+    Forbidden,
     In,
     Inclusive,
     Length,
@@ -161,6 +162,7 @@ KEY_DESCRIPTIONS: dict[str, Any] = {
     "required-shape": Required(str),
     "exclusive": Exclusive("port", "group"),
     "inclusive": Inclusive("port", "group"),
+    "forbidden": Forbidden("x"),
     "extra": probatio.Extra,
 }
 
