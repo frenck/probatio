@@ -139,6 +139,18 @@ def _int_text(value: int) -> str:
         return hex(value)
 
 
+def _text(value: Any) -> str:
+    """Return ``str(value)``, or the type's name when that conversion refuses.
+
+    A container that holds an integer past the digit limit (a tuple key
+    ``(10**5000,)``) refuses ``str()`` the same way the integer does.
+    """
+    try:
+        return str(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
+
+
 def _json_int(value: int) -> int | str:
     """Return an integer as a plain ``int`` when JSON can carry it, else as text."""
     if _JSON_INT_MIN <= value <= _JSON_INT_MAX:
@@ -156,7 +168,7 @@ def _json_key(key: Any) -> str:
         return str.__str__(key)
     if isinstance(key, int) and not isinstance(key, bool):
         return _int_text(key)
-    return str(key)
+    return _text(key)
 
 
 def _json_path_segment(segment: Any) -> str | int | bool:
@@ -174,7 +186,7 @@ def _json_path_segment(segment: Any) -> str | int | bool:
         return str.__str__(segment)
     if isinstance(segment, int):
         return _json_int(segment)
-    return str(segment)
+    return _text(segment)
 
 
 def _json_path(path: Sequence[Any]) -> list[str | int | bool]:
@@ -255,7 +267,7 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
         # and every strict parser rejects the result.
         return float(value) if math.isfinite(value) else str(value)
     if not isinstance(value, (Mapping, list, tuple, set, frozenset)):
-        return str(value)
+        return _text(value)
 
     if id(value) in ancestors:
         return _JSON_RECURSION_MARKER

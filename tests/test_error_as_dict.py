@@ -233,6 +233,25 @@ def test_integer_past_the_digit_limit_renders_as_hex() -> None:
     assert decoded["placeholders"] == {hex(huge): 1}
 
 
+def test_container_past_the_digit_limit_renders_its_type_name() -> None:
+    """A tuple holding a too-long integer renders as its type name, not raising."""
+    huge = (10**5000,)
+    context: dict[Any, Any] = {huge: huge}
+    decoded = _roundtrip(Invalid("bad", path=[huge], context=context).as_dict())
+    assert decoded["path"] == ["<tuple>"]
+    # As a value the tuple is a list, and its integer goes the hex way.
+    assert decoded["context"] == {"<tuple>": [hex(10**5000)]}
+
+
+def test_required_exclusive_group_keeps_its_name() -> None:
+    """An empty required Exclusive group names the group in its placeholders."""
+    schema = Schema({Exclusive("a", "g", required=True): int, Exclusive("b", "g"): int})
+    (error,) = _errors(schema, {})
+    rendered = _roundtrip(error.as_dict())
+    assert rendered["path"] == []
+    assert rendered["placeholders"]["group"] == "g"
+
+
 class _Inner(Enum):
     """An enum whose member is the value of another enum's member."""
 
