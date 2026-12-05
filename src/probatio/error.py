@@ -133,10 +133,11 @@ def _int_text(value: int) -> str:
     against quadratic conversion), and ``as_dict`` must not raise on one an
     input happened to carry. Hex has no such limit.
     """
+    plain = int.__int__(value)
     try:
-        return str(int(value))
+        return int.__repr__(plain)
     except ValueError:
-        return hex(value)
+        return int.__format__(plain, "#x")
 
 
 def _text(value: Any, convert: Any = str) -> str:
@@ -154,10 +155,15 @@ def _text(value: Any, convert: Any = str) -> str:
 
 
 def _json_int(value: int) -> int | str:
-    """Return an integer as a plain ``int`` when JSON can carry it, else as text."""
-    if _JSON_INT_MIN <= value <= _JSON_INT_MAX:
-        return int(value)
-    return _int_text(value)
+    """Return an integer as a plain ``int`` when JSON can carry it, else as text.
+
+    The plain value is taken through ``int``'s own method, so a subclass's
+    ``__int__`` or comparisons cannot change what is checked and returned.
+    """
+    plain = int.__int__(value)
+    if _JSON_INT_MIN <= plain <= _JSON_INT_MAX:
+        return plain
+    return _int_text(plain)
 
 
 def _json_key(key: Any) -> str:

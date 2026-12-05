@@ -279,6 +279,29 @@ def test_float_subclass_renders_its_own_value() -> None:
     assert decoded["context"] == {"f": 1.5}
 
 
+class _SwappingInt(int):
+    """An int subclass whose conversion and rendering say something else."""
+
+    def __int__(self) -> int:
+        """Claim to be huge."""
+        return 2**100
+
+    def __repr__(self) -> str:
+        """Claim another value."""
+        return "nope"
+
+    __str__ = __repr__
+
+
+def test_int_subclass_renders_its_own_value() -> None:
+    """An int subclass renders its own value, as a value, key, and path segment."""
+    value = _SwappingInt(7)
+    context: dict[Any, Any] = {"n": value, value: 1}
+    decoded = _roundtrip(Invalid("bad", path=[value], context=context).as_dict())
+    assert decoded["path"] == [7]
+    assert decoded["context"] == {"n": 7, "7": 1}
+
+
 def test_required_exclusive_group_keeps_its_name() -> None:
     """An empty required Exclusive group names the group in its placeholders."""
     schema = Schema({Exclusive("a", "g", required=True): int, Exclusive("b", "g"): int})
