@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from probatio.error import Error, Invalid, MultipleInvalid
+from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -26,8 +27,16 @@ _REDACTED = "<redacted>"
 
 
 def _nested_getitem(data: Any, path: list[Any]) -> Any:
-    """Follow ``path`` into ``data``, returning None if it cannot be reached."""
+    """Follow ``path`` into ``data``, returning None if it cannot be reached.
+
+    A group segment (an ``Exclusive`` or ``Inclusive`` group name) ends the walk:
+    it names no key in the data, and looking it up would find the value of a
+    real key that happens to share the group's name. The error is about the
+    mapping that holds the group, so that mapping is the value shown.
+    """
     for item in path:
+        if isinstance(item, VirtualPathComponent):
+            break
         try:
             data = data[item]
         except (KeyError, IndexError, TypeError):

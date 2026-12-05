@@ -339,6 +339,12 @@ Probatio does.
   `Inclusive(Any("hours", "minutes"), "d")` with `Inclusive("name", "d")` accepts
   `{"hours": 1, "name": "tea"}` and rejects either one alone. A strict improvement:
   the voluptuous readings make the group either impossible or meaningless.
+- **The value `humanize_error` shows for a group error.** An `Exclusive` or
+  `Inclusive` error sits at the group's name (`<g>`), which is not a key in the
+  data. voluptuous looks it up as one anyway, so the error shows `Got None`, or
+  the value of an unrelated key that shares the group's name. Probatio stops at
+  the group segment and shows the mapping that holds the group, so two
+  `Exclusive` keys sent together show `Got {'a': 1, 'b': 2}`.
 - **The rendered error string, `str(error)` (ADR-015).** voluptuous renders
   `expected int for dictionary value @ data['server']['port']`. Probatio renders
   the same error as `expected int at 'server.port'`: the path is a dotted trail

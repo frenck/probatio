@@ -1,12 +1,12 @@
 # serializer version: 1
 # name: test_humanize_error_snapshot[exclusive_group]
-  "two or more values in the same group of exclusion 'g' at '<g>'. Got None"
+  "two or more values in the same group of exclusion 'g' at '<g>'. Got {'a': 1, 'b': 2}"
 # ---
 # name: test_humanize_error_snapshot[extra_key]
   "not a valid option at 'y'. Got 2"
 # ---
 # name: test_humanize_error_snapshot[inclusive_group]
-  "some but not all values in the same group of inclusion 'g' at '<g>'. Got None"
+  "some but not all values in the same group of inclusion 'g' at '<g>'. Got {'a': 1}"
 # ---
 # name: test_humanize_error_snapshot[list_index_path]
   "expected int at 'ports[1]'. Got 'x'"
