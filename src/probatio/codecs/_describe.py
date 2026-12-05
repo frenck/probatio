@@ -202,8 +202,9 @@ def _carries(state: _Descriptions, node: Any) -> bool:
     A class used as a schema is read from its namespaces, which runs nothing.
     Anything else may have it in its own ``__dict__`` (a function's attribute),
     in its class or a base (a class attribute, a ``property``), or produce it from
-    a ``__getattr__``. Nothing else can answer the read, so a node with none of
-    those has no description, and its custom serializer answer is not held.
+    a ``__getattr__`` or its own ``__getattribute__``. Nothing else can answer
+    the read, so a node with none of those has no description, and its custom
+    serializer answer is not held.
 
     What a class says is judged once per call, since most nodes share a handful
     of classes; only a node whose instances have a ``__dict__`` is looked at on
@@ -271,10 +272,18 @@ def defined_by_probatio(cls: type) -> bool:
 
 
 def _class_may_carry(cls: type) -> tuple[bool, bool]:
-    """Say whether a class gives its instances the hook, and whether they have a ``__dict__``."""
+    """Say whether a class gives its instances the hook, and whether they have a ``__dict__``.
+
+    A class with its own ``__getattribute__`` may hand the read on, the way a
+    bound method reads its function's attributes and a proxy reads its
+    target's, so its instances are read too.
+    """
     in_class = any(
-        _ENCODE_AS in namespace or "__getattr__" in namespace
-        for namespace in map(NAMESPACE_OF.__get__, MRO_OF.__get__(cls))
+        _ENCODE_AS in namespace
+        or "__getattr__" in namespace
+        or (klass is not object and "__getattribute__" in namespace)
+        for klass in MRO_OF.__get__(cls)
+        for namespace in (NAMESPACE_OF.__get__(klass),)
     )
     return in_class, _DICT_OFFSET_OF.__get__(cls) != 0
 
