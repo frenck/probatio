@@ -161,10 +161,90 @@ CATALOG: dict[str, str] = {
 _MAX_LISTED_VALUES = 40
 
 
+# How deep ``safe_repr`` rebuilds nested containers before it gives up on one.
+# Each level costs a Python call frame (and a ``repr`` of what is below it), so
+# an input nested thousands deep would otherwise hit the recursion limit.
+_MAX_REBUILT_DEPTH = 50
+
+
+def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa: PLR0911 - one return per value shape
+    """Return ``repr(value)``, writing an integer too long for it in hex.
+
+    Python refuses to turn an integer of more than 4300 decimal digits into
+    text by default (``sys.set_int_max_str_digits``, a guard against quadratic
+    conversion), so ``repr`` raises on one, and on any container holding one.
+    Such an integer can arrive as input, and rendering an error about it must
+    not raise, so it is written in hex, which has no limit. A container is
+    rebuilt around its items only when its own ``repr`` refused; ``_inside``
+    holds the containers being rebuilt, so one holding itself reads ``...``.
+    Anything else that refuses renders as its type's name, and so does a value
+    nested too deep for ``repr`` or past ``_MAX_REBUILT_DEPTH``.
+    """
+    try:
+        return repr(value)
+    except RecursionError:
+        # Nested too deep for ``repr`` itself; rebuilding would go deeper still.
+        return f"<{type(value).__name__}>"
+    except ValueError:
+        pass
+
+    if isinstance(value, int):
+        return int.__format__(int.__int__(value), "#x")
+    if id(value) in _inside:
+        return "..."
+    if len(_inside) >= _MAX_REBUILT_DEPTH:
+        return f"<{type(value).__name__}>"
+
+    inside = _inside | {id(value)}
+    if isinstance(value, list):
+        return "[" + ", ".join(safe_repr(item, inside) for item in value) + "]"
+    if isinstance(value, tuple):
+        items = [safe_repr(item, inside) for item in value]
+        return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
+    if isinstance(value, dict):
+        pairs = (
+            f"{safe_repr(key, inside)}: {safe_repr(item, inside)}"
+            for key, item in value.items()
+        )
+        return "{" + ", ".join(pairs) + "}"
+    return f"<{type(value).__name__}>"
+
+
+def safe_str(value: Any) -> str:
+    """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
+    try:
+        return str(value)
+    except ValueError:
+        return safe_repr(value)
+
+
+class _Rendered:
+    """A placeholder that renders through ``safe_str`` and ``safe_repr``.
+
+    Used only when a template refused to format, so the common render pays
+    nothing for it. Covers both ``{name}`` and ``{name!r}``, the two forms the
+    catalog uses.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        """Wrap the placeholder value."""
+        self.value = value
+
+    def __format__(self, spec: str) -> str:
+        """Format the value's safe text with the template's spec."""
+        return format(safe_str(self.value), spec)
+
+    def __repr__(self) -> str:
+        """Render the value's safe repr."""
+        return safe_repr(self.value)
+
+
 def _display(value: Any) -> Any:
     """Cap a long list placeholder for rendering; short values pass unchanged."""
     if isinstance(value, list) and len(value) > _MAX_LISTED_VALUES:
-        shown = ", ".join(repr(item) for item in value[:_MAX_LISTED_VALUES])
+        shown = ", ".join(safe_repr(item) for item in value[:_MAX_LISTED_VALUES])
         return f"[{shown}, ...] ({len(value) - _MAX_LISTED_VALUES} more not shown)"
     return value
 
@@ -192,6 +272,12 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     template = CATALOG[key]
     if not placeholders:
         return template
-    return template.format(
-        **{name: _display(value) for name, value in placeholders.items()},
-    )
+
+    shown = {name: _display(value) for name, value in placeholders.items()}
+    try:
+        return template.format(**shown)
+    except ValueError:
+        # A placeholder holds an integer too long to print (see ``safe_repr``).
+        return template.format(
+            **{name: _Rendered(value) for name, value in shown.items()},
+        )

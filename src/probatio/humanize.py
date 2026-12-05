@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from probatio._messages import safe_repr
 from probatio.error import Error, Invalid, MultipleInvalid
 from probatio.markers import VirtualPathComponent
 
@@ -74,7 +75,7 @@ def humanize_error(
         # is read from ``data`` here, so it is left unread and redacted instead.
         offending = _REDACTED
     else:
-        offending = repr(_nested_getitem(data, validation_error.path))
+        offending = safe_repr(_nested_getitem(data, validation_error.path))
         if len(offending) > max_sub_error_length:
             offending = offending[: max_sub_error_length - 3] + "..."
 
