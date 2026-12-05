@@ -266,8 +266,11 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
         return _json_int(value)
     if isinstance(value, float):
         # JSON has no ``NaN`` or ``Infinity``; ``json.dumps`` writes them anyway,
-        # and every strict parser rejects the result.
-        return float(value) if math.isfinite(value) else str(value)
+        # and every strict parser rejects the result. The plain value is taken
+        # through ``float``'s own method, so a subclass cannot swap it after
+        # the check.
+        plain = float.__float__(value)
+        return plain if math.isfinite(plain) else float.__repr__(plain)
     if not isinstance(value, (Mapping, list, tuple, set, frozenset)):
         return _text(value)
 

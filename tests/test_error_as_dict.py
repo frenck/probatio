@@ -265,6 +265,20 @@ def test_unrenderable_values_render_their_type_name() -> None:
     )
 
 
+class _SwappingFloat(float):
+    """A float subclass whose conversion to float says something else."""
+
+    def __float__(self) -> float:
+        """Claim to be NaN."""
+        return math.nan
+
+
+def test_float_subclass_renders_its_own_value() -> None:
+    """A float subclass renders its own value, not what its __float__ claims."""
+    decoded = _roundtrip(Invalid("bad", context={"f": _SwappingFloat(1.5)}).as_dict())
+    assert decoded["context"] == {"f": 1.5}
+
+
 def test_required_exclusive_group_keeps_its_name() -> None:
     """An empty required Exclusive group names the group in its placeholders."""
     schema = Schema({Exclusive("a", "g", required=True): int, Exclusive("b", "g"): int})
