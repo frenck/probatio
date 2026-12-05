@@ -154,8 +154,6 @@ def _validate(data):
         if id(_cls) not in _plain_ids and not _is_plain_dict_subclass(_cls):
             return _interpreted(data)
         out = _cls()
-        if out:
-            return _interpreted(data)
         _dict_update(out, data)
     else:
         out = dict(data)
@@ -198,8 +196,8 @@ passes the one identity test. A dict subclass that overrides none of the dict
 methods either side calls (a YAML loader's mapping class, say) is served too:
 `out` becomes an empty instance of that class, built before validation the way
 the engine builds it, so the result keeps the input's type. A subclass that does
-override one, a subclass whose constructor puts keys in, a non-dict `Mapping`,
-and a non-mapping all skip the attempt and go to `_interpreted` directly.
+override one (its constructor counts), a non-dict `Mapping`, and a non-mapping
+all skip the attempt and go to `_interpreted` directly.
 
 That includes valid input it does not handle. `Coerce(int)` takes a float, but
 the inlined version only knows `int` and `str`, so a float bails and the engine

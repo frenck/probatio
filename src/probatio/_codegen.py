@@ -95,11 +95,17 @@ class _Bail(Exception):  # noqa: N818 - a control-flow signal, not an error
 
 
 # Every dict method the engine (``items`` on the input, ``__setitem__`` on the
-# result) or the generated mapping code (the rest) calls on the input or the result.
-# A subclass that overrides none of them behaves exactly like a dict to both, so the
-# generated code can serve it.
+# result) or the generated mapping code (the rest) calls on the input or the result,
+# plus what runs around those calls: attribute lookup, and the constructor that
+# builds the result. A subclass that overrides none of them behaves exactly like a
+# dict to both, so the generated code can serve it. Keeping dict's own constructor
+# also means the result starts empty and building it has no side effects, so building
+# it again when the engine takes over is invisible.
 _OBSERVED_DICT_METHODS = (
     "__contains__",
+    "__getattribute__",
+    "__init__",
+    "__new__",
     "__delitem__",
     "__getitem__",
     "__iter__",
@@ -126,9 +132,14 @@ _PLAIN_DICT_SUBCLASS_IDS: set[int] = set()
 def _is_plain_dict_subclass(cls: type) -> bool:
     """Report whether ``cls`` is a dict subclass the generated mapping code can serve.
 
-    That is one overriding none of the dict methods either side observes, and with
-    no ``__missing__`` (which would turn a missing key into a value). Anything else,
-    an ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
+    That is one overriding none of the dict methods either side observes, with no
+    ``__missing__`` (which would turn a missing key into a value), and built by a
+    metaclass that leaves instance creation to ``type``. Anything else, an
+    ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
+
+    The verdict is per class and cached. A dict method assigned onto the class after
+    its first validation, or onto a single instance, is not seen; checking for that
+    would cost every call, for code that redefines what a dict is behind its back.
     """
     key = id(cls)
     if key in _PLAIN_DICT_SUBCLASS_IDS:
@@ -139,6 +150,7 @@ def _is_plain_dict_subclass(cls: type) -> bool:
     verdict = (
         issubclass(cls, dict)
         and not hasattr(cls, "__missing__")
+        and type(cls).__call__ is type.__call__
         and all(
             getattr(cls, name) is getattr(dict, name) for name in _OBSERVED_DICT_METHODS
         )
@@ -1124,11 +1136,10 @@ def compile_mapping(
         # overrides nothing either side observes: ``out`` is then that subclass,
         # built empty before validation the way the engine builds it, and filled
         # through the same inherited dict methods. Anything else defers to the
-        # engine: a subclass that overrides one, a foreign Mapping or a wrong type
-        # (the engine accepts the Mapping superset and raises the right type
-        # error). So does a subclass whose constructor puts keys in: the engine
-        # leaves such a key alone where a ``Remove`` line here would delete it.
-        # A nested mapping leaves that to the enclosing function, like any bail.
+        # engine: a subclass that overrides one (its constructor included), a
+        # foreign Mapping or a wrong type (the engine accepts the Mapping superset
+        # and raises the right type error). A nested mapping leaves that to the
+        # enclosing function, like any bail.
         defer = "raise _Bail" if nested else "return _interpreted(data)"
         namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
         namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
@@ -1146,8 +1157,6 @@ def compile_mapping(
             f"        if {unjudged} and not _is_plain_dict_subclass(_cls):",
             f"            {defer}",
             "        out = _cls()",
-            "        if out:",
-            f"            {defer}",
             f"        _dict_update(out, {subclass_seed})",
             "    else:",
             f"        out = {seed}",

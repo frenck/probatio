@@ -1576,6 +1576,54 @@ def test_a_subclass_constructor_that_needs_an_argument_matches_the_engine() -> N
     assert _is_compiled(compiled)
 
 
+class _Falsy(dict[object, object]):
+    """A dict subclass that refuses to be asked for its truth value."""
+
+    def __bool__(self) -> bool:
+        """Fail loudly, so any truth test on an instance shows."""
+        message = "truth tested"
+        raise AssertionError(message)
+
+
+def test_a_dict_subclass_truth_value_is_never_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The generated path serves a subclass without calling its ``__bool__``."""
+    spec = {Remove("drop"): str, "a": int, "child": {"leaf": int}}
+    compiled = Schema(spec, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    result = compiled(_Falsy(drop="x", a=1, child=_Falsy(leaf=2)))
+
+    assert type(result) is _Falsy
+    assert type(result["child"]) is _Falsy
+    assert dict(result) == {"a": 1, "child": {"leaf": 2}}
+    assert calls == []
+
+
+class _Counted(dict[object, object]):
+    """A dict subclass that counts how often it is built."""
+
+    built = 0
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """Count the construction, then build as a dict does."""
+        type(self).built += 1
+        super().__init__(*args, **kwargs)
+
+
+def test_a_subclass_with_its_own_constructor_is_built_once() -> None:
+    """A subclass with its own constructor is built once per validation."""
+    compiled = Schema({"a": int}, compile=True).compile()
+    data = _Counted(a=1)
+    _Counted.built = 0
+
+    compiled(data)
+    compiled(data)
+
+    assert _Counted.built == 2
+
+
 class _OwnGetItem(dict[object, object]):
     """A dict subclass with its own ``__getitem__``."""
 
@@ -1616,6 +1664,38 @@ class _OwnSetItem(dict[object, object]):
         super().__setitem__(key, ("stored", value))
 
 
+class _OwnNew(dict[object, object]):
+    """A dict subclass with its own ``__new__``."""
+
+    def __new__(cls, *_args: object, **_kwargs: object) -> _OwnNew:  # noqa: PYI034
+        """Build the instance with a key already in it."""
+        instance = super().__new__(cls)
+        dict.__setitem__(instance, "from __new__", True)
+        return instance
+
+
+class _OwnGetAttribute(dict[object, object]):
+    """A dict subclass with its own ``__getattribute__``."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return super().__getattribute__(name)
+
+
+class _CallingMeta(type):
+    """A metaclass with its own ``__call__``, which runs on every construction."""
+
+    def __call__(cls, *args: object, **kwargs: object) -> object:
+        """Build the instance with a key already in it."""
+        instance = super().__call__(*args, **kwargs)
+        dict.__setitem__(instance, "from the metaclass", True)
+        return instance
+
+
+class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
+    """A dict subclass whose metaclass takes part in building it."""
+
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -1624,6 +1704,10 @@ class _OwnSetItem(dict[object, object]):
         _OwnIter,
         _OwnItems,
         _OwnSetItem,
+        _OwnNew,
+        _OwnGetAttribute,
+        _MetaBuilt,
+        _NeedsArgument,
         OrderedDict,
         Counter,
         lambda data: defaultdict(int, data),
@@ -1634,6 +1718,10 @@ class _OwnSetItem(dict[object, object]):
         "iter",
         "items",
         "setitem",
+        "new",
+        "getattribute",
+        "metaclass",
+        "init",
         "ordereddict",
         "counter",
         "defaultdict",
