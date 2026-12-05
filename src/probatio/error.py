@@ -728,6 +728,9 @@ class MultipleInvalid(Invalid):
             error.secret = value
 
         if value:
+            # ``args`` still holds the list the collection was built from, which
+            # a pickle carries and which may have gained errors since.
+            self.args = (self.errors,)
             self._drop_attachments()
 
     @property

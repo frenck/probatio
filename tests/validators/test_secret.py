@@ -280,6 +280,18 @@ def test_secret_canonical_dropped_by_an_alias_is_redacted() -> None:
     assert LEAKED not in humanize_error(data, error)
 
 
+def test_secret_nested_missing_key_under_a_default_is_redacted() -> None:
+    """A missing key inside a secret's default is redacted, not exempted."""
+    inner = Schema({Required("token", msg=f"no token for {LEAKED}"): str, "user": str})
+    schema = Schema({Optional(Secret("creds"), default={"user": LEAKED}): inner})
+    error = _single_error(schema, {})
+
+    assert error.path == ["creds", "token"]
+    assert error.secret is True
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+
+
 def test_secret_marker_msg_does_not_reach_a_value_error() -> None:
     """A marker msg is only for the missing key; a bad value is still redacted."""
     schema = Schema({Required(Secret("pw"), msg="the password is required"): int})

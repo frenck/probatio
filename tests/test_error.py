@@ -268,6 +268,18 @@ def test_multiple_invalid_delegates_the_secret_flag() -> None:
     assert empty.secret is False
 
 
+def test_multiple_invalid_secret_rebinds_args() -> None:
+    """Marking a collection secret stops args holding the list it was built from."""
+    source = [TypeInvalid("boom", path=["pw"])]
+    multi = MultipleInvalid(source)
+    source.append(TypeInvalid("leaked: s3cr3t", path=["pw"]))
+
+    multi.secret = True
+
+    assert multi.args == (multi.errors,)
+    assert b"s3cr3t" not in pickle.dumps(multi)
+
+
 def test_setting_secret_scrubs_the_error() -> None:
     """Marking an error secret scrubs every surface that can quote the value."""
     err = RangeInvalid(

@@ -77,17 +77,21 @@ def _is_missing_key(error: Invalid, received: Mapping[Any, Any]) -> bool:
     marker ``msg``) or the catalog's, so it stays readable instead of being
     scrubbed down to "not a valid value", and the error is not marked secret.
 
-    Both halves are asked, not inferred. The error must be the one the engine
-    builds for an absent key: a value validator can raise
-    ``RequiredFieldInvalid`` too (``AtLeastOne`` does), about a value, or a
-    default, that is there. And the key must be absent from the input as
-    received: an alias that does not accept its canonical name drops a ``pw``
-    the caller did send, and ``humanize_error`` would print it.
+    This is asked, not inferred. The error must be the one the engine builds for
+    an absent key: a value validator can raise ``RequiredFieldInvalid`` too
+    (``AtLeastOne`` does), about a value or a default that is there. It must sit
+    at exactly ``[key]``: a nested mapping's error keeps its tag when the parent
+    key is prefixed, and then the parent's value (a default) is there. And the
+    key must be absent from the input as received: an alias that does not accept
+    its canonical name drops a ``pw`` the caller did send, and
+    ``humanize_error`` would print it.
     """
+    path = error.path
     return (
-        isinstance(error, RequiredFieldInvalid)
+        len(path) == 1
+        and isinstance(error, RequiredFieldInvalid)
         and error._absent_key  # noqa: SLF001
-        and error.path[0] not in received
+        and path[0] not in received
     )
 
 
