@@ -255,6 +255,24 @@ def test_safe_repr_marks_a_container_holding_itself() -> None:
     assert safe_repr(loop) == f"[{_HUGE_HEX}, ...]"
 
 
+def test_safe_repr_gives_up_on_deep_nesting() -> None:
+    """A huge integer nested thousands deep renders without a RecursionError."""
+    nested: list[object] = [_HUGE]
+    for _ in range(5000):
+        nested = [nested]
+    rendered = safe_repr(nested)
+    assert rendered.startswith("[[[")
+    assert "<list>" in rendered
+
+
+def test_safe_repr_names_a_value_too_deep_for_repr() -> None:
+    """A value too deep for repr itself renders as its type name."""
+    nested: list[object] = [1]
+    for _ in range(100_000):
+        nested = [nested]
+    assert safe_repr(nested) == "<list>"
+
+
 def test_safe_repr_and_str_pass_ordinary_values_through() -> None:
     """Values that print normally render exactly as repr and str would."""
     assert safe_repr("a") == "'a'"

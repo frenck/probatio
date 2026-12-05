@@ -161,6 +161,12 @@ CATALOG: dict[str, str] = {
 _MAX_LISTED_VALUES = 40
 
 
+# How deep ``safe_repr`` rebuilds nested containers before it gives up on one.
+# Each level costs a Python call frame (and a ``repr`` of what is below it), so
+# an input nested thousands deep would otherwise hit the recursion limit.
+_MAX_REBUILT_DEPTH = 50
+
+
 def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa: PLR0911 - one return per value shape
     """Return ``repr(value)``, writing an integer too long for it in hex.
 
@@ -171,10 +177,14 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     not raise, so it is written in hex, which has no limit. A container is
     rebuilt around its items only when its own ``repr`` refused; ``_inside``
     holds the containers being rebuilt, so one holding itself reads ``...``.
-    Anything else that refuses renders as its type's name.
+    Anything else that refuses renders as its type's name, and so does a value
+    nested too deep for ``repr`` or past ``_MAX_REBUILT_DEPTH``.
     """
     try:
         return repr(value)
+    except RecursionError:
+        # Nested too deep for ``repr`` itself; rebuilding would go deeper still.
+        return f"<{type(value).__name__}>"
     except ValueError:
         pass
 
@@ -182,6 +192,8 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
         return int.__format__(int.__int__(value), "#x")
     if id(value) in _inside:
         return "..."
+    if len(_inside) >= _MAX_REBUILT_DEPTH:
+        return f"<{type(value).__name__}>"
 
     inside = _inside | {id(value)}
     if isinstance(value, list):
