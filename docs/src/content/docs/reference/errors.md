@@ -56,8 +56,9 @@ the legacy output.
   [translation keys reference](/reference/translation-keys/)); `None` on a
   bare `Invalid` raised without one.
 - `placeholders`: the raw values the message interpolates, like `{"min": 10}`.
-- `as_dict()`: the structured layer rendered as a serializable dict, handy for a
-  JSON API.
+- `as_dict(*, path=None)`: the structured layer rendered as a dict that is safe
+  to JSON-encode, handy for a JSON API. See
+  [JSON-safe output](#json-safe-output) for how it converts values.
 
 Read `.path`, `.code`, and `.as_dict()` off a caught error. Remember the
 schema raises `MultipleInvalid`, so reach into `err.errors[0]`:
@@ -88,6 +89,67 @@ try:
     schema({"a": "x"})
 except MultipleInvalid as err:
     print(err.as_dict()["errors"][0]["code"])  # type
+```
+
+A collection nested inside another (a validator of your own can raise one) is
+flattened into the same list, depth first and in order, so every entry has the
+shape of a single error.
+
+### JSON-safe output
+
+The output of `as_dict()` passes `json.dumps` (and stricter encoders like
+orjson) for any error, whatever the schema keys and validator bounds are. The
+raw `path`, `context`, and `placeholders` can hold any Python object, so
+`as_dict()` converts a copy on the way out and leaves the error itself alone:
+
+- An enum member becomes its value, then converts by these same rules.
+- A path segment is always a `str`, an `int`, or a `bool`. A `bool` key stays a
+  JSON `true` or `false`. Anything else (a tuple key, a float key, `None`)
+  becomes `str(segment)`.
+- An integer outside the 64-bit range (below `-(2**63)` or above `2**64 - 1`)
+  becomes text, since orjson and JavaScript cannot carry it as a number.
+- In `context` and `placeholders`: a float that is `nan` or infinite becomes
+  text; a list or tuple becomes a list; a set becomes a list sorted by `repr`,
+  so the output is stable; a mapping gets `str` keys. Anything else (a `date`
+  bound, a `Decimal`) becomes `str(value)`. A container found inside itself
+  renders as `"..."` instead of recursing.
+- A trailing group segment is dropped from the path. An `Exclusive` or
+  `Inclusive` failure is about the mapping that holds the group, and the group
+  name is already in `placeholders["group"]`; as JSON, the segment would read
+  like a real key of the same name. The error's own `path` and `str(error)`
+  keep it.
+
+The `path` keyword renders the error as if it sat at a different path,
+converted the same way. `path=[]` renders it at the root; the default (`None`)
+keeps the error's own path. The error is not changed. On a `MultipleInvalid`,
+`path` applies to every error in the list.
+
+```python
+from enum import Enum
+
+from probatio import Exclusive, MultipleInvalid, Schema
+
+
+class Color(Enum):
+    RED = "red"
+
+
+schema = Schema(
+    {
+        "paint": {Color.RED: int},
+        Exclusive("cert", "auth"): str,
+        Exclusive("token", "auth"): str,
+    }
+)
+
+try:
+    schema({"paint": {Color.RED: "x"}, "cert": "a", "token": "b"})
+except MultipleInvalid as err:
+    paint, auth = err.errors
+    print(paint.as_dict()["path"])  # ['paint', 'red']
+    print(auth.path)  # [<auth>]
+    print(auth.as_dict()["path"])  # []
+    print(paint.as_dict(path=["request", "body"])["path"])  # ['request', 'body']
 ```
 
 To render a path the way `str(error)` does, use `render_path` from

@@ -718,7 +718,10 @@ class _MappingValidator:
                 RequiredFieldInvalid(
                     path=[VirtualPathComponent(group)],
                     translation_key="required_one_of",
-                    placeholders={"keys": plain_strings(keys)},
+                    # The template names only the keys; the group rides along so
+                    # a consumer of ``as_dict``, which drops the group segment
+                    # from the path, still learns which group failed.
+                    placeholders={"keys": plain_strings(keys), "group": group},
                 ),
             )
 
