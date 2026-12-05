@@ -265,12 +265,18 @@ def test_safe_repr_gives_up_on_deep_nesting() -> None:
     assert "<list>" in rendered
 
 
+class _TooDeep:
+    """Stand in for a structure too deep for repr on this interpreter."""
+
+    def __repr__(self) -> str:
+        # How deep repr can go depends on the build (3.15 and free-threaded
+        # builds guard the C stack, not a frame count), so raise directly.
+        raise RecursionError
+
+
 def test_safe_repr_names_a_value_too_deep_for_repr() -> None:
-    """A value too deep for repr itself renders as its type name."""
-    nested: list[object] = [1]
-    for _ in range(100_000):
-        nested = [nested]
-    assert safe_repr(nested) == "<list>"
+    """A value whose repr overflows the recursion limit renders as its type name."""
+    assert safe_repr(_TooDeep()) == "<_TooDeep>"
 
 
 def test_safe_repr_and_str_pass_ordinary_values_through() -> None:
