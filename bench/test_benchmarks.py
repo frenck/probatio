@@ -29,7 +29,7 @@ from enum import StrEnum
 from typing import Any
 
 import probatio
-from probatio._codegen import compile_mapping
+from probatio._codegen import _is_plain_dict_subclass, compile_mapping
 
 
 def _is_compiled(schema: probatio.Schema) -> bool:
@@ -385,6 +385,26 @@ def test_validate_nested_compiled(benchmark: Any) -> None:
     assert result["data"]["brightness"] == 200
 
 
+class _YamlMapping(dict[Any, Any]):
+    """A dict subclass that overrides nothing, the way a YAML loader hands one out."""
+
+
+# The nested payload as a YAML loader returns it: every mapping, the nested one
+# included, is a plain dict subclass. The generated code serves those too, and the
+# result keeps the subclass, so this tracks that path against the plain-dict one.
+NESTED_YAML_PAYLOAD = _YamlMapping(
+    entity_id="light.kitchen",
+    data=_YamlMapping(brightness="200", rgb=[255, 0, 0]),
+)
+
+
+def test_validate_nested_dict_subclass_compiled(benchmark: Any) -> None:
+    """Validate the nested mapping, given as dict subclasses, through generated code."""
+    result = benchmark(NESTED_COMPILED, NESTED_YAML_PAYLOAD)
+    assert type(result["data"]) is _YamlMapping
+    assert result["data"]["brightness"] == 200
+
+
 # A composed schema: a pre-built Schema instance reused as a mapping value, the
 # way large applications (Home Assistant among them) assemble config schemas from
 # shared pieces. The nested Schema goes through the callable-wrapping path rather
@@ -520,6 +540,9 @@ def test_compiled_benchmarks_use_the_generated_validator() -> None:
     assert _is_compiled(SERVICE_COMPILED)
     assert _is_compiled(LIST_COMPILED)
     assert _is_compiled(ENTITY_SERVICE_AUTO)
+    # The subclass benchmark only measures generated code if its payload type
+    # qualifies; one that does not would quietly measure the engine instead.
+    assert _is_plain_dict_subclass(_YamlMapping)
 
 
 def _combinator_schema() -> dict[Any, Any]:
