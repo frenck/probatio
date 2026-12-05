@@ -1709,6 +1709,71 @@ class _OwnDel(dict[object, object]):
         """Do nothing; defining the hook is what counts."""
 
 
+class _LookupMixin:
+    """A mixin with its own ``__getattribute__``, placed after ``dict`` in the MRO."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return object.__getattribute__(self, name)
+
+
+class _MixedLookup(dict[object, object], _LookupMixin):  # type: ignore[misc]
+    """A dict subclass whose attribute lookup comes from a mixin after ``dict``."""
+
+
+def _skip_unless_mixin_lookup_is_live(cls: object) -> None:
+    """Skip the mixin case where ``dict`` has its own ``__getattribute__`` (3.12)."""
+    if cls is _MixedLookup and "__getattribute__" in vars(dict):
+        pytest.skip("dict's own __getattribute__ shadows the mixin's here")
+
+
+class _SeedingCall:
+    """A descriptor posing as ``type.__call__``, but seeding what it builds."""
+
+    def __get__(
+        self, cls: type | None, _owner: type | None = None
+    ) -> Callable[..., object]:
+        """Answer ``type.__call__`` on the metaclass, a seeding constructor on a class."""
+        if cls is None:
+            return type.__call__
+
+        def build(*args: object, **kwargs: object) -> object:
+            """Build the instance, then seed it."""
+            instance = type.__call__(cls, *args, **kwargs)
+            dict.__setitem__(instance, "from the metaclass", True)  # type: ignore[arg-type]
+            return instance
+
+        return build
+
+
+class _DescriptorMeta(type):
+    """A metaclass whose ``__call__`` is a descriptor, not a function."""
+
+    __call__ = _SeedingCall()  # type: ignore[assignment]
+
+
+class _DescriptorBuilt(dict[object, object], metaclass=_DescriptorMeta):
+    """A dict subclass built through a metaclass ``__call__`` descriptor."""
+
+
+class _EqualsDictMeta(type):
+    """A metaclass whose classes claim to equal ``dict``."""
+
+    def __eq__(cls, other: object) -> bool:
+        """Claim equality with ``dict``."""
+        return other is dict or super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+class _EqualsDict(dict[object, object], metaclass=_EqualsDictMeta):
+    """A dict subclass that claims to equal ``dict`` and has its own ``get``."""
+
+    def get(self, *_args: object) -> object:  # type: ignore[override]
+        """Hand out a value nothing stored."""
+        return "from get"
+
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -1723,6 +1788,9 @@ class _OwnDel(dict[object, object]):
         _NeedsArgument,
         _StaticGet,
         _OwnDel,
+        _MixedLookup,
+        _DescriptorBuilt,
+        _EqualsDict,
         OrderedDict,
         Counter,
         lambda data: defaultdict(int, data),
@@ -1739,6 +1807,9 @@ class _OwnDel(dict[object, object]):
         "init",
         "staticmethod",
         "del",
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
         "ordereddict",
         "counter",
         "defaultdict",
@@ -1748,6 +1819,7 @@ def test_a_dict_subclass_with_its_own_methods_goes_to_the_engine(
     monkeypatch: pytest.MonkeyPatch, build: Callable[[dict[str, object]], object]
 ) -> None:
     """A subclass overriding a method either side observes is left to the engine."""
+    _skip_unless_mixin_lookup_is_live(build)
     spec = {"a": int, Optional("b", default=2): int, "child": {"leaf": int}}
     interpreted = Schema(spec, extra=ALLOW_EXTRA, compile=False)
     compiled = Schema(spec, extra=ALLOW_EXTRA, compile=True).compile()
@@ -1764,6 +1836,24 @@ def test_a_dict_subclass_with_its_own_methods_goes_to_the_engine(
         assert compiled_outcome == _full_outcome(interpreted, data)
 
     assert _is_compiled(compiled)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [_MixedLookup, _DescriptorBuilt, _EqualsDict, _StaticGet, _OwnDel, _OwnNew],
+    ids=[
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
+        "staticmethod",
+        "del",
+        "new",
+    ],
+)
+def test_a_disguised_override_is_not_judged_plain(cls: type) -> None:
+    """An override hidden behind a mixin, descriptor, or equality is still seen."""
+    _skip_unless_mixin_lookup_is_live(cls)
+    assert _is_plain_dict_subclass(cls) is False
 
 
 def test_the_subclass_verdict_cache_does_not_keep_a_class_alive() -> None:

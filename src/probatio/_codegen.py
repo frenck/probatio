@@ -79,7 +79,7 @@ from probatio.error import Invalid
 from probatio.markers import Undefined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from probatio._engine import _Candidate
 
@@ -129,15 +129,37 @@ _JUDGED_CLASSES: dict[int, weakref.ref[type]] = {}
 _PLAIN_DICT_SUBCLASS_IDS: set[int] = set()
 
 
+# A class's MRO and namespace, read through ``type``'s own descriptors: a metaclass
+# can intercept ``cls.__mro__`` or ``vars(cls)``, but not these.
+_CLASS_MRO = type.__dict__["__mro__"]
+_CLASS_NAMESPACE = type.__dict__["__dict__"]
+
+
+def _defined_by(cls: type, name: str) -> type | None:
+    """Return the class in ``cls``'s MRO whose own namespace provides ``name``.
+
+    This is the class attribute lookup finds the name on, without running that
+    lookup: a descriptor or a metaclass hook stays a plain namespace entry here.
+    """
+    mro: tuple[type, ...] = _CLASS_MRO.__get__(cls)
+    for base in mro:
+        namespace: Mapping[str, object] = _CLASS_NAMESPACE.__get__(base)
+        if name in namespace:
+            return base
+    return None
+
+
 def _is_plain_dict_subclass(cls: type) -> bool:
     """Report whether ``cls`` is a dict subclass the generated mapping code can serve.
 
-    That is one where no class ahead of ``dict`` in its MRO defines any of the dict
-    methods either side observes, read from each class's own namespace so a
-    descriptor (a ``staticmethod``, say) counts as the override it is. It also has
-    no ``__missing__`` (which would turn a missing key into a value), no ``__del__``
+    That is one where every dict method either side observes still resolves to
+    ``dict`` (or ``object``, for the ones dict inherits), whether an override sits
+    ahead of ``dict`` in the MRO or in a mixin after it, and a descriptor (a
+    ``staticmethod``, say) counts as the override it is. It also has no
+    ``__missing__`` (which would turn a missing key into a value), no ``__del__``
     (which would see the instance thrown away when the engine takes over), and a
-    metaclass that leaves instance creation to ``type``. Anything else, an
+    metaclass whose ``__call__`` is ``type``'s own. Every class is compared by
+    identity, so a class claiming to equal ``dict`` gains nothing. Anything else, an
     ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
 
     The verdict is per class and cached. A dict method assigned onto the class after
@@ -151,13 +173,12 @@ def _is_plain_dict_subclass(cls: type) -> bool:
         return False
 
     verdict = (
-        issubclass(cls, dict)
-        and not hasattr(cls, "__missing__")
-        and not hasattr(cls, "__del__")
-        and type(cls).__call__ is type.__call__
-        and not any(
-            name in vars(base)
-            for base in cls.__mro__[: cls.__mro__.index(dict)]
+        any(base is dict for base in _CLASS_MRO.__get__(cls))
+        and _defined_by(cls, "__missing__") is None
+        and _defined_by(cls, "__del__") is None
+        and _defined_by(type(cls), "__call__") is type
+        and all(
+            (owner := _defined_by(cls, name)) is dict or owner is object
             for name in _OBSERVED_DICT_METHODS
         )
     )
