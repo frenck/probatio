@@ -10,6 +10,7 @@ import pytest
 
 from probatio import (
     Alias,
+    All,
     AtLeastOne,
     Coerce,
     DataclassSchema,
@@ -19,6 +20,7 @@ from probatio import (
     Key,
     MultipleInvalid,
     Optional,
+    Remove,
     Required,
     RequiredFieldInvalid,
     Schema,
@@ -220,14 +222,16 @@ def test_secret_redacts_a_collection_a_validator_nests() -> None:
 
 
 def test_secret_missing_required_key_keeps_its_message() -> None:
-    """A missing required secret has no value to hide and is not redacted."""
+    """A missing required secret keeps its message, and is still flagged secret."""
     schema = Schema({Required(Secret("pw")): str})
     error = _single_error(schema, {})
 
     assert error.msg == "required key not provided"
-    assert error.secret is False
+    assert error.secret is True
     assert error.code == "required"
-    assert humanize_error({}, error) == "required key not provided at 'pw'. Got None"
+    assert humanize_error({}, error) == (
+        "required key not provided at 'pw'. Got <redacted>"
+    )
 
 
 def test_secret_forbidden_key_is_redacted() -> None:
@@ -290,6 +294,16 @@ def test_secret_nested_missing_key_under_a_default_is_redacted() -> None:
     assert error.secret is True
     for surface in _surfaces(error):
         assert LEAKED not in surface
+
+
+def test_secret_removed_by_an_earlier_step_is_not_printed() -> None:
+    """A secret an earlier All step removed is not printed by humanize_error."""
+    data = {"pw": LEAKED}
+    schema = Schema(All({Remove("pw"): str}, {Required(Secret("pw")): str}))
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert LEAKED not in humanize_error(data, caught.value)
 
 
 def test_secret_marker_msg_does_not_reach_a_value_error() -> None:

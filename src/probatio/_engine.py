@@ -70,28 +70,25 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
-def _is_missing_key(error: Invalid, received: Mapping[Any, Any]) -> bool:
-    """Whether an error under a secret key reports the key missing from the input.
+def _is_missing_key(error: Invalid) -> bool:
+    """Whether an error under a secret key is the engine's own missing-key error.
 
-    That error has no value to hide. Its message is the schema author's (a
-    marker ``msg``) or the catalog's, so it stays readable instead of being
-    scrubbed down to "not a valid value", and the error is not marked secret.
+    Its message is the catalog's or the schema author's (a marker ``msg``), never
+    the value, so redaction only flags it: the message stays readable instead of
+    being scrubbed down to "not a valid value", and ``humanize_error`` still
+    shows ``<redacted>``, because the data it is handed may hold the value (an
+    alias that refused its canonical name, or an earlier step that removed it).
 
     This is asked, not inferred. The error must be the one the engine builds for
     an absent key: a value validator can raise ``RequiredFieldInvalid`` too
-    (``AtLeastOne`` does), about a value or a default that is there. It must sit
-    at exactly ``[key]``: a nested mapping's error keeps its tag when the parent
-    key is prefixed, and then the parent's value (a default) is there. And the
-    key must be absent from the input as received: an alias that does not accept
-    its canonical name drops a ``pw`` the caller did send, and
-    ``humanize_error`` would print it.
+    (``AtLeastOne`` does), about a value or a default that is there. And it must
+    sit at exactly ``[key]``: a nested mapping's error keeps its tag when the
+    parent key is prefixed, and then the parent's value (a default) is there.
     """
-    path = error.path
     return (
-        len(path) == 1
+        len(error.path) == 1
         and isinstance(error, RequiredFieldInvalid)
         and error._absent_key  # noqa: SLF001
-        and path[0] not in received
     )
 
 
@@ -306,9 +303,6 @@ class _MappingValidator:
         # implementations validate too, but rebuild as a plain dict.
         data_type = type(data)
 
-        # The input as the caller sent it, before aliases rename or drop keys;
-        # redaction asks it whether a secret key was really absent.
-        received = data
         if self._alias_lookup:
             data = self._resolve_aliases(data)
 
@@ -371,7 +365,7 @@ class _MappingValidator:
 
             if errors:
                 if self._secret_keys:
-                    self._redact_secrets(errors, received)
+                    self._redact_secrets(errors)
                 # A copy, so emptying the list below leaves ``args`` intact.
                 raise MultipleInvalid(list(errors))
 
@@ -380,9 +374,7 @@ class _MappingValidator:
             # On every way out, a raising default factory included; see ``Invalid``.
             errors.clear()
 
-    def _redact_secrets(
-        self, errors: list[Invalid], received: Mapping[Any, Any]
-    ) -> None:
+    def _redact_secrets(self, errors: list[Invalid]) -> None:
         """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
@@ -394,11 +386,13 @@ class _MappingValidator:
         """
         for error in errors:
             path = error.path
-            if (
-                path
-                and path[0] in self._secret_keys
-                and not _is_missing_key(error, received)
-            ):
+            if not path or path[0] not in self._secret_keys:
+                continue
+
+            if _is_missing_key(error):
+                # Flag without scrubbing: there is nothing in it to scrub.
+                error._secret = True  # noqa: SLF001
+            else:
                 error.secret = True
 
     def _resolve_aliases(self, data: Mapping[Any, Any]) -> dict[Any, Any]:

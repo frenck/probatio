@@ -198,9 +198,10 @@ rejected it. The path is the one part that can still come from the value: when a
 secret holds a structure, an error inside it is reported at the keys and indices
 that lead there (`tokens.prod` for a bad entry in a `Secret("tokens")` mapping).
 Keep secret material in values, not in the keys of a secret mapping. A missing
-required secret key is not
-redacted (there is no value to hide), so it keeps `required key not provided`, or
-the marker's own `msg`.
+required secret key keeps `required key not provided`, or the marker's own `msg`,
+since neither quotes a value. It is still flagged secret, so `humanize_error`
+shows `<redacted>`: the data you hand it may hold the value under that key (an
+alias that refused its canonical name, or an earlier step that removed it).
 
 The redaction is targeted: only errors under the secret key are scrubbed, a
 sibling field's value still renders. Each redacted error also carries a `secret`

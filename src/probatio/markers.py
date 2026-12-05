@@ -384,8 +384,9 @@ class Secret(Marker):
     still reports the path and its ``code``, but its message is the generic ``not a
     valid value`` and its ``placeholders``, ``context``, and chained exceptions are
     dropped, because any of them can quote the value; ``humanize_error`` shows
-    ``<redacted>`` in place of it. A missing required key has no value to hide and
-    keeps its message (including this marker's ``msg``). The value itself passes
+    ``<redacted>`` in place of it. A missing required key keeps its message
+    (including this marker's ``msg``), since that never quotes a value, but is
+    still flagged ``secret``. The value itself passes
     through validation unchanged; ``Secret`` marks the key, it does not transform
     the value.
 

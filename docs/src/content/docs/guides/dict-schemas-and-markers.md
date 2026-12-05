@@ -272,8 +272,8 @@ is an optional, redacted key. Order does not matter. The marker names a concrete
 key, so `Secret(str)` (a type key) is refused at build time.
 
 Redaction covers validation errors only, the output a schema controls, not values
-you log yourself elsewhere. A missing required secret key has no value to hide, so
-it keeps `required key not provided` (or the marker's own `msg`). The `secret` flag
+you log yourself elsewhere. A missing required secret key keeps `required key not
+provided` (or the marker's own `msg`), since neither quotes a value. The `secret` flag
 rides on each redacted error (`err.errors[0].secret`, and in `as_dict()`), so a
 consumer building its own output from the input data can redact the same values.
 The [security guide](/project/security/) covers the threat model.
