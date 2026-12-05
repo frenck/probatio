@@ -70,22 +70,24 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
-def _is_missing_key(error: Invalid, data: Mapping[Any, Any]) -> bool:
-    """Whether an error under a secret key reports the key missing from ``data``.
+def _is_missing_key(error: Invalid, received: Mapping[Any, Any]) -> bool:
+    """Whether an error under a secret key reports the key missing from the input.
 
     That error has no value to hide. Its message is the schema author's (a
     marker ``msg``) or the catalog's, so it stays readable instead of being
     scrubbed down to "not a valid value", and the error is not marked secret.
-    The key's absence is asked of the data itself, not inferred from the error:
-    a value validator can raise ``RequiredFieldInvalid`` too (``AtLeastOne``
-    does), and then the key is present and its value must stay hidden. A
-    forbidden key is present as well, so it is marked like any other.
+
+    Both halves are asked, not inferred. The error must be the one the engine
+    builds for an absent key: a value validator can raise
+    ``RequiredFieldInvalid`` too (``AtLeastOne`` does), about a value, or a
+    default, that is there. And the key must be absent from the input as
+    received: an alias that does not accept its canonical name drops a ``pw``
+    the caller did send, and ``humanize_error`` would print it.
     """
-    path = error.path
     return (
-        len(path) == 1
-        and isinstance(error, RequiredFieldInvalid)
-        and path[0] not in data
+        isinstance(error, RequiredFieldInvalid)
+        and error._absent_key  # noqa: SLF001
+        and error.path[0] not in received
     )
 
 
@@ -300,6 +302,9 @@ class _MappingValidator:
         # implementations validate too, but rebuild as a plain dict.
         data_type = type(data)
 
+        # The input as the caller sent it, before aliases rename or drop keys;
+        # redaction asks it whether a secret key was really absent.
+        received = data
         if self._alias_lookup:
             data = self._resolve_aliases(data)
 
@@ -362,7 +367,7 @@ class _MappingValidator:
 
             if errors:
                 if self._secret_keys:
-                    self._redact_secrets(errors, data)
+                    self._redact_secrets(errors, received)
                 # A copy, so emptying the list below leaves ``args`` intact.
                 raise MultipleInvalid(list(errors))
 
@@ -371,7 +376,9 @@ class _MappingValidator:
             # On every way out, a raising default factory included; see ``Invalid``.
             errors.clear()
 
-    def _redact_secrets(self, errors: list[Invalid], data: Mapping[Any, Any]) -> None:
+    def _redact_secrets(
+        self, errors: list[Invalid], received: Mapping[Any, Any]
+    ) -> None:
         """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
@@ -386,7 +393,7 @@ class _MappingValidator:
             if (
                 path
                 and path[0] in self._secret_keys
-                and not _is_missing_key(error, data)
+                and not _is_missing_key(error, received)
             ):
                 error.secret = True
 
@@ -668,13 +675,13 @@ class _MappingValidator:
                 # A finalizer reaching here is required and unfilled: it has no
                 # default, or its default callable declined. A Required marker's
                 # own ``msg`` wins, matching voluptuous.
-                errors.append(
-                    RequiredFieldInvalid(
-                        candidate.msg,
-                        path=[candidate.key_schema],
-                        translation_key="required",
-                    ),
+                missing = RequiredFieldInvalid(
+                    candidate.msg,
+                    path=[candidate.key_schema],
+                    translation_key="required",
                 )
+                missing._absent_key = True  # noqa: SLF001
+                errors.append(missing)
 
     def _empty_exclusive_group(
         self,

@@ -788,6 +788,11 @@ class RequiredFieldInvalid(Invalid):
 
     default_code = "required"
 
+    # Set by the mapping engine on the error it builds for a key that is absent,
+    # so redaction can tell it from one a value validator raises (``AtLeastOne``
+    # raises this class about a value that is there).
+    _absent_key = False
+
 
 class ObjectInvalid(Invalid):
     """The value is not the expected object."""

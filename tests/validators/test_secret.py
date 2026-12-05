@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import pytest
 
 from probatio import (
+    Alias,
     AtLeastOne,
     Coerce,
     DataclassSchema,
@@ -19,6 +20,7 @@ from probatio import (
     MultipleInvalid,
     Optional,
     Required,
+    RequiredFieldInvalid,
     Schema,
     SchemaError,
     Secret,
@@ -242,6 +244,35 @@ def test_secret_required_field_error_from_a_value_is_redacted() -> None:
     """A RequiredFieldInvalid raised about a present value is still redacted."""
     data = {"creds": {"password": LEAKED}}
     schema = Schema({Secret("creds"): AtLeastOne("token")})
+    error = _single_error(schema, data)
+
+    assert error.secret is True
+    assert error.code == "required"
+    assert LEAKED not in humanize_error(data, error)
+
+
+def test_secret_default_failing_with_a_required_error_is_redacted() -> None:
+    """A secret default whose validator raises RequiredFieldInvalid is redacted."""
+
+    def reject(value: str) -> str:
+        """Reject the value with a required error that quotes it."""
+        msg = f"bad {value}"
+        raise RequiredFieldInvalid(msg)
+
+    schema = Schema({Optional(Secret("pw"), default=LEAKED): reject})
+    error = _single_error(schema, {})
+
+    assert error.secret is True
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+
+
+def test_secret_canonical_dropped_by_an_alias_is_redacted() -> None:
+    """A secret sent under a canonical name the alias refuses is not printed."""
+    data = {"pw": LEAKED}
+    schema = Schema(
+        {Alias(Secret("pw"), "password", required=True, accept_canonical=False): str}
+    )
     error = _single_error(schema, data)
 
     assert error.secret is True
