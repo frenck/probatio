@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextvars
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -40,6 +40,11 @@ _ENCODE_AS = "__probatio_encode_as__"
 # descriptor like ``MRO_OF``; zero means they have none.
 _DICT_OFFSET_OF = type.__dict__["__dictoffset__"]
 
+# A type's flags, read through ``type``'s own descriptor, and the one saying no
+# attribute can be set on it (``Py_TPFLAGS_IMMUTABLETYPE``).
+_FLAGS_OF = type.__dict__["__flags__"]
+_IMMUTABLE_TYPE = 1 << 8
+
 # The builtins a schema is mostly made of. Their instances have no ``__dict__``
 # and the classes take no new attributes, so neither the classes nor their
 # instances can carry the hook, and the encoders skip the lookup for them on
@@ -49,7 +54,27 @@ _PLAIN_TYPES = frozenset(
 )
 
 
-@dataclass
+_TAKEN = object()
+
+
+# What Probatio's own classes say about the hook, kept across encoder calls (see
+# ``_remember``). Keyed by ``id()`` like the per-call records, holding the
+# class so the ``id()`` stays its own: one for a class used as a schema, one
+# for the class of an instance.
+_LASTING_CLASSES: dict[int, tuple[Any, bool]] = {}
+_LASTING_INSTANCES: dict[int, tuple[type, bool, bool]] = {}
+
+
+@dataclass(slots=True)
+class _Answer:
+    """What the custom serializer said about one node, kept for one encoder call."""
+
+    node: Any
+    claimed: bool
+    # The rendering it gave, until a rendering takes it; ``_TAKEN`` after.
+    rendering: Any
+
+
 class _Descriptions:
     """What one encoder call learned about the ``__probatio_encode_as__`` hook.
 
@@ -62,21 +87,40 @@ class _Descriptions:
     by it alone, so its description must not matter, even when reading it would
     raise. ``carries`` says whether a class used as a schema holds the hook, and
     ``classes`` whether instances of a class may, judged without running any of
-    their code. ``answers`` holds what the serializer said
-    about such a node, asked once, so the checks that look ahead and the
-    rendering after them agree, and the serializer sees the node once. ``read``
+    their code. ``answers`` holds what the serializer said about such a node,
+    asked once, so the checks that look ahead and the rendering after them
+    agree, and the serializer sees the node once. The answer itself goes to
+    the first rendering only: the encoders add a key's ``description`` or
+    ``default`` to it, so a second rendering of the same node asks again for
+    its own, as it would without the hook. ``read``
     holds what ``description_of`` answered for each node, worked out once: the
     hook may be a ``property`` that is costly, or builds a new schema on every
-    read. ``active`` holds the nodes
-    whose description is being rendered right now.
+    read. ``active`` holds the nodes whose description is being rendered
+    right now.
+
+    It is its own scope: entering it makes it the active call's record, and
+    leaving restores the one before. One object, built and entered once per
+    encoder call, so a small schema pays little for it.
     """
 
-    custom: Any = None
-    carries: dict[int, tuple[Any, bool]] = field(default_factory=dict)
-    classes: dict[int, tuple[type, bool, bool]] = field(default_factory=dict)
-    answers: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    read: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    active: set[int] = field(default_factory=set)
+    __slots__ = ("_token", "active", "answers", "carries", "classes", "custom", "read")
+
+    def __init__(self, custom: Any = None) -> None:
+        """Start an empty record for a call with this ``custom_serializer``."""
+        self.custom = custom
+        self.carries: dict[int, tuple[Any, bool]] = {}
+        self.classes: dict[int, tuple[type, bool, bool]] = {}
+        self.answers: dict[int, _Answer] = {}
+        self.read: dict[int, tuple[Any, Any]] = {}
+        self.active: set[int] = set()
+
+    def __enter__(self) -> None:
+        """Make this the active call's record."""
+        self._token = _DESCRIPTIONS.set(self)
+
+    def __exit__(self, *_exc: object) -> None:
+        """Restore whatever record was in force before."""
+        _DESCRIPTIONS.reset(self._token)
 
 
 # The descriptions of the active encoder call. Each encoder sets a fresh one on
@@ -87,21 +131,16 @@ _DESCRIPTIONS: contextvars.ContextVar[_Descriptions | None] = contextvars.Contex
 )
 
 
-@contextmanager
-def describing_scope(custom: Any = None) -> Generator[None]:
+def describing_scope(custom: Any = None) -> _Descriptions:
     """Give one encoder call its own record of the descriptions it reads.
 
     ``custom`` is the call's ``custom_serializer``, offered each node that may
     carry a description before that description is read.
     """
-    token = _DESCRIPTIONS.set(_Descriptions(custom=custom))
-    try:
-        yield
-    finally:
-        _DESCRIPTIONS.reset(token)
+    return _Descriptions(custom)
 
 
-def description_of(node: Any) -> Any:
+def description_of(node: Any) -> Any:  # noqa: PLR0911 - fast paths first, on the hot path
     """Return the schema ``node`` asks the encoders to render in its place, or None.
 
     That is the node's ``__probatio_encode_as__`` (see ``EncodeAsHook``). A node
@@ -116,6 +155,17 @@ def description_of(node: Any) -> Any:
     if kind in _PLAIN_TYPES or (kind is type and node in _PLAIN_TYPES):
         return None
 
+    # The common node: an instance of a class whose say is known for good (see
+    # ``_remember``), answered before any per-call bookkeeping.
+    by_class = _LASTING_INSTANCES.get(id(kind))
+    if by_class is not None and not by_class[1]:
+        if not by_class[2]:
+            return None
+
+        # Neither Probatio's classes nor a builtin hide the ``__dict__``.
+        if _ENCODE_AS not in object.__getattribute__(node, "__dict__"):
+            return None
+
     state = _DESCRIPTIONS.get()
     if state is None:
         # Outside an encoder call there is no serializer, and nothing to
@@ -127,25 +177,23 @@ def description_of(node: Any) -> Any:
         return None
 
     # Most nodes are asked several times in one call (looked ahead at, then
-    # rendered), so the answer is kept whatever it was, a claim or no hook
-    # included.
+    # rendered), so an answer that took reading the hook, or asking the
+    # serializer, is kept whatever it was. One that can carry no hook is
+    # answered faster than it could be looked up.
     known = state.read.get(key)
-    if known is None:
-        known = (node, _description_in_call(state, node))
-        state.read[key] = known
+    if known is not None:
+        return known[1]
 
-    return known[1]
-
-
-def _description_in_call(state: _Descriptions, node: Any) -> Any:
-    """Read a node's description in an encoder call, after the serializer's say."""
     if not _carries(state, node):
         return None
 
-    if state.custom is not None and _answer(state, node) is not UNSUPPORTED:
-        return None
+    if state.custom is not None and _answer(state, node).claimed:
+        description = None
+    else:
+        description = _read_description(node)
 
-    return _read_description(node)
+    state.read[key] = (node, description)
+    return description
 
 
 def _carries(state: _Descriptions, node: Any) -> bool:
@@ -162,17 +210,17 @@ def _carries(state: _Descriptions, node: Any) -> bool:
     its own.
     """
     if isinstance(node, type):
-        known = state.carries.get(id(node))
+        known = _LASTING_CLASSES.get(id(node)) or state.carries.get(id(node))
         if known is None:
             known = (node, _read_description(node) is not None)
-            state.carries[id(node)] = known
+            _remember(state.carries, _LASTING_CLASSES, node, known)
         return known[1]
 
     cls = type(node)
-    by_class = state.classes.get(id(cls))
+    by_class = _LASTING_INSTANCES.get(id(cls)) or state.classes.get(id(cls))
     if by_class is None:
         by_class = (cls, *_class_may_carry(cls))
-        state.classes[id(cls)] = by_class
+        _remember(state.classes, _LASTING_INSTANCES, cls, by_class)
 
     _cls, in_class, has_own = by_class
     if in_class:
@@ -180,12 +228,46 @@ def _carries(state: _Descriptions, node: Any) -> bool:
     if not has_own:
         return False
 
+    return _ENCODE_AS in _own_dict(node)
+
+
+def _own_dict(node: Any) -> dict[str, Any] | tuple[()]:
+    """Return a node's own ``__dict__``, or an empty stand-in when it hides it."""
     try:
         own = object.__getattribute__(node, "__dict__")
     except (AttributeError, TypeError):
-        return False
+        return ()
 
-    return isinstance(own, dict) and _ENCODE_AS in own
+    return own if isinstance(own, dict) else ()
+
+
+def _remember(
+    per_call: dict[int, Any], lasting: dict[int, Any], cls: type, answer: Any
+) -> None:
+    """Keep what a class says for this call, or for good when it cannot change.
+
+    An immutable type (a builtin, like a function's) takes no new attribute,
+    so what it says holds forever. Probatio's own classes never set the hook in
+    their namespaces, and nothing in Probatio patches it onto them, so what they
+    say is kept across calls too: reading the namespaces again on every call is
+    most of what the hook costs the encoders. Someone patching the hook onto a
+    Probatio class after it was first encoded goes unseen; set it on an
+    instance, or a subclass, instead. A subclass is a class of its own, judged
+    on every call like any other.
+    """
+    if _FLAGS_OF.__get__(cls) & _IMMUTABLE_TYPE or defined_by_probatio(cls):
+        lasting[id(cls)] = answer
+    else:
+        per_call[id(cls)] = answer
+
+
+def defined_by_probatio(cls: type) -> bool:
+    """Whether a class is defined inside the ``probatio`` package."""
+    module = NAMESPACE_OF.__get__(cls).get("__module__")
+    # An exact ``str``: a subclass could answer the comparisons below itself.
+    return type(module) is str and (
+        module == "probatio" or module.startswith("probatio.")
+    )
 
 
 def _class_may_carry(cls: type) -> tuple[bool, bool]:
@@ -197,14 +279,15 @@ def _class_may_carry(cls: type) -> tuple[bool, bool]:
     return in_class, _DICT_OFFSET_OF.__get__(cls) != 0
 
 
-def _answer(state: _Descriptions, node: Any) -> Any:
+def _answer(state: _Descriptions, node: Any) -> _Answer:
     """Ask the call's custom serializer about ``node`` once, and remember it."""
     known = state.answers.get(id(node))
     if known is None:
-        known = (node, state.custom(node))
+        rendering = state.custom(node)
+        known = _Answer(node, rendering is not UNSUPPORTED, rendering)
         state.answers[id(node)] = known
 
-    return known[1]
+    return known
 
 
 def has_its_own_say(node: Any) -> bool:
@@ -220,7 +303,7 @@ def has_its_own_say(node: Any) -> bool:
         state is not None
         and state.custom is not None
         and _carries(state, node)
-        and _answer(state, node) is not UNSUPPORTED
+        and _answer(state, node).claimed
     ):
         return True
 
@@ -264,6 +347,19 @@ def describing(node: Any) -> Generator[None]:
         yield
     finally:
         active.discard(key)
+
+
+@contextmanager
+def describing_all(nodes: tuple[Any, ...]) -> Generator[None]:
+    """Mark each of ``nodes`` as having its description rendered, until the block ends."""
+    if not nodes:
+        yield
+        return
+
+    with ExitStack() as stack:
+        for node in nodes:
+            stack.enter_context(describing(node))
+        yield
 
 
 @contextmanager
@@ -351,7 +447,13 @@ def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
 
     state = _DESCRIPTIONS.get()
     if state is not None and state.custom is custom and _carries(state, node):
-        result = _answer(state, node)
+        known = _answer(state, node)
+        if not known.claimed:
+            return None
+
+        result, known.rendering = known.rendering, _TAKEN
+        if result is _TAKEN:
+            result = custom(node)
     else:
         result = custom(node)
     if result is UNSUPPORTED:

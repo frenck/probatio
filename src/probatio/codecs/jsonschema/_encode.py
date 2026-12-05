@@ -491,7 +491,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # the constraint ``from_json_schema`` reads back out of that keyword. Kept raw
     # and rendered only once it is known they are needed (see
     # ``property_names_for``).
-    variable_keys: list[Any] = []
+    variable_keys: list[MappingKey] = []
     # The raw keys as well. A rendered key schema cannot answer "does this cover
     # every property name": an unrepresentable callable renders ``{}`` exactly as
     # ``object`` does, and the two want opposite answers.
@@ -560,7 +560,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 _open("a required key matched by shape rather than by name")
 
             _record_variable_key(
-                name, value_schema, variable_values, variable_keys, variable_key_names
+                entry, value_schema, variable_values, variable_keys, variable_key_names
             )
             if isinstance(marker, Remove):
                 if may_match_a_name(name):
@@ -800,10 +800,10 @@ def _additional_properties(
 
 
 def _record_variable_key(
-    name: Any,
+    entry: MappingKey,
     value_schema: dict[str, Any],
     values: list[dict[str, Any]],
-    keys: list[Any],
+    keys: list[MappingKey],
     names: list[Any],
 ) -> None:
     """Record one variable key: its value schema, the key itself, and as a constraint.
@@ -814,9 +814,9 @@ def _record_variable_key(
     strict mode refused a mapping that renders exactly, as ``additionalProperties``.
     """
     values.append(value_schema)
-    names.append(name)
-    if not covers_every_property_name(name):
-        keys.append(name)
+    names.append(entry.name)
+    if not covers_every_property_name(entry.name):
+        keys.append(entry)
 
 
 def _decorate_property(prop: dict[str, Any], entry: MappingKey) -> dict[str, Any]:

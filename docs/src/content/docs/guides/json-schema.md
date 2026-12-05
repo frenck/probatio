@@ -183,8 +183,9 @@ the hook's result in the key's facets.
 ### Describing a callable
 
 A plain function is a black box to the encoders: `to_json_schema` renders it
-open (and strict refuses it), `to_field_list` raises, and `to_openapi` does the
-same unless the function's first parameter has a type hint it can read.
+open (and strict refuses it), and `to_field_list` raises. `to_openapi` renders
+the type hint on the function's first parameter when it can read one; without
+one it renders the function open too, and strict refuses it.
 The person who wrote the function knows what it validates to, though, and can
 say so once, on the function, with `__probatio_encode_as__`. It holds a Probatio
 schema (anything `Schema()` accepts), and every encoder renders that schema in
@@ -234,6 +235,9 @@ may carry `__probatio_json_format__`:
   instances) does not.
 - A subclass of a Probatio validator with its own `__call__`, which otherwise
   renders open (see [strict mode](#strict-mode)), renders its description.
+- A mapping key is read as its description written in place, markers
+  included: a key described as `Required("port")` is the required property
+  `port`.
 
 In one place a description is not quite the same as writing it in place. A
 `Unique` after a plain `[str]` in an `All` renders exactly, since nothing before

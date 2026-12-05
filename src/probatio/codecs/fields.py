@@ -28,6 +28,7 @@ from probatio.codecs._describe import (
     encoded_as,
     has_its_own_say,
 )
+from probatio.codecs._mapping_keys import resolve_described_key
 from probatio.codecs._shared import wraps_items
 from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
@@ -38,7 +39,6 @@ from probatio.markers import (
     Optional,
     Required,
     Undefined,
-    resolve_key,
 )
 from probatio.schema import Schema
 from probatio.validators import (
@@ -285,12 +285,12 @@ def _serialize_field(
     ``Exclusive`` carry their own flag in place of ``optional``, as
     voluptuous-serialize marks them.
     """
-    facets = resolve_key(key)
+    # A described key is read as what it stands for, markers and name alike.
+    facets = resolve_described_key(key)[0]
     marker = facets.marker
 
     field = dict(_serialize_value(value, custom))
-    # A described key is named by what it stands for.
-    field["name"] = encoded_as(facets.key)
+    field["name"] = facets.key
     if facets.description is not None:
         field["description"] = facets.description
     field["required"] = isinstance(marker, Required) or (marker is None and required)

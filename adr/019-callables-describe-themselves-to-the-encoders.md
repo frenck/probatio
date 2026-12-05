@@ -5,8 +5,9 @@
 
 **Context**: A plain callable is a black box to the encoders. `to_json_schema`
 renders it as an open `{}` (and `strict=True` raises), `to_field_list` raises
-`ValueError`, and `to_openapi` does the same unless the first parameter carries a
-type hint it can read. The only ways out were a `custom_serializer`
+`ValueError`, and `to_openapi` renders the type hint on its first parameter when it
+can read one, and otherwise an open `{}` (and `strict=True` raises). The only ways
+out were a `custom_serializer`
 passed on every call, or subclassing a built-in validator so the encoder
 recognizes the class. The first puts the knowledge with the consumer, so every
 consumer repeats it: Home Assistant carries two serializers that special-case the
@@ -49,6 +50,9 @@ already did this for a single keyword.
   never read. Then the description. Then everything read
   off the node itself, `__probatio_json_format__` and the class tables included.
   So a subclass with its own `__call__` that carries a description renders it.
+- A mapping key is read the same way: as its description written in place,
+  markers included. A key described as `Required("port")` is the required
+  property `port`, and an `Any` key's branches are read as theirs.
 - On a class used as a schema, only a value in the namespace of the class or a
   base counts (no metaclass), and a `property` there is ignored: it is for the
   instances.
@@ -72,7 +76,12 @@ already did this for a single keyword.
   of nodes being described, and reads each node's hook once, so a `property`
   that builds a schema runs once per call.
 - Validation, compiled schemas, code generation and the decoders never read the
-  attribute; the hot path is untouched. The encoders pay one cached `getattr`
-  per node.
+  attribute; the hot path is untouched. The encoders pay a lookup per node,
+  and per key. To keep that small, what Probatio's own classes say (no hook in
+  their namespaces) is remembered across encoder calls, as is what an immutable
+  builtin type says, since nothing can change it. Patching the hook onto a
+  Probatio class after it was first encoded therefore goes unseen; an instance,
+  or a subclass, carries it instead. Every other class is read again on every
+  call, and every instance's own `__dict__` always.
 - `custom_serializer` stays, for what a schema cannot say (a field-list type of
   the consumer's own) and for a consumer who wants another rendering.

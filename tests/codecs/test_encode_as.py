@@ -10,6 +10,7 @@ precedence, how the hook is read, recursion, and that validation never reads it.
 from __future__ import annotations
 
 import enum
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -24,7 +25,9 @@ from probatio import (
     Coerce,
     Email,
     EnsureList,
+    Exclusive,
     In,
+    Inclusive,
     Length,
     Lower,
     Match,
@@ -151,6 +154,14 @@ KEY_DESCRIPTIONS: dict[str, Any] = {
     "match": Match(r"^a"),
     "coerce": Coerce(str),
     "msg-str": Msg(str, "not a name"),
+    "required": Required("port"),
+    "optional-default": Optional("port", default=1),
+    "remove": Remove("x"),
+    "remove-shape": Remove(str),
+    "required-shape": Required(str),
+    "exclusive": Exclusive("port", "group"),
+    "inclusive": Inclusive("port", "group"),
+    "extra": probatio.Extra,
 }
 
 
@@ -160,6 +171,11 @@ KEY_CONTEXTS: dict[str, Callable[[Any], Any]] = {
     "key-required": lambda key: {Required(key): int},
     "key-optional-default": lambda key: {Optional(key, default=1): int},
     "key-beside-name": lambda key: {"a": str, key: int},
+    "key-any-branch": lambda key: {Required(AnyOf(key, "b")): int},
+    "key-in-msg-remove": lambda key: Schema(
+        All({Msg(key, "bad key"): int}, Length(min=1)), extra=REMOVE_EXTRA
+    ),
+    "key-beside-shape": lambda key: {key: int, Match(r"^z"): str},
     "key-remove-marker": lambda key: {Remove(key): int, "a": str},
     "key-allow": lambda key: Schema({key: int}, extra=ALLOW_EXTRA),
     "key-remove": lambda key: Schema({key: int}, extra=REMOVE_EXTRA),
@@ -269,29 +285,41 @@ def _outcome(
 _DOCUMENT_TYPES = (dict, list, tuple, str, int, float, bool, type(None))
 
 
-def _strictly_equal(left: Any, right: Any) -> bool:
-    """Compare two documents with their types: ``1``, ``True`` and ``1.0`` differ."""
+def _strictly_equal(left: Any, right: Any, spelled: tuple[str, str] = ("", "")) -> bool:
+    """Compare two documents with their types: ``1``, ``True`` and ``1.0`` differ.
+
+    ``spelled`` is how the described node prints, and how its description does.
+    """
     # A field list names a key by the key itself, which may be any object, and
-    # the nodes compared print the same.
+    # one holding the described node (an ``Any`` key) prints the node there.
     if not isinstance(left, _DOCUMENT_TYPES) or not isinstance(right, _DOCUMENT_TYPES):
-        return repr(left) == repr(right)
+        node, description = spelled
+        return repr(left) == repr(right) or (
+            bool(node) and repr(left).replace(node, description) == repr(right)
+        )
 
     if type(left) is not type(right):
         return False
 
     if isinstance(left, dict):
         return left.keys() == right.keys() and all(
-            _strictly_equal(value, right[key]) for key, value in left.items()
+            _strictly_equal(value, right[key], spelled) for key, value in left.items()
         )
 
     if isinstance(left, list | tuple):
-        return len(left) == len(right) and all(map(_strictly_equal, left, right))
+        return len(left) == len(right) and all(
+            _strictly_equal(item, other, spelled)
+            for item, other in zip(left, right, strict=True)
+        )
 
     return bool(left == right)
 
 
 def _same_outcome(
-    actual: tuple[Any, ...], expected: tuple[Any, ...], node: Any
+    actual: tuple[Any, ...],
+    expected: tuple[Any, ...],
+    node: Any,
+    description: Any = None,
 ) -> bool:
     """Whether two outcomes agree, reading a message only up to where it names ``node``.
 
@@ -302,7 +330,10 @@ def _same_outcome(
         return False
 
     if actual[0] == "document":
-        return _strictly_equal(actual[1], expected[1])
+        spelled = (
+            (repr(node), repr(description)) if description is not None else ("", "")
+        )
+        return _strictly_equal(actual[1], expected[1], spelled)
 
     names = [name for name in _names_of(node) if name in actual[2]]
     if not names:
@@ -343,7 +374,11 @@ def _assert_renders_as_written(
             assert "Unique" in actual[2], (name, actual)
             continue
 
-        assert _same_outcome(actual, expected, described), (name, actual, expected)
+        assert _same_outcome(actual, expected, described, description), (
+            name,
+            actual,
+            expected,
+        )
 
 
 @pytest.mark.parametrize("context", CONTEXTS)
@@ -447,12 +482,70 @@ def test_a_claimed_node_renders_as_any_claimed_callable(
         assert _same_outcome(actual, expected, described), (name, actual, expected)
 
 
+# Descriptions that wrap the very node they describe. Rendering marks the node
+# while its description renders, so the inner one is the opaque callable it is,
+# and every look-ahead that follows descriptions must stop there too.
+SELF_WRAPPING: dict[str, Callable[[Any], Any]] = {
+    "msg": lambda node: Msg(node, "bad"),
+    "all": All,
+    "maybe": Maybe,
+    "schema": Schema,
+    "any": lambda node: AnyOf(node, "b"),
+    "required": Required,
+}
+
+
+def _within_seconds(work: Callable[[], Any], seconds: float = 10) -> Any:
+    """Run ``work``, and fail rather than hang when it does not finish in time."""
+    result: list[Any] = []
+    worker = threading.Thread(target=lambda: result.append(work()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), "the encoder did not terminate"
+    return result[0]
+
+
+@pytest.mark.parametrize("context", [*CONTEXTS, *KEY_CONTEXTS])
+@pytest.mark.parametrize("shape", SELF_WRAPPING)
+def test_a_description_wrapping_its_own_node_renders_as_written(
+    shape: str, context: str
+) -> None:
+    """A node described as a wrapper around itself renders as that wrapper around an opaque node."""
+    place = {**CONTEXTS, **KEY_CONTEXTS}[context]
+    wrap = SELF_WRAPPING[shape]
+    described = _Plain()
+    described.__probatio_encode_as__ = wrap(described)  # type: ignore[attr-defined]
+    plain = _Plain()
+
+    for name, encode in ENCODERS.items():
+        actual = _within_seconds(lambda: _outcome(encode, place(described)))  # noqa: B023
+        if shape == "schema" and context in KEY_CONTEXTS:
+            # A ``Schema`` is unhashable, so it cannot be written as a key to
+            # compare with: terminating is the property here.
+            continue
+
+        written = wrap(plain)
+        expected = _outcome(encode, place(written))
+        assert _same_outcome(actual, expected, described, written), (
+            name,
+            actual,
+            expected,
+        )
+
+
+# The validators the encoders look ahead at, each claimed with a field of its own
+# that a look-ahead could wrongly read, merge or replace.
+_LOOKED_AHEAD_AT = (Clamp, EnsureList, Unique, Range, Length, Msg)
+
+
 def _claims_the_builtins(node: Any) -> Any:
-    """Claim ``int`` and ``str``, and defer on everything else."""
+    """Claim ``int``, ``str`` and the looked-ahead-at validators; defer on the rest."""
     if node is int:
         return {"x-int": True}
     if node is str:
         return {"x-str": True, "valueMin": 2}
+    if type(node) in _LOOKED_AHEAD_AT:
+        return {f"x-{type(node).__name__}": True, "valueMin": 3}
     return UNSUPPORTED
 
 
@@ -466,8 +559,9 @@ def test_a_claim_inside_the_description_renders_as_written(
         CONTEXTS[context],
         DESCRIPTIONS[description],
         _described,
+        # The serializer claims the ``Unique``, so no strict refusal is left
+        # to tell the two apart: the exemption cells render as written too.
         custom=_claims_the_builtins,
-        unique_exemption=(description, context) in _UNIQUE_EXEMPTIONS,
     )
 
 
@@ -661,6 +755,34 @@ def test_custom_serializer_sees_a_described_node_once_per_call() -> None:
         seen.clear()
         encode(All(part, Length(min=1)), custom_serializer=custom)
         assert sum(node is part for node in seen) == 1
+
+
+class _Proxy:
+    """A validator with a ``__getattr__``, which may carry a description, but has none."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(name)
+
+    def __call__(self, value: Any) -> Any:
+        return value
+
+
+@pytest.mark.parametrize("encode", ENCODERS.values(), ids=ENCODERS)
+@pytest.mark.parametrize("node", [_Proxy(), _described(int)], ids=["proxy", "hook"])
+def test_each_rendering_of_a_claimed_node_gets_its_own_answer(
+    encode: Callable[..., Any], node: Any
+) -> None:
+    """One key's annotations never leak into another rendering of the same node."""
+
+    def custom(candidate: Any) -> Any:
+        return {"type": "string"} if candidate is node else UNSUPPORTED
+
+    schema = {Optional("a", description="A", default="x"): node, "b": node}
+    rendered = encode(schema, custom)
+    if isinstance(rendered, list):
+        assert rendered[1] == {"type": "string", "name": "b", "required": False}
+    else:
+        assert rendered["properties"]["b"] == {"type": "string"}
 
 
 def test_custom_serializer_claims_a_wildcard_value() -> None:
@@ -993,3 +1115,41 @@ def test_the_hook_is_read_outside_an_encoder_call() -> None:
     with describing(described):
         assert description_of(described) is None
     assert description_of(described) is int
+
+
+def test_a_probatio_instance_is_read_after_its_class_was_seen() -> None:
+    """Knowing a Probatio class carries no hook still reads each instance's own."""
+    to_json_schema(Range(min=1))
+    described = Range(min=1)
+    described.__probatio_encode_as__ = str  # type: ignore[attr-defined]
+
+    assert to_json_schema(described) == {"type": "string"}
+    assert to_json_schema(Range(min=1)) == {"type": "number", "minimum": 1}
+
+
+def test_a_subclass_of_a_probatio_class_is_judged_on_its_own() -> None:
+    """A subclass setting the hook in its namespace is read after its base was seen."""
+    to_json_schema(Range(min=1))
+
+    class Port(Range):
+        """A ``Range`` describing itself through its class."""
+
+        __probatio_encode_as__ = str
+
+    assert to_json_schema(Port(min=1)) == {"type": "string"}
+    assert to_json_schema(Port) == {"type": "string"}
+
+
+def test_a_class_outside_probatio_is_read_again_on_every_call() -> None:
+    """A hook set on a user's class after it was first encoded is seen."""
+
+    class Port(Range):
+        """A ``Range`` that learns its description later."""
+
+    port = Port(min=1)
+    assert to_json_schema(port) == {"type": "number", "minimum": 1}
+    before = to_json_schema(Port)
+
+    Port.__probatio_encode_as__ = str  # type: ignore[attr-defined]
+    assert to_json_schema(port) == {"type": "string"}
+    assert to_json_schema(Port) == {"type": "string"} != before

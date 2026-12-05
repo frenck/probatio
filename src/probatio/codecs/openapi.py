@@ -941,7 +941,7 @@ def _record_variable_key(
 
 def _oa_property_names(
     key_names: list[Any],
-    constraining_keys: list[Any],
+    constraining_keys: list[MappingKey],
     custom: Any,
     version: str,
     *,
@@ -993,7 +993,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # ...and the keys that do not cover every name, which become
     # ``propertyNames``. Kept raw and rendered only once it is known they are
     # needed (see ``property_names_for``).
-    constraining_keys: list[Any] = []
+    constraining_keys: list[MappingKey] = []
     # The variable keys that keep what they match. A ``Remove`` is left out: it
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
@@ -1129,7 +1129,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 # A universal key is no constraint. It constrains nothing, and
                 # ``Extra`` has no leaf form, so rendering it would report a
                 # widening that is not happening.
-                constraining_keys.append(pkey)
+                constraining_keys.append(entry)
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):
                     removing_keys.append(pkey)

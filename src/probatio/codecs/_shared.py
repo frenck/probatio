@@ -26,18 +26,23 @@ if TYPE_CHECKING:
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._describe import (
     claimed_on_the_way,
+    defined_by_probatio,
     describing,
+    describing_all,
     description_of,
     encoded_as,
 )
-from probatio.codecs._mapping_keys import KeyKind, literal_any_names
+from probatio.codecs._mapping_keys import (
+    KeyKind,
+    literal_any_names,
+    resolve_described_key,
+)
 from probatio.markers import (
     UNDEFINED,
     Extra,
     Forbidden,
     Remove,
     Self,
-    resolve_key,
 )
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
@@ -152,19 +157,10 @@ def overridden_base(node: Any) -> type | None:
     """
     mro = MRO_OF.__get__(type(node))
     owner = next((cls for cls in mro if "__call__" in NAMESPACE_OF.__get__(cls)), None)
-    if owner is None or _defined_by_probatio(owner):
+    if owner is None or defined_by_probatio(owner):
         return None
 
-    return next((cls for cls in mro if _defined_by_probatio(cls)), None)
-
-
-def _defined_by_probatio(cls: type) -> bool:
-    """Whether a class is defined inside the ``probatio`` package."""
-    module = NAMESPACE_OF.__get__(cls).get("__module__")
-    # An exact ``str``: a subclass could answer the comparisons below itself.
-    return type(module) is str and (
-        module == "probatio" or module.startswith("probatio.")
-    )
+    return next((cls for cls in mro if defined_by_probatio(cls)), None)
 
 
 def overridden_call(node: Any, base: type) -> str:
@@ -838,8 +834,12 @@ def covers_every_property_name(key: Any) -> bool:
     # it universal and keep a value schema that rejects keys the mapping accepts.
     # ``DataclassSchema`` and ``TypedDictSchema`` are two such subclasses already.
     # A described key matches what its description matches, so it is read as that.
+    # A description can wrap its own node (``Msg(f, ...)``), so a wrapper seen
+    # twice ends the walk: the key is then the opaque callable it is.
+    seen: set[int] = set()
     key = encoded_as(key)
-    while type(key) in (Msg, Schema):
+    while type(key) in (Msg, Schema) and id(key) not in seen:
+        seen.add(id(key))
         key = encoded_as(key.validator if type(key) is Msg else key.schema)
 
     return key is Extra or key is str or key is object
@@ -871,7 +871,7 @@ def report_unpaired_values(
 
 def property_names_for(
     key_names: list[Any],
-    constraining_keys: list[Any],
+    constraining_keys: list[MappingKey],
     *,
     render: Callable[[Any], dict[str, Any]],
     every_name_reaches_them: bool,
@@ -880,7 +880,7 @@ def property_names_for(
     """Return the ``propertyNames`` a mapping's variable keys add up to, or None.
 
     ``key_names`` are the variable keys themselves and ``constraining_keys`` the
-    ones still standing that do not cover every name, which ``render`` turns into
+    entries of those still standing that do not cover every name, which ``render`` turns into
     key schemas in the encoder's own spelling. The raw keys answer "does this
     cover every property name": an unrepresentable callable renders ``{}``
     exactly as ``object`` does, and the two want opposite answers.
@@ -906,7 +906,11 @@ def property_names_for(
     if any(map(covers_every_property_name, key_names)):
         return None
 
-    key_schemas = [render(key) for key in constraining_keys]
+    key_schemas = []
+    for entry in constraining_keys:
+        # Rendered with the key's own descriptions in force, as a value's are.
+        with describing_all(entry.followed):
+            key_schemas.append(render(entry.name))
     combined = _combined_key_schema(key_schemas, widen=widen)
     if combined is not None and not every_name_reaches_them:
         # Its open-schema return is not wanted here, only the strict refusal.
@@ -1195,7 +1199,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         # unless a ``Remove`` key sits beside it and drops what it matches.
         # A marker around either key is looked through: it changes presence
         # rules, not which names the key matches.
-        keys = [resolve_key(key) for key in node]
+        keys = [resolve_described_key(key)[0] for key in node]
         keeps_every_key = any(
             covers_every_property_name(facets.key) for facets in keys
         ) and not any(isinstance(facets.marker, Remove) for facets in keys)
@@ -2287,6 +2291,10 @@ def root_wrappers(schema: Any) -> frozenset[int]:
     A described node renders as its description in its place, so a wrapper it
     is described as is one of these too.
     """
+    if description_of(schema) is None and not isinstance(schema, Schema | Msg):
+        # The usual root, a bare mapping, which nothing wraps.
+        return frozenset()
+
     wrappers: set[int] = set()
     seen: set[int] = set()
     # A wrapper that holds itself would never end; the encoder reports that cycle
