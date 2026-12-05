@@ -265,8 +265,9 @@ class Invalid(Error):
         scrubs the error: the message becomes the generic ``not a valid value``
         (``translation_key`` ``not_a_valid_value``), ``placeholders`` and
         ``context`` empty, and the chained ``__cause__`` and ``__context__`` are
-        dropped, because any of them can quote the value. ``code``, ``path``, and
-        ``error_type`` stay, so a caller still learns which field failed and how.
+        dropped (along with any ``add_note`` notes), because any of them can quote
+        the value. ``code``, ``path``, and ``error_type`` stay, so a caller still
+        learns which field failed and how.
         ``humanize_error`` shows ``<redacted>`` instead of the value.
 
         Redaction is one-way: setting the flag back to ``False`` only clears the
@@ -295,11 +296,20 @@ class Invalid(Error):
         self._placeholders = None
         self._context = None
 
-        # A chained exception's own message can quote the value too
-        # (``int("s3cr3t")`` says so), and a logged traceback prints it.
+        self._drop_attachments()
+
+    def _drop_attachments(self) -> None:
+        """Drop what rides along with the error and is printed with it.
+
+        A chained exception's own message can quote the value (``int("s3cr3t")``
+        says so), and so can a note added with ``add_note``; a logged traceback
+        prints both, and a pickle carries the notes.
+        """
         self.__cause__ = None
         self.__context__ = None
         self.__suppress_context__ = True
+        if hasattr(self, "__notes__"):
+            del self.__notes__
 
     @property
     def code(self) -> str | None:
@@ -718,9 +728,7 @@ class MultipleInvalid(Invalid):
             error.secret = value
 
         if value:
-            self.__cause__ = None
-            self.__context__ = None
-            self.__suppress_context__ = True
+            self._drop_attachments()
 
     @property
     def code(self) -> str | None:

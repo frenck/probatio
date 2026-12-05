@@ -245,6 +245,8 @@ def test_multiple_invalid_delegates_the_secret_flag() -> None:
     nested_leaf = TypeInvalid("deep: 42", path=["pw", "inner"])
     multi = MultipleInvalid([first, second, MultipleInvalid([nested_leaf])])
     multi.__cause__ = ValueError("cause: 42")
+    multi.add_note("note: 42")
+    first.add_note("note: 42")
     assert multi.secret is False
     multi.secret = True
     assert first.secret is True
@@ -254,6 +256,8 @@ def test_multiple_invalid_delegates_the_secret_flag() -> None:
     assert "42" not in repr(multi)
     assert multi.__cause__ is None
     assert multi.__suppress_context__ is True
+    assert not hasattr(multi, "__notes__")
+    assert not hasattr(first, "__notes__")
     # Clearing the flag reaches every error too, and redacts nothing.
     multi.secret = False
     assert not any(error.secret for error in (first, second, nested_leaf))
@@ -278,8 +282,11 @@ def test_setting_secret_scrubs_the_error() -> None:
     )
     err.__cause__ = ValueError("invalid literal for int(): 's3cr3t'")
     err.__context__ = err.__cause__
+    err.add_note("rejected credential: s3cr3t")
 
     err.secret = True
+
+    assert not hasattr(err, "__notes__")
 
     assert err.secret is True
     for surface in (

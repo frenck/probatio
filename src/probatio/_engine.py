@@ -70,17 +70,23 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
-def _carries_no_value(error: Invalid) -> bool:
-    """Whether an error under a secret key is about a missing key, not a value.
+def _is_missing_key(error: Invalid, data: Mapping[Any, Any]) -> bool:
+    """Whether an error under a secret key reports the key missing from ``data``.
 
-    A missing required key is reported at exactly ``[key]`` by the engine
-    itself, and there is no value to hide. Its message is the schema author's
-    (a marker ``msg``) or the catalog's, so it stays readable instead of being
+    That error has no value to hide. Its message is the schema author's (a
+    marker ``msg``) or the catalog's, so it stays readable instead of being
     scrubbed down to "not a valid value", and the error is not marked secret.
-    A forbidden key is marked like any other: the key is present, and
-    ``humanize_error`` would otherwise print its value.
+    The key's absence is asked of the data itself, not inferred from the error:
+    a value validator can raise ``RequiredFieldInvalid`` too (``AtLeastOne``
+    does), and then the key is present and its value must stay hidden. A
+    forbidden key is present as well, so it is marked like any other.
     """
-    return len(error.path) == 1 and isinstance(error, RequiredFieldInvalid)
+    path = error.path
+    return (
+        len(path) == 1
+        and isinstance(error, RequiredFieldInvalid)
+        and path[0] not in data
+    )
 
 
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
@@ -356,7 +362,7 @@ class _MappingValidator:
 
             if errors:
                 if self._secret_keys:
-                    self._redact_secrets(errors)
+                    self._redact_secrets(errors, data)
                 # A copy, so emptying the list below leaves ``args`` intact.
                 raise MultipleInvalid(list(errors))
 
@@ -365,7 +371,7 @@ class _MappingValidator:
             # On every way out, a raising default factory included; see ``Invalid``.
             errors.clear()
 
-    def _redact_secrets(self, errors: list[Invalid]) -> None:
+    def _redact_secrets(self, errors: list[Invalid], data: Mapping[Any, Any]) -> None:
         """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
@@ -377,7 +383,11 @@ class _MappingValidator:
         """
         for error in errors:
             path = error.path
-            if path and path[0] in self._secret_keys and not _carries_no_value(error):
+            if (
+                path
+                and path[0] in self._secret_keys
+                and not _is_missing_key(error, data)
+            ):
                 error.secret = True
 
     def _resolve_aliases(self, data: Mapping[Any, Any]) -> dict[Any, Any]:

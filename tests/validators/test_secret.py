@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import pytest
 
 from probatio import (
+    AtLeastOne,
     Coerce,
     DataclassSchema,
     Forbidden,
@@ -46,6 +47,7 @@ def _surfaces(error: Invalid) -> Iterator[str]:
     yield repr(pickle.loads(pickle.dumps(error)))  # noqa: S301
     yield repr(error.__cause__)
     yield repr(error.__context__)
+    yield repr(getattr(error, "__notes__", None))
 
 
 def _single_error(schema: Schema, data: Any) -> Invalid:
@@ -234,6 +236,17 @@ def test_secret_forbidden_key_is_redacted() -> None:
     assert error.secret is True
     assert error.code == "forbidden_key"
     assert LEAKED not in humanize_error({"pw": LEAKED}, error)
+
+
+def test_secret_required_field_error_from_a_value_is_redacted() -> None:
+    """A RequiredFieldInvalid raised about a present value is still redacted."""
+    data = {"creds": {"password": LEAKED}}
+    schema = Schema({Secret("creds"): AtLeastOne("token")})
+    error = _single_error(schema, data)
+
+    assert error.secret is True
+    assert error.code == "required"
+    assert LEAKED not in humanize_error(data, error)
 
 
 def test_secret_marker_msg_does_not_reach_a_value_error() -> None:
