@@ -150,8 +150,13 @@ This is what it prints:
 ```python
 def _validate(data):
     if type(data) is not dict:
-        return _interpreted(data)
-    out = dict(data)
+        _cls = type(data)
+        if id(_cls) not in _plain_ids and not _is_plain_dict_subclass(_cls):
+            return _interpreted(data)
+        out = _cls()
+        _dict_update(out, data)
+    else:
+        out = dict(data)
     try:
         _v = data.get("port", _MISSING)
         if _v is _MISSING:
@@ -183,9 +188,16 @@ def _validate(data):
 Read it as a success path and nothing more. Anything it is not sure about raises
 `_Bail`, and the whole input goes to `_interpreted`: the same `_MappingValidator`
 that ran calls 1 to 49. That call sits after the `try`, not in the handler, so an
-error it raises does not carry `_Bail` as its context. A dict subclass or a
-non-dict skips the attempt and goes there directly. The generated code never
+error it raises does not carry `_Bail` as its context. The generated code never
 builds an error.
+
+The block before the `try` picks the input type. A plain dict, nearly every call,
+passes the one identity test. A dict subclass that overrides none of the dict
+methods either side calls (a YAML loader's mapping class, say) is served too:
+`out` becomes an empty instance of that class, built before validation the way
+the engine builds it, so the result keeps the input's type. A subclass that does
+override one (its constructor counts), a non-dict `Mapping`, and a non-mapping
+all skip the attempt and go to `_interpreted` directly.
 
 That includes valid input it does not handle. `Coerce(int)` takes a float, but
 the inlined version only knows `int` and `str`, so a float bails and the engine

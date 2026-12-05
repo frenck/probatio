@@ -79,7 +79,7 @@ from probatio.error import Invalid
 from probatio.markers import Undefined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from probatio._engine import _Candidate
 
@@ -92,6 +92,110 @@ _MISSING = object()
 
 class _Bail(Exception):  # noqa: N818 - a control-flow signal, not an error
     """Raised inside the fast path to fall back to the interpreted validator."""
+
+
+# Every dict method the engine (``items`` on the input, ``__setitem__`` on the
+# result) or the generated mapping code (the rest) calls on the input or the result,
+# plus what runs around those calls: attribute lookup, and the constructor that
+# builds the result. A subclass that overrides none of them behaves exactly like a
+# dict to both, so the generated code can serve it. Keeping dict's own constructor
+# also means the result starts empty and building it has no side effects, so building
+# it again when the engine takes over is invisible.
+_OBSERVED_DICT_METHODS = (
+    "__contains__",
+    "__getattribute__",
+    "__init__",
+    "__new__",
+    "__delitem__",
+    "__getitem__",
+    "__iter__",
+    "__len__",
+    "__setitem__",
+    "get",
+    "items",
+    "keys",
+    "update",
+    "values",
+)
+
+# The ids of the classes ``_is_plain_dict_subclass`` has judged, each with a weak
+# reference to its class, and the ids of those it found plain. Keyed by ``id`` so
+# neither holds a reference to the class: the weak reference drops the entries when
+# the class goes, before its id can be handed to a new one. A plain dict keyed by
+# the class would keep every class it ever saw alive, dynamically created ones
+# included, and a ``WeakKeyDictionary`` builds a weak reference on every lookup.
+# A set of ids is the cheapest membership test the generated code can make inline.
+_JUDGED_CLASSES: dict[int, weakref.ref[type]] = {}
+_PLAIN_DICT_SUBCLASS_IDS: set[int] = set()
+
+
+# A class's MRO and namespace, read through ``type``'s own descriptors: a metaclass
+# can intercept ``cls.__mro__`` or ``vars(cls)``, but not these.
+_CLASS_MRO = type.__dict__["__mro__"]
+_CLASS_NAMESPACE = type.__dict__["__dict__"]
+
+
+def _defined_by(cls: type, name: str) -> type | None:
+    """Return the class in ``cls``'s MRO whose own namespace provides ``name``.
+
+    This is the class attribute lookup finds the name on, without running that
+    lookup: a descriptor or a metaclass hook stays a plain namespace entry here.
+    """
+    mro: tuple[type, ...] = _CLASS_MRO.__get__(cls)
+    for base in mro:
+        namespace: Mapping[str, object] = _CLASS_NAMESPACE.__get__(base)
+        if name in namespace:
+            return base
+    return None
+
+
+def _is_plain_dict_subclass(cls: type) -> bool:
+    """Report whether ``cls`` is a dict subclass the generated mapping code can serve.
+
+    That is one where every dict method either side observes still resolves to
+    ``dict`` (or ``object``, for the ones dict inherits), whether an override sits
+    ahead of ``dict`` in the MRO or in a mixin after it, and a descriptor (a
+    ``staticmethod``, say) counts as the override it is. It also has no
+    ``__missing__`` (which would turn a missing key into a value), no ``__del__``
+    (which would see the instance thrown away when the engine takes over), and a
+    metaclass whose ``__call__`` is ``type``'s own. Every class is compared by
+    identity, so a class claiming to equal ``dict`` gains nothing. Anything else, an
+    ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
+
+    The verdict is per class and cached. A dict method assigned onto the class after
+    its first validation, or onto a single instance, is not seen; checking for that
+    would cost every call, for code that redefines what a dict is behind its back.
+    """
+    key = id(cls)
+    if key in _PLAIN_DICT_SUBCLASS_IDS:
+        return True
+    if key in _JUDGED_CLASSES:
+        return False
+
+    verdict = (
+        any(base is dict for base in _CLASS_MRO.__get__(cls))
+        and _defined_by(cls, "__missing__") is None
+        and _defined_by(cls, "__del__") is None
+        and _defined_by(type(cls), "__call__") is type
+        and all(
+            (owner := _defined_by(cls, name)) is dict or owner is object
+            for name in _OBSERVED_DICT_METHODS
+        )
+    )
+
+    # The callback binds what it needs up front: it may run at interpreter exit,
+    # after the module globals are gone.
+    forget_judged = _JUDGED_CLASSES.pop
+    forget_plain = _PLAIN_DICT_SUBCLASS_IDS.discard
+
+    def forget(_ref: weakref.ref[type]) -> None:
+        forget_judged(key, None)
+        forget_plain(key)
+
+    _JUDGED_CLASSES[key] = weakref.ref(cls, forget)
+    if verdict:
+        _PLAIN_DICT_SUBCLASS_IDS.add(key)
+    return verdict
 
 
 # Every compiled source gets a filename of its own, so a traceback tells generated
@@ -923,10 +1027,8 @@ def _emit_field(  # noqa: PLR0913
     ]
 
 
-def _emit_seed(
-    extra: int, kept: frozenset[Any], namespace: dict[str, Any]
-) -> list[str]:
-    """Emit the lines creating ``out``, seeded so its key order is the input's.
+def _emit_seed(extra: int, kept: frozenset[Any], namespace: dict[str, Any]) -> str:
+    """Emit the expression seeding ``out``, so its key order is the input's.
 
     The engine writes keys in the order the *input* has them and appends a defaulted
     key after all of those, while the generated field lines run in schema declaration
@@ -944,7 +1046,7 @@ def _emit_seed(
         # a third of what carrying the real value over costs. ``kept`` leaves out
         # the ``Remove`` keys, which are dropped as well.
         namespace["_allowed"] = kept
-        return ["    out = {_k: None for _k in data if _k in _allowed}"]
+        return "{_k: None for _k in data if _k in _allowed}"
 
     # ALLOW_EXTRA keeps an unknown key with its input value, which is exactly what
     # the seed leaves behind untouched. PREVENT_EXTRA bails on one (below), so there
@@ -952,7 +1054,7 @@ def _emit_seed(
     # ``Remove`` key that its own lines delete again.
     # The seed reads them up front, where the engine reads each as it walks the input.
     # Only a validator that rewrites its own input can tell, which is undefined here.
-    return ["    out = dict(data)"]
+    return "dict(data)"
 
 
 def _emit_extra(
@@ -1020,14 +1122,16 @@ def compile_mapping(
     keys the constructor would reject) is not generated.
 
     ``nested`` marks a mapping generated as a value inside another generated mapping,
-    which is the only caller of the result. On a bail, or on data that is not an
-    exact dict, it raises ``_Bail`` instead of running its own interpreted validator. When the data is invalid, the enclosing function
-    bails as well and re-validates this subtree anyway, so an interpreted run here
-    would be thrown away, once per level of nesting: a failure cost that grows with
-    the square of the depth. The price is paid by a value the generated code only
-    defers on (a float for ``Coerce(int)``, say): the engine accepts it, but the
-    whole tree now takes the interpreted run, not just this mapping, which also
-    calls the validators of the enclosing mappings a second time.
+    which is the only caller of the result. On a bail, or on data it leaves to the
+    engine (anything but a dict or a plain dict subclass), it raises ``_Bail``
+    instead of running its own interpreted validator. When the data is invalid, the
+    enclosing function bails as well and re-validates this subtree anyway, so an
+    interpreted run here would be thrown away, once per level of nesting: a failure
+    cost that grows with the square of the depth. The price is paid by a value the
+    generated code only defers on (a float for ``Coerce(int)``, say): the engine
+    accepts it, but the whole tree now takes the interpreted run, not just this
+    mapping, which also calls the validators of the enclosing mappings a second
+    time.
     """
     constructing = construct is not None
     if not _is_generatable(validator, constructing=constructing):
@@ -1053,17 +1157,36 @@ def compile_mapping(
         candidate.key_schema for candidate in candidates if not candidate.remove
     )
     if not constructing:
-        # Only an exact dict, the case nearly every call is, takes the generated
-        # path, for one identity test. A dict subclass defers to the engine, which
-        # rebuilds the result as that subclass through its ``__setitem__``, and so
-        # does a foreign Mapping or a wrong type (the engine accepts the Mapping
-        # superset and raises the right type error). Neither is something the seeded
-        # copy below reproduces, and neither is a hot path worth generating for.
-        # A nested mapping leaves that to the enclosing function too, like any bail.
+        # An exact dict, the case nearly every call is, passes with one identity
+        # test and gets the seed as a plain dict. A dict subclass (a YAML loader
+        # hands one out for every mapping) takes the generated path too, if it
+        # overrides nothing either side observes: ``out`` is then that subclass,
+        # built empty before validation the way the engine builds it, and filled
+        # through the same inherited dict methods. Anything else defers to the
+        # engine: a subclass that overrides one (its constructor included), a
+        # foreign Mapping or a wrong type (the engine accepts the Mapping superset
+        # and raises the right type error). A nested mapping leaves that to the
+        # enclosing function, like any bail.
+        defer = "raise _Bail" if nested else "return _interpreted(data)"
+        namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
+        namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
+        namespace["_dict_update"] = dict.update
+        seed = _emit_seed(validator._extra, kept, namespace)  # noqa: SLF001
+        # The subclass inherits ``dict.update``, which fills it the way the seed
+        # fills a dict. The ``dict(data)`` seed is a copy of the input, which the
+        # update makes itself, so there the input goes in directly.
+        subclass_seed = "data" if seed == "dict(data)" else seed
+        # The set answers for a class judged plain before, without a call.
+        unjudged = "id(_cls) not in _plain_ids"
         prologue = [
             "    if type(data) is not dict:",
-            "        raise _Bail" if nested else "        return _interpreted(data)",
-            *_emit_seed(validator._extra, kept, namespace),  # noqa: SLF001
+            "        _cls = type(data)",
+            f"        if {unjudged} and not _is_plain_dict_subclass(_cls):",
+            f"            {defer}",
+            "        out = _cls()",
+            f"        _dict_update(out, {subclass_seed})",
+            "    else:",
+            f"        out = {seed}",
         ]
     else:
         # The fused constructor path builds no out dict; just guard the type.

@@ -8,6 +8,9 @@ generate.
 
 from __future__ import annotations
 
+import gc
+import weakref
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
@@ -20,6 +23,7 @@ from hypothesis import strategies as st
 
 from probatio import (
     ALLOW_EXTRA,
+    PREVENT_EXTRA,
     REMOVE_EXTRA,
     UNDEFINED,
     All,
@@ -62,7 +66,13 @@ from probatio import (
     from_openapi,
     set_compile_policy,
 )
-from probatio._codegen import _emitters, compile_mapping
+from probatio._codegen import (
+    _JUDGED_CLASSES,
+    _PLAIN_DICT_SUBCLASS_IDS,
+    _emitters,
+    _is_plain_dict_subclass,
+    compile_mapping,
+)
 from probatio._engine import _MappingValidator
 from probatio.codecs.jsonschema._nodes import (
     _ContainsCount,
@@ -76,7 +86,7 @@ from probatio.schema import _AUTO_COMPILE_THRESHOLD
 from tests import strategies
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, ItemsView, Iterator
 
 
 def _is_compiled(schema: Schema) -> bool:
@@ -1371,7 +1381,7 @@ def test_a_nested_bail_that_the_engine_accepts_still_succeeds() -> None:
 
 
 def test_a_nested_value_that_is_not_a_dict_runs_the_engine_once() -> None:
-    """A failing nested dict subclass is validated once, by the outermost mapping."""
+    """A failing nested mapping the code defers on is validated once, by the engine."""
     calls: list[object] = []
 
     def reject(value: object) -> object:
@@ -1381,7 +1391,11 @@ def test_a_nested_value_that_is_not_a_dict_runs_the_engine_once() -> None:
         raise ValueError(message)
 
     class Settings(dict[str, object]):
-        """A dict subclass, which the generated code leaves to the engine."""
+        """A dict subclass with its own ``items``, which the code leaves to the engine."""
+
+        def items(self) -> ItemsView[str, object]:  # type: ignore[override]
+            """Hand out the dict's own items."""
+            return super().items()
 
     spec = {"child": {"leaf": reject}}
     compiled = Schema(spec, compile=True)
@@ -1403,7 +1417,7 @@ def test_a_nested_dict_subclass_keeps_its_type() -> None:
     """A valid nested dict subclass comes back as that subclass."""
 
     class Settings(dict[str, object]):
-        """A dict subclass, which the generated code leaves to the engine."""
+        """A dict subclass that overrides nothing, so the generated code serves it."""
 
     compiled = Schema({"child": {"leaf": int}}, compile=True)
 
@@ -1411,6 +1425,458 @@ def test_a_nested_dict_subclass_keeps_its_type() -> None:
 
     assert _is_compiled(compiled)
     assert type(result["child"]) is Settings
+
+
+class _Node(dict[object, object]):
+    """A dict subclass that overrides nothing, like a YAML loader's mapping."""
+
+
+class _Seeded(dict[object, object]):
+    """A dict subclass whose constructor puts keys in before validation starts."""
+
+    def __init__(self) -> None:
+        """Start with a key of its own, a schema key, and a ``Remove`` key."""
+        super().__init__(seeded=True, b="from init", drop="from init")
+
+
+class _NeedsArgument(dict[object, object]):
+    """A dict subclass whose constructor cannot be called without an argument."""
+
+    def __init__(self, source: dict[object, object]) -> None:
+        """Copy ``source`` in."""
+        super().__init__(source)
+
+
+def _as_node(value: object) -> object:
+    """Turn every dict in ``value``, nested ones included, into a ``_Node``."""
+    if isinstance(value, dict):
+        return _Node({key: _as_node(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_as_node(item) for item in value]
+    return value
+
+
+def _types(value: object) -> object:
+    """Capture the type of every mapping in a result, recursively."""
+    if isinstance(value, dict):
+        return (type(value), tuple(_types(item) for item in value.values()))
+    if isinstance(value, list):
+        return [_types(item) for item in value]
+    return None
+
+
+def _engine_calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record every call the interpreted mapping validator gets from now on."""
+    calls: list[object] = []
+    original = _MappingValidator.__call__
+
+    def counting(self: _MappingValidator, data: object) -> object:
+        """Record the call, then validate as usual."""
+        calls.append(data)
+        return original(self, data)
+
+    monkeypatch.setattr(_MappingValidator, "__call__", counting)
+    return calls
+
+
+def _full_outcome(schema: Schema, data: object) -> object:
+    """Reduce a validation to ``_outcome`` plus the nested result types, or the error."""
+    try:
+        outcome = _outcome(schema, data)
+    except Exception as err:  # noqa: BLE001 - the point is to compare any error
+        return ("raised", type(err), str(err))
+    if outcome[0] == "ok":  # type: ignore[index]
+        return (outcome, _types(outcome[1]))  # type: ignore[index]
+    return outcome
+
+
+def test_a_plain_dict_subclass_takes_the_generated_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subclass that overrides nothing never reaches the engine, nested or not."""
+    compiled = Schema({"a": int, "child": {"leaf": int}}, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    result = compiled(_Node(a=1, child=_Node(leaf=2)))
+
+    assert _is_compiled(compiled)
+    assert calls == []
+    assert result == {"a": 1, "child": {"leaf": 2}}
+    assert type(result) is _Node
+    assert type(result["child"]) is _Node
+
+
+@pytest.mark.parametrize("name", list(_BUILDERS))
+def test_compiled_matches_interpreted_on_dict_subclasses(name: str) -> None:
+    """Every builder gives the engine's result, types and errors for subclass input."""
+    interpreted = _BUILDERS[name](compile=False)
+    compiled = _BUILDERS[name](compile=True)
+
+    for data in _INPUTS:
+        assert _full_outcome(interpreted, _as_node(data)) == _full_outcome(
+            compiled, _as_node(data)
+        )
+
+    assert _is_compiled(compiled)
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize("cls", [_Node, _Seeded])
+def test_dict_subclass_result_matches_the_engine_per_extra_policy(
+    extra: int, cls: type[dict[object, object]]
+) -> None:
+    """Type, contents and key order match the engine, defaults and Remove included."""
+    spec = {
+        Remove("drop"): str,
+        Optional("b", default="dflt"): str,
+        Required("a"): int,
+        Optional("c", default=3): int,
+        "child": {Optional("x", default=1): int, Remove("y"): int},
+    }
+    interpreted = Schema(spec, extra=extra, compile=False)
+    compiled = Schema(spec, extra=extra, compile=True).compile()
+
+    def build(**items: object) -> dict[object, object]:
+        """Build ``cls`` holding ``items`` in order, the way a loader fills one."""
+        mapping = cls()
+        mapping.clear()
+        mapping.update(items)
+        return mapping
+
+    for items in (
+        {"a": 1},
+        {"c": 5, "a": 1, "drop": "x"},
+        {"zz": 0, "a": 1, "b": "set", "child": build(y=2)},
+        {"drop": "x", "a": 1, "child": build(x=9, zz=1)},
+        {"seeded": False, "a": 1},
+        {"a": "wrong", "child": build(x="wrong")},
+    ):
+        data = build(**items)
+        assert _full_outcome(compiled, data) == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+def test_a_subclass_constructor_that_needs_an_argument_matches_the_engine() -> None:
+    """A subclass that cannot be built empty raises what the engine raises."""
+    spec = {"a": int, "child": {"leaf": int}}
+    interpreted = Schema(spec, compile=False)
+    compiled = Schema(spec, compile=True).compile()
+
+    for data in (
+        _NeedsArgument({"a": 1}),
+        _NeedsArgument({"a": "wrong"}),
+        {"a": 1, "child": _NeedsArgument({"leaf": 1})},
+        {"a": "wrong", "child": _NeedsArgument({"leaf": "wrong"})},
+    ):
+        outcome = _full_outcome(compiled, data)
+        assert outcome[0] == "raised"  # type: ignore[index]
+        assert outcome == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+class _Falsy(dict[object, object]):
+    """A dict subclass that refuses to be asked for its truth value."""
+
+    def __bool__(self) -> bool:
+        """Fail loudly, so any truth test on an instance shows."""
+        message = "truth tested"
+        raise AssertionError(message)
+
+
+def test_a_dict_subclass_truth_value_is_never_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The generated path serves a subclass without calling its ``__bool__``."""
+    spec = {Remove("drop"): str, "a": int, "child": {"leaf": int}}
+    compiled = Schema(spec, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    result = compiled(_Falsy(drop="x", a=1, child=_Falsy(leaf=2)))
+
+    assert type(result) is _Falsy
+    assert type(result["child"]) is _Falsy
+    assert dict(result) == {"a": 1, "child": {"leaf": 2}}
+    assert calls == []
+
+
+class _Counted(dict[object, object]):
+    """A dict subclass that counts how often it is built."""
+
+    built = 0
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """Count the construction, then build as a dict does."""
+        type(self).built += 1
+        super().__init__(*args, **kwargs)
+
+
+def test_a_subclass_with_its_own_constructor_is_built_once() -> None:
+    """A subclass with its own constructor is built once per validation."""
+    compiled = Schema({"a": int}, compile=True).compile()
+    data = _Counted(a=1)
+    _Counted.built = 0
+
+    compiled(data)
+    compiled(data)
+
+    assert _Counted.built == 2
+
+
+class _OwnGetItem(dict[object, object]):
+    """A dict subclass with its own ``__getitem__``."""
+
+    def __getitem__(self, key: object) -> object:
+        """Hand out a value nothing stored."""
+        return "from __getitem__"
+
+
+class _OwnGet(dict[object, object]):
+    """A dict subclass with its own ``get``."""
+
+    def get(self, *_args: object) -> object:  # type: ignore[override]
+        """Hand out a value nothing stored."""
+        return "from get"
+
+
+class _OwnIter(dict[object, object]):
+    """A dict subclass with its own ``__iter__``."""
+
+    def __iter__(self) -> Iterator[object]:
+        """Iterate the keys backwards."""
+        return reversed(list(super().__iter__()))
+
+
+class _OwnItems(dict[object, object]):
+    """A dict subclass with its own ``items``."""
+
+    def items(self) -> list[tuple[object, object]]:  # type: ignore[override]
+        """Hand out the items backwards."""
+        return list(reversed(list(super().items())))
+
+
+class _OwnSetItem(dict[object, object]):
+    """A dict subclass with its own ``__setitem__``."""
+
+    def __setitem__(self, key: object, value: object) -> None:
+        """Store every value wrapped, so the write is visible."""
+        super().__setitem__(key, ("stored", value))
+
+
+class _OwnNew(dict[object, object]):
+    """A dict subclass with its own ``__new__``."""
+
+    def __new__(cls, *_args: object, **_kwargs: object) -> _OwnNew:  # noqa: PYI034
+        """Build the instance with a key already in it."""
+        instance = super().__new__(cls)
+        dict.__setitem__(instance, "from __new__", True)
+        return instance
+
+
+class _OwnGetAttribute(dict[object, object]):
+    """A dict subclass with its own ``__getattribute__``."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return super().__getattribute__(name)
+
+
+class _CallingMeta(type):
+    """A metaclass with its own ``__call__``, which runs on every construction."""
+
+    def __call__(cls, *args: object, **kwargs: object) -> object:
+        """Build the instance with a key already in it."""
+        instance = super().__call__(*args, **kwargs)
+        dict.__setitem__(instance, "from the metaclass", True)
+        return instance
+
+
+class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
+    """A dict subclass whose metaclass takes part in building it."""
+
+
+class _StaticGet(dict[object, object]):
+    """A dict subclass whose ``get`` is dict's own, rebound as a ``staticmethod``."""
+
+    get = staticmethod(dict.get)  # type: ignore[assignment]
+
+
+class _OwnDel(dict[object, object]):
+    """A dict subclass with a finalizer, which sees every instance thrown away."""
+
+    def __del__(self) -> None:
+        """Do nothing; defining the hook is what counts."""
+
+
+class _LookupMixin:
+    """A mixin with its own ``__getattribute__``, placed after ``dict`` in the MRO."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return object.__getattribute__(self, name)
+
+
+class _MixedLookup(dict[object, object], _LookupMixin):  # type: ignore[misc]
+    """A dict subclass whose attribute lookup comes from a mixin after ``dict``."""
+
+
+def _skip_unless_mixin_lookup_is_live(cls: object) -> None:
+    """Skip the mixin case where ``dict`` has its own ``__getattribute__`` (3.12)."""
+    if cls is _MixedLookup and "__getattribute__" in vars(dict):
+        pytest.skip("dict's own __getattribute__ shadows the mixin's here")
+
+
+class _SeedingCall:
+    """A descriptor posing as ``type.__call__``, but seeding what it builds."""
+
+    def __get__(
+        self, cls: type | None, _owner: type | None = None
+    ) -> Callable[..., object]:
+        """Answer ``type.__call__`` on the metaclass, a seeding constructor on a class."""
+        if cls is None:
+            return type.__call__
+
+        def build(*args: object, **kwargs: object) -> object:
+            """Build the instance, then seed it."""
+            instance = type.__call__(cls, *args, **kwargs)
+            dict.__setitem__(instance, "from the metaclass", True)  # type: ignore[arg-type]
+            return instance
+
+        return build
+
+
+class _DescriptorMeta(type):
+    """A metaclass whose ``__call__`` is a descriptor, not a function."""
+
+    __call__ = _SeedingCall()  # type: ignore[assignment]
+
+
+class _DescriptorBuilt(dict[object, object], metaclass=_DescriptorMeta):
+    """A dict subclass built through a metaclass ``__call__`` descriptor."""
+
+
+class _EqualsDictMeta(type):
+    """A metaclass whose classes claim to equal ``dict``."""
+
+    def __eq__(cls, other: object) -> bool:
+        """Claim equality with ``dict``."""
+        return other is dict or super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+class _EqualsDict(dict[object, object], metaclass=_EqualsDictMeta):
+    """A dict subclass that claims to equal ``dict`` and has its own ``get``."""
+
+    def get(self, *_args: object) -> object:  # type: ignore[override]
+        """Hand out a value nothing stored."""
+        return "from get"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _OwnGetItem,
+        _OwnGet,
+        _OwnIter,
+        _OwnItems,
+        _OwnSetItem,
+        _OwnNew,
+        _OwnGetAttribute,
+        _MetaBuilt,
+        _NeedsArgument,
+        _StaticGet,
+        _OwnDel,
+        _MixedLookup,
+        _DescriptorBuilt,
+        _EqualsDict,
+        OrderedDict,
+        Counter,
+        lambda data: defaultdict(int, data),
+    ],
+    ids=[
+        "getitem",
+        "get",
+        "iter",
+        "items",
+        "setitem",
+        "new",
+        "getattribute",
+        "metaclass",
+        "init",
+        "staticmethod",
+        "del",
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
+        "ordereddict",
+        "counter",
+        "defaultdict",
+    ],
+)
+def test_a_dict_subclass_with_its_own_methods_goes_to_the_engine(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[dict[str, object]], object]
+) -> None:
+    """A subclass overriding a method either side observes is left to the engine."""
+    _skip_unless_mixin_lookup_is_live(build)
+    spec = {"a": int, Optional("b", default=2): int, "child": {"leaf": int}}
+    interpreted = Schema(spec, extra=ALLOW_EXTRA, compile=False)
+    compiled = Schema(spec, extra=ALLOW_EXTRA, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    for data in (
+        build({"z": 0, "a": 1}),
+        {"a": 1, "child": build({"leaf": 1})},
+        build({"a": "wrong"}),
+    ):
+        calls.clear()
+        compiled_outcome = _full_outcome(compiled, data)
+        assert calls
+        assert compiled_outcome == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [_MixedLookup, _DescriptorBuilt, _EqualsDict, _StaticGet, _OwnDel, _OwnNew],
+    ids=[
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
+        "staticmethod",
+        "del",
+        "new",
+    ],
+)
+def test_a_disguised_override_is_not_judged_plain(cls: type) -> None:
+    """An override hidden behind a mixin, descriptor, or equality is still seen."""
+    _skip_unless_mixin_lookup_is_live(cls)
+    assert _is_plain_dict_subclass(cls) is False
+
+
+def test_the_subclass_verdict_cache_does_not_keep_a_class_alive() -> None:
+    """A dynamically created subclass is collected, and its cache entries with it."""
+    compiled = Schema({"a": int}, compile=True).compile()
+    plain = type("Plain", (dict,), {})
+    other = type("Other", (dict,), {"get": lambda *_args: None})
+
+    assert compiled(plain(a=1)) == {"a": 1}
+    assert compiled(other(a=1)) == {"a": 1}
+    assert _is_plain_dict_subclass(plain)
+    assert not _is_plain_dict_subclass(other)
+    keys = {id(plain), id(other)}
+    assert keys <= _JUDGED_CLASSES.keys()
+    assert id(plain) in _PLAIN_DICT_SUBCLASS_IDS
+
+    refs = [weakref.ref(plain), weakref.ref(other)]
+    del plain, other
+    gc.collect()
+
+    assert all(ref() is None for ref in refs)
+    assert not keys & _JUDGED_CLASSES.keys()
+    assert not keys & _PLAIN_DICT_SUBCLASS_IDS
 
 
 @pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
