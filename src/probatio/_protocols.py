@@ -14,7 +14,9 @@ them, and the modules that use them import them under ``TYPE_CHECKING``.
 The plain data attributes the engines read the same way (``checked_type``,
 ``is_float_tower``, ``__probatio_safe__``, and the rest) have no protocol: their
 values are a ``type``, a ``bool``, or a ``str``, so a protocol would add a name
-and check nothing. Their contracts are commented where they are read.
+and check nothing. Their contracts are commented where they are read. The one
+exception is :class:`EncodeAsHook`: it is public, so a user's own callable can
+declare it and have a type checker hold the attribute to the contract.
 
 The one runtime piece is :func:`child_schemas`, the single way to ask a node for
 the schemas it wraps.
@@ -92,6 +94,33 @@ class SelfValidateHook(Protocol):
 
     def __call__(self, value: Any) -> Any:
         """Return the validated form of ``value``, or raise ``Invalid``."""
+        ...
+
+
+class EncodeAsHook(Protocol):
+    """A node's ``__probatio_encode_as__``: the schema the encoders render for it.
+
+    Unlike the hooks above it is no method but an attribute, holding a
+    Probatio schema (anything ``Schema()`` accepts). A callable the encoders
+    cannot see into (a function, a closure, a validator instance) sets it to say
+    what it validates to, and ``to_json_schema``, ``to_openapi`` and
+    ``to_field_list`` then render that schema as if it were written in the
+    node's place. ``None`` means no description. Public: ADR-019 and the JSON
+    Schema guide.
+
+    On an instance it may be a class attribute or a ``property``. On a class
+    used as a schema only a value in the namespace of the class or one of its
+    bases counts, and a ``property`` there (which is for the instances) does
+    not. Read by ``codecs._describe.description_of``, once per node per encoder
+    call; validation, compilation and the decoders never read it.
+
+    Declared read-only, so a stored attribute and a read-only ``property`` both
+    satisfy it: the encoders only ever read it.
+    """
+
+    @property
+    def __probatio_encode_as__(self) -> Any:
+        """Return the schema the encoders render in this node's place, or None."""
         ...
 
 

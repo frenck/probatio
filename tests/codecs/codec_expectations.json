@@ -2422,6 +2422,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "custom:__probatio_encode_as__ :: function with __probatio_encode_as__": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "custom:__probatio_json_format__ :: validator with __probatio_json_format__='email'": {
     "field_list": "raises:ValueError",
     "json_schema": "wider",

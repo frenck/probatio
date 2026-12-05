@@ -180,6 +180,85 @@ exact, and strict does not check it. `to_openapi` passes the same node to the
 hook; the [field list](/guides/field-lists/#a-custom-serializer-hook) wraps
 the hook's result in the key's facets.
 
+### Describing a callable
+
+A plain function is a black box to the encoders: `to_json_schema` renders it
+open (and strict refuses it), and `to_field_list` raises. `to_openapi` renders
+the type hint on the function's first parameter when it can read one; without
+one it renders the function open too, and strict refuses it.
+The person who wrote the function knows what it validates to, though, and can
+say so once, on the function, with `__probatio_encode_as__`. It holds a Probatio
+schema (anything `Schema()` accepts), and every encoder renders that schema in
+the function's place, exactly as if it were written there:
+
+```python
+from probatio import All, Range, Required, Schema, to_field_list, to_json_schema
+
+
+def port(value):
+    value = int(value)
+    if not 1 <= value <= 65535:
+        raise ValueError("not a port")
+    return value
+
+
+port.__probatio_encode_as__ = All(int, Range(min=1, max=65535))
+
+schema = Schema({Required("port"): port})
+schema({"port": "8080"})  # {'port': 8080}
+to_json_schema(schema)["properties"]["port"]
+# {'type': 'integer', 'minimum': 1, 'maximum': 65535}
+to_field_list(schema)
+# [{'type': 'integer', 'valueMin': 1, 'valueMax': 65535, 'name': 'port', 'required': True}]
+```
+
+The description follows [the contract](#the-contract) like everything else the
+encoders render: the document describes the values to send, and the description
+is rendered by the same rules as anything written in its place. `port` also takes
+the string `"8080"`, and the document asks for the number, the same as for
+`Coerce(int)`. A description that parses, like `AsDatetime()`, asks for the form
+it reads, a date-time string, not the `datetime` it returns. Nothing checks a description against the function, so a
+wrong one gives a wrong document.
+
+Because the description is a schema and not a finished document, each encoder
+applies its own rules to it: both OpenAPI versions, the field list, strict mode
+(a description holding something with no form is refused like it would be
+anywhere), and merging with its neighbors in an `All`. A function is not the
+only thing that can carry it. Any node may, callable or not, the way any node
+may carry `__probatio_json_format__`:
+
+- A validator instance can set it as a class attribute, or as a `property` that
+  builds the schema from the instance's own settings. It is read once per
+  encoder call.
+- A class used as a schema can set it as a class attribute. Only a value the
+  class or one of its bases sets counts, and a `property` (which is for the
+  instances) does not.
+- A subclass of a Probatio validator with its own `__call__`, which otherwise
+  renders open (see [strict mode](#strict-mode)), renders its description.
+- A mapping key is read as its description written in place, markers
+  included: a key described as `Required("port")` is the required property
+  `port`.
+
+In one place a description is not quite the same as writing it in place. A
+`Unique` after a plain `[str]` in an `All` renders exactly, since nothing before
+it changed the items. A described step says what it hands on, not that it kept
+the items it got, so a `Unique` after one is the usual approximation, and strict
+mode refuses it.
+
+`None` means no description. A description that holds its own node (directly,
+or through other described callables) renders that inner node as if it had no
+description, instead of looping: a plain function there is the opaque callable
+it is, a built-in validator its usual rendering.
+
+`__probatio_encode_as__` is for the author of a validator, `custom_serializer`
+for the consumer of a schema: the hook says what a callable is, once, wherever
+it is used, and the serializer decides how one call renders. When both apply,
+the `custom_serializer` runs first on the node itself and wins. When it returns
+`UNSUPPORTED`, the description renders, and the serializer is still offered
+every node inside it. A description goes before everything an encoder reads off
+the node itself, `__probatio_json_format__` included. Validation, compiled
+schemas and the decoders never read it.
+
 ## How a schema renders
 
 `to_openapi` shares the rules in this section with `to_json_schema`; the

@@ -17,6 +17,16 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+from probatio.codecs._describe import (
+    claimed_on_the_way,
+    custom_field,
+    describing,
+    describing_chain,
+    describing_scope,
+    description_of,
+    encoded_as,
+    has_its_own_say,
+)
 from probatio.codecs._mapping_keys import (
     KeyKind,
     MappingKey,
@@ -28,7 +38,6 @@ from probatio.codecs._shared import (
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
-    UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
     TypeScoped,
@@ -37,7 +46,6 @@ from probatio.codecs._shared import (
     compared_members,
     conditional_required_constraint,
     covers_every_property_name,
-    custom_field,
     decoded_renderer,
     default_to_schema,
     drop_unfit_default,
@@ -205,7 +213,8 @@ def to_json_schema(
     """
     token = _OPTIONS.set(_Options(strict=strict, custom=custom_serializer))
     try:
-        return _convert_document(schema)
+        with describing_scope(custom_serializer):
+            return _convert_document(schema)
     except RecursionError as exc:
         message = (
             "schema is too deeply nested or references itself; use the Self "
@@ -301,8 +310,13 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
     """
     # A ``Schema`` subclass with its own ``__call__`` is not unwrapped: the
     # override decides what it accepts, and the gate below widens it once the
-    # custom hook has had its say.
-    if isinstance(node, Schema) and overridden_base(node) is None:
+    # custom hook has had its say. Nor is one the custom hook claims, or that
+    # describes itself.
+    if (
+        isinstance(node, Schema)
+        and overridden_base(node) is None
+        and not has_its_own_say(node)
+    ):
         return hoisted_scope(
             lambda: _convert(
                 node.schema, required_default=node.required, extra=node.extra
@@ -317,9 +331,16 @@ def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]
 
     custom = _options().custom
     if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
+
+    # The author's description of the node comes before anything read off the
+    # node itself, and renders as if it were written here.
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _convert(description, required_default=required_default, extra=extra)
 
     base = overridden_base(node)
     if base is not None:
@@ -470,7 +491,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     # the constraint ``from_json_schema`` reads back out of that keyword. Kept raw
     # and rendered only once it is known they are needed (see
     # ``property_names_for``).
-    variable_keys: list[Any] = []
+    variable_keys: list[MappingKey] = []
     # The raw keys as well. A rendered key schema cannot answer "does this cover
     # every property name": an unrepresentable callable renders ``{}`` exactly as
     # ``object`` does, and the two want opposite answers.
@@ -539,7 +560,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
                 _open("a required key matched by shape rather than by name")
 
             _record_variable_key(
-                name, value_schema, variable_values, variable_keys, variable_key_names
+                entry, value_schema, variable_values, variable_keys, variable_key_names
             )
             if isinstance(marker, Remove):
                 if may_match_a_name(name):
@@ -779,10 +800,10 @@ def _additional_properties(
 
 
 def _record_variable_key(
-    name: Any,
+    entry: MappingKey,
     value_schema: dict[str, Any],
     values: list[dict[str, Any]],
-    keys: list[Any],
+    keys: list[MappingKey],
     names: list[Any],
 ) -> None:
     """Record one variable key: its value schema, the key itself, and as a constraint.
@@ -793,9 +814,9 @@ def _record_variable_key(
     strict mode refused a mapping that renders exactly, as ``additionalProperties``.
     """
     values.append(value_schema)
-    names.append(name)
-    if not covers_every_property_name(name):
-        keys.append(name)
+    names.append(entry.name)
+    if not covers_every_property_name(entry.name):
+        keys.append(entry)
 
 
 def _decorate_property(prop: dict[str, Any], entry: MappingKey) -> dict[str, Any]:
@@ -1088,21 +1109,24 @@ def _convert_all(
     # The custom hook still gets first refusal: an override for that node is the
     # caller's answer, not ours. A subclass with its own ``__call__`` is not read
     # as one: it is converted like any other part, and ``_convert`` widens it.
+    # A head that describes itself as an EnsureList is read as that one.
     first = validators[0] if validators else None
+    first_rendered = encoded_as(first)
     head = (
         first
-        if isinstance(first, EnsureList) and overridden_base(first) is None
+        if isinstance(first_rendered, EnsureList)
+        and overridden_base(first_rendered) is None
         else None
     )
     # One visit per node: ask the hook once and keep what it said, rather than
     # asking again while converting the member it claimed.
-    claimed = custom_field(head, _options().custom) if head is not None else None
+    claimed = claimed_on_the_way(head, _options().custom) if head is not None else None
     leading = head is not None and claimed is None
 
     members = validators[1:] if head is not None else validators
     # ``EnsureList(item)`` at the head is ``EnsureList()`` and then ``[item]``:
     # its items run first, so they count as the first part of the pipeline.
-    items_head = head if leading and wraps_items(head) else None
+    items_head = first_rendered if leading and wraps_items(first_rendered) else None
     pipeline = [items_head, *members] if items_head is not None else members
     # A part after one that drops keys validates a value the document never
     # sees, so it has no rendering against the input; it is left out.
@@ -1121,8 +1145,13 @@ def _convert_all(
     chain = chain if chain is not None else UniqueChain()
     listed = None
     if items_head is not None:
-        listed = _listed_items(items_head, extra=extra)
+        # A head read through its description renders its item with that
+        # description still in force, as rendering it in place would.
+        with describing_chain(first):
+            listed = _listed_items(items_head, extra=extra)
         chain.follow([items_head.validator])
+        if items_head is not first:
+            chain.changed = True
     parts = pipeline_parts(
         members,
         _options().custom,
@@ -1135,7 +1164,7 @@ def _convert_all(
         parts.insert(0, listed)
     # A part with its own ``__call__`` never reaches ``_all_part``, and nobody
     # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
-    if any(overridden_base(member) is not None for member in members):
+    if any(overridden_base(encoded_as(member)) is not None for member in members):
         chain.changed = True
 
     # Keywords scoped to one type join only after the length bounds are moved
@@ -1238,19 +1267,30 @@ def _all_part(
     leaves. A ``Unique`` is judged by what the parts before it did to the items (see
     ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
     is the same pipeline as its parts in place. A ``custom_serializer`` still
-    gets the first say, as in ``_convert``. A subclass with its own ``__call__``
+    gets the first say, as in ``_convert``, and a described part then renders
+    as its description would in its place. A subclass with its own ``__call__``
     never gets here: ``pipeline_parts`` widens it.
     """
     chain = chain if chain is not None else UniqueChain()
     custom = _options().custom
+    # A description is only there when the custom hook deferred on the node.
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            rendered = _all_part(description, extra=extra, chain=chain)
+        # The description says what the part hands on, not that it keeps the
+        # items it got, so a ``Unique`` after it has no exemption to claim.
+        chain.changed = True
+        return rendered
+
     if not (is_bounds_validator(node) or isinstance(node, Unique | All)):
         rendered = _branch(node, extra=extra)
         chain.follow(node)
         return rendered
 
-    override = custom(node) if custom is not None else UNSUPPORTED
-    if override is not UNSUPPORTED:
-        return cast("dict[str, Any]", override)
+    override = custom_field(node, custom)
+    if override is not None:
+        return override
 
     if isinstance(node, All):
         return _convert_all(node, extra=extra, chain=chain)

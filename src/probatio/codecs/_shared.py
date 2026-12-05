@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, TypeGuard, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeGuard, get_args, get_origin
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
@@ -24,14 +24,27 @@ if TYPE_CHECKING:
     from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
 
 from probatio._compile import MRO_OF, NAMESPACE_OF
-from probatio.codecs._mapping_keys import KeyKind, literal_any_names
+from probatio.codecs._describe import (
+    claimed,
+    claimed_on_the_way,
+    defined_by_probatio,
+    describing,
+    describing_all,
+    describing_chain,
+    description_of,
+    encoded_as,
+)
+from probatio.codecs._mapping_keys import (
+    KeyKind,
+    literal_any_names,
+    resolve_described_key,
+)
 from probatio.markers import (
     UNDEFINED,
     Extra,
     Forbidden,
     Remove,
     Self,
-    resolve_key,
 )
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
@@ -98,20 +111,6 @@ from probatio.validators import (
 )
 from probatio.validators import Any as AnyValidator
 
-
-class _Unsupported:
-    """Sentinel a custom serializer returns to defer to the default handling."""
-
-    def __repr__(self) -> str:
-        """Render clearly in debug output."""
-        return "UNSUPPORTED"
-
-
-# Returned from a ``custom_serializer`` to mean "I do not handle this node, fall
-# back to the default". Shared by ``to_field_list`` and ``to_openapi``.
-UNSUPPORTED = _Unsupported()
-
-
 # Returned from ``json_safe`` for a value with no JSON representation, so the
 # caller can omit the offending keyword rather than emit an unserializable dict.
 UNREPRESENTABLE = object()
@@ -160,19 +159,10 @@ def overridden_base(node: Any) -> type | None:
     """
     mro = MRO_OF.__get__(type(node))
     owner = next((cls for cls in mro if "__call__" in NAMESPACE_OF.__get__(cls)), None)
-    if owner is None or _defined_by_probatio(owner):
+    if owner is None or defined_by_probatio(owner):
         return None
 
-    return next((cls for cls in mro if _defined_by_probatio(cls)), None)
-
-
-def _defined_by_probatio(cls: type) -> bool:
-    """Whether a class is defined inside the ``probatio`` package."""
-    module = NAMESPACE_OF.__get__(cls).get("__module__")
-    # An exact ``str``: a subclass could answer the comparisons below itself.
-    return type(module) is str and (
-        module == "probatio" or module.startswith("probatio.")
-    )
+    return next((cls for cls in mro if defined_by_probatio(cls)), None)
 
 
 def overridden_call(node: Any, base: type) -> str:
@@ -198,22 +188,25 @@ def pipeline_parts(
 
     A custom serializer's answer for such a part is the caller's rendering of
     what it does, so the parts after it stay. ``render`` converts any other part
-    and ``widen`` is the encoder's report of a widening.
+    and ``widen`` is the encoder's report of a widening. A part is judged by what
+    it renders as (see ``encoded_as``), so a described part is its description.
     """
     rendered: list[dict[str, Any]] = []
     for part in parts:
-        base = overridden_base(part)
+        effective = encoded_as(part)
+        base = overridden_base(effective)
         if base is None:
             rendered.append(render(part))
             continue
 
-        # Asked here rather than through ``render``, so the hook sees the part once.
-        claimed = custom_field(part, custom)
+        # Asked here rather than through ``render``, so the hook sees each node
+        # on the way to the description once.
+        claimed = claimed_on_the_way(part, custom)
         if claimed is not None:
             rendered.append(claimed)
             continue
 
-        rendered.append(widen(overridden_call(part, base)))
+        rendered.append(widen(overridden_call(effective, base)))
         break
 
     return rendered
@@ -411,21 +404,6 @@ def is_one_of(node: Any, known: Container[Any]) -> bool:
     these.
     """
     return isinstance(node, Hashable) and node in known
-
-
-def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
-    """Return what the custom hook renders for this node, or None if it defers.
-
-    Shared so every codec asks the hook the same way, and asks it once.
-    """
-    if custom is None:
-        return None
-
-    result = custom(node)
-    if result is UNSUPPORTED:
-        return None
-
-    return cast("dict[str, Any]", result)
 
 
 # What an array schema may say that a one-item or empty list can be judged
@@ -857,8 +835,14 @@ def covers_every_property_name(key: Any) -> bool:
     # match far less than what it wraps, and unwrapping one to ``str`` would call
     # it universal and keep a value schema that rejects keys the mapping accepts.
     # ``DataclassSchema`` and ``TypedDictSchema`` are two such subclasses already.
-    while type(key) in (Msg, Schema):
-        key = key.validator if type(key) is Msg else key.schema
+    # A described key matches what its description matches, so it is read as that.
+    # A description can wrap its own node (``Msg(f, ...)``), so a wrapper seen
+    # twice ends the walk: the key is then the opaque callable it is.
+    seen: set[int] = set()
+    key = encoded_as(key)
+    while type(key) in (Msg, Schema) and id(key) not in seen:
+        seen.add(id(key))
+        key = encoded_as(key.validator if type(key) is Msg else key.schema)
 
     return key is Extra or key is str or key is object
 
@@ -889,7 +873,7 @@ def report_unpaired_values(
 
 def property_names_for(
     key_names: list[Any],
-    constraining_keys: list[Any],
+    constraining_keys: list[MappingKey],
     *,
     render: Callable[[Any], dict[str, Any]],
     every_name_reaches_them: bool,
@@ -898,7 +882,7 @@ def property_names_for(
     """Return the ``propertyNames`` a mapping's variable keys add up to, or None.
 
     ``key_names`` are the variable keys themselves and ``constraining_keys`` the
-    ones still standing that do not cover every name, which ``render`` turns into
+    entries of those still standing that do not cover every name, which ``render`` turns into
     key schemas in the encoder's own spelling. The raw keys answer "does this
     cover every property name": an unrepresentable callable renders ``{}``
     exactly as ``object`` does, and the two want opposite answers.
@@ -924,7 +908,11 @@ def property_names_for(
     if any(map(covers_every_property_name, key_names)):
         return None
 
-    key_schemas = [render(key) for key in constraining_keys]
+    key_schemas = []
+    for entry in constraining_keys:
+        # Rendered with the key's own descriptions in force, as a value's are.
+        with describing_all(entry.followed):
+            key_schemas.append(render(entry.name))
     combined = _combined_key_schema(key_schemas, widen=widen)
     if combined is not None and not every_name_reaches_them:
         # Its open-schema return is not wanted here, only the strict refusal.
@@ -1197,8 +1185,14 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     A mapping with a key that catches every name, and no ``Remove`` key, has
     no key to drop, though a mapping among its values still can.
     A ``Self`` stands for a scope that may be a mapping under the policy in
-    force, so it counts when that policy drops.
+    force, so it counts when that policy drops. A described node is its
+    description (see ``description_of``).
     """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return drops_keys(description, extra)
+
     if isinstance(node, Schema):
         return drops_keys(node.schema, node.extra)
 
@@ -1207,7 +1201,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         # unless a ``Remove`` key sits beside it and drops what it matches.
         # A marker around either key is looked through: it changes presence
         # rules, not which names the key matches.
-        keys = [resolve_key(key) for key in node]
+        keys = [resolve_described_key(key)[0] for key in node]
         keeps_every_key = any(
             covers_every_property_name(facets.key) for facets in keys
         ) and not any(isinstance(facets.marker, Remove) for facets in keys)
@@ -1217,13 +1211,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         return any(drops_keys(value, extra) for value in node.values())
 
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps.
-        return any(
-            drops_keys(
-                element.schema if isinstance(element, Remove) else element, extra
-            )
-            for element in node
-        )
+        return any(_element_drops_keys(element, extra) for element in node)
 
     if node is Self:
         return extra == REMOVE_EXTRA
@@ -1286,6 +1274,11 @@ def _wraps_in_list(node: Any) -> bool:
     A subclass with its own ``__call__`` may hand on anything; the encoders cut
     after it for that reason, and name it.
     """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _wraps_in_list(description)
+
     if isinstance(node, EnsureList):
         return overridden_base(node) is None
 
@@ -1294,13 +1287,36 @@ def _wraps_in_list(node: Any) -> bool:
     )
 
 
+def _element_drops_keys(element: Any, extra: int) -> bool:
+    """Whether a sequence element can drop keys, read as what it is described as.
+
+    A ``Remove`` element compiles as the schema it wraps, also when an element
+    is described as one. The described nodes on the way stay marked while the
+    element is walked, so a description that holds its own node finds it opaque.
+    """
+    resolved = encoded_as(element)
+    with describing_chain(element):
+        return drops_keys(
+            resolved.schema if isinstance(resolved, Remove) else resolved, extra
+        )
+
+
 def _drops_items(node: Any) -> bool:
     """Whether ``node`` hands on a list with the items a ``Remove`` matched dropped."""
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _drops_items(description)
+
+    # An element described as a ``Remove`` drops items the same as one written
+    # in place.
     if isinstance(node, EnsureList):
-        return overridden_base(node) is None and isinstance(node.validator, Remove)
+        return overridden_base(node) is None and isinstance(
+            encoded_as(node.validator), Remove
+        )
 
     if isinstance(node, list | tuple | set | frozenset):
-        return any(isinstance(element, Remove) for element in node)
+        return any(isinstance(encoded_as(element), Remove) for element in node)
 
     return isinstance(node, All) and any(
         _drops_items(member) for member in node.validators
@@ -1896,7 +1912,12 @@ class UniqueChain:
     changed: bool = False
 
     def follow(self, node: Any) -> None:
-        """Account for a part that ran: a plain item type, a pure check, or else."""
+        """Account for a part that ran: a plain item type, a pure check, or else.
+
+        A part is judged as written. A described callable is never a plain item
+        type or a pure check, whatever its description says: the description
+        says what it hands on, not that it hands on the items it got.
+        """
         if _plain_item_sequence(node):
             self.typed = True
         elif node is not list and not isinstance(node, Length | NonEmpty):
@@ -2280,11 +2301,38 @@ def root_wrappers(schema: Any) -> frozenset[int]:
     validates the same document as the outer one, so for the document root they
     are one scope. A subclass counts, the way the encoders unwrap it: a
     ``Schema`` subclass at the top is still the document root.
+
+    A described node renders as its description in its place, so a wrapper it
+    is described as is one of these too.
     """
+    if description_of(schema) is None and not isinstance(schema, Schema | Msg):
+        # The usual root, a bare mapping, which nothing wraps.
+        return frozenset()
+
     wrappers: set[int] = set()
-    # A wrapper that holds itself would never end; the encoder reports that cycle
-    # once it recurses into it.
-    while isinstance(schema, Schema | Msg) and id(schema) not in wrappers:
+    # Walk the way rendering does: a node whose description is being rendered is
+    # taken as written when a cycle of descriptions comes back to it, so a
+    # wrapper reached that way is unwrapped, and is a root wrapper too.
+    describing: set[int] = set()
+    while True:
+        if id(schema) not in describing:
+            description = description_of(schema)
+            if description is not None:
+                describing.add(id(schema))
+                schema = description
+                continue
+
+        # A wrapper the serializer claims renders as its answer, so nothing
+        # inside it is reached, and nothing inside it is read. A wrapper that
+        # holds itself would never end; the encoder reports that cycle once it
+        # recurses into it.
+        if (
+            not isinstance(schema, Schema | Msg)
+            or id(schema) in wrappers
+            or claimed(schema)
+        ):
+            break
+
         wrappers.add(id(schema))
         schema = schema.schema if isinstance(schema, Schema) else schema.validator
 

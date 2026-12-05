@@ -60,11 +60,11 @@ fits none of them is a bug in the encoder.
 
 ## Summary
 
-326 rows in all.
+327 rows in all.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
-| exact              | 166         | 160         | 172         |
+| exact              | 167         | 161         | 173         |
 | wider              | 61          | 78          | 66          |
 | narrower           | 26          | 18          | 18          |
 | narrower and wider | 7           | 7           | 7           |
@@ -72,7 +72,7 @@ fits none of them is a bug in the encoder.
 | open, exact        | 15          | 13          | 13          |
 | strict refuses     | 86          | 87          | 79          |
 
-The field list renders 168 rows, comes back empty on 16 and raises on 142.
+The field list renders 169 rows, comes back empty on 16 and raises on 142.
 
 ## Markers
 
@@ -470,6 +470,7 @@ The field list renders 168 rows, comes back empty on 16 and raises on 142.
 | `TypedDictSchema(Movie)`                            | exact                       | exact                       | exact                       | renders             |
 | `create_dataclass_schema(Point)`                    | exact; strict refuses       | exact                       | exact                       | renders             |
 | `create_typeddict_schema(Movie)`                    | exact                       | exact                       | exact                       | renders             |
+| `function with __probatio_encode_as__`              | exact                       | exact                       | exact                       | renders             |
 | `validator with __probatio_json_format__='email'`   | wider                       | wider                       | wider                       | raises `ValueError` |
 | `{'a': int, extra: object}`                         | exact                       | exact                       | exact                       | raises `ValueError` |
 | `@message('bad') fn`                                | open, exact; strict refuses | open, exact; strict refuses | open, exact; strict refuses | raises `ValueError` |

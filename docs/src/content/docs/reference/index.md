@@ -514,6 +514,11 @@ A type can carry its own validator, so it validates by more than `isinstance`:
 
 - `__probatio_validate__`: a classmethod a type can define to validate (and coerce) a value itself. Whenever that type is compiled as a bare schema, Probatio calls `Type.__probatio_validate__(value)` instead of an `isinstance` check and uses the return value. Works anywhere a type is used, including a hand-written `Schema(Type)`. See the [custom validators guide](/guides/custom-validators/).
 
+A callable (a function, a validator instance, or a class) can also tell the
+encoders what it validates to:
+
+- `__probatio_encode_as__`: an attribute holding a Probatio schema. `to_json_schema`, `to_openapi` and `to_field_list` render that schema in the callable's place, as if it were written there; a `custom_serializer` still runs first. Validation never reads it. See [describing a callable](/guides/json-schema/#describing-a-callable).
+
 ## Compile policy
 
 A hot schema compiles itself into a specialized validator; these names control

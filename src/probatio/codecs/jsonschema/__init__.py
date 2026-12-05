@@ -22,7 +22,7 @@ from __future__ import annotations
 
 # The old single module bound UNSUPPORTED through its own import, so code
 # that imports the sentinel next to to_json_schema keeps working.
-from probatio.codecs._shared import UNSUPPORTED
+from probatio.codecs._describe import UNSUPPORTED
 from probatio.codecs.jsonschema._decode import from_json_schema, from_openapi
 from probatio.codecs.jsonschema._encode import to_json_schema
 

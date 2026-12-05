@@ -18,23 +18,25 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from probatio._compile import matching_rank
+from probatio.codecs._describe import describing_all, description_of, encoded_as
+from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
     Extra,
     Forbidden,
+    Marker,
     Optional,
     Remove,
     Required,
+    Secret,
     Undefined,
+    _KeyFacets,
     resolve_key,
 )
 from probatio.validators import Any as AnyValidator
-
-if TYPE_CHECKING:
-    from probatio.markers import Marker
 
 
 class KeyKind(Enum):
@@ -67,7 +69,21 @@ class MappingKey:
     """The presence or removal marker governing the key, or None for a bare key."""
 
     name: Any
-    """The bare key underneath every marker."""
+    """The bare key underneath every marker, read as what it is described as."""
+
+    in_place: Any
+    """The key as the engine would see it with its description written in place.
+
+    The outermost layer only, which is what decides where the engine tries it.
+    """
+
+    followed: tuple[Any, ...]
+    """The nodes whose description was followed to reach ``name``.
+
+    A key schema is rendered with these marked as being described, the way a
+    value's description is, so a description holding its own node renders that
+    node opaque instead of reading it once more.
+    """
 
     secret: bool
     """Whether any layer of the chain marks the key ``Secret``."""
@@ -122,6 +138,67 @@ class MappingKeys:
     """Group names holding a member whose presence cannot be written down."""
 
 
+def resolve_described_key(key: Any) -> tuple[_KeyFacets, Any, tuple[Any, ...]]:
+    """Resolve a key's marker chain the way an encoder reads it.
+
+    Like ``resolve_key``, but each layer is first read as what it is described
+    as, so a key described as ``Required("port")`` resolves as that key written
+    in place: its marker, its default, its name. Validation never reads a
+    description, so this lives here, and the engine's own resolver is untouched.
+
+    Returns the facets, the key's outermost layer as written in place (what
+    ``matching_rank`` reads), and the nodes whose description was followed. A
+    node met again on the way is not followed twice: it is the opaque key it is.
+    """
+    followed: list[Any] = []
+    secret = False
+    presence: Marker | None = None
+    msg: str | None = None
+    description: Any = None
+
+    # Most keys have no description, so that is asked before the walk is set up.
+    node = in_place = key if description_of(key) is None else _follow(key, followed)
+    while isinstance(node, Marker):
+        if msg is None and node.msg is not None:
+            msg = node.msg
+        if description is None and node.description is not None:
+            description = node.description
+        if isinstance(node, Secret):
+            secret = True
+        elif presence is None:
+            presence = node
+        else:
+            message = (
+                "a mapping key carries two presence markers: "
+                f"{type(presence).__name__} and {type(node).__name__}"
+            )
+            raise SchemaError(message)
+        node = node.schema
+        if type(node) is not str:
+            # A plain name, the usual key under a marker, has no description.
+            node = _follow(node, followed)
+
+    if secret and (isinstance(node, type) or callable(node)):
+        message = "Secret must wrap a concrete key, not a type or callable"
+        raise SchemaError(message)
+
+    facets = _KeyFacets(node, presence, secret, msg, description)
+    return facets, in_place, tuple(followed)
+
+
+def _follow(node: Any, followed: list[Any]) -> Any:
+    """Follow ``node``'s descriptions, adding each node followed to ``followed``."""
+    while not (followed and any(seen is node for seen in followed)):
+        description = description_of(node)
+        if description is None:
+            break
+
+        followed.append(node)
+        node = description
+
+    return node
+
+
 def classify_mapping(node: dict[Any, Any], *, required_default: bool) -> MappingKeys:
     """Classify every key of a mapping schema, and the mapping as a whole.
 
@@ -141,7 +218,9 @@ def classify_mapping(node: dict[Any, Any], *, required_default: bool) -> Mapping
     tried = tuple(
         sorted(
             (entry for entry in entries if _is_tried(entry.name)),
-            key=lambda entry: matching_rank(entry.key, catches_all=entry.name is Extra),
+            key=lambda entry: matching_rank(
+                entry.in_place, catches_all=entry.name is Extra
+            ),
         )
     )
     contested = _contested(entries)
@@ -163,27 +242,27 @@ def classify_mapping(node: dict[Any, Any], *, required_default: bool) -> Mapping
 
 def _classify_key(key: Any, value: Any, *, required_default: bool) -> MappingKey:
     """Read one key: resolve its marker chain, then sort it into a ``KeyKind``."""
-    facets = resolve_key(key)
+    facets, in_place, followed = resolve_described_key(key)
     marker = facets.marker
     name = facets.key
 
-    names: list[str] = []
     if isinstance(name, str):
-        kind = KeyKind.NAME
-        names = [name]
-    elif (listed := literal_any_names(name)) is not None:
-        kind = KeyKind.NAMES
-        names = listed
-    elif _is_shape_key(name):
-        kind = KeyKind.SHAPE
+        # The usual key, a plain name, sorted without the walk below.
+        kind, names = KeyKind.NAME, [name]
+    elif followed:
+        # Read with the key's descriptions in force, as a value's are rendered.
+        with describing_all(followed):
+            kind, names = _kind_of(name)
     else:
-        kind = KeyKind.NAMELESS
+        kind, names = _kind_of(name)
 
     return MappingKey(
         key=key,
         value=value,
         marker=marker,
         name=name,
+        in_place=in_place,
+        followed=followed,
         secret=facets.secret,
         description=facets.description,
         kind=kind,
@@ -193,12 +272,24 @@ def _classify_key(key: Any, value: Any, *, required_default: bool) -> MappingKey
         # schema-wide policy says. A *wrapped* one (``Required(Extra)``) resolves to
         # the same key but follows ordinary marker rules, so the test is on the raw
         # mapping key, not on what it resolves to.
-        demands=key is not Extra
+        demands=in_place is not Extra
         and _demands_presence(marker, required_default=required_default),
         claimed=(
             _claimed_canonical_name(marker, name) if isinstance(marker, Alias) else None
         ),
     )
+
+
+def _kind_of(name: Any) -> tuple[KeyKind, list[str]]:
+    """Sort a bare key other than a ``str`` into a ``KeyKind``, with its names."""
+    listed = literal_any_names(name)
+    if listed is not None:
+        return KeyKind.NAMES, listed
+
+    if _is_shape_key(name):
+        return KeyKind.SHAPE, []
+
+    return KeyKind.NAMELESS, []
 
 
 def _is_tried(name: Any) -> bool:
@@ -345,11 +436,13 @@ def literal_any_names(key: Any) -> list[str] | None:
     # be names it does not list, so it is a key that matches by shape.
     if type(key).__call__ is not AnyValidator.__call__:
         return None
-    if not all(isinstance(item, str) for item in key.validators):
+    # A described branch is read as what it is described as.
+    branches = [encoded_as(branch) for branch in key.validators]
+    if not all(isinstance(branch, str) for branch in branches):
         return None
     # ``Any("a", "a")`` names one property, so dedupe rather than emit the same
     # property and the same ``required`` branch twice.
-    return list(dict.fromkeys(key.validators))
+    return list(dict.fromkeys(branches))
 
 
 def _claimed_canonical_name(marker: Alias, name: Any) -> str | None:

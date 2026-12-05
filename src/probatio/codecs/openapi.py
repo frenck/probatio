@@ -42,13 +42,22 @@ if TYPE_CHECKING:
 
     from probatio.codecs._shared import _EncodingState
 
+from probatio.codecs._describe import (
+    claimed_on_the_way,
+    custom_field,
+    describing,
+    describing_chain,
+    describing_scope,
+    description_of,
+    encoded_as,
+    has_its_own_say,
+)
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
     COMPONENTS_POINTER,
     MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
-    UNSUPPORTED,
     DecodedDialect,
     ExclusiveGroup,
     RawNumber,
@@ -60,7 +69,6 @@ from probatio.codecs._shared import (
     conditional_required_constraint,
     count_polarity_narrowing,
     covers_every_property_name,
-    custom_field,
     decoded_renderer,
     default_to_schema,
     drop_unfit_default,
@@ -296,21 +304,24 @@ def to_openapi(
     existing = component_schemas(components)
     token = _STRICT.set(strict)
     try:
-        with encoding_root(
-            schema,
-            pointer=None if existing is None else COMPONENTS_POINTER,
-            reserved=existing or (),
-            # Only 3.0 admits null by widening (a nullable object), which a
-            # ``not`` or ``oneOf`` around a reference has to know of while it
-            # renders. On 3.1 null is a ``type`` entry that widens nothing, and
-            # a list-valued ``type`` would only trip a merge, so the final pass
-            # does it there.
-            finish=(
-                partial(_admit_null, version=openapi_version)
-                if openapi_version == _V3_0
-                else None
-            ),
-        ) as state:
+        with (
+            describing_scope(custom_serializer),
+            encoding_root(
+                schema,
+                pointer=None if existing is None else COMPONENTS_POINTER,
+                reserved=existing or (),
+                # Only 3.0 admits null by widening (a nullable object), which a
+                # ``not`` or ``oneOf`` around a reference has to know of while it
+                # renders. On 3.1 null is a ``type`` entry that widens nothing, and
+                # a list-valued ``type`` would only trip a merge, so the final pass
+                # does it there.
+                finish=(
+                    partial(_admit_null, version=openapi_version)
+                    if openapi_version == _V3_0
+                    else None
+                ),
+            ) as state,
+        ):
             rendered = hoisted_root(
                 state, _oa(schema, custom_serializer, openapi_version)
             )
@@ -750,8 +761,12 @@ def _oa(
     # every layer: the innermost one does the validation, so its policy wins. A
     # subclass with its own ``__call__`` is not unwrapped: the override decides
     # what it accepts, and the gate below widens it once the custom hook has had
-    # its say.
-    if isinstance(node, Schema) and overridden_base(node) is None:
+    # its say. Nor is one the custom hook claims, or that describes itself.
+    if (
+        isinstance(node, Schema)
+        and overridden_base(node) is None
+        and not has_its_own_say(node)
+    ):
         return hoisted_scope(
             partial(
                 _oa,
@@ -765,9 +780,22 @@ def _oa(
         )
 
     if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
+
+    # The author's description of the node comes before anything read off the
+    # node itself, and renders as if it were written here.
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _oa(
+                description,
+                custom,
+                version,
+                required_default=required_default,
+                extra=extra,
+            )
 
     base = overridden_base(node)
     if base is not None:
@@ -913,7 +941,7 @@ def _record_variable_key(
 
 def _oa_property_names(
     key_names: list[Any],
-    constraining_keys: list[Any],
+    constraining_keys: list[MappingKey],
     custom: Any,
     version: str,
     *,
@@ -965,7 +993,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     # ...and the keys that do not cover every name, which become
     # ``propertyNames``. Kept raw and rendered only once it is known they are
     # needed (see ``property_names_for``).
-    constraining_keys: list[Any] = []
+    constraining_keys: list[MappingKey] = []
     # The variable keys that keep what they match. A ``Remove`` is left out: it
     # never rejects, it passes the key on, so it does not stand between a property
     # and the extra-key policy.
@@ -1012,6 +1040,9 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
             required_default=required_default,
             extra=extra,
         )
+        # The wildcard shortcut below is about what the value rendered as: an
+        # ``object`` a custom serializer answered for constrains what it says.
+        wildcard = not pval and encoded_as(entry.value) is object
         if entry.description:
             pval["description"] = entry.description
         # User code, possibly one-shot or stateful: ask it once, read it twice.
@@ -1050,7 +1081,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 entry.names,
                 pval,
                 required=entry.demands,
-                wildcard=entry.value is object,
+                wildcard=wildcard,
             )
             # A name an alias claims is dropped before this key could match it,
             # so it stays the open property the alias declares.
@@ -1098,7 +1129,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
                 # A universal key is no constraint. It constrains nothing, and
                 # ``Extra`` has no leaf form, so rendering it would report a
                 # widening that is not happening.
-                constraining_keys.append(pkey)
+                constraining_keys.append(entry)
             if isinstance(marker, Remove):
                 if may_match_a_name(pkey):
                     removing_keys.append(pkey)
@@ -1867,21 +1898,24 @@ def _oa_all(
     # The custom hook still gets first refusal: an override for that node is the
     # caller's answer, not ours. A subclass with its own ``__call__`` is not read
     # as one: it is converted like any other part, and ``_oa`` widens it.
+    # A head that describes itself as an EnsureList is read as that one.
     first = validators[0] if validators else None
+    first_rendered = encoded_as(first)
     head = (
         first
-        if isinstance(first, EnsureList) and overridden_base(first) is None
+        if isinstance(first_rendered, EnsureList)
+        and overridden_base(first_rendered) is None
         else None
     )
     # One visit per node: ask the hook once and keep what it said, rather than
     # asking again while converting the member it claimed.
-    claimed = custom_field(head, custom) if head is not None else None
+    claimed = claimed_on_the_way(head, custom) if head is not None else None
     leading = head is not None and claimed is None
 
     rest = validators[1:] if head is not None else validators
     # ``EnsureList(item)`` at the head is ``EnsureList()`` and then ``[item]``:
     # its items run first, so they count as the first part of the pipeline.
-    items_head = head if leading and wraps_items(head) else None
+    items_head = first_rendered if leading and wraps_items(first_rendered) else None
     pipeline = [items_head, *rest] if items_head is not None else rest
     # A part after one that drops keys validates a value the document never
     # sees, so it has no rendering against the input; it is left out.
@@ -1900,8 +1934,13 @@ def _oa_all(
     chain = chain if chain is not None else UniqueChain()
     listed = None
     if items_head is not None:
-        listed = _oa_listed_items(items_head, custom, version, extra=extra)
+        # A head read through its description renders its item with that
+        # description still in force, as rendering it in place would.
+        with describing_chain(first):
+            listed = _oa_listed_items(items_head, custom, version, extra=extra)
         chain.follow([items_head.validator])
+        if items_head is not first:
+            chain.changed = True
     parts = pipeline_parts(
         rest,
         custom,
@@ -1916,7 +1955,7 @@ def _oa_all(
         parts.insert(0, listed)
     # A part with its own ``__call__`` never reaches ``_oa_all_part``, and nobody
     # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
-    if any(overridden_base(member) is not None for member in rest):
+    if any(overridden_base(encoded_as(member)) is not None for member in rest):
         chain.changed = True
 
     # Keywords scoped to one type stay out of the merge until it is done. The
@@ -2191,18 +2230,31 @@ def _oa_all_part(
     leaves. A ``Unique`` is judged by what the parts before it did to the items (see
     ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
     is the same pipeline as its parts in place. A ``custom_serializer`` still
-    gets the first say, as in ``_oa``. A subclass with its own ``__call__``
-    never gets here: ``pipeline_parts`` widens it.
+    gets the first say, as in ``_oa``, and a described part then renders as its
+    description would in its place. A subclass with its own ``__call__`` never
+    gets here: ``pipeline_parts`` widens it.
     """
     chain = chain if chain is not None else UniqueChain()
+    # A description is only there when the custom hook deferred on the node.
+    description = description_of(validator)
+    if description is not None:
+        with describing(validator):
+            rendered = _oa_all_part(
+                description, custom, version, extra=extra, chain=chain
+            )
+        # The description says what the part hands on, not that it keeps the
+        # items it got, so a ``Unique`` after it has no exemption to claim.
+        chain.changed = True
+        return rendered
+
     if not (is_bounds_validator(validator) or isinstance(validator, Unique | All)):
         rendered = _oa(validator, custom, version, extra=extra)
         chain.follow(validator)
         return rendered
 
-    override = custom(validator) if custom is not None else UNSUPPORTED
-    if override is not UNSUPPORTED:
-        return cast("dict[str, Any]", override)
+    override = custom_field(validator, custom)
+    if override is not None:
+        return override
 
     if isinstance(validator, All):
         return _oa_all(validator, custom, version, extra=extra, chain=chain)
@@ -2384,9 +2436,11 @@ def _oa_any(
     ``{"type": "null"}`` branch. Branches are flattened, de-duplicated (treating a
     nullable and non-nullable twin as one), and same-type enums merged.
     """
+    # A branch counts as null by what it renders as, so a callable described as
+    # ``None`` is the null branch it stands for.
     nullable = False
-    if version == _V3_0 and any(v is None or v is _NONE_TYPE for v in validators):
-        validators = [v for v in validators if v is not None and v is not _NONE_TYPE]
+    if version == _V3_0 and any(_is_null(v) for v in validators):
+        validators = [v for v in validators if not _is_null(v)]
         nullable = True
 
     if not validators:
@@ -2409,7 +2463,7 @@ def _oa_maybe(
     refers to, so it is rendered as one scope. ``None`` is not part of it.
     Wrapping null itself renders exactly as ``Any(None, None)`` does.
     """
-    if node.validator is None or node.validator is _NONE_TYPE:
+    if _is_null(node.validator):
         # Null or null is null alone. ``_oa_any`` says so without rendering the
         # inner one, so a custom serializer's answer for ``None`` is not asked.
         return _oa_any([None, node.validator], custom, version, extra=extra)
@@ -2421,6 +2475,12 @@ def _oa_maybe(
 
     null = _oa(None, custom, version, extra=extra)
     return _any_of_rendered([null, hoisted_scope(render_inner)], nullable=False)
+
+
+def _is_null(node: Any) -> bool:
+    """Whether a node renders as null alone: ``None``, its type, or one described so."""
+    rendered = encoded_as(node)
+    return rendered is None or rendered is _NONE_TYPE
 
 
 def _any_of_rendered(
