@@ -70,6 +70,25 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
+def _carries_no_value(error: Invalid) -> bool:
+    """Whether an error under a secret key is about the key, not its value.
+
+    A missing required key and a present forbidden key are reported at exactly
+    ``[key]`` by the engine itself, and say nothing about a value (there may not
+    be one). Their message is the schema author's (a marker ``msg``) or the
+    catalog's, so it stays readable instead of being scrubbed down to "not a
+    valid value", and the error is not marked secret.
+    """
+    if len(error.path) != 1:
+        return False
+    # The forbidden error is a plain ``Invalid`` (see ``_forbidden_error``); asking
+    # for that exact type keeps a collection, whose code is its first error's,
+    # from passing as one.
+    return isinstance(error, RequiredFieldInvalid) or (
+        type(error) is Invalid and error.code == "forbidden_key"
+    )
+
+
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
     """Build the error a failed type check raises (only hit when it fails).
 
@@ -353,16 +372,18 @@ class _MappingValidator:
             errors.clear()
 
     def _redact_secrets(self, errors: list[Invalid]) -> None:
-        """Tag every error under a secret key so its value is redacted, not echoed.
+        """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
         an error anywhere in a secret key's value (a leaf, or deep in a nested
-        structure) is caught by matching ``path[0]`` against the secret keys. This
-        runs only when validation has already failed, so it never touches the hot
-        success path.
+        structure) is caught by matching ``path[0]`` against the secret keys. A
+        collection a validator nested by hand is marked as a whole, which marks
+        every error inside it. This runs only when validation has already failed,
+        so it never touches the hot success path.
         """
         for error in errors:
-            if error.path and error.path[0] in self._secret_keys:
+            path = error.path
+            if path and path[0] in self._secret_keys and not _carries_no_value(error):
                 error.secret = True
 
     def _resolve_aliases(self, data: Mapping[Any, Any]) -> dict[Any, Any]:

@@ -239,18 +239,141 @@ def test_multiple_invalid_as_dict_wraps_children() -> None:
 
 
 def test_multiple_invalid_delegates_the_secret_flag() -> None:
-    """MultipleInvalid reads and writes the first error's redaction flag."""
+    """MultipleInvalid reads the first error's redaction flag and writes every one."""
     first = TypeInvalid("boom", path=["pw"])
-    multi = MultipleInvalid([first])
+    second = RangeInvalid("too big: 42", path=["pw"])
+    nested_leaf = TypeInvalid("deep: 42", path=["pw", "inner"])
+    multi = MultipleInvalid([first, second, MultipleInvalid([nested_leaf])])
+    multi.__cause__ = ValueError("cause: 42")
     assert multi.secret is False
     multi.secret = True
     assert first.secret is True
+    assert second.secret is True
+    assert nested_leaf.secret is True
     assert multi.secret is True
+    assert "42" not in repr(multi)
+    assert multi.__cause__ is None
+    assert multi.__suppress_context__ is True
+    # Clearing the flag reaches every error too, and redacts nothing.
+    multi.secret = False
+    assert not any(error.secret for error in (first, second, nested_leaf))
     # An empty collection reports no secret and swallows a write.
     empty = MultipleInvalid([])
     assert empty.secret is False
     empty.secret = True
     assert empty.secret is False
+
+
+def test_setting_secret_scrubs_the_error() -> None:
+    """Marking an error secret scrubs every surface that can quote the value."""
+    err = RangeInvalid(
+        "value must be at most 10, got 's3cr3t'",
+        path=["pw"],
+        error_message="got 's3cr3t'",
+        error_type="dictionary value",
+        code="custom",
+        context={"value": "s3cr3t"},
+        translation_key="range_max",
+        placeholders={"value": "s3cr3t"},
+    )
+    err.__cause__ = ValueError("invalid literal for int(): 's3cr3t'")
+    err.__context__ = err.__cause__
+
+    err.secret = True
+
+    assert err.secret is True
+    for surface in (
+        str(err),
+        repr(err),
+        err.msg,
+        err.error_message,
+        repr(err.args),
+        repr(err.as_dict()),
+        repr(pickle.loads(pickle.dumps(err))),  # noqa: S301
+    ):
+        assert "s3cr3t" not in surface
+    assert err.msg == "not a valid value"
+    assert str(err) == "not a valid value at 'pw'"
+    assert err.translation_key == "not_a_valid_value"
+    assert err.placeholders == {}
+    assert err.context == {}
+    assert err.args == ("not a valid value",)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+    # What does not depend on the value stays.
+    assert err.code == "custom"
+    assert err.path == ["pw"]
+    assert err.error_type == "dictionary value"
+
+
+def test_redacted_error_keeps_one_args_entry() -> None:
+    """A scrubbed error defers its message but never has empty args (CodSpeed)."""
+    err = TypeInvalid("expected int, got 's3cr3t'")
+    err.secret = True
+    assert err.args == (None,)
+    assert err.msg == "not a valid value"
+
+
+def test_redacted_error_pickles_without_the_value() -> None:
+    """A redacted error round-trips through pickle still scrubbed."""
+    err = InInvalid(
+        path=["pw"],
+        suggest_value="alphq",
+        suggest_pool=["alpha", "beta"],
+        translation_key="value_one_of",
+        placeholders={"values": ["alpha", "beta"]},
+    )
+    err.secret = True
+    restored = pickle.loads(pickle.dumps(err))  # noqa: S301
+    assert restored.msg == "not a valid value"
+    assert restored.candidates == []
+    assert restored.context == {}
+    assert restored.secret is True
+
+
+def test_unsetting_secret_does_not_restore_the_message() -> None:
+    """Redaction is one-way: clearing the flag keeps the scrubbed message."""
+    err = TypeInvalid("expected int, got 's3cr3t'", path=["pw"])
+    err.secret = True
+    err.secret = False
+    assert err.secret is False
+    assert err.msg == "not a valid value"
+
+
+def test_redaction_drops_a_suggestion_read_before_it() -> None:
+    """A hint already matched and cached is dropped when the error is redacted."""
+    err = InInvalid(
+        path=["pw"],
+        suggest_value="alphq",
+        suggest_pool=["alpha", "beta"],
+        translation_key="value_one_of",
+        placeholders={"values": ["alpha", "beta"]},
+    )
+    assert err.candidates == ["alpha"]
+    assert "did you mean" in str(err)
+    assert err.context == {"candidates": ["alpha"]}
+
+    err.secret = True
+
+    assert err.candidates == []
+    assert err.context == {}
+    assert str(err) == "not a valid value at 'pw'"
+    assert "alpha" not in repr(err.as_dict())
+
+
+def test_redaction_settles_a_suggestion_never_read() -> None:
+    """An unread hint is never matched once the error is redacted."""
+    err = ExtraKeysInvalid(
+        path=["pw"],
+        suggest_value="alphq",
+        suggest_pool=("alpha",),
+        translation_key="not_a_valid_option",
+    )
+    err.secret = True
+    assert err._suggest_value is _NO_SUGGESTION
+    assert err.candidates == []
+    assert err.error_message == "not a valid value"
 
 
 def test_multiple_invalid_delegates_structured_fields() -> None:

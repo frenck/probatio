@@ -42,9 +42,13 @@ the legacy output.
 - `code`: the stable machine-readable code (the class default unless overridden).
 - `secret`: whether the offending value must be redacted, not echoed, when
   rendered. Set for an error under a
-  [`Secret`](/guides/dict-schemas-and-markers/#redacting-secret-values) key,
-  so `humanize_error` (and any consumer building its own output) shows a
-  placeholder instead of the value.
+  [`Secret`](/guides/dict-schemas-and-markers/#redacting-secret-values) key.
+  Setting it scrubs the error: the message becomes `not a valid value`
+  (`translation_key` `not_a_valid_value`), `placeholders` and `context` empty,
+  and the chained `__cause__` and `__context__` are dropped. `path`, `code`, and
+  `error_type` stay. `humanize_error` shows `<redacted>` instead of the value.
+  Redaction is one-way: setting the flag back to `False` does not restore the
+  message.
 - `context`: a dict of structured detail about the failure, such as the expected
   type.
 - `translation_key`: the stable key naming the message's sentence, filled by

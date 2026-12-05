@@ -186,7 +186,7 @@ class Unique(_SafeValidator):
                     duplicates.add(item)
                 else:
                     seen.add(item)
-            raise Invalid(
+            raise ValueInvalid(
                 self.msg,
                 translation_key="contains_duplicate_items",
                 placeholders={"items": list(duplicates)},
