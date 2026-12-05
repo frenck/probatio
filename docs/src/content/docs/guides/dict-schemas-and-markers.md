@@ -246,11 +246,12 @@ spelling to look up in the input or to emit under.
 ## Redacting secret values
 
 `Secret` marks a key whose value is a credential, so a validation failure under it
-is redacted: the error still reports the path and the reason, but shows
-`<redacted>` instead of the offending value (in `Invalid` rendering and
-`humanize_error`, see [error handling](/guides/error-handling/)). The value
-passes through validation unchanged; `Secret` marks the key, it does not
-transform the value.
+is redacted: the error still reports the path and its `code`, but its message is
+the generic `not a valid value`, and `humanize_error` shows `<redacted>` instead
+of the offending value (see [error handling](/guides/error-handling/)). The
+specific message is dropped too, because a validator's message can quote the
+value. The value passes through validation unchanged; `Secret` marks the key, it
+does not transform the value.
 
 ```python
 from probatio import Schema, Required, Secret, MultipleInvalid
@@ -262,7 +263,7 @@ try:
     schema(data)
 except MultipleInvalid as err:
     print(humanize_error(data, err))
-    # expected int at 'password'. Got <redacted>
+    # not a valid value at 'password'. Got <redacted>
 ```
 
 Secrecy is an independent facet, so it composes with the presence markers by
@@ -271,10 +272,11 @@ is an optional, redacted key. Order does not matter. The marker names a concrete
 key, so `Secret(str)` (a type key) is refused at build time.
 
 Redaction covers validation errors only, the output a schema controls, not values
-you log yourself elsewhere. The `secret` flag also rides on each error
-(`err.errors[0].secret`, and in `as_dict()`), so a consumer building its own output
-can redact the same values. The [security guide](/project/security/) covers the
-threat model.
+you log yourself elsewhere. A missing required secret key keeps `required key not
+provided` (or the marker's own `msg`), since neither quotes a value. The `secret` flag
+rides on each redacted error (`err.errors[0].secret`, and in `as_dict()`), so a
+consumer building its own output from the input data can redact the same values.
+The [security guide](/project/security/) covers the threat model.
 
 ## Type and callable keys
 

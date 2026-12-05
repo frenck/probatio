@@ -60,7 +60,8 @@ def humanize_error(
 
     if validation_error.secret:
         # This error is under a ``Secret`` key, so the offending value is a
-        # credential. Reading and rendering it would leak it, so redact instead.
+        # credential. The error itself was scrubbed when it was marked; the value
+        # is read from ``data`` here, so it is left unread and redacted instead.
         offending = _REDACTED
     else:
         offending = repr(_nested_getitem(data, validation_error.path))

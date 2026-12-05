@@ -381,10 +381,14 @@ class Secret(Marker):
     """A key whose value is kept out of validation error output.
 
     Wrap a key in ``Secret`` to redact its value when validation fails: the error
-    still reports the path and the reason, but shows ``<redacted>`` instead of the
-    offending value (in ``Invalid`` rendering and ``humanize_error``). The value
-    itself passes through validation unchanged; ``Secret`` marks the key, it does
-    not transform the value.
+    still reports the path and its ``code``, but its message is the generic ``not a
+    valid value`` and its ``placeholders``, ``context``, and chained exceptions are
+    dropped, because any of them can quote the value; ``humanize_error`` shows
+    ``<redacted>`` in place of it. A missing required key keeps its message
+    (including this marker's ``msg``), since that never quotes a value, but is
+    still flagged ``secret``. The value itself passes
+    through validation unchanged; ``Secret`` marks the key, it does not transform
+    the value.
 
     It composes with the presence markers by nesting, so
     ``Optional(Secret("password"))`` (equivalently ``Secret(Optional("password"))``)

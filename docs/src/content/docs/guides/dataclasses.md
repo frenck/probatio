@@ -392,9 +392,9 @@ schema({"name": "a", "password": "secret123", "user-name": "frenck"})
 # Account(name='a', password='secret123', user_name='frenck', is_admin=False)
 ```
 
-`Key(secret=True)` redacts the field's value in validation errors. It shows up
-when an error renders the offending value: the message stays useful, the secret
-does not leak.
+`Key(secret=True)` redacts the field's value in validation errors. The error keeps
+its path and `code` (here `length`), but the message turns generic, because a
+validator's message can quote the value, and `humanize_error` shows `<redacted>`.
 
 ```python
 from probatio import MultipleInvalid
@@ -405,7 +405,7 @@ try:
     schema(data)
 except MultipleInvalid as err:
     print(humanize_error(data, err))
-# length of value must be at least 8 at 'password'. Got <redacted>
+# not a valid value at 'password'. Got <redacted>
 ```
 
 `Key(alias=[...])` accepts the field under alternate input names (a bare string

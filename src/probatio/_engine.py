@@ -70,6 +70,28 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
 
 
+def _is_missing_key(error: Invalid) -> bool:
+    """Whether an error under a secret key is the engine's own missing-key error.
+
+    Its message is the catalog's or the schema author's (a marker ``msg``), never
+    the value, so redaction only flags it: the message stays readable instead of
+    being scrubbed down to "not a valid value", and ``humanize_error`` still
+    shows ``<redacted>``, because the data it is handed may hold the value (an
+    alias that refused its canonical name, or an earlier step that removed it).
+
+    This is asked, not inferred. The error must be the one the engine builds for
+    an absent key: a value validator can raise ``RequiredFieldInvalid`` too
+    (``AtLeastOne`` does), about a value or a default that is there. And it must
+    sit at exactly ``[key]``: a nested mapping's error keeps its tag when the
+    parent key is prefixed, and then the parent's value (a default) is there.
+    """
+    return (
+        len(error.path) == 1
+        and isinstance(error, RequiredFieldInvalid)
+        and error._absent_key  # noqa: SLF001
+    )
+
+
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
     """Build the error a failed type check raises (only hit when it fails).
 
@@ -353,16 +375,24 @@ class _MappingValidator:
             errors.clear()
 
     def _redact_secrets(self, errors: list[Invalid]) -> None:
-        """Tag every error under a secret key so its value is redacted, not echoed.
+        """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
         an error anywhere in a secret key's value (a leaf, or deep in a nested
-        structure) is caught by matching ``path[0]`` against the secret keys. This
-        runs only when validation has already failed, so it never touches the hot
-        success path.
+        structure) is caught by matching ``path[0]`` against the secret keys. A
+        collection a validator nested by hand is marked as a whole, which marks
+        every error inside it. This runs only when validation has already failed,
+        so it never touches the hot success path.
         """
         for error in errors:
-            if error.path and error.path[0] in self._secret_keys:
+            path = error.path
+            if not path or path[0] not in self._secret_keys:
+                continue
+
+            if _is_missing_key(error):
+                # Flag without scrubbing: there is nothing in it to scrub.
+                error._secret = True  # noqa: SLF001
+            else:
                 error.secret = True
 
     def _resolve_aliases(self, data: Mapping[Any, Any]) -> dict[Any, Any]:
@@ -643,13 +673,13 @@ class _MappingValidator:
                 # A finalizer reaching here is required and unfilled: it has no
                 # default, or its default callable declined. A Required marker's
                 # own ``msg`` wins, matching voluptuous.
-                errors.append(
-                    RequiredFieldInvalid(
-                        candidate.msg,
-                        path=[candidate.key_schema],
-                        translation_key="required",
-                    ),
+                missing = RequiredFieldInvalid(
+                    candidate.msg,
+                    path=[candidate.key_schema],
+                    translation_key="required",
                 )
+                missing._absent_key = True  # noqa: SLF001
+                errors.append(missing)
 
     def _empty_exclusive_group(
         self,

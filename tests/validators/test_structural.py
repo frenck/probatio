@@ -316,6 +316,15 @@ def test_msg_replaces_the_error_message() -> None:
     assert caught.value.errors[0].error_message == "must be a whole number"
 
 
+def test_unique_reports_duplicates_as_a_value_error() -> None:
+    """Unique's duplicate error is a ValueInvalid, so it carries the value code."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unique())([1, 1])
+    error = caught.value.errors[0]
+    assert isinstance(error, ValueInvalid)
+    assert error.code == "value"
+
+
 def test_unique_fails_cleanly_on_non_iterable() -> None:
     """Unique reports Invalid, not a raw TypeError, on a non-iterable value."""
     with pytest.raises(MultipleInvalid) as caught:

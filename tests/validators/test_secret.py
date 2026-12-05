@@ -2,17 +2,64 @@
 
 from __future__ import annotations
 
+import pickle
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any
+
 import pytest
 
 from probatio import (
+    Alias,
+    All,
+    AtLeastOne,
+    Coerce,
+    DataclassSchema,
+    Forbidden,
+    In,
+    Invalid,
+    Key,
     MultipleInvalid,
     Optional,
+    Remove,
     Required,
+    RequiredFieldInvalid,
     Schema,
     SchemaError,
     Secret,
+    Unique,
 )
 from probatio.humanize import humanize_error
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+# The value under a secret key that no surface of its error may show.
+LEAKED = "s3cr3t"
+
+
+def _surfaces(error: Invalid) -> Iterator[str]:
+    """Yield every rendering of an error that could quote the offending value."""
+    yield str(error)
+    yield repr(error)
+    yield error.msg
+    yield error.error_message
+    yield repr(error.args)
+    yield repr(error.as_dict())
+    yield repr(error.placeholders)
+    yield repr(error.context)
+    yield repr(error.translation_key)
+    yield repr(pickle.loads(pickle.dumps(error)))  # noqa: S301
+    yield repr(error.__cause__)
+    yield repr(error.__context__)
+    yield repr(getattr(error, "__notes__", None))
+
+
+def _single_error(schema: Schema, data: Any) -> Invalid:
+    """Validate data that must fail once, and return that error."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    assert len(caught.value.errors) == 1
+    return caught.value.errors[0]
 
 
 def test_secret_passes_the_value_through_unchanged() -> None:
@@ -97,3 +144,207 @@ def test_secret_survives_compiled_schema() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         schema(data)
     assert "leak" not in humanize_error(data, caught.value)
+
+
+def test_secret_redacts_a_message_that_quotes_the_value() -> None:
+    """Unique's duplicate list never reaches any surface of a secret's error."""
+    schema = Schema({Secret("pw"): Unique()})
+    data = {"pw": [LEAKED, LEAKED]}
+    error = _single_error(schema, data)
+
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+    assert LEAKED not in humanize_error(data, error)
+    assert humanize_error(data, error) == "not a valid value at 'pw'. Got <redacted>"
+    assert error.translation_key == "not_a_valid_value"
+    assert error.placeholders == {}
+    assert error.code == "value"
+    assert error.path == ["pw"]
+    assert error.secret is True
+
+
+def test_secret_drops_a_did_you_mean_hint() -> None:
+    """An In near-miss under a secret gives no hint one typo from the value."""
+    schema = Schema({Secret("pw"): In(["hunter2", "letmein"])})
+    error = _single_error(schema, {"pw": "hunter3"})
+
+    for surface in _surfaces(error):
+        assert "hunter" not in surface
+    assert error.context == {}
+    assert error.code == "not_in_list"
+
+
+def test_secret_drops_a_chained_cause() -> None:
+    """Coerce's chained ValueError, which quotes the value, is dropped."""
+    schema = Schema({Secret("pw"): Coerce(int)})
+    error = _single_error(schema, {"pw": LEAKED})
+
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.__suppress_context__ is True
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+    assert error.code == "coerce"
+
+
+def test_secret_redacts_errors_deep_in_its_value() -> None:
+    """Errors nested in a secret key's mapping or list are redacted as well."""
+    schema = Schema({Secret("creds"): {"pw": Unique(), "pins": [In(["1234"])]}})
+    data = {"creds": {"pw": [LEAKED, LEAKED], "pins": ["1235"]}}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert len(caught.value.errors) == 2
+    for error in caught.value.errors:
+        assert error.secret is True
+        assert error.msg == "not a valid value"
+        for surface in _surfaces(error):
+            assert LEAKED not in surface
+            assert "1235" not in surface
+            assert "1234" not in surface
+    paths = sorted(error.path for error in caught.value.errors)
+    assert paths == [["creds", "pins", 0], ["creds", "pw"]]
+
+
+def test_secret_redacts_a_collection_a_validator_nests() -> None:
+    """A MultipleInvalid a custom validator raises inside a secret is redacted."""
+
+    def reject(value: Any) -> Any:
+        """Raise a hand-nested collection that quotes the value."""
+        raise MultipleInvalid([MultipleInvalid([Invalid(f"bad {value}")])])
+
+    schema = Schema({Secret("pw"): reject})
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"pw": LEAKED})
+
+    assert LEAKED not in repr(caught.value)
+    assert caught.value.secret is True
+
+
+def test_secret_missing_required_key_keeps_its_message() -> None:
+    """A missing required secret keeps its message, and is still flagged secret."""
+    schema = Schema({Required(Secret("pw")): str})
+    error = _single_error(schema, {})
+
+    assert error.msg == "required key not provided"
+    assert error.secret is True
+    assert error.code == "required"
+    assert humanize_error({}, error) == (
+        "required key not provided at 'pw'. Got <redacted>"
+    )
+
+
+def test_secret_forbidden_key_is_redacted() -> None:
+    """A forbidden secret key is present, so its error is redacted like any other."""
+    schema = Schema({Secret(Forbidden("pw", msg="do not send the password")): str})
+    error = _single_error(schema, {"pw": LEAKED})
+
+    assert error.secret is True
+    assert error.code == "forbidden_key"
+    assert LEAKED not in humanize_error({"pw": LEAKED}, error)
+
+
+def test_secret_required_field_error_from_a_value_is_redacted() -> None:
+    """A RequiredFieldInvalid raised about a present value is still redacted."""
+    data = {"creds": {"password": LEAKED}}
+    schema = Schema({Secret("creds"): AtLeastOne("token")})
+    error = _single_error(schema, data)
+
+    assert error.secret is True
+    assert error.code == "required"
+    assert LEAKED not in humanize_error(data, error)
+
+
+def test_secret_default_failing_with_a_required_error_is_redacted() -> None:
+    """A secret default whose validator raises RequiredFieldInvalid is redacted."""
+
+    def reject(value: str) -> str:
+        """Reject the value with a required error that quotes it."""
+        msg = f"bad {value}"
+        raise RequiredFieldInvalid(msg)
+
+    schema = Schema({Optional(Secret("pw"), default=LEAKED): reject})
+    error = _single_error(schema, {})
+
+    assert error.secret is True
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+
+
+def test_secret_canonical_dropped_by_an_alias_is_redacted() -> None:
+    """A secret sent under a canonical name the alias refuses is not printed."""
+    data = {"pw": LEAKED}
+    schema = Schema(
+        {Alias(Secret("pw"), "password", required=True, accept_canonical=False): str}
+    )
+    error = _single_error(schema, data)
+
+    assert error.secret is True
+    assert error.code == "required"
+    assert LEAKED not in humanize_error(data, error)
+
+
+def test_secret_nested_missing_key_under_a_default_is_redacted() -> None:
+    """A missing key inside a secret's default is redacted, not exempted."""
+    inner = Schema({Required("token", msg=f"no token for {LEAKED}"): str, "user": str})
+    schema = Schema({Optional(Secret("creds"), default={"user": LEAKED}): inner})
+    error = _single_error(schema, {})
+
+    assert error.path == ["creds", "token"]
+    assert error.secret is True
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+
+
+def test_secret_removed_by_an_earlier_step_is_not_printed() -> None:
+    """A secret an earlier All step removed is not printed by humanize_error."""
+    data = {"pw": LEAKED}
+    schema = Schema(All({Remove("pw"): str}, {Required(Secret("pw")): str}))
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert LEAKED not in humanize_error(data, caught.value)
+
+
+def test_secret_marker_msg_does_not_reach_a_value_error() -> None:
+    """A marker msg is only for the missing key; a bad value is still redacted."""
+    schema = Schema({Required(Secret("pw"), msg="the password is required"): int})
+    error = _single_error(schema, {"pw": LEAKED})
+
+    assert error.msg == "not a valid value"
+    assert error.secret is True
+
+
+def test_secret_redaction_matches_once_compiled() -> None:
+    """A compiled schema redacts exactly like the interpreted one."""
+    value_schema = {Secret("pw"): Unique(), Secret("pin"): Coerce(int), "user": str}
+    interpreted = Schema(value_schema, compile=False)
+    compiled = Schema(value_schema, compile=True).compile()
+    assert getattr(compiled._compiled, "__name__", "") == "_validate"
+    data = {"pw": [LEAKED, LEAKED], "pin": LEAKED, "user": 5}
+
+    def outcome(schema: Schema) -> list[Any]:
+        """Render every error of a failing validation, cause included."""
+        with pytest.raises(MultipleInvalid) as caught:
+            schema(data)
+        return [
+            (error.as_dict(), repr(error), repr(error.__cause__))
+            for error in caught.value.errors
+        ]
+
+    assert outcome(compiled) == outcome(interpreted)
+    assert LEAKED not in repr(outcome(compiled))
+
+
+def test_key_secret_redacts_a_dataclass_field_message() -> None:
+    """Key(secret=True) on a dataclass field scrubs the error like Secret does."""
+
+    @dataclass
+    class Login:
+        password: Annotated[list[str], Key(secret=True), Unique()]
+
+    error = _single_error(DataclassSchema(Login), {"password": [LEAKED, LEAKED]})
+
+    for surface in _surfaces(error):
+        assert LEAKED not in surface
+    assert error.secret is True

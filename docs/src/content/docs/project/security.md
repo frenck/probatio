@@ -169,9 +169,10 @@ schema(yaml.safe_load("name: app\nport: 8080"))  # {'name': 'app', 'port': 8080}
 
 Configuration often carries credentials: a password, an API token, a private key.
 Wrap the key in `Secret`, and a validation failure under it is redacted: the error
-still reports the path and the reason, but shows `<redacted>` instead of the
-offending value, so a rejected credential does not leak into a rendered error, a
-log line, or a stack trace.
+still reports the path and its `code`, but the message is the generic
+`not a valid value`, and `humanize_error` shows `<redacted>` instead of the
+offending value. A rejected credential does not leak into a rendered error, a log
+line, or a stack trace.
 
 ```python
 from probatio import Schema, Required, Secret
@@ -184,13 +185,28 @@ try:
     schema(data)
 except MultipleInvalid as err:
     print(humanize_error(data, err))
-    # expected str at 'api_token'. Got <redacted>
+    # not a valid value at 'api_token'. Got <redacted>
 ```
 
-The redaction is targeted: only the secret key's value is hidden, a sibling
-field's value still renders. Each error also carries a `secret` flag (on the
-error and in `as_dict()`), so a consumer building its own output can redact the
-same values.
+The message is generic on purpose. A validator's own message often quotes the
+value (`contains duplicate items: [...]`, a "did you mean" hint one typo away
+from it, the `ValueError` a failed `Coerce` chains), so the whole error is
+scrubbed when it is marked: the message, `placeholders`, `context`, any notes,
+and the chained `__cause__` and `__context__`. What stays is `path`, `code`, and
+`error_type`, so a client still learns which field failed and what kind of check
+rejected it. The path is the one part that can still come from the value: when a
+secret holds a structure, an error inside it is reported at the keys and indices
+that lead there (`tokens.prod` for a bad entry in a `Secret("tokens")` mapping).
+Keep secret material in values, not in the keys of a secret mapping. A missing
+required secret key keeps `required key not provided`, or the marker's own `msg`,
+since neither quotes a value. It is still flagged secret, so `humanize_error`
+shows `<redacted>`: the data you hand it may hold the value under that key (an
+alias that refused its canonical name, or an earlier step that removed it).
+
+The redaction is targeted: only errors under the secret key are scrubbed, a
+sibling field's value still renders. Each redacted error also carries a `secret`
+flag (on the error and in `as_dict()`), so a consumer building its own output from
+the input data can redact the same values.
 
 The threat model is deliberately narrow: `Secret` covers validation error output,
 the place a schema library controls. It does not reach values you log yourself

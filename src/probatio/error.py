@@ -261,16 +261,55 @@ class Invalid(Error):
     def secret(self) -> bool:
         """Whether the offending value must be redacted, not echoed, when rendered.
 
-        Set by the mapping engine for an error under a ``Secret`` key, so
-        ``humanize_error`` (and any consumer building its own output) shows a
-        placeholder instead of the value.
+        Set by the mapping engine for an error under a ``Secret`` key. Setting it
+        scrubs the error: the message becomes the generic ``not a valid value``
+        (``translation_key`` ``not_a_valid_value``), ``placeholders`` and
+        ``context`` empty, and the chained ``__cause__`` and ``__context__`` are
+        dropped (along with any ``add_note`` notes), because any of them can quote
+        the value. ``code``, ``path``, and ``error_type`` stay, so a caller still
+        learns which field failed and how.
+        ``humanize_error`` shows ``<redacted>`` instead of the value.
+
+        Redaction is one-way: setting the flag back to ``False`` only clears the
+        flag, the scrubbed message does not come back.
         """
         return self._secret
 
     @secret.setter
     def secret(self, value: bool) -> None:
-        """Mark (or unmark) the offending value for redaction."""
+        """Mark the offending value for redaction (scrubbing the error), or unmark it."""
+        if value:
+            self._redact()
         self._secret = value
+
+    def _redact(self) -> None:
+        """Scrub everything that can quote the offending value.
+
+        Done once, when the error is marked, so every way of reading it (``str``,
+        ``repr``, ``args``, pickling, ``as_dict``) is covered without a per-read
+        check. The message goes back to deferred (``args == (None,)``, never empty;
+        see ``__init__``) and renders the generic catalog sentence.
+        """
+        self.args = (None,)
+        self._error_message = None
+        self._translation_key = "not_a_valid_value"
+        self._placeholders = None
+        self._context = None
+
+        self._drop_attachments()
+
+    def _drop_attachments(self) -> None:
+        """Drop what rides along with the error and is printed with it.
+
+        A chained exception's own message can quote the value (``int("s3cr3t")``
+        says so), and so can a note added with ``add_note``; a logged traceback
+        prints both, and a pickle carries the notes.
+        """
+        self.__cause__ = None
+        self.__context__ = None
+        self.__suppress_context__ = True
+        if hasattr(self, "__notes__"):
+            del self.__notes__
 
     @property
     def code(self) -> str | None:
@@ -518,6 +557,17 @@ class _SuggestionInvalid(Invalid):
         self._candidates = []
         self._release_suggestion()
 
+    def _redact(self) -> None:
+        """Scrub the error and settle on no hint, dropping any already matched.
+
+        A hint names an allowed value one typo away from the secret, so it gives
+        the secret away as surely as the value itself. It may already have been
+        read and cached, so the cached suffix goes too.
+        """
+        super()._redact()
+        self._suppress_hint()
+        self._suffix_cache = None
+
     def _may_hint(self) -> bool:
         """Whether this error has, or could still compute, a hint."""
         if self._candidates is None:
@@ -667,9 +717,21 @@ class MultipleInvalid(Invalid):
 
     @secret.setter
     def secret(self, value: bool) -> None:
-        """Set the first error's redaction flag (kept read-write like the base)."""
-        if self.errors:
-            self.errors[0].secret = value
+        """Set the redaction flag on every wrapped error, redacting them all.
+
+        Every error, not only the first: the collection renders all of them
+        (``repr``, ``as_dict``, ``humanize_error``), so marking only the one the
+        getter reads would leave the rest quoting the value. A nested collection
+        passes the flag on to its own errors.
+        """
+        for error in self.errors:
+            error.secret = value
+
+        if value:
+            # ``args`` still holds the list the collection was built from, which
+            # a pickle carries and which may have gained errors since.
+            self.args = (self.errors,)
+            self._drop_attachments()
 
     @property
     def code(self) -> str | None:
@@ -728,6 +790,11 @@ class RequiredFieldInvalid(Invalid):
     """A required key was missing from the data."""
 
     default_code = "required"
+
+    # Set by the mapping engine on the error it builds for a key that is absent,
+    # so redaction can tell it from one a value validator raises (``AtLeastOne``
+    # raises this class about a value that is there).
+    _absent_key = False
 
 
 class ObjectInvalid(Invalid):
