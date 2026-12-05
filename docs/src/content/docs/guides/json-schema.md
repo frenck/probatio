@@ -180,6 +180,70 @@ exact, and strict does not check it. `to_openapi` passes the same node to the
 hook; the [field list](/guides/field-lists/#a-custom-serializer-hook) wraps
 the hook's result in the key's facets.
 
+### Describing a callable
+
+A plain function is a black box to every encoder: `to_json_schema` and
+`to_openapi` render it open (and strict refuses it), `to_field_list` raises.
+The person who wrote the function knows what it validates to, though, and can
+say so once, on the function, with `__probatio_encode_as__`. It holds a Probatio
+schema (anything `Schema()` accepts), and every encoder renders that schema in
+the function's place, exactly as if it were written there:
+
+```python
+from probatio import All, Range, Required, Schema, to_field_list, to_json_schema
+
+
+def port(value):
+    value = int(value)
+    if not 1 <= value <= 65535:
+        raise ValueError("not a port")
+    return value
+
+
+port.__probatio_encode_as__ = All(int, Range(min=1, max=65535))
+
+schema = Schema({Required("port"): port})
+schema({"port": "8080"})  # {'port': 8080}
+to_json_schema(schema)["properties"]["port"]
+# {'type': 'integer', 'minimum': 1, 'maximum': 65535}
+to_field_list(schema)
+# [{'type': 'integer', 'valueMin': 1, 'valueMax': 65535, 'name': 'port', 'required': True}]
+```
+
+The description follows [the contract](#the-contract) like everything else the
+encoders render: it describes the validated output, the values to send. `port`
+also takes the string `"8080"`, and the document asks for the number, the same
+as for `Coerce(int)`. Nothing checks a description against the function, so a
+wrong one gives a wrong document.
+
+Because the description is a schema and not a finished document, each encoder
+applies its own rules to it: both OpenAPI versions, the field list, strict mode
+(a description holding something with no form is refused like it would be
+anywhere), and merging with its neighbors in an `All`. A function is not the
+only thing that can carry it:
+
+- A validator instance can set it as a class attribute, or as a `property` that
+  builds the schema from the instance's own settings. It is read once per
+  encoder call.
+- A class used as a schema can set it as a class attribute. Only a value the
+  class or one of its bases sets counts, and a `property` (which is for the
+  instances) does not.
+- A subclass of a Probatio validator with its own `__call__`, which otherwise
+  renders open (see [strict mode](#strict-mode)), renders its description.
+
+`None` means no description. A description that holds its own node (directly,
+or through other described callables) renders that inner node as the opaque
+callable it is, instead of looping.
+
+`__probatio_encode_as__` is for the author of a validator, `custom_serializer`
+for the consumer of a schema: the hook says what a callable is, once, wherever
+it is used, and the serializer decides how one call renders. When both apply,
+the `custom_serializer` runs first on the node itself and wins. When it returns
+`UNSUPPORTED`, the description renders, and the serializer is still offered
+every node inside it. A description goes before everything an encoder reads off
+the node itself, `__probatio_json_format__` included. Validation, compiled
+schemas and the decoders never read it.
+
 ## How a schema renders
 
 `to_openapi` shares the rules in this section with `to_json_schema`; the

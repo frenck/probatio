@@ -180,6 +180,152 @@ def overridden_call(node: Any, base: type) -> str:
     return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
 
 
+_ENCODE_AS = "__probatio_encode_as__"
+
+
+@dataclass
+class _Descriptions:
+    """What one encoder call learned about the ``__probatio_encode_as__`` hook.
+
+    ``read`` holds each node's description, read once: the hook may be a
+    ``property`` that is costly, or builds a new schema on every read. It is
+    keyed by ``id()``, since a schema node may be unhashable, and holds the node
+    beside its description, so the node stays alive and its ``id()`` cannot be
+    handed to another object while the call runs. ``active`` holds the nodes
+    whose description is being rendered right now.
+    """
+
+    read: dict[int, tuple[Any, Any]] = field(default_factory=dict)
+    active: set[int] = field(default_factory=set)
+
+
+# The descriptions of the active encoder call. Each encoder sets a fresh one on
+# entry (see ``describing_scope``), so a call a custom serializer makes from
+# inside another one reads the hook again rather than seeing the outer state.
+_DESCRIPTIONS: contextvars.ContextVar[_Descriptions | None] = contextvars.ContextVar(
+    "_DESCRIPTIONS", default=None
+)
+
+
+@contextmanager
+def describing_scope() -> Generator[None]:
+    """Give one encoder call its own record of the descriptions it reads."""
+    token = _DESCRIPTIONS.set(_Descriptions())
+    try:
+        yield
+    finally:
+        _DESCRIPTIONS.reset(token)
+
+
+def description_of(node: Any) -> Any:
+    """Return the schema ``node`` asks the encoders to render in its place, or None.
+
+    That is the node's ``__probatio_encode_as__`` (see ``EncodeAsHook``). A node
+    whose description is being rendered has none until that is done: a
+    description that holds its own node, directly or through a cycle of
+    described callables, then renders that node as the opaque callable it is,
+    instead of looping.
+    """
+    state = _DESCRIPTIONS.get()
+    if state is None:
+        # Outside an encoder call there is nothing to remember it for.
+        return _read_description(node)
+
+    key = id(node)
+    if key in state.active:
+        return None
+
+    known = state.read.get(key)
+    if known is None:
+        known = (node, _read_description(node))
+        state.read[key] = known
+
+    return known[1]
+
+
+def _read_description(node: Any) -> Any:
+    """Read ``__probatio_encode_as__`` off a node, the way the hook is defined.
+
+    A class used as a schema only counts a value it, or a base, sets in its own
+    namespace: a metaclass attribute describes the classes, not this one. A
+    ``property`` there is for the instances, so on the class itself it is no
+    description. The namespaces are read through ``type``'s own descriptors,
+    so no hook of the class or its metaclass runs.
+    """
+    if not isinstance(node, type):
+        return getattr(node, _ENCODE_AS, None)
+
+    for klass in MRO_OF.__get__(node):
+        namespace = NAMESPACE_OF.__get__(klass)
+        if _ENCODE_AS in namespace:
+            value = namespace[_ENCODE_AS]
+            return None if isinstance(value, property) else value
+
+    return None
+
+
+@contextmanager
+def describing(node: Any) -> Generator[None]:
+    """Mark ``node`` as having its description rendered, until the block ends."""
+    state = _DESCRIPTIONS.get()
+    if state is None:
+        with describing_scope(), describing(node):
+            yield
+        return
+
+    active = state.active
+    key = id(node)
+    active.add(key)
+    try:
+        yield
+    finally:
+        active.discard(key)
+
+
+def encoded_as(node: Any) -> Any:
+    """Return what the encoders render in place of ``node``.
+
+    The description of its description, and so on, down to a node with none.
+    For the checks that look at a node before rendering it (is this an
+    ``EnsureList``, does it drop keys), so they see what the document will hold.
+    Rendering goes through ``description_of`` instead, one step at a time, so a
+    custom serializer is offered every node on the way. A cycle stops at the
+    first node seen twice, which renders opaque.
+    """
+    seen: set[int] = set()
+    while id(node) not in seen:
+        description = description_of(node)
+        if description is None:
+            return node
+
+        seen.add(id(node))
+        node = description
+
+    return node
+
+
+def claimed_on_the_way(node: Any, custom: Any) -> dict[str, Any] | None:
+    """Offer the custom hook ``node`` and each description down from it, in turn.
+
+    Returns the first answer it gives, or None when it defers on all of them.
+    Each node is offered once, as rendering would.
+    """
+    seen: set[int] = set()
+    while id(node) not in seen:
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
+
+        description = description_of(node)
+        if description is None:
+            return None
+
+        seen.add(id(node))
+        node = description
+
+    return None
+
+
 def pipeline_parts(
     parts: list[Any],
     custom: Any,
@@ -198,22 +344,25 @@ def pipeline_parts(
 
     A custom serializer's answer for such a part is the caller's rendering of
     what it does, so the parts after it stay. ``render`` converts any other part
-    and ``widen`` is the encoder's report of a widening.
+    and ``widen`` is the encoder's report of a widening. A part is judged by what
+    it renders as (see ``encoded_as``), so a described part is its description.
     """
     rendered: list[dict[str, Any]] = []
     for part in parts:
-        base = overridden_base(part)
+        effective = encoded_as(part)
+        base = overridden_base(effective)
         if base is None:
             rendered.append(render(part))
             continue
 
-        # Asked here rather than through ``render``, so the hook sees the part once.
-        claimed = custom_field(part, custom)
+        # Asked here rather than through ``render``, so the hook sees each node
+        # on the way to the description once.
+        claimed = claimed_on_the_way(part, custom)
         if claimed is not None:
             rendered.append(claimed)
             continue
 
-        rendered.append(widen(overridden_call(part, base)))
+        rendered.append(widen(overridden_call(effective, base)))
         break
 
     return rendered
@@ -1197,8 +1346,14 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     A mapping with a key that catches every name, and no ``Remove`` key, has
     no key to drop, though a mapping among its values still can.
     A ``Self`` stands for a scope that may be a mapping under the policy in
-    force, so it counts when that policy drops.
+    force, so it counts when that policy drops. A described node is its
+    description (see ``description_of``).
     """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return drops_keys(description, extra)
+
     if isinstance(node, Schema):
         return drops_keys(node.schema, node.extra)
 
@@ -1286,6 +1441,11 @@ def _wraps_in_list(node: Any) -> bool:
     A subclass with its own ``__call__`` may hand on anything; the encoders cut
     after it for that reason, and name it.
     """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _wraps_in_list(description)
+
     if isinstance(node, EnsureList):
         return overridden_base(node) is None
 
@@ -1296,6 +1456,11 @@ def _wraps_in_list(node: Any) -> bool:
 
 def _drops_items(node: Any) -> bool:
     """Whether ``node`` hands on a list with the items a ``Remove`` matched dropped."""
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _drops_items(description)
+
     if isinstance(node, EnsureList):
         return overridden_base(node) is None and isinstance(node.validator, Remove)
 
@@ -1897,6 +2062,7 @@ class UniqueChain:
 
     def follow(self, node: Any) -> None:
         """Account for a part that ran: a plain item type, a pure check, or else."""
+        node = encoded_as(node)
         if _plain_item_sequence(node):
             self.typed = True
         elif node is not list and not isinstance(node, Length | NonEmpty):
@@ -1920,7 +2086,7 @@ def _plain_item_sequence(node: Any) -> bool:
     if type(node) is not list or len(node) != 1:
         return False
 
-    item = node[0]
+    item = encoded_as(node[0])
     return item is None or any(item is item_type for item_type in _SET_ALIKE_ITEM_TYPES)
 
 

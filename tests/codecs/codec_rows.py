@@ -304,6 +304,19 @@ class FormattedValidator:
 FORMATTED = FormattedValidator()
 
 
+def described_port(value: Any) -> Any:
+    """Accept a port number: a non-boolean integer from 1 to 65535."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        msg = "not a port"
+        raise Invalid(msg)
+
+    return value
+
+
+# A plain function is opaque to every encoder; this one says what it validates to.
+described_port.__probatio_encode_as__ = All(int, Range(min=1, max=65535))  # type: ignore[attr-defined]
+
+
 ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     # Plain Python types and literals.
     "type:int": [("int", lambda: int)],
@@ -944,6 +957,9 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     ],
     "custom:__probatio_json_format__": [
         ("validator with __probatio_json_format__='email'", lambda: FORMATTED)
+    ],
+    "custom:__probatio_encode_as__": [
+        ("function with __probatio_encode_as__", lambda: described_port)
     ],
     "Self:top-level-seq": [("{'tree': [Self]}", lambda: {"tree": [Self]})],
     "map:Remove+closed": [("{Remove('a'): object}", lambda: {Remove("a"): object})],

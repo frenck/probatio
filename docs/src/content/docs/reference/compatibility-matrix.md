@@ -275,6 +275,10 @@ carries forward an upstream request.
   raw value of itself, used in place of the bare `isinstance` check when that type
   is a schema. `EnumInvalid` is the error its built-in consumer (an enum class)
   raises. voluptuous has no such hook.
+- `__probatio_encode_as__`: an attribute a callable sets to a Probatio schema, which
+  `to_json_schema`, `to_openapi` and `to_field_list` render in its place, so a
+  function the encoders cannot see into still documents what it validates to.
+  Validation never reads it. voluptuous has no such hook.
 - `current_context` with `schema(data, context=...)`: an optional call argument
   that hands per-call state to validators that read `current_context()`, so one
   compiled schema validates against state known only at call time. Additive (a

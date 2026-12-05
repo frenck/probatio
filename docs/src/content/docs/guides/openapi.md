@@ -7,7 +7,9 @@ OpenAPI Schema objects are JSON Schema with a few rules of their own.
 `to_openapi` and `from_openapi` are the OpenAPI pair, exported from the top
 level. Read [JSON Schema](/guides/json-schema/) first: the contract, strict
 mode, the `custom_serializer` hook, how a schema renders, and everything about
-decoding live there, and hold here too. `from_openapi` is the JSON Schema
+decoding live there, and hold here too. So does
+[`__probatio_encode_as__`](/guides/json-schema/#describing-a-callable), the way a
+callable describes itself to the encoders. `from_openapi` is the JSON Schema
 decoder plus the `nullable` keyword. This page covers what OpenAPI adds: two
 versions, the things 3.0 cannot say, and the places `to_openapi` renders the
 way [voluptuous-openapi](https://github.com/home-assistant-libs/voluptuous-openapi)

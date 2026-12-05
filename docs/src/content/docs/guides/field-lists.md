@@ -145,3 +145,7 @@ to_field_list(schema, custom_serializer=render_port)
 
 The hook overrides the value part only; `to_field_list` still adds the key facets
 (`name`, `required`, `default`) around whatever the hook returns.
+
+A callable you wrote yourself can skip the hook and describe itself with
+[`__probatio_encode_as__`](/guides/json-schema/#describing-a-callable): the field
+list renders the schema it holds in its place, and so do the other encoders.

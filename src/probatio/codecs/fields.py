@@ -20,7 +20,15 @@ import enum
 from collections.abc import Hashable, Iterator, Mapping
 from typing import Any, cast
 
-from probatio.codecs._shared import UNSUPPORTED, custom_field, wraps_items
+from probatio.codecs._shared import (
+    UNSUPPORTED,
+    custom_field,
+    describing,
+    describing_scope,
+    description_of,
+    encoded_as,
+    wraps_items,
+)
 from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
@@ -213,6 +221,25 @@ def to_field_list(schema: Any, *, custom_serializer: Any = None) -> _Serialized:
     is called first for each node and may return a dict to override the default,
     or ``UNSUPPORTED`` to defer.
     """
+    with describing_scope():
+        return _serialize_schema(schema, custom_serializer)
+
+
+def _serialize_schema(schema: Any, custom: Any) -> _Serialized:
+    """Render the top of a schema, a ``Schema`` or what it wraps.
+
+    A node described as a ``Schema`` is read as one here, where a ``Schema`` is
+    looked into, unless the custom hook renders the node itself.
+    """
+    if not isinstance(schema, Schema) and isinstance(encoded_as(schema), Schema):
+        claimed = custom_field(schema, custom)
+        if claimed is not None:
+            return claimed
+
+        description = description_of(schema)
+        with describing(schema):
+            return _serialize_schema(description, custom)
+
     required = False
     if isinstance(schema, Schema):
         # ``Schema(..., required=True)`` makes every bare key required, so the
@@ -221,11 +248,24 @@ def to_field_list(schema: Any, *, custom_serializer: Any = None) -> _Serialized:
         # A dataclass schema wraps its mapping in the construction step; the fields
         # being described live in the mapping.
         schema = (constructed_mapping(schema) or schema).schema
-    return _serialize_node(schema, custom_serializer, required=required)
+    return _serialize_node(schema, custom, required=required)
 
 
 def _serialize_node(node: Any, custom: Any, *, required: bool) -> _Serialized:
-    """Render a mapping as a field list, or any other node as a value dict."""
+    """Render a mapping as a field list, or any other node as a value dict.
+
+    A node that describes itself as a mapping is a field list too, unless the
+    custom hook renders the node itself.
+    """
+    if not isinstance(node, dict) and isinstance(encoded_as(node), dict):
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
+
+        description = description_of(node)
+        with describing(node):
+            return _serialize_node(description, custom, required=required)
+
     if isinstance(node, dict):
         # A Forbidden key is a prohibition, not an input field, so it is left out
         # of the field list a frontend would render.
@@ -275,7 +315,8 @@ def _serialize_value(node: Any, custom: Any) -> dict[str, Any]:
     """Render a single value schema as a value dict, or raise if it has none."""
     field = _value_field(node, custom)
     if field is None:
-        message = f"unable to serialize schema: {node!r}"
+        # Named by what it renders as, which is what the field list failed on.
+        message = f"unable to serialize schema: {encoded_as(node)!r}"
         raise ValueError(message)
 
     return field
@@ -287,6 +328,13 @@ def _value_field(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0
         result = custom(node)
         if result is not UNSUPPORTED:
             return cast("dict[str, Any]", result)
+
+    # The author's description of the node comes before anything read off the
+    # node itself, and renders as if it were written here.
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _value_field(description, custom)
 
     if isinstance(node, type):
         name = _SERIALIZE_TYPES.get(node)
@@ -361,7 +409,7 @@ def _serialize_validator(node: Any, custom: Any) -> dict[str, Any] | None:  # no
                 rendered,
                 # Clamp bends a value into range instead of rejecting it, so the
                 # bounds it emits describe what comes out, not what may be sent.
-                replace=isinstance(member, Clamp),
+                replace=isinstance(encoded_as(member), Clamp),
             )
         return merged
 
@@ -395,19 +443,35 @@ def _all_members(
 
     Deciding that takes asking the hook, so a claimed group is yielded with what
     the hook returned rather than being rendered again later: a hook sees each
-    node once, as it does outside an All().
+    node once, as it does outside an All(). A member described as an All() is
+    that group, flattened the same way.
     """
     for member in node.validators:
-        if not isinstance(member, All):
-            yield member, None
-            continue
+        yield from _all_member(member, custom)
 
-        rendered = custom_field(member, custom)
-        if rendered is None:
-            yield from _all_members(member, custom)
-            continue
 
+def _all_member(
+    member: Any, custom: Any
+) -> Iterator[tuple[Any, dict[str, Any] | None]]:
+    """Yield one All() member, or the members of the All() it is or stands for."""
+    if not isinstance(encoded_as(member), All):
+        yield member, None
+        return
+
+    rendered = custom_field(member, custom)
+    if rendered is not None:
         yield member, rendered
+        return
+
+    description = description_of(member)
+    if description is None:
+        yield from _all_members(member, custom)
+        return
+
+    # Held while the group's members are rendered, which happens between the
+    # yields: they are inside this member's description.
+    with describing(member):
+        yield from _all_member(description, custom)
 
 
 def _merge_field(

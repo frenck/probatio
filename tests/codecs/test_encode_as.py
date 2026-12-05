@@ -1,0 +1,601 @@
+"""Tests for ``__probatio_encode_as__``, the hook a callable describes itself with.
+
+The defining property is a differential grid: for a description ``X`` and a
+context ``C``, encoding ``C[f]``, where ``f`` is a plain function described as
+``X``, gives exactly what encoding ``C[X]`` gives. That holds for every encoder
+and mode, errors included. The tests after the grid pin the rules around it:
+precedence, how the hook is read, recursion, and that validation never reads it.
+"""
+
+from __future__ import annotations
+
+import enum
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import probatio
+from probatio import (
+    ALLOW_EXTRA,
+    REMOVE_EXTRA,
+    UNSUPPORTED,
+    All,
+    Clamp,
+    Coerce,
+    Email,
+    EnsureList,
+    In,
+    Length,
+    Lower,
+    Match,
+    Maybe,
+    Msg,
+    NonEmpty,
+    Optional,
+    Range,
+    Required,
+    Schema,
+    SchemaError,
+    SomeOf,
+    Unique,
+    Url,
+    to_field_list,
+    to_json_schema,
+    to_openapi,
+)
+from probatio.validators import Any as AnyOf
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+class _Color(enum.Enum):
+    """An enum to describe a callable as."""
+
+    RED = "red"
+    GREEN = "green"
+
+
+def _opaque(value: Any) -> Any:
+    """Return the value; a callable no encoder can see into."""
+    return value
+
+
+# The descriptions: one of each kind the encoders render differently.
+DESCRIPTIONS: dict[str, Any] = {
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "none-type": type(None),
+    "literal-str": "on",
+    "literal-int": 5,
+    "range": Range(min=1, max=10),
+    "range-open-top": Range(min=0),
+    "clamp": Clamp(min=0, max=5),
+    "length": Length(min=2, max=8),
+    "non-empty": NonEmpty(),
+    "coerce": Coerce(int),
+    "all-coerce-range": All(Coerce(int), Range(min=1)),
+    "all-str-length": All(str, Length(max=4)),
+    "any": AnyOf(int, str),
+    "maybe": Maybe(int),
+    "in": In(["a", "b"]),
+    "match": Match(r"^a+$"),
+    "email": Email(),
+    "url": Url(),
+    "lower": Lower,
+    "mapping": {Required("host"): str, Optional("port", default=80): int},
+    "schema-allow-extra": Schema({Required("host"): str}, extra=ALLOW_EXTRA),
+    "schema-remove-extra": Schema({"host": str}, extra=REMOVE_EXTRA),
+    "list": [int],
+    "list-str": [str],
+    "ensure-list": EnsureList(int),
+    "enum": _Color,
+    "unique": Unique(),
+    "opaque": _opaque,
+}
+
+
+# The contexts: every place a schema node can stand.
+CONTEXTS: dict[str, Callable[[Any], Any]] = {
+    "top": lambda node: node,
+    "schema": Schema,
+    "required-value": lambda node: {Required("key"): node},
+    "optional-default": lambda node: {Optional("key", default=1): node},
+    "list-item": lambda node: [node],
+    "all-alone": All,
+    "all-first": lambda node: All(node, Range(max=100)),
+    "all-first-length": lambda node: All(node, Length(min=1)),
+    "all-middle": lambda node: All(str, node, Length(max=9)),
+    "all-last": lambda node: All(Range(min=0), node),
+    "all-after-type": lambda node: All(int, node),
+    "all-before-unique": lambda node: All(node, Unique()),
+    "all-nested": lambda node: All(int, All(node, Range(max=50))),
+    "any-branch": lambda node: AnyOf(node, str),
+    "any-null": lambda node: AnyOf(None, node),
+    "any-null-after": lambda node: AnyOf(node, None),
+    "maybe": Maybe,
+    "msg": lambda node: Msg(node, "not that"),
+    "some-of": lambda node: SomeOf([node, int], min_valid=1),
+    "ensure-list-item": EnsureList,
+    "nested-mapping": lambda node: {"outer": {Required("inner"): node}},
+    "allow-extra-value": lambda node: Schema(
+        {Required("key"): node}, extra=ALLOW_EXTRA
+    ),
+    "remove-extra-value": lambda node: Schema(
+        {Required("key"): node}, extra=REMOVE_EXTRA
+    ),
+    "remove-extra-all": lambda node: Schema(
+        All(node, {Required("key"): int}), extra=REMOVE_EXTRA
+    ),
+}
+
+
+# Every encoder and mode the hook is honored by.
+ENCODERS: dict[str, Callable[[Any], Any]] = {
+    "json-schema": to_json_schema,
+    "json-schema-strict": lambda schema: to_json_schema(schema, strict=True),
+    "openapi-3.0": lambda schema: to_openapi(schema, openapi_version="3.0"),
+    "openapi-3.0-strict": lambda schema: to_openapi(
+        schema, openapi_version="3.0", strict=True
+    ),
+    "openapi-3.1": lambda schema: to_openapi(schema, openapi_version="3.1.0"),
+    "openapi-3.1-strict": lambda schema: to_openapi(
+        schema, openapi_version="3.1.0", strict=True
+    ),
+    "field-list": to_field_list,
+}
+
+
+def _described(description: Any) -> Callable[[Any], Any]:
+    """Return a fresh plain function described as ``description``."""
+
+    def described(value: Any) -> Any:
+        return value
+
+    described.__probatio_encode_as__ = description  # type: ignore[attr-defined]
+    return described
+
+
+def _outcome(encode: Callable[[Any], Any], schema: Any) -> tuple[Any, ...]:
+    """Encode a schema, and say what came out: the document, or the error."""
+    try:
+        return ("document", encode(schema))
+    except (SchemaError, ValueError) as error:
+        return ("error", type(error), str(error))
+
+
+def _same_outcome(
+    actual: tuple[Any, ...], expected: tuple[Any, ...], node: Any
+) -> bool:
+    """Whether two outcomes agree, reading a message only up to where it names ``node``.
+
+    An error that prints a container holding the described node prints the
+    node, not what it renders as. That is the one way the two can differ.
+    """
+    if actual[0] != "error" or expected[0] != "error" or repr(node) not in actual[2]:
+        return actual == expected
+
+    prefix = actual[2][: actual[2].index(repr(node))]
+    return actual[1] is expected[1] and expected[2].startswith(prefix)
+
+
+@pytest.mark.parametrize("context", CONTEXTS)
+@pytest.mark.parametrize("description", DESCRIPTIONS)
+def test_described_callable_encodes_as_its_description(
+    description: str, context: str
+) -> None:
+    """Every encoder renders C[f] exactly as C[X], when f is described as X."""
+    place = CONTEXTS[context]
+    schema = DESCRIPTIONS[description]
+
+    for name, encode in ENCODERS.items():
+        described = _described(schema)
+        expected = _outcome(encode, place(schema))
+        actual = _outcome(encode, place(described))
+        assert _same_outcome(actual, expected, described), (name, actual, expected)
+
+
+@pytest.mark.parametrize("encode", ENCODERS.values(), ids=ENCODERS)
+def test_described_as_a_described_callable_follows_the_chain(
+    encode: Callable[[Any], Any],
+) -> None:
+    """A description that is itself described renders as the end of the chain."""
+    schema = {Required("key"): All(Coerce(int), Range(min=1))}
+    chained = {Required("key"): _described(_described(schema[Required("key")]))}
+
+    assert _outcome(encode, chained) == _outcome(encode, schema)
+
+
+def test_custom_serializer_wins_over_the_description() -> None:
+    """A custom serializer's answer for the node itself beats its description."""
+    port = _described(All(int, Range(min=1, max=65535)))
+
+    def custom(node: Any) -> Any:
+        return {"type": "string"} if node is port else UNSUPPORTED
+
+    assert to_json_schema(port, custom_serializer=custom) == {"type": "string"}
+    assert to_openapi(port, custom_serializer=custom) == {"type": "string"}
+    assert to_field_list({"port": port}, custom_serializer=custom) == [
+        {"type": "string", "name": "port", "required": False}
+    ]
+
+
+def test_custom_serializer_wins_inside_an_all() -> None:
+    """A custom serializer's answer for a described All part beats its description."""
+    port = _described(Range(min=1, max=65535))
+
+    def custom(node: Any) -> Any:
+        return {"type": "string"} if node is port else UNSUPPORTED
+
+    rendered = to_json_schema(All(port, Length(max=5)), custom_serializer=custom)
+
+    assert rendered == {"type": "string", "maxLength": 5}
+    assert to_openapi(All(port, Length(max=5)), custom_serializer=custom) == rendered
+
+
+def test_custom_serializer_deferring_falls_through_to_the_description() -> None:
+    """A custom serializer that returns UNSUPPORTED leaves the description to render."""
+    port = _described(All(int, Range(min=1, max=65535)))
+    seen: list[Any] = []
+
+    def custom(node: Any) -> Any:
+        seen.append(node)
+        return UNSUPPORTED
+
+    expected = {"type": "integer", "minimum": 1, "maximum": 65535}
+    assert to_json_schema(port, custom_serializer=custom) == expected
+    assert seen[0] is port
+
+
+def test_custom_serializer_is_offered_the_nodes_inside_the_description() -> None:
+    """The custom serializer still sees, and may claim, what the description holds."""
+    inner = _described(int)
+    outer = _described({Required("count"): inner})
+    seen: list[Any] = []
+
+    def custom(node: Any) -> Any:
+        seen.append(node)
+        return {"type": "number"} if node is int else UNSUPPORTED
+
+    rendered = to_json_schema(outer, custom_serializer=custom)
+
+    assert rendered["properties"]["count"] == {"type": "number"}
+    assert outer in seen
+    assert inner in seen
+    assert int in seen
+
+
+def test_custom_serializer_claims_a_described_ensure_list_head() -> None:
+    """A custom serializer's answer for a described leading EnsureList stands."""
+    plain = EnsureList(int)
+    head = _described(plain)
+
+    def custom(node: Any) -> Any:
+        return {"type": "array"} if node in (head, plain) else UNSUPPORTED
+
+    for encode in (to_json_schema, to_openapi):
+        described = encode(All(head, Length(min=1)), custom_serializer=custom)
+        written = encode(All(plain, Length(min=1)), custom_serializer=custom)
+        assert described == written
+        assert described["type"] == "array"
+
+
+def test_custom_serializer_claims_a_described_part_with_its_own_call() -> None:
+    """A custom serializer's answer for a part described as an override keeps the rest."""
+
+    class Doubled(Range):
+        """A Range subclass with its own ``__call__``."""
+
+        def __call__(self, value: Any) -> Any:
+            return super().__call__(value) * 2
+
+    part = _described(Doubled(min=1))
+
+    def custom(node: Any) -> Any:
+        return {"type": "integer"} if node is part else UNSUPPORTED
+
+    rendered = to_json_schema(All(part, Range(max=9)), custom_serializer=custom)
+
+    assert rendered == {"type": "integer", "maximum": 9}
+    assert to_json_schema(All(part, Range(max=9))) == {}
+
+
+def test_custom_serializer_claims_a_described_all_member_in_a_field_list() -> None:
+    """In a field list, a custom answer for a member described as an All stands."""
+    part = _described(All(int, Range(min=1)))
+
+    def custom(node: Any) -> Any:
+        return {"type": "string"} if node is part else UNSUPPORTED
+
+    assert to_field_list(
+        {"key": All(part, Length(max=3))}, custom_serializer=custom
+    ) == [{"type": "string", "lengthMax": 3, "name": "key", "required": False}]
+
+
+def test_custom_serializer_claims_a_described_mapping_in_a_field_list() -> None:
+    """A custom answer for a node described as a mapping is the whole field list."""
+    form = _described({Required("host"): str})
+    deeper = _described(form)
+
+    def custom(node: Any) -> Any:
+        return {"type": "form"} if node is form else UNSUPPORTED
+
+    assert to_field_list(form, custom_serializer=custom) == {"type": "form"}
+    assert to_field_list(deeper, custom_serializer=custom) == {"type": "form"}
+
+
+def test_custom_serializer_claims_a_node_described_as_a_schema() -> None:
+    """A custom answer for a node described as a ``Schema`` is the whole field list."""
+    form = _described(Schema({Required("host"): str}, required=True))
+
+    def custom(node: Any) -> Any:
+        return {"type": "form"} if node is form else UNSUPPORTED
+
+    assert to_field_list(form, custom_serializer=custom) == {"type": "form"}
+    assert to_field_list(form) == [{"type": "string", "name": "host", "required": True}]
+
+
+def test_a_cycle_through_a_part_with_its_own_call_terminates() -> None:
+    """A part with its own ``__call__`` in a description cycle widens, and stops there."""
+
+    class Doubled(Range):
+        """A Range subclass with its own ``__call__``."""
+
+        def __call__(self, value: Any) -> Any:
+            return super().__call__(value) * 2
+
+    part = Doubled(min=1)
+    looping = _described(part)
+    part.__probatio_encode_as__ = looping  # type: ignore[attr-defined]
+    offered: list[Any] = []
+
+    def custom(node: Any) -> Any:
+        offered.append(node)
+        return UNSUPPORTED
+
+    assert to_json_schema(All(part, Range(max=9)), custom_serializer=custom) == {}
+    assert part in offered
+    assert looping in offered
+
+
+def test_a_class_level_property_is_read_once_per_call() -> None:
+    """An instance describing itself through a property is asked once per call."""
+    reads: list[int] = []
+
+    class Selector:
+        """A validator instance that builds its description from its config."""
+
+        def __init__(self, low: int, high: int) -> None:
+            self.low = low
+            self.high = high
+
+        def __call__(self, value: Any) -> Any:
+            return value
+
+        @property
+        def __probatio_encode_as__(self) -> Any:
+            reads.append(1)
+            return All(int, Range(min=self.low, max=self.high))
+
+    selector = Selector(1, 5)
+    schema = {"first": selector, "second": selector, "third": All(selector, int)}
+
+    rendered = to_json_schema(schema)
+
+    expected = {"type": "integer", "minimum": 1, "maximum": 5}
+    assert rendered["properties"]["first"] == expected
+    assert rendered["properties"]["third"] == expected
+    assert len(reads) == 1
+
+    to_openapi(schema)
+    to_field_list(schema)
+    assert len(reads) == 3
+
+
+def test_a_class_used_as_a_schema_reads_its_class_attribute() -> None:
+    """A class used as a schema renders the description it sets for itself."""
+
+    class Temperature:
+        """A type that describes itself as a bounded number."""
+
+        __probatio_encode_as__ = All(float, Range(min=-50, max=60))
+
+    class Inherited(Temperature):
+        """A subclass that inherits the description."""
+
+    expected = {"type": "number", "minimum": -50, "maximum": 60}
+    assert to_json_schema(Temperature) == expected
+    assert to_json_schema(Inherited) == expected
+    assert to_openapi(Temperature) == expected
+
+
+def test_a_class_ignores_a_property_meant_for_its_instances() -> None:
+    """A class used as a schema ignores a description its instances get by property."""
+
+    class Selector:
+        """A type whose instances describe themselves."""
+
+        @property
+        def __probatio_encode_as__(self) -> Any:
+            return int
+
+    assert to_json_schema({"key": Selector()})["properties"]["key"] == {
+        "type": "integer"
+    }
+    with pytest.raises(SchemaError, match="the type 'Selector'"):
+        to_json_schema(Selector, strict=True)
+
+
+def test_a_class_ignores_a_description_from_its_metaclass() -> None:
+    """A class used as a schema does not take a description its metaclass sets."""
+
+    class Meta(type):
+        """A metaclass that describes the classes it makes."""
+
+        __probatio_encode_as__ = int
+
+    class Plain(metaclass=Meta):
+        """A class whose metaclass carries the hook."""
+
+    with pytest.raises(SchemaError, match="the type 'Plain'"):
+        to_json_schema(Plain, strict=True)
+
+
+def test_a_none_description_means_no_description() -> None:
+    """A hook set to None leaves the node as if it had none."""
+    described = _described(None)
+    described.__probatio_encode_as__ = None  # type: ignore[attr-defined]
+
+    assert to_json_schema(described) == {}
+    with pytest.raises(SchemaError, match="cannot represent the validator"):
+        to_json_schema(described, strict=True)
+    with pytest.raises(ValueError, match="unable to serialize schema"):
+        to_field_list({"key": described})
+
+
+def test_a_subclass_with_its_own_call_renders_its_description() -> None:
+    """A built-in subclass with its own ``__call__`` and a description renders it."""
+
+    class Port(Range):
+        """A Range that also accepts a string, and says what it hands on."""
+
+        __probatio_encode_as__ = All(int, Range(min=1, max=65535))
+
+        def __call__(self, value: Any) -> Any:
+            return super().__call__(int(value))
+
+    expected = {"type": "integer", "minimum": 1, "maximum": 65535}
+    assert to_json_schema(Port(min=1, max=65535), strict=True) == expected
+    assert to_openapi(Port(min=1, max=65535), strict=True) == expected
+    assert to_json_schema(All(Port(min=1), Range(max=80)), strict=True) == (
+        to_json_schema(All(Port.__probatio_encode_as__, Range(max=80)))
+    )
+    assert to_field_list({"port": Port(min=1)}) == [
+        {
+            "type": "integer",
+            "valueMin": 1,
+            "valueMax": 65535,
+            "name": "port",
+            "required": False,
+        }
+    ]
+
+
+def test_a_schema_subclass_with_a_description_renders_it() -> None:
+    """A ``Schema`` that describes itself renders its description, not its contents."""
+
+    class Described(Schema):
+        """A Schema carrying a description."""
+
+        __probatio_encode_as__ = int
+
+    assert to_json_schema(Described(str)) == {"type": "integer"}
+    assert to_openapi(Described(str)) == {"type": "integer"}
+
+
+def _self_referencing() -> Callable[[Any], Any]:
+    """Return a function described as an All holding itself."""
+    described = _described(None)
+    described.__probatio_encode_as__ = All(described, int)  # type: ignore[attr-defined]
+    return described
+
+
+def _cycle() -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    """Return two functions each described in terms of the other."""
+    first = _described(None)
+    second = _described(None)
+    first.__probatio_encode_as__ = All(second, int)  # type: ignore[attr-defined]
+    second.__probatio_encode_as__ = Maybe(first)  # type: ignore[attr-defined]
+    return first, second
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _self_referencing,
+        lambda: _cycle()[0],
+        lambda: All(_self_referencing(), Range(max=5)),
+        lambda: All(_cycle()[0], Range(max=5)),
+        lambda: Schema(All(_cycle()[1], {"key": int}), extra=REMOVE_EXTRA),
+        lambda: All(_described(EnsureList(_self_referencing())), Length(min=1)),
+    ],
+    ids=["self", "cycle", "self-in-all", "cycle-in-all", "cycle-drops", "ensure-list"],
+)
+def test_a_description_holding_its_own_node_terminates(
+    build: Callable[[], Any],
+) -> None:
+    """A description that reaches its own node renders it opaque instead of looping."""
+    for openapi_version in ("3.0", "3.1.0"):
+        to_openapi(build(), openapi_version=openapi_version)
+    to_json_schema(build())
+
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(build(), strict=True)
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_openapi(build(), strict=True)
+
+
+def test_a_self_referencing_description_renders_the_inner_node_open() -> None:
+    """The node inside its own description renders as the opaque callable it is."""
+    described = _self_referencing()
+
+    assert to_json_schema(described) == {"type": "integer"}
+    assert to_json_schema({"key": described})["properties"]["key"] == {
+        "type": "integer"
+    }
+
+
+def test_a_cycle_in_a_field_list_terminates() -> None:
+    """A cycle of described callables in a field list ends in the usual error."""
+    first, _second = _cycle()
+
+    with pytest.raises(ValueError, match="unable to serialize schema"):
+        to_field_list({"key": first})
+
+    looping = _described(None)
+    looping.__probatio_encode_as__ = All(looping, int)  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="unable to serialize schema"):
+        to_field_list({"key": looping})
+
+    form = _described(None)
+    form.__probatio_encode_as__ = _described(form)  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="unable to serialize schema"):
+        to_field_list(form)
+
+
+def test_validation_calls_the_callable_and_never_reads_the_hook() -> None:
+    """Validating a described callable runs it, and never touches the hook."""
+    calls: list[Any] = []
+
+    class Strict:
+        """A validator whose description raises if anything reads it."""
+
+        def __call__(self, value: Any) -> Any:
+            calls.append(value)
+            return value * 2
+
+        @property
+        def __probatio_encode_as__(self) -> Any:
+            message = "validation read the encoder hook"
+            raise AssertionError(message)
+
+    validator = Strict()
+    schema = Schema({Required("key"): All(validator, int), "other": [validator]})
+
+    assert schema({"key": 2, "other": [3]}) == {"key": 4, "other": [6]}
+    assert calls == [2, 3]
+    assert probatio.Schema(validator)(5) == 10
+
+
+def test_the_hook_is_read_outside_an_encoder_call() -> None:
+    """The shared reader works without an encoder call around it."""
+    from probatio.codecs._shared import describing, description_of  # noqa: PLC0415
+
+    described = _described(int)
+
+    assert description_of(described) is int
+    with describing(described):
+        assert description_of(described) is None
+    assert description_of(described) is int
