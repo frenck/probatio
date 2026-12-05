@@ -191,10 +191,14 @@ except MultipleInvalid as err:
 The message is generic on purpose. A validator's own message often quotes the
 value (`contains duplicate items: [...]`, a "did you mean" hint one typo away
 from it, the `ValueError` a failed `Coerce` chains), so the whole error is
-scrubbed when it is marked: the message, `placeholders`, `context`, and the
-chained `__cause__` and `__context__`. What stays is what does not depend on the
-value: `path`, `code`, and `error_type`, so a client still learns which field
-failed and what kind of check rejected it. A missing required secret key is not
+scrubbed when it is marked: the message, `placeholders`, `context`, any notes,
+and the chained `__cause__` and `__context__`. What stays is `path`, `code`, and
+`error_type`, so a client still learns which field failed and what kind of check
+rejected it. The path is the one part that can still come from the value: when a
+secret holds a structure, an error inside it is reported at the keys and indices
+that lead there (`tokens.prod` for a bad entry in a `Secret("tokens")` mapping).
+Keep secret material in values, not in the keys of a secret mapping. A missing
+required secret key is not
 redacted (there is no value to hide), so it keeps `required key not provided`, or
 the marker's own `msg`.
 
