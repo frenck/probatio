@@ -126,20 +126,36 @@ _JSON_INT_MAX = 2**64 - 1
 _JSON_RECURSION_MARKER = "..."
 
 
+def _int_text(value: int) -> str:
+    """Return an integer as text, in hex past Python's decimal digit limit.
+
+    ``str()`` refuses an integer of more than 4300 digits by default (a guard
+    against quadratic conversion), and ``as_dict`` must not raise on one an
+    input happened to carry. Hex has no such limit.
+    """
+    try:
+        return str(int(value))
+    except ValueError:
+        return hex(value)
+
+
 def _json_int(value: int) -> int | str:
     """Return an integer as a plain ``int`` when JSON can carry it, else as text."""
     if _JSON_INT_MIN <= value <= _JSON_INT_MAX:
         return int(value)
-    return str(value)
+    return _int_text(value)
 
 
 def _json_key(key: Any) -> str:
     """Return a mapping key as a plain ``str``, the only key type JSON has."""
-    if isinstance(key, Enum):
+    # An enum's value can itself be an enum member, so unwrap until it is not.
+    while isinstance(key, Enum):
         key = key.value
     if isinstance(key, str):
         # ``str.__str__`` copies the characters, ignoring a subclass's ``__str__``.
         return str.__str__(key)
+    if isinstance(key, int) and not isinstance(key, bool):
+        return _int_text(key)
     return str(key)
 
 
@@ -200,13 +216,19 @@ def _json_mapping(
         return {}
 
     converted: dict[str, Any] = {}
+    inside: frozenset[int] | None = None
     for key, value in mapping.items():
         # The common entry, a ``str`` key holding a ``str`` (an expected type
         # name, a group name), is already JSON-safe and copied as it is.
         if type(key) is str and type(value) is str:
             converted[key] = value
-        else:
-            converted[_json_key(key)] = _json_value(value, ancestors)
+            continue
+
+        # This mapping counts as an ancestor of its own values, so one that
+        # holds itself renders the marker at the first level, root included.
+        if inside is None:
+            inside = ancestors | {id(mapping)}
+        converted[_json_key(key)] = _json_value(value, inside)
     return converted
 
 
@@ -937,9 +959,12 @@ class MultipleInvalid(Invalid):
         gives. ``path`` means what it means there, for every error: each one
         renders as if it sat at that path.
         """
-        return {
-            "errors": [error.as_dict(path=path) for error in _leaf_errors(self.errors)],
-        }
+        leaves = _leaf_errors(self.errors)
+        if path is None:
+            # Called without ``path``, so an error subclass of the caller's own
+            # whose ``as_dict`` predates the keyword still works.
+            return {"errors": [error.as_dict() for error in leaves]}
+        return {"errors": [error.as_dict(path=path) for error in leaves]}
 
 
 def _leaf_errors(errors: list[Invalid]) -> list[Invalid]:

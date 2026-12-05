@@ -211,6 +211,63 @@ def test_self_referencing_container_renders_a_marker() -> None:
     }
 
 
+def test_root_mapping_holding_itself_renders_a_marker() -> None:
+    """A context that holds itself renders the marker at its first level."""
+    context: dict[str, Any] = {"a": 1}
+    context["self"] = context
+    rendered = Invalid("bad", context=context).as_dict()
+    assert _roundtrip(rendered)["context"] == {"a": 1, "self": "..."}
+
+
+def test_integer_past_the_digit_limit_renders_as_hex() -> None:
+    """An integer too long for str() renders as hex instead of raising."""
+    huge = 2**15000
+    # Keys of any type, as a caller's own error may carry them.
+    placeholders: dict[Any, Any] = {huge: 1}
+    rendered = Invalid(
+        "bad", path=[huge], context={"value": huge}, placeholders=placeholders
+    ).as_dict()
+    decoded = _roundtrip(rendered)
+    assert decoded["path"] == [hex(huge)]
+    assert decoded["context"] == {"value": hex(huge)}
+    assert decoded["placeholders"] == {hex(huge): 1}
+
+
+class _Inner(Enum):
+    """An enum whose member is the value of another enum's member."""
+
+    KEY = "key"
+
+
+class _Outer(Enum):
+    """An enum whose member's value is itself an enum member."""
+
+    KEY = _Inner.KEY
+
+
+def test_nested_enum_mapping_key_unwraps_fully() -> None:
+    """An enum key unwraps to its plain value; another key becomes its str()."""
+    context: dict[Any, Any] = {_Outer.KEY: 1, (1, 2): 2}
+    rendered = Invalid("bad", context=context, path=[_Outer.KEY]).as_dict()
+    decoded = _roundtrip(rendered)
+    assert decoded["context"] == {"key": 1, "(1, 2)": 2}
+    assert decoded["path"] == ["key"]
+
+
+class _LegacyInvalid(Invalid):
+    """An error subclass whose as_dict predates the path keyword."""
+
+    def as_dict(self) -> dict[str, Any]:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+        """Render the error the old way."""
+        return {"message": self.msg}
+
+
+def test_multiple_invalid_without_path_keeps_legacy_subclasses_working() -> None:
+    """A collection rendered without a path calls each error's as_dict bare."""
+    collection = MultipleInvalid([_LegacyInvalid("old")])
+    assert collection.as_dict() == {"errors": [{"message": "old"}]}
+
+
 def test_shared_container_is_not_a_cycle() -> None:
     """The same container twice side by side renders twice, not as a marker."""
     shared = [1, 2]
