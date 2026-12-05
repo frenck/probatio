@@ -230,6 +230,9 @@ may carry `__probatio_json_format__`:
 - A validator instance can set it as a class attribute, or as a `property` that
   builds the schema from the instance's own settings. It is read once per
   encoder call.
+- A bound method reads it off its function, so a method described once is
+  described on every instance. A proxy that hands attribute reads on to its
+  target does the same.
 - A class used as a schema can set it as a class attribute. Only a value the
   class or one of its bases sets counts, and a `property` (which is for the
   instances) does not.
