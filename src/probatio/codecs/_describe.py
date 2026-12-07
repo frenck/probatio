@@ -500,7 +500,7 @@ def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
 
 
 def _detached(rendering: Any) -> Any:
-    """Copy the dicts and lists of a custom serializer's answer, all the way down.
+    """Copy the dicts, lists and tuples of a custom serializer's answer, all the way down.
 
     The encoders annotate what they render: a key's ``default`` and
     ``description``, a ``nullable``, a field's ``name``. A serializer may hand
@@ -512,5 +512,8 @@ def _detached(rendering: Any) -> Any:
         return {key: _detached(value) for key, value in rendering.items()}
     if isinstance(rendering, list):
         return [_detached(item) for item in rendering]
+    if isinstance(rendering, tuple):
+        # A tuple dumps as a JSON array, so its dicts are rendered into too.
+        return tuple(_detached(item) for item in rendering)
 
     return rendering

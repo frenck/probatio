@@ -416,9 +416,14 @@ def is_hashable(node: Any) -> bool:
     """
     kind = type(node)
     if type(kind) is type:
-        # The common class. Its attributes are read by ``type`` itself, which
-        # runs no metaclass code, and finds the same ``__hash__`` the walk would.
-        return kind.__hash__ is not None
+        # The common class. ``type`` reads the attribute itself, so no metaclass
+        # code runs, and it finds the same ``__hash__`` the walk below would.
+        # A ``__hash__`` descriptor may still refuse the read on the class; the
+        # walk then looks at the namespaces as they are, the way the ABC does.
+        try:
+            return kind.__hash__ is not None
+        except AttributeError:
+            pass
 
     for klass in MRO_OF.__get__(kind):
         namespace = NAMESPACE_OF.__get__(klass)

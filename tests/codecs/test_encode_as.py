@@ -1250,20 +1250,34 @@ _ANNOTATED_CONTEXTS: dict[str, Any] = {
     },
     "Any with None": {"key": AnyOf(_passthrough, None)},
     "Any with a nullable twin": {"key": AnyOf(_passthrough, Maybe(_passthrough))},
+    "Any with a nullable neighbor": {"key": AnyOf(_passthrough, Maybe(int))},
     "field list": {Required("key", description="what it is"): _passthrough},
 }
 
 
+# A tuple dumps as a JSON array, so a serializer may answer with one.
+_SHARED_ANSWERS: dict[str, Callable[[], dict[str, Any]]] = {
+    "list": lambda: {"type": "string", "enum": ["a"], "anyOf": [{"minLength": 1}]},
+    "tuple": lambda: {"type": "string", "enum": ("a",), "anyOf": ({"minLength": 1},)},
+    # A bare union is flattened into its neighbors, so its branches are exposed.
+    "list branches": lambda: {"anyOf": [{"type": "integer"}]},
+    "tuple branches": lambda: {"anyOf": ({"type": "integer"},)},
+}
+
+
+@pytest.mark.parametrize("answer", _SHARED_ANSWERS.values(), ids=list(_SHARED_ANSWERS))
 @pytest.mark.parametrize(
     "context", _ANNOTATED_CONTEXTS.values(), ids=list(_ANNOTATED_CONTEXTS)
 )
 @pytest.mark.parametrize("encode", ENCODERS.values(), ids=list(ENCODERS))
 def test_a_serializer_answer_is_never_written_into(
-    encode: Callable[..., Any], context: Any
+    encode: Callable[..., Any],
+    context: Any,
+    answer: Callable[[], dict[str, Any]],
 ) -> None:
     """The dict a custom serializer hands out is the same after every encoder and mode."""
-    shared = {"type": "string", "enum": ["a"], "anyOf": [{"minLength": 1}]}
-    pristine = {"type": "string", "enum": ["a"], "anyOf": [{"minLength": 1}]}
+    shared = answer()
+    pristine = answer()
 
     def serializer(node: Any) -> Any:
         return shared if node is _passthrough else UNSUPPORTED
@@ -1314,7 +1328,29 @@ class _PlainCallable:
         return value
 
 
+class _RefusedHash:
+    """A ``__hash__`` descriptor that answers on an instance and refuses the class."""
+
+    def __get__(self, instance: Any, owner: type) -> Any:
+        """Hand an instance a hash, and raise when read off the class."""
+        if instance is None:
+            message = "read the hash off an instance"
+            raise AttributeError(message)
+        return lambda: 1
+
+
+class _RefusedHashCallable:
+    """A callable whose ``__hash__`` descriptor refuses a read on the class."""
+
+    __hash__ = _RefusedHash()  # type: ignore[assignment]
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+
 _ODD_METACLASS_NODES = {
+    "hash refused on the class": _RefusedHashCallable(),
     "unhashable class": _UnhashableCallable,
     "unhashable instance": _UnhashableCallable(),
     "hidden MRO class": _HiddenMroCallable,
