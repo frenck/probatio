@@ -8,7 +8,6 @@ import math
 import numbers
 import re
 from collections import Counter
-from collections.abc import Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -38,6 +37,7 @@ from probatio.codecs._mapping_keys import (
     KeyKind,
     literal_any_names,
     resolve_described_key,
+    unknown_literal,
 )
 from probatio.markers import (
     UNDEFINED,
@@ -403,7 +403,30 @@ def is_one_of(node: Any, known: Container[Any]) -> bool:
     Home Assistant's selectors among them, and such a value is simply not one of
     these.
     """
-    return isinstance(node, Hashable) and node in known
+    return is_hashable(node) and node in known
+
+
+def is_hashable(node: Any) -> bool:
+    """Say whether ``node``'s class gives it a hash, without hashing it.
+
+    The answer ``isinstance(node, Hashable)`` gives, the first ``__hash__`` up
+    the MRO deciding, but read through ``type``'s own descriptors. The ABC reads
+    ``__mro__`` through the metaclass, which may hide it or raise, and caches
+    the class in a set, which a metaclass making its classes unhashable breaks.
+    """
+    kind = type(node)
+    if type(kind) is type:
+        # The common class. Its attributes are read by ``type`` itself, which
+        # runs no metaclass code, and finds the same ``__hash__`` the walk would.
+        return kind.__hash__ is not None
+
+    for klass in MRO_OF.__get__(kind):
+        namespace = NAMESPACE_OF.__get__(klass)
+        if "__hash__" in namespace:
+            return namespace["__hash__"] is not None
+
+    # Every MRO ends in ``object``, which defines ``__hash__``.
+    return False  # pragma: no cover
 
 
 # What an array schema may say that a one-item or empty list can be judged
@@ -1085,15 +1108,18 @@ def forbids_every_other_name(
     partial_keeper = False
     partial_remove = False
     kept_by_a_later_key = False
-    # The keys that may match an undeclared name, in the order the engine tries
-    # them.
-    for entry in keys.tried:
+    # The keys that may match an undeclared name, in the order they get it.
+    for entry in keys.takers:
         if not may_match_a_name(entry.name):
             continue
 
         marker = entry.marker
         every_name = covers_every_property_name(entry.name)
         if isinstance(marker, Remove):
+            if forbids:
+                # Only a looked-up literal comes before a ``Remove``. The name it
+                # rejects never reaches the ``Remove``, which no keyword can say.
+                widen("a Forbidden key of an unknown name before a Remove key")
             partial_remove = partial_remove or not every_name
             continue
         if isinstance(marker, Forbidden):
@@ -1129,15 +1155,16 @@ def may_match_a_name(name: Any) -> bool:
     """Whether a mapping key may match a JSON name the object does not declare.
 
     A literal key is found by lookup, and an ``Any`` of names matches only names
-    the object declares. A plain class other than ``str`` and ``object`` matches by
-    ``isinstance``, which a JSON name (always a ``str``) never passes, unless it
-    validates itself through ``__probatio_validate__``. The class's own type is
-    checked by identity, so no metaclass hook is asked.
+    the object declares, but a literal of unknown equality may be found under
+    any name (see ``unknown_literal``). A plain class other than ``str`` and
+    ``object`` matches by ``isinstance``, which a JSON name (always a ``str``)
+    never passes, unless it validates itself through ``__probatio_validate__``.
+    The class's own type is checked by identity, so no metaclass hook is asked.
     """
     if name is Extra:
         return True
     if not (isinstance(name, type) or callable(name)):
-        return False
+        return unknown_literal(name)
     if literal_any_names(name) is not None:
         return False
     if type(name) is not type or name is str or name is object:

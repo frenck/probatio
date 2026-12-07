@@ -42,6 +42,18 @@ PREVENT_EXTRA = 0  # reject them (the default)
 ALLOW_EXTRA = 1  # keep them as-is
 REMOVE_EXTRA = 2  # drop them from the result
 
+
+def extra_policy(extra: Any) -> int:
+    """Read an ``extra=`` argument as the extra-key policy it names.
+
+    voluptuous runs it through ``int()`` when the schema is built, so ``True`` and
+    ``"1"`` mean ``ALLOW_EXTRA``, and a value ``int()`` refuses raises its
+    ``TypeError`` or ``ValueError`` there and then, not on the first unknown key.
+    An int that names no policy rejects unknown keys, as ``PREVENT_EXTRA`` does.
+    """
+    return int(extra)
+
+
 type CompiledSchema = Callable[[Any], Any]
 
 # The markers that carry a ``default`` (``Inclusive`` and ``Exclusive`` are

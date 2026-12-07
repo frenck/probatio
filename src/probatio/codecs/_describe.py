@@ -48,9 +48,23 @@ _IMMUTABLE_TYPE = 1 << 8
 # The builtins a schema is mostly made of. Their instances have no ``__dict__``
 # and the classes take no new attributes, so neither the classes nor their
 # instances can carry the hook, and the encoders skip the lookup for them on
-# the hot path.
+# the hot path. Held by ``id()``: a metaclass may make its classes unhashable,
+# and looking such a class up in a set of the classes themselves would raise.
 _PLAIN_TYPES = frozenset(
-    {str, int, float, bool, type(None), dict, list, tuple, set, frozenset, object}
+    id(plain)
+    for plain in (
+        str,
+        int,
+        float,
+        bool,
+        type(None),
+        dict,
+        list,
+        tuple,
+        set,
+        frozenset,
+        object,
+    )
 )
 
 
@@ -90,9 +104,8 @@ class _Descriptions:
     their code. ``answers`` holds what the serializer said about such a node,
     asked once, so the checks that look ahead and the rendering after them
     agree, and the serializer sees the node once. The answer itself goes to
-    the first rendering only: the encoders add a key's ``description`` or
-    ``default`` to it, so a second rendering of the same node asks again for
-    its own, as it would without the hook. ``read``
+    the first rendering only, and a second rendering of the same node asks
+    again for its own, as it would without the hook. ``read``
     holds what ``description_of`` answered for each node, worked out once: the
     hook may be a ``property`` that is costly, or builds a new schema on every
     read. ``active`` holds the nodes whose description is being rendered
@@ -152,7 +165,7 @@ def description_of(node: Any) -> Any:  # noqa: PLR0911 - fast paths first, on th
     looping.
     """
     kind = type(node)
-    if kind in _PLAIN_TYPES or (kind is type and node in _PLAIN_TYPES):
+    if id(kind) in _PLAIN_TYPES or (kind is type and id(node) in _PLAIN_TYPES):
         return None
 
     # The common node: an instance of a class whose say is known for good (see
@@ -483,4 +496,21 @@ def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
     if result is UNSUPPORTED:
         return None
 
-    return cast("dict[str, Any]", result)
+    return cast("dict[str, Any]", _detached(result))
+
+
+def _detached(rendering: Any) -> Any:
+    """Copy the dicts and lists of a custom serializer's answer, all the way down.
+
+    The encoders annotate what they render: a key's ``default`` and
+    ``description``, a ``nullable``, a field's ``name``. A serializer may hand
+    out the same dict every time, or one it keeps for itself, and it must not
+    see that dict change, so the encoders work on their own copy. Only the
+    containers are copied; any other value is the serializer's to share.
+    """
+    if isinstance(rendering, dict):
+        return {key: _detached(value) for key, value in rendering.items()}
+    if isinstance(rendering, list):
+        return [_detached(item) for item in rendering]
+
+    return rendering

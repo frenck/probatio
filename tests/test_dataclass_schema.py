@@ -630,6 +630,24 @@ def test_extra_keys_are_dropped_on_construction() -> None:
     assert not hasattr(result, "unknown")
 
 
+@pytest.mark.parametrize("extra", [True, "1"])
+def test_extra_that_converts_to_allow_drops_keys_on_construction(extra: Any) -> None:
+    """An ``extra`` that ``int()`` reads as ``ALLOW_EXTRA`` keeps unknown keys from the constructor."""
+    result = DataclassSchema(User, extra=extra)({"name": "a", "unknown": 1})
+
+    assert isinstance(result, User)
+    assert not hasattr(result, "unknown")
+
+
+@pytest.mark.parametrize(("extra", "error"), [("x", ValueError), (object(), TypeError)])
+def test_extra_no_policy_is_made_of_fails_on_construction(
+    extra: Any, error: type[Exception]
+) -> None:
+    """A dataclass schema refuses an ``extra`` ``int()`` refuses, as ``Schema`` does."""
+    with pytest.raises(error):
+        DataclassSchema(User, extra=extra)
+
+
 def test_any_annotation_accepts_anything() -> None:
     """A field annotated Any accepts any value."""
 

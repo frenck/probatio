@@ -17,7 +17,7 @@ as nullable in either member order.
 from __future__ import annotations
 
 import enum
-from collections.abc import Hashable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from probatio.codecs._describe import (
@@ -29,7 +29,7 @@ from probatio.codecs._describe import (
     has_its_own_say,
 )
 from probatio.codecs._mapping_keys import resolve_described_key
-from probatio.codecs._shared import wraps_items
+from probatio.codecs._shared import is_hashable, wraps_items
 from probatio.codecs.jsonschema._nodes import _JsonPattern
 from probatio.dataclass_schema import constructed_mapping
 from probatio.markers import (
@@ -187,7 +187,7 @@ def _enum_select(enum_cls: type[enum.Enum]) -> dict[str, Any]:
 
 def _serialize_callable(node: Any) -> dict[str, Any] | None:
     """Render a bare format validator or string transform, or None if neither."""
-    if not isinstance(node, Hashable):
+    if not is_hashable(node):
         # The format/transform tables are keyed by identity, so an unhashable
         # callable cannot be one. Bail before the dict lookup hashes it, leaving
         # it to fall through to the ValueError like the oracle does.
@@ -336,7 +336,9 @@ def _value_field(node: Any, custom: Any) -> dict[str, Any] | None:  # noqa: PLR0
             return _value_field(description, custom)
 
     if isinstance(node, type):
-        name = _SERIALIZE_TYPES.get(node)
+        # A metaclass may make its classes unhashable, and such a class is none
+        # of the known types.
+        name = _SERIALIZE_TYPES.get(node) if is_hashable(node) else None
         if name is not None:
             return {"type": name}
         if issubclass(node, enum.Enum):

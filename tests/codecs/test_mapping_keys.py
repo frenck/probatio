@@ -144,3 +144,22 @@ def test_mapping_facts_are_read_across_every_key() -> None:
 def test_a_literal_key_never_matches_an_undeclared_name() -> None:
     """A literal key is found by lookup, so it takes no name the object leaves out."""
     assert not may_match_a_name("a")
+
+
+def test_a_literal_of_unknown_equality_may_match_an_undeclared_name() -> None:
+    """``UserString("a")`` is found under a name only its own ``__eq__`` knows."""
+    assert may_match_a_name(collections.UserString("a"))
+    assert not may_match_a_name(1)
+
+
+def test_a_literal_of_unknown_equality_takes_its_name_before_any_try() -> None:
+    """The lookup that finds such a key runs before the engine tries any key."""
+    listed = Optional(AnyOf("b", "c"))
+    unknown = collections.UserString("d")
+    keys = classify_mapping(
+        {listed: int, "a": int, unknown: int, 1: int}, required_default=False
+    )
+
+    assert [entry.key for entry in keys.takers] == [unknown, listed]
+    # It may take a listed name before the ``Any`` key is tried.
+    assert keys.handed_elsewhere == {"b", "c"}

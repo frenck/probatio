@@ -44,6 +44,7 @@ from probatio._engine import (
     CompiledSchema,
     _MappingValidator,
     _SequenceValidator,
+    extra_policy,
 )
 from probatio.error import (
     Invalid,
@@ -434,7 +435,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         """
         self.schema = schema
         self.required = required
-        self.extra = extra
+        self.extra = extra_policy(extra)
         # ``None`` defers to the policy, resolved lazily in ``_should_compile`` so a
         # policy set after this schema was built (at import time) still applies.
         self._compile_requested = compile
@@ -859,7 +860,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
             raise SchemaError(message)
 
         result_required = self.required if required is None else required
-        result_extra = self.extra if extra is None else extra
+        result_extra = self.extra if extra is None else extra_policy(extra)
 
         if isinstance(schema, Schema):
             if schema.extra != result_extra:

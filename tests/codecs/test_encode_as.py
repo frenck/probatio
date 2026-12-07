@@ -9,6 +9,7 @@ precedence, how the hook is read, recursion, and that validation never reads it.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import threading
 from typing import TYPE_CHECKING, Any
@@ -1232,3 +1233,129 @@ def test_a_class_outside_probatio_is_read_again_on_every_call() -> None:
     Port.__probatio_encode_as__ = str  # type: ignore[attr-defined]
     assert to_json_schema(port) == {"type": "string"}
     assert to_json_schema(Port) == {"type": "string"} != before
+
+
+def _passthrough(value: Any) -> Any:
+    """Hand the value back, a callable for a custom serializer to claim."""
+    return value
+
+
+# Where an encoder writes beside, or into, what a custom serializer answers: a
+# ``nullable``, a key's ``default`` and ``description``, an ``Any`` branch it
+# merges, a field's ``name`` and ``required``.
+_ANNOTATED_CONTEXTS: dict[str, Any] = {
+    "Maybe": {"key": Maybe(_passthrough)},
+    "Optional with a default": {
+        Optional("key", default="x", description="what it is"): _passthrough
+    },
+    "Any with None": {"key": AnyOf(_passthrough, None)},
+    "Any with a nullable twin": {"key": AnyOf(_passthrough, Maybe(_passthrough))},
+    "field list": {Required("key", description="what it is"): _passthrough},
+}
+
+
+@pytest.mark.parametrize(
+    "context", _ANNOTATED_CONTEXTS.values(), ids=list(_ANNOTATED_CONTEXTS)
+)
+@pytest.mark.parametrize("encode", ENCODERS.values(), ids=list(ENCODERS))
+def test_a_serializer_answer_is_never_written_into(
+    encode: Callable[..., Any], context: Any
+) -> None:
+    """The dict a custom serializer hands out is the same after every encoder and mode."""
+    shared = {"type": "string", "enum": ["a"], "anyOf": [{"minLength": 1}]}
+    pristine = {"type": "string", "enum": ["a"], "anyOf": [{"minLength": 1}]}
+
+    def serializer(node: Any) -> Any:
+        return shared if node is _passthrough else UNSUPPORTED
+
+    with contextlib.suppress(SchemaError, ValueError):
+        encode(context, serializer)
+
+    assert shared == pristine
+
+
+class _UnhashableMeta(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _HiddenMroMeta(type):
+    """A metaclass that hides its classes' MRO behind a raising property."""
+
+    @property
+    def __mro__(cls) -> tuple[type, ...]:  # type: ignore[override]
+        """Refuse to tell."""
+        message = "__mro__"
+        raise AttributeError(message)
+
+
+class _UnhashableCallable(metaclass=_UnhashableMeta):
+    """A callable whose class cannot be a dictionary key."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+
+class _HiddenMroCallable(metaclass=_HiddenMroMeta):
+    """A callable whose class hides its MRO."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+
+class _PlainCallable:
+    """A callable with an ordinary class, the one the others must render like."""
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+
+_ODD_METACLASS_NODES = {
+    "unhashable class": _UnhashableCallable,
+    "unhashable instance": _UnhashableCallable(),
+    "hidden MRO class": _HiddenMroCallable,
+    "hidden MRO instance": _HiddenMroCallable(),
+}
+
+
+def _encoded_or_refused(encode: Callable[..., Any], schema: Any) -> Any:
+    """Encode ``schema``, or name the exception that refused it."""
+    try:
+        return encode(schema)
+    except (SchemaError, ValueError) as error:
+        return type(error)
+
+
+@pytest.mark.parametrize(
+    "node", _ODD_METACLASS_NODES.values(), ids=list(_ODD_METACLASS_NODES)
+)
+@pytest.mark.parametrize("encode", ENCODERS.values(), ids=list(ENCODERS))
+def test_a_callable_with_an_odd_metaclass_renders_like_any_other(
+    encode: Callable[..., Any], node: Any
+) -> None:
+    """An unhashable or MRO-hiding metaclass renders, widens and refuses as usual."""
+    plain = _PlainCallable if isinstance(node, type) else _PlainCallable()
+
+    for wrap in (lambda inner: {"key": inner}, Maybe, lambda inner: All(inner, int)):
+        assert _encoded_or_refused(encode, wrap(node)) == _encoded_or_refused(
+            encode, wrap(plain)
+        )
+
+
+@pytest.mark.parametrize(
+    "node", _ODD_METACLASS_NODES.values(), ids=list(_ODD_METACLASS_NODES)
+)
+@pytest.mark.parametrize("encode", ENCODERS.values(), ids=list(ENCODERS))
+def test_a_serializer_claims_a_callable_with_an_odd_metaclass(
+    encode: Callable[..., Any], node: Any
+) -> None:
+    """A custom serializer still gets the first say on such a callable."""
+
+    def serializer(seen: Any) -> Any:
+        return {"type": "string"} if seen is node else UNSUPPORTED
+
+    assert "string" in str(encode({"key": node}, serializer))
