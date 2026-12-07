@@ -247,6 +247,39 @@ def _described(description: Any) -> Callable[[Any], Any]:
     return described
 
 
+def _described_method(description: Any) -> Any:
+    """Return a bound method whose function is described as ``description``."""
+
+    class _Holder:
+        def check(self, value: Any) -> Any:
+            """Return the value."""
+            return value
+
+    _Holder.check.__probatio_encode_as__ = description  # type: ignore[attr-defined]
+    return _Holder().check
+
+
+class _Forwarding:
+    """A callable proxy that hands every attribute read on to its target."""
+
+    def __init__(self, target: Any) -> None:
+        """Wrap ``target``."""
+        object.__setattr__(self, "_target", target)
+
+    def __getattribute__(self, name: str) -> Any:
+        """Read ``name`` off the target."""
+        return getattr(object.__getattribute__(self, "_target"), name)
+
+    def __call__(self, value: Any) -> Any:
+        """Return the value."""
+        return value
+
+
+def _described_proxy(description: Any) -> Any:
+    """Return a forwarding proxy around a function described as ``description``."""
+    return _Forwarding(_described(description))
+
+
 def _described_schema(description: Any) -> Any:
     """Return a ``Schema`` around ``str``, described as ``description``."""
     carrier = _DescribedSchema(str)
@@ -264,6 +297,8 @@ def _described_mapping(description: Any) -> Any:
 # What can carry a description: each must render as its description alone.
 CARRIERS: dict[str, Callable[[Any], Any]] = {
     "function": _described,
+    "method": _described_method,
+    "proxy": _described_proxy,
     "schema": _described_schema,
     "mapping": _described_mapping,
 }
