@@ -63,6 +63,7 @@ from probatio.codecs._shared import (
     inclusive_constraints,
     inexact_renderings,
     is_bounds_validator,
+    is_hashable,
     is_one_of,
     json_safe,
     key_presence_constraint,
@@ -948,7 +949,9 @@ def _convert_generic(node: Any) -> dict[str, Any] | None:
 
 def _convert_type(node: type) -> dict[str, Any]:
     """Render a Python type as a JSON Schema type."""
-    name = _PRIMITIVE_TYPES.get(node)
+    # A metaclass may make its classes unhashable, and such a class is none
+    # of the primitives.
+    name = _PRIMITIVE_TYPES.get(node) if is_hashable(node) else None
     if name is not None:
         return {"type": name}
 

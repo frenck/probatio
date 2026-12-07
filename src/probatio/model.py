@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from probatio._engine import extra_policy
 from probatio.dataclass_schema import DataclassSchema
 
 # ``Schema`` is imported at runtime, not under ``TYPE_CHECKING``: the
@@ -57,7 +58,9 @@ class SchemaMixin:
         """
         super().__init_subclass__(**kwargs)
         if extra is not None:
-            cls._probatio_extra = extra
+            # Read now, so a value no policy can be made of fails where it is
+            # written, as it would passed to a ``Schema``.
+            cls._probatio_extra = extra_policy(extra)
 
     @classmethod
     def from_dict(cls, data: Any) -> Self:

@@ -20,7 +20,7 @@ import subprocess
 import sys
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import jsonschema
 import pytest
@@ -67,6 +67,9 @@ from probatio import (
 from probatio.codecs._shared import COMPONENTS_POINTER, same_up_to_references
 from tests.codecs import call_overrides
 from tests.strategies import canonical_openapi
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ORACLE_VERSION = {"3.0": OpenApiVersion.V3, "3.1.0": OpenApiVersion.V3_1}
 _REFERENCE_VALIDATOR = {"3.0": OAS30Validator, "3.1.0": OAS31Validator}
@@ -2782,6 +2785,78 @@ def test_a_literal_key_that_may_equal_a_name_never_narrows(version: str) -> None
     assert _validates(document, version, {"a": 1})
     with pytest.raises(probatio.SchemaError, match="cannot represent"):
         to_openapi(schema, openapi_version=version, strict=True)
+
+
+class _NameSubclass(str):
+    """A ``str`` subclass, a key that spells its own name."""
+
+    __slots__ = ()
+
+
+class _NameEnum(StrEnum):
+    """A ``StrEnum``, whose member spells its value as its name."""
+
+    A = "a"
+
+
+# Keys that compare equal to the name ``a`` without being a plain ``str``, each
+# marker they may sit under, the keys that close or open the object beside them,
+# and the values the document is compared against the schema on.
+_STRING_LIKE_KEYS = {
+    "UserString": collections.UserString("a"),
+    "str subclass": _NameSubclass("a"),
+    "StrEnum": _NameEnum.A,
+}
+_STRING_LIKE_MARKERS = {
+    "Remove": probatio.Remove,
+    "Required": probatio.Required,
+    "Optional": probatio.Optional,
+    "Forbidden": probatio.Forbidden,
+    "bare": lambda key: key,
+}
+_STRING_LIKE_NEIGHBOURS: dict[str, dict[Any, Any]] = {
+    "alone": {},
+    "Forbidden(str)": {probatio.Forbidden(str): object},
+    "Extra": {probatio.Extra: str},
+    "str key": {str: str},
+    "Any of names": {probatio.Optional(probatio.Any("a", "b")): str},
+    "Remove(str)": {probatio.Remove(str): str},
+}
+_STRING_LIKE_SAMPLES = [{}, {"a": 1}, {"a": "x"}, {"b": 1}, {"b": "x"}]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "extra", [probatio.ALLOW_EXTRA, probatio.REMOVE_EXTRA, probatio.PREVENT_EXTRA]
+)
+@pytest.mark.parametrize(
+    "neighbours", _STRING_LIKE_NEIGHBOURS.values(), ids=list(_STRING_LIKE_NEIGHBOURS)
+)
+@pytest.mark.parametrize(
+    "marker", _STRING_LIKE_MARKERS.values(), ids=list(_STRING_LIKE_MARKERS)
+)
+@pytest.mark.parametrize("key", _STRING_LIKE_KEYS.values(), ids=list(_STRING_LIKE_KEYS))
+def test_a_key_equal_to_a_name_never_narrows(
+    key: Any,
+    marker: Callable[[Any], Any],
+    neighbours: dict[Any, Any],
+    extra: int,
+    version: str,
+) -> None:
+    """A key equal to a name, not a ``str``, renders exact or wider, and strict sees it."""
+    schema = Schema({marker(key): int, **neighbours}, extra=extra)
+    document = to_openapi(schema, openapi_version=version)
+
+    exact = True
+    for sample in _STRING_LIKE_SAMPLES:
+        accepted = _accepts(schema, dict(sample))
+        valid = _validates(document, version, sample)
+        assert valid or not accepted, sample
+        exact = exact and valid == accepted
+
+    if not exact:
+        with pytest.raises(probatio.SchemaError):
+            to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])

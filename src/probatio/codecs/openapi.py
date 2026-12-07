@@ -1596,7 +1596,9 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
             node if isroutine(node) or isinstance(node, type) else node.__call__
         )
         params = list(signature(node).parameters.keys())
-    except (TypeError, NameError, ValueError):
+    except (AttributeError, TypeError, NameError, ValueError):
+        # ``get_type_hints`` reads a class's ``__mro__`` through its metaclass,
+        # which may hide it.
         return _open(f"the callable {node!r} (its signature cannot be inspected)")
 
     hint = hints.get(params[0], Any) if params else Any

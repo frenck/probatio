@@ -558,6 +558,49 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
         assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
 
 
+# What callers pass as ``extra``: the policies, what ``int()`` reads as one, an
+# int naming none, and values ``int()`` refuses.
+_EXTRA_ARGUMENTS = {
+    "True": True,
+    "False": False,
+    "'1'": "1",
+    "' 2 '": " 2 ",
+    "2.7": 2.7,
+    "5": 5,
+    "-1": -1,
+    "None": None,
+    "'x'": "x",
+    "callable": lambda _key: 0,
+}
+
+
+def _built_with_extra(lib: Any, extra: Any, *, extend: bool) -> Any:
+    """Build a mapping schema with ``extra``, or name the exception that refused it."""
+    try:
+        if extend:
+            return lib.Schema({"a": int}).extend({"k": {"x": int}}, extra=extra)
+        return lib.Schema({"a": int, "k": {"x": int}}, extra=extra)
+    except (TypeError, ValueError) as exc:
+        return type(exc)
+
+
+@pytest.mark.parametrize("extend", [False, True], ids=["Schema", "extend"])
+@pytest.mark.parametrize("extra", _EXTRA_ARGUMENTS.values(), ids=_EXTRA_ARGUMENTS)
+def test_extra_is_read_like_voluptuous(extra: Any, *, extend: bool) -> None:
+    """``extra`` is converted, refused, and applied the way voluptuous does it."""
+    ours = _built_with_extra(probatio, extra, extend=extend)
+    theirs = _built_with_extra(voluptuous, extra, extend=extend)
+    if isinstance(theirs, type):
+        assert ours is theirs
+        return
+
+    assert ours.extra == theirs.extra
+    for data in ({"a": 1}, {"a": 1, "b": 2}, {"a": 1, "k": {"x": 1, "y": 2}}):
+        assert _run(lambda _lib, built=ours: built, data, probatio) == _run(
+            lambda _lib, built=theirs: built, data, voluptuous
+        )
+
+
 # Each name voluptuous builds with its ``message`` decorator, with a value it
 # accepts, values it rejects with the overridable error, and values it rejects
 # with its fixed error (the filesystem checks keep theirs for an empty value).

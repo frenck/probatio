@@ -1835,7 +1835,7 @@ def create_dataclass_schema(
     # fields, so every key surviving validation is an init-field name by
     # construction and the constructor's filter would be a per-call no-op.
     constructor = _Constructor(
-        cls, remove, filter_keys=extra == ALLOW_EXTRA or bool(remove)
+        cls, remove, filter_keys=inner.extra == ALLOW_EXTRA or bool(remove)
     )
     schema = Schema(All(inner, constructor))
     # Fused before ``bind``, so a recursive field's captured engine is the fused

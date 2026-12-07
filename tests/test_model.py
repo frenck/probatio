@@ -157,3 +157,22 @@ def test_the_cached_schema_does_not_pin_a_throwaway_class() -> None:
     del tmp
     gc.collect()
     assert ref() is None
+
+
+def test_an_extra_no_policy_is_made_of_fails_at_class_creation() -> None:
+    """The mixin reads ``extra`` with ``int()`` when the class is made, like a Schema."""
+    with pytest.raises(ValueError, match="invalid literal"):
+
+        @dataclass
+        class Broken(SchemaMixin, extra="x"):  # type: ignore[arg-type]
+            value: int
+
+
+def test_an_extra_string_names_the_policy_it_converts_to() -> None:
+    """``extra="1"`` lets unknown keys through the mixin, and the dataclass ignores them."""
+
+    @dataclass
+    class Loose(SchemaMixin, extra="1"):  # type: ignore[arg-type]
+        value: int
+
+    assert Loose.from_dict({"value": 1, "other": 2}) == Loose(value=1)

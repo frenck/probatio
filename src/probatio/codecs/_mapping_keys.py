@@ -117,6 +117,14 @@ class MappingKeys:
     tried: tuple[MappingKey, ...]
     """The keys the engine tries rather than looks up, in the order it tries them."""
 
+    takers: tuple[MappingKey, ...]
+    """The keys that may take a name the object does not declare, in that order.
+
+    The ``tried`` keys, behind the literal keys of unknown equality (see
+    ``unknown_literal``). Those are looked up, so they get their name before
+    anything is tried, and which name that is only their own ``__eq__`` knows.
+    """
+
     contested: frozenset[str]
     """Names more than one key can match; see ``_contested``."""
 
@@ -223,13 +231,17 @@ def classify_mapping(node: dict[Any, Any], *, required_default: bool) -> Mapping
             ),
         )
     )
+    # A literal whose name is unknown comes first: the lookup that finds it runs
+    # before any key is tried.
+    takers = (*(entry for entry in entries if unknown_literal(entry.name)), *tried)
     contested = _contested(entries)
 
     return MappingKeys(
         entries=entries,
         tried=tried,
+        takers=takers,
         contested=contested,
-        handed_elsewhere=_handed_elsewhere(tried),
+        handed_elsewhere=_handed_elsewhere(takers),
         claimed_names=frozenset(
             entry.claimed for entry in entries if entry.claimed is not None
         ),
@@ -296,10 +308,25 @@ def _is_tried(name: Any) -> bool:
     """Whether the engine tries a key against each name rather than looking it up.
 
     This is the engine's own test, and deliberately not ``KeyKind.SHAPE``: a
-    literal of unknown equality is looked up, so it takes no name ahead of
-    another key, even though an encoder cannot tell which names it matches.
+    literal of unknown equality is looked up, not tried (see ``unknown_literal``).
     """
     return isinstance(name, type) or callable(name)
+
+
+def unknown_literal(name: Any) -> bool:
+    """Whether a key is a literal that may equal a name nobody can read off it.
+
+    ``UserString("a")`` hashes and compares like ``"a"``, so the engine's lookup
+    finds it under that name, ahead of every key it tries. Which name that is,
+    only the key's own ``__eq__`` can say, and the encoders run no user code, so
+    such a key may take any name the object does not declare. A ``str``, even a
+    subclass, spells its own name and is a ``KeyKind.NAME`` instead.
+    """
+    return (
+        not isinstance(name, str)
+        and not _is_tried(name)
+        and type(name).__eq__ not in _NAMELESS_EQUALITY
+    )
 
 
 def _contested(entries: tuple[MappingKey, ...]) -> frozenset[str]:
@@ -348,9 +375,10 @@ def _contested(entries: tuple[MappingKey, ...]) -> frozenset[str]:
             # Unless it is a ``Remove``, which is tried first like any ``Remove``.
             variable_key = variable_key or isinstance(entry.marker, Remove)
             continue
-        if _is_tried(name):
-            # Only a key matching by shape can take a name it does not spell. A
-            # non-string literal (``{1: ...}``) matches no JSON property name.
+        if _is_tried(name) or unknown_literal(name):
+            # Only a key matching by shape, or a literal of unknown equality, can
+            # take a name it does not spell. A non-string literal (``{1: ...}``)
+            # matches no JSON property name.
             variable_key = True
 
     contested = {name for name, count in counts.items() if count > 1}
@@ -359,7 +387,7 @@ def _contested(entries: tuple[MappingKey, ...]) -> frozenset[str]:
     return frozenset(contested)
 
 
-def _handed_elsewhere(tried: tuple[MappingKey, ...]) -> frozenset[str]:
+def _handed_elsewhere(takers: tuple[MappingKey, ...]) -> frozenset[str]:
     """Names an ``Any`` key lists that the engine may hand to another key first.
 
     A key that matches by shape is tried in the order the engine ranks them, and
@@ -371,13 +399,14 @@ def _handed_elsewhere(tried: tuple[MappingKey, ...]) -> frozenset[str]:
     Whether an earlier key really matches a name is a question for the key, which
     may be any callable, so it is not asked: every key tried earlier counts,
     except another ``Any`` of names, which takes exactly the names it lists.
-    Literal keys are not in this order at all. They are found by lookup, and the
-    codecs already let a literal key keep its own property.
+    Literal keys are found by lookup, and the codecs already let a literal key
+    keep its own property. One of unknown equality is in this order, at its
+    head: it may be found under any name, before anything is tried.
     """
     handed_elsewhere: set[str] = set()
     names_seen: set[str] = set()
     shape_key_seen = False
-    for entry in tried:
+    for entry in takers:
         if entry.kind is not KeyKind.NAMES:
             shape_key_seen = True
             continue

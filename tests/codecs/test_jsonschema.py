@@ -1067,6 +1067,118 @@ def test_literal_key_that_may_equal_a_name_never_narrows() -> None:
         to_json_schema(schema, strict=True)
 
 
+class _NameSubclass(str):
+    """A ``str`` subclass, a key that spells its own name."""
+
+    __slots__ = ()
+
+
+class _NameEnum(enum.StrEnum):
+    """A ``StrEnum``, whose member spells its value as its name."""
+
+    A = "a"
+
+
+# Keys that compare equal to the name ``a`` without being a plain ``str``, each
+# marker they may sit under, the keys that close or open the object beside them,
+# and the values the document is compared against the schema on.
+_STRING_LIKE_KEYS = {
+    "UserString": collections.UserString("a"),
+    "str subclass": _NameSubclass("a"),
+    "StrEnum": _NameEnum.A,
+}
+_STRING_LIKE_MARKERS = {
+    "Remove": Remove,
+    "Required": Required,
+    "Optional": Optional,
+    "Forbidden": Forbidden,
+    "bare": lambda key: key,
+}
+_STRING_LIKE_NEIGHBOURS: dict[str, dict[typing.Any, typing.Any]] = {
+    "alone": {},
+    "Forbidden(str)": {Forbidden(str): object},
+    "Extra": {Extra: str},
+    "str key": {str: str},
+    "Any of names": {Optional(Any("a", "b")): str},
+    "Remove(str)": {Remove(str): str},
+}
+_STRING_LIKE_SAMPLES = [{}, {"a": 1}, {"a": "x"}, {"b": 1}, {"b": "x"}]
+
+
+@pytest.mark.parametrize("extra", [ALLOW_EXTRA, REMOVE_EXTRA, PREVENT_EXTRA])
+@pytest.mark.parametrize(
+    "neighbours", _STRING_LIKE_NEIGHBOURS.values(), ids=list(_STRING_LIKE_NEIGHBOURS)
+)
+@pytest.mark.parametrize(
+    "marker", _STRING_LIKE_MARKERS.values(), ids=list(_STRING_LIKE_MARKERS)
+)
+@pytest.mark.parametrize("key", _STRING_LIKE_KEYS.values(), ids=list(_STRING_LIKE_KEYS))
+def test_a_key_equal_to_a_name_never_narrows(
+    key: typing.Any,
+    marker: typing.Callable[[typing.Any], typing.Any],
+    neighbours: dict[typing.Any, typing.Any],
+    extra: int,
+) -> None:
+    """A key equal to a name, not a ``str``, renders exact or wider, and strict sees it."""
+    schema = Schema({marker(key): int, **neighbours}, extra=extra)
+    validator = jsonschema.Draft202012Validator(to_json_schema(schema))
+
+    exact = True
+    for sample in _STRING_LIKE_SAMPLES:
+        accepted = _accepts(schema, dict(sample))
+        assert validator.is_valid(sample) or not accepted, sample
+        exact = exact and validator.is_valid(sample) == accepted
+
+    if not exact:
+        with pytest.raises(SchemaError):
+            to_json_schema(schema, strict=True)
+
+
+def test_a_removed_key_equal_to_a_name_stays_open_beside_a_forbidden_rest() -> None:
+    """``Remove(UserString("a"))`` takes ``a`` before ``Forbidden(str)`` is tried."""
+    schema = Schema({Remove(collections.UserString("a")): int, Forbidden(str): object})
+
+    assert schema({"a": 1}) == {}
+    assert to_json_schema(schema) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": {"type": "integer"},
+    }
+    with pytest.raises(SchemaError, match="Remove key that does not match every name"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("group", "sample"),
+    [(Inclusive, {"a": 1}), (Exclusive, {"a": 1, "c": "x"})],
+    ids=["Inclusive", "Exclusive"],
+)
+def test_a_group_member_a_key_equal_to_a_name_may_take_is_dropped(
+    group: type[Inclusive], sample: dict[str, typing.Any]
+) -> None:
+    """``UserString("a")`` may take ``a`` before the group's ``Any`` is tried."""
+    schema = Schema(
+        {
+            collections.UserString("a"): int,
+            group(Any("a", "b"), "g"): str,
+            group("c", "g"): str,
+        }
+    )
+
+    assert _accepts(schema, dict(sample))
+    assert jsonschema.Draft202012Validator(to_json_schema(schema)).is_valid(sample)
+
+
+def test_a_forbidden_key_equal_to_a_name_before_a_remove_is_reported() -> None:
+    """A looked-up ``Forbidden`` hides a name from a ``Remove``, which strict refuses."""
+    schema = Schema({Forbidden(collections.UserString("a")): int, Remove(str): str})
+
+    with pytest.raises(Invalid):
+        schema({"a": "x"})
+    with pytest.raises(SchemaError, match="Forbidden key of an unknown name"):
+        to_json_schema(schema, strict=True)
+
+
 def test_required_non_string_literal_key_is_reported() -> None:
     """A required non-string key rejects every JSON object, which strict refuses."""
     schema = Schema({Required(1): str})
