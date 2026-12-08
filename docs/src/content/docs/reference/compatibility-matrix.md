@@ -585,8 +585,9 @@ Probatio does.
   after that does not change validation. With the default eager build that is at
   construction. With `BuildPolicy.LAZY` the build can wait, at the latest until
   the first validation, and a change made before it still takes effect. When
-  exactly a lazy schema builds is not something to plan around (a subclass, an
-  explicit `compile=` and a call to `.compile()` all build sooner), so build a new
+  exactly a lazy schema builds is not something to plan around (an explicit
+  `compile=` and a call to `.compile()` both build sooner, and a subclass builds
+  from the settings it was constructed with), so build a new
   schema instead, carrying over what the old one had
   (`Schema(s.schema, required=s.required, extra=ALLOW_EXTRA)`). Reassigning `required`
   has no effect in voluptuous, and in Probatio only in that same window before a
