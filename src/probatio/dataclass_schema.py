@@ -2226,6 +2226,15 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         # deferring the thin ``All`` around them would save next to nothing.
         _install_fused_interpreted(self)
 
+        # What code generation compiles from, taken from the build, as the fused
+        # engine was. ``schema`` is a public attribute a caller (or a subclass) may
+        # change later, and the interpreted engine never sees that change.
+        inner, constructor = self.schema.validators
+        self._generation_source: tuple[TypingAny, type] = (
+            inner._compiled,  # noqa: SLF001
+            constructor.dataclass_type,
+        )
+
     def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
         """Refuse to extend: a ``DataclassSchema`` is built from a type, not a mapping.
 
@@ -2286,16 +2295,18 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         constructs the same way. An ``ALLOW_EXTRA`` dataclass is not generated
         (``compile_mapping`` returns ``None``), since the constructor would reject
         the unknown keys the mapping keeps.
+
+        It reads the mapping and the dataclass recorded at build time, not the live
+        ``schema``, so generated code validates what ``interpreted`` validates.
         """
-        mapping = self.schema.validators[0]._compiled  # noqa: SLF001
+        mapping, dataclass_type = self._generation_source
         if not isinstance(
             mapping, _MappingValidator
         ):  # pragma: no cover - the inner schema is always a mapping
             return interpreted
 
-        constructor: _Constructor = self.schema.validators[1]
         generated = compile_mapping(
-            mapping, construct=constructor.dataclass_type, fallback=interpreted
+            mapping, construct=dataclass_type, fallback=interpreted
         )
         return generated if generated is not None else interpreted
 

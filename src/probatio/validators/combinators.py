@@ -15,6 +15,7 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from probatio._compile import snapshot_declaration
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -107,6 +108,8 @@ class _Combinator(_SafeValidator):
     """
 
     _extra: ExtraPolicy
+    _branch_objects: tuple[typing.Any, ...]
+    _branch_schemas: tuple[typing.Any, ...]
     required: bool
     validators: list[typing.Any]
 
@@ -119,15 +122,32 @@ class _Combinator(_SafeValidator):
 
         The one place the policy pair is threaded into the branches, so a rebind
         through ``__probatio_with_extra__`` reaches every combinator the same way.
+
+        The branches are read once, at construction, and kept twice.
+        ``_branch_objects`` holds them as given, so a rebind hands a discriminant
+        the very objects it was written against. ``_branch_schemas`` holds them
+        with their lists copied, and that is what compiles, here and on every
+        rebind, and what the code generator inlines. ``validators`` is public and a
+        caller may change it (or a list in it) later; neither the engine nor the
+        generated code may see that.
         """
+        if "_branch_schemas" not in self.__dict__:
+            self._branch_objects = tuple(self.validators)
+            self._branch_schemas = tuple(
+                snapshot_declaration(validator) for validator in self.validators
+            )
+
         return [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
+            compile_schema(branch, required=self.required, extra=self._extra)
+            for branch in self._branch_schemas
         ]
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
-        """Return the raw child schemas this combinator wraps, for ``Self`` detection."""
-        return tuple(self.validators)
+        """Return the raw child schemas this combinator wraps, for ``Self`` detection.
+
+        The branches as compiled, like everything else that reasons about them.
+        """
+        return self._branch_schemas
 
     def __probatio_needs_extra__(self) -> bool:
         """Whether a non-strict extra could reach a nested mapping in the branches.
@@ -136,7 +156,7 @@ class _Combinator(_SafeValidator):
         whose branches hold no mapping (``Any(str, [str])``) compiles identically
         under any policy and need not be rebound, skipping the copy and recompile.
         """
-        return any(_branch_holds_mapping(branch) for branch in self.validators)
+        return any(_branch_holds_mapping(branch) for branch in self._branch_schemas)
 
     def __probatio_with_extra__(self, extra: ExtraPolicy) -> _Combinator:
         """Return a copy of this combinator recompiled under ``extra``.
@@ -147,6 +167,12 @@ class _Combinator(_SafeValidator):
         """
         clone = copy.copy(self)
         clone._extra = extra  # noqa: SLF001
+        # The branches this combinator was built with, not its live ``validators``:
+        # a caller may have changed that list since, and the strict policy (which
+        # never rebinds) would not see the change either. The clone inherits the
+        # snapshot it compiles from; ``validators`` gets the original objects back,
+        # so a ``Union`` discriminant still finds its branches by identity.
+        clone.validators = list(self._branch_objects)
         clone._compile_branches()  # noqa: SLF001
 
         return clone

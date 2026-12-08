@@ -500,6 +500,7 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     """
     element_checks: list[CompiledSchema] = []
     remove_flags: list[bool] = []
+    element_schemas: list[Any] = []
     for element in schema:
         if isinstance(element, Remove):
             element_checks.append(compile_node(element.schema, ctx))
@@ -507,6 +508,7 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
         else:
             element_checks.append(compile_node(element, ctx))
             remove_flags.append(False)
+        element_schemas.append(_snapshot_compiled(element, element_checks[-1]))
 
     # Match on the broad category (list/tuple/set/frozenset), not the schema's
     # exact type, so a schema written as a namedtuple instance still accepts a
@@ -516,7 +518,36 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     base_type = next(
         base for base in (list, tuple, set, frozenset) if issubclass(schema_type, base)
     )
-    return _SequenceValidator(base_type, element_checks, remove_flags)
+    return _SequenceValidator(
+        base_type, element_checks, remove_flags, tuple(element_schemas)
+    )
+
+
+def _snapshot_compiled(declaration: Any, compiled: CompiledSchema) -> Any:
+    """Return the snapshot of ``declaration``, which just compiled to ``compiled``.
+
+    A list compiles to a sequence validator that already holds a snapshot of its
+    elements, so this reuses that rather than copying the subtree again. Copying
+    it at every level would make deep nesting quadratic.
+    """
+    if isinstance(declaration, list) and isinstance(compiled, _SequenceValidator):
+        return list(compiled._element_schemas)  # noqa: SLF001
+    return snapshot_declaration(declaration)
+
+
+def snapshot_declaration(declaration: Any) -> Any:
+    """Return ``declaration`` with every list in it copied, for the code generator.
+
+    The engine compiles a declaration once, at build time. The code generator
+    reads it later, when it inlines, and a list the caller still holds may have
+    changed by then. Generated code would check the new list while the engine it
+    falls back to checks the old one. A copy of each list the generator walks
+    closes that gap. Nothing else is copied: a validator is the caller's object,
+    and the combinators the generator inlines keep a snapshot of their own.
+    """
+    if isinstance(declaration, list):
+        return [snapshot_declaration(element) for element in declaration]
+    return declaration
 
 
 # A class's MRO, namespace, and name, read through ``type``'s own descriptors.
@@ -827,7 +858,12 @@ def _make_candidate(  # noqa: PLR0915 - one inline branch per kind of key, see b
             else None
         ),
         alias_input_names=marker.input_names if is_alias else (),
-        value_schema=value_schema,
+        # Only a list needs the snapshot, so the common value skips the call.
+        value_schema=(
+            _snapshot_compiled(value_schema, check_value)
+            if isinstance(value_schema, list)
+            else value_schema
+        ),
     )
 
 

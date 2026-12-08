@@ -2167,3 +2167,330 @@ def test_a_compiled_error_has_the_interpreted_chain(name: str) -> None:
     build, data = _CHAIN_CASES[name]
 
     assert _chain(build(True), data) == _chain(build(False), data)
+
+
+def _exact_outcome(schema: Schema, data: object) -> str:
+    """Reduce a validation to text, so ``1`` and ``1.0`` no longer compare equal."""
+    return repr(_outcome(schema, data))
+
+
+def _top_level_list() -> tuple[Schema, Callable[[], None], object]:
+    """A top-level list, mutated through the schema's own attribute."""
+    schema = Schema([int], compile=False)
+
+    def mutate() -> None:
+        """Swap the element the engine was built from."""
+        schema.schema[0] = float
+
+    return schema, mutate, [1.5]
+
+
+def _list_in_top_level_list() -> tuple[Schema, Callable[[], None], object]:
+    """A list nested in a top-level list."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the nested list's element."""
+        inner[0] = float
+
+    return Schema([inner], compile=False), mutate, [[1]]
+
+
+def _list_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list as a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the value list's element."""
+        inner[0] = float
+
+    return Schema({"a": inner}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_list_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list nested in a list that is a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the innermost list's element."""
+        inner[0] = float
+
+    return Schema({"a": [inner]}, compile=False), mutate, {"a": [[1]]}
+
+
+def _list_in_nested_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list as the value of a nested mapping."""
+    nested = {"b": [int]}
+
+    def mutate() -> None:
+        """Swap the nested value list's element."""
+        nested["b"][0] = float
+
+    return Schema({"a": nested}, compile=False), mutate, {"a": {"b": [1]}}
+
+
+def _list_in_all_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside an ``All`` that is a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": All(inner)}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_all_in_list() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside an ``All`` that is a top-level list's element."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema([All(inner)], compile=False), mutate, [[1]]
+
+
+def _all_branches_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """An ``All`` whose public ``validators`` is changed after it compiled."""
+    chain = All(Coerce(int))
+
+    def mutate() -> None:
+        """Swap the branch the ``All`` compiled."""
+        chain.validators[0] = Coerce(float)
+
+    return Schema({"a": chain}, compile=False), mutate, {"a": "1"}
+
+
+def _all_branches_in_list() -> tuple[Schema, Callable[[], None], object]:
+    """The same ``All`` mutation, as a top-level list's element."""
+    chain = All(Coerce(int))
+
+    def mutate() -> None:
+        """Swap the branch the ``All`` compiled."""
+        chain.validators[0] = Coerce(float)
+
+    return Schema([chain], compile=False), mutate, ["1"]
+
+
+def _any_literals_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """An all-literal ``Any`` whose public ``validators`` grows after it compiled."""
+    choice = Any("x", "y")
+
+    def mutate() -> None:
+        """Add a literal the ``Any`` never compiled."""
+        choice.validators.append("z")
+
+    return Schema({"a": choice}, compile=False), mutate, {"a": "z"}
+
+
+def _list_in_optional_any() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside the ``Any(X, None)`` shape the generator inlines as a guard."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": Any(inner, None)}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_maybe() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside ``Maybe``, which compiles its own nested schema."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": Maybe(inner)}, compile=False), mutate, {"a": [1]}
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(_top_level_list, id="top_level_list"),
+        pytest.param(_list_in_top_level_list, id="list_in_top_level_list"),
+        pytest.param(_list_in_mapping, id="list_in_mapping"),
+        pytest.param(_list_in_list_in_mapping, id="list_in_list_in_mapping"),
+        pytest.param(_list_in_nested_mapping, id="list_in_nested_mapping"),
+        pytest.param(_list_in_all_in_mapping, id="list_in_all_in_mapping"),
+        pytest.param(_list_in_all_in_list, id="list_in_all_in_list"),
+        pytest.param(_all_branches_in_mapping, id="all_branches_in_mapping"),
+        pytest.param(_all_branches_in_list, id="all_branches_in_list"),
+        pytest.param(_any_literals_in_mapping, id="any_literals_in_mapping"),
+        pytest.param(_list_in_optional_any, id="list_in_optional_any"),
+        pytest.param(_list_in_maybe, id="list_in_maybe"),
+    ],
+)
+def test_generated_code_ignores_a_declaration_mutated_after_the_build(
+    build: Callable[[], tuple[Schema, Callable[[], None], object]],
+) -> None:
+    """Code generated after a declaration changed checks what the engine was built from.
+
+    The interpreted engine compiled the declaration at construction and never reads
+    it again (voluptuous ignores the change too). Generation runs later, so it must
+    inline from a snapshot of that build, not from the caller's live lists.
+    """
+    interpreted, mutate, data = build()
+    compiled, mutate_compiled, _ = build()
+    mutate()
+    mutate_compiled()
+
+    compiled.compile()
+
+    assert _is_compiled(compiled)
+    assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+
+
+@pytest.mark.parametrize("combinator", [All, Any])
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize(
+    ("built_from", "changed_to", "data"),
+    [
+        pytest.param([int], [{}], {"a": 1}, id="mapping_added"),
+        pytest.param(
+            [{"b": int}], [int], {"a": {"b": 1, "z": 2}}, id="mapping_removed"
+        ),
+    ],
+)
+def test_a_combinator_changed_before_the_schema_is_what_it_compiled(
+    combinator: type[All | Any],
+    extra: int,
+    built_from: list[object],
+    changed_to: list[object],
+    data: object,
+) -> None:
+    """A combinator changed before the outer Schema exists validates as built.
+
+    Under a non-strict policy the outer Schema rebinds the combinator, which used to
+    recompile from the live ``validators`` while the strict policy kept the build.
+    Both paths, and the generated code, now agree on what the combinator compiled.
+    """
+    strict_reference = combinator(*built_from)
+    reference = Schema({"a": strict_reference}, extra=extra, compile=False)
+    changed = combinator(*built_from)
+    changed.validators[:] = changed_to
+    interpreted = Schema({"a": changed}, extra=extra, compile=False)
+    compiled = Schema({"a": changed}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_rebound_union_hands_its_discriminant_the_original_branches(
+    extra: int,
+) -> None:
+    """A Union rebound for a non-strict policy keeps its branches by identity.
+
+    The rebind compiles from a snapshot with its lists copied, but a discriminant
+    picks branches out of ``validators`` with ``is``, so that must still hold the
+    objects the Union was built with.
+    """
+    branch = [{"a": int}]
+    union = Union(
+        branch,
+        str,
+        discriminant=lambda _value, alternatives: [
+            alternative for alternative in alternatives if alternative is branch
+        ],
+    )
+    data = {"k": [{"a": 1}]}
+
+    assert Schema({"k": union}, extra=extra, compile=False)(data) == data
+    assert Schema({"k": union}, extra=extra).compile()(data) == data
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_list_branch_changed_in_place_is_what_the_combinator_compiled(
+    extra: int,
+) -> None:
+    """A list inside a combinator branch, changed in place, changes nothing.
+
+    The branch keeps its identity, so only the snapshot the combinator compiles
+    from (on construction and on every rebind) keeps the change out.
+    """
+    inner = [int]
+    choice = Any(inner, {"z": int})
+    inner[0] = float
+    data = {"k": [1]}
+
+    reference = Schema({"k": Any([int], {"z": int})}, extra=extra, compile=False)
+    interpreted = Schema({"k": choice}, extra=extra, compile=False)
+    compiled = Schema({"k": choice}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
+def test_generated_code_ignores_a_subclass_reassigning_its_declaration() -> None:
+    """A subclass that replaces ``schema`` after init still generates the built one."""
+
+    class _Reassigning(Schema):
+        """Builds from ``[int]``, then puts ``[str]`` on the attribute."""
+
+        def __init__(self, *, compile: bool | None = None) -> None:  # noqa: A002
+            """Build from one declaration, then expose another."""
+            super().__init__([int], compile=compile)
+            self.schema = [str]
+
+    interpreted = _Reassigning(compile=False)
+    compiled = _Reassigning(compile=False).compile()
+
+    assert _is_compiled(compiled)
+    for data in ([1], ["a"]):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        compiled(["a"])
+
+
+@dataclass
+class _DeclaredPoint:
+    """A dataclass the declaration tests build from."""
+
+    x: int
+
+
+@dataclass
+class _OtherPoint:
+    """A dataclass with a different field type, to swap in after the build."""
+
+    x: str
+
+
+def test_generated_dataclass_ignores_a_swapped_inner_schema() -> None:
+    """A dataclass schema generates from the mapping it built, not one swapped in."""
+    interpreted = DataclassSchema(_DeclaredPoint, compile=False)
+    compiled = DataclassSchema(_DeclaredPoint, compile=False)
+    for schema in (interpreted, compiled):
+        schema.schema.validators[0] = Schema({"x": str})
+        schema.schema.validators[1] = DataclassSchema(_OtherPoint).schema.validators[1]
+
+    compiled.compile()
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1}, {"x": "s"}):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+    assert compiled({"x": 1}) == _DeclaredPoint(x=1)
+
+
+def test_generated_dataclass_ignores_a_subclass_reassigning_its_declaration() -> None:
+    """A dataclass subclass that replaces ``schema`` still generates the built one."""
+
+    class _Reassigning(DataclassSchema[_DeclaredPoint]):
+        """Builds for one dataclass, then puts another's schema on the attribute."""
+
+        def __init__(self) -> None:
+            """Build for ``_DeclaredPoint``, then expose ``_OtherPoint``'s schema."""
+            super().__init__(_DeclaredPoint, compile=False)
+            self.schema = DataclassSchema(_OtherPoint).schema
+
+    interpreted = _Reassigning()
+    compiled = _Reassigning().compile()
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1}, {"x": "s"}):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)

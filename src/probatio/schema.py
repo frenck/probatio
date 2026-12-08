@@ -19,7 +19,7 @@ import warnings
 # ``typing.get_type_hints`` must resolve its ``extra`` annotation.
 from collections.abc import Callable  # noqa: TC003
 from contextvars import ContextVar
-from types import GenericAlias
+from types import FunctionType, GenericAlias
 from typing import TYPE_CHECKING, Any, TypeVar
 
 # Aliased: ``Self`` in this module is the recursive-schema marker. Imported at
@@ -647,14 +647,28 @@ class Schema(_GenericToCheckers[ResultT_co]):
         The explicit twin of ``compile=True``, spelled to mirror ``re.compile``. It
         wins over a ``compile=False`` flag, because calling it is a more explicit
         request than the construction-time default. Unlike the flag, it generates
-        now rather than on first use. A schema shape the generator does not handle
-        stays interpreted (and identical); only the speedup is lost.
+        now rather than on first use, whatever state the schema is in: built,
+        armed, or already counting calls under ``AUTO``. A schema shape the
+        generator does not handle stays interpreted (and identical); only the
+        speedup is lost.
         """
         self._compile_requested = True
         # A lazily-deferred schema must build before it can be compiled from.
         self._ensure_built()
 
-        self._install_validator(self._compile_from(self._interpreted_validator()))
+        validator = self._interpreted_validator()
+        # A counting schema finishes through its counter, so a combinator that
+        # captured the counter follows the swap. Only the counter is a function
+        # with this attribute, so nothing user-supplied is asked for it.
+        compile_now = (
+            validator.__dict__.get("compile_now")
+            if isinstance(validator, FunctionType)
+            else None
+        )
+        if compile_now is not None:
+            compile_now()
+        else:
+            self._install_validator(self._compile_from(validator))
         return self
 
     def _interpreted_validator(self) -> CompiledSchema:
@@ -662,9 +676,10 @@ class Schema(_GenericToCheckers[ResultT_co]):
 
         An ARMED schema parks it in ``_interpreted`` (``_compiled`` is the
         bootstrap); a BUILT or INTERPRETED one runs it as ``_compiled``. Past
-        ARMED this is whatever ``_compiled`` holds, the counter or the generated
-        validator, which every caller already treats as "not an engine to build
-        from". Read at compile time only, never per validation.
+        ARMED this is whatever ``_compiled`` holds: the generated validator, which
+        callers treat as "not an engine to build from", or the AUTO counter, which
+        ``compile()`` finishes through its ``compile_now`` instead. Read at compile
+        time only, never per validation.
         """
         validator: CompiledSchema = self.__dict__.get("_interpreted", self._compiled)
         return validator
@@ -774,29 +789,48 @@ class Schema(_GenericToCheckers[ResultT_co]):
         true again, leaving the schema interpreted for good. Reaching the level
         twice at once only compiles twice, to the same result.
 
+        ``compile()`` does not wait for the threshold: it finishes the count now
+        through the counter's ``compile_now`` attribute, the same step the
+        threshold takes. So a combinator that captured the counter delegates to
+        the generated validator afterwards, and the threshold never generates a
+        second time.
+
         The counter keeps the validator it currently runs in a variable of its
         own and never looks itself up. A closure that named itself would be a
         reference cycle: replaced by the compiled validator, it would stay behind
         for the cyclic collector, once for every schema that compiles.
+        ``compile_now`` hangs off the counter but never refers back to it, so it
+        adds no cycle either.
         """
         calls = 0
         current = interpreted
 
-        def validate(data: Any) -> Any:
+        def compile_now() -> None:
+            """Generate the compiled validator and make every path run it."""
             nonlocal calls, current
+            # Counted out first, so a call arriving while the generation runs
+            # does not start a second one.
+            calls = _AUTO_COMPILE_THRESHOLD
+            # Assigned only once the generation is done. Code generation is not
+            # quick, and a caller that arrives while it runs keeps validating
+            # interpreted.
+            current = self._compile_from(interpreted)
+            self._install_validator(current)
+
+        def validate(data: Any) -> Any:
+            nonlocal calls
             # Past the threshold there is nothing left to count: a combinator
             # that captured this counter keeps calling it for as long as it lives.
             if calls < _AUTO_COMPILE_THRESHOLD:
                 calls += 1
                 if calls >= _AUTO_COMPILE_THRESHOLD:
-                    # Assigned only once the generation is done. Code generation
-                    # is not quick, and a caller that arrives while it runs keeps
-                    # validating interpreted.
-                    current = self._compile_from(interpreted)
-                    self._install_validator(current)
+                    compile_now()
 
             return current(data)
 
+        # Through ``__dict__``, as ``compile()`` reads it: a function attribute
+        # the type checkers cannot see on a ``def``.
+        validate.__dict__["compile_now"] = compile_now
         return validate
 
     def _compile_from(self, interpreted: CompiledSchema) -> CompiledSchema:
@@ -812,7 +846,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         if isinstance(interpreted, _MappingValidator):
             generated = compile_mapping(interpreted)
         elif isinstance(interpreted, _SequenceValidator):
-            generated = compile_sequence(self.schema, interpreted)
+            generated = compile_sequence(interpreted)
         else:
             return interpreted
 
