@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
-from probatio._messages import plain_strings
+from probatio._messages import plain_string, plain_strings
 from probatio.error import (
     DictInvalid,
     ExclusiveInvalid,
@@ -728,7 +728,7 @@ class _MappingValidator:
             keys = [self._candidates[index].key_schema for index in members]
             errors.append(
                 RequiredFieldInvalid(
-                    path=[VirtualPathComponent(group)],
+                    path=[VirtualPathComponent(plain_string(group))],
                     translation_key="required_one_of",
                     # The template names only the keys; the group rides along so
                     # a consumer of ``as_dict``, which drops the group segment
@@ -762,9 +762,9 @@ class _MappingValidator:
                 errors.append(
                     ExclusiveInvalid(
                         self._group_msg(members),
-                        path=[VirtualPathComponent(group)],
+                        path=[VirtualPathComponent(plain_string(group))],
                         translation_key="exclusive_group",
-                        placeholders={"group": group},
+                        placeholders={"group": plain_string(group)},
                     ),
                 )
             elif present == 0:
@@ -780,9 +780,9 @@ class _MappingValidator:
                 errors.append(
                     InclusiveInvalid(
                         self._group_msg(members),
-                        path=[VirtualPathComponent(group)],
+                        path=[VirtualPathComponent(plain_string(group))],
                         translation_key="inclusive_group",
-                        placeholders={"group": group},
+                        placeholders={"group": plain_string(group)},
                     ),
                 )
 

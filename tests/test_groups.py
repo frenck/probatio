@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,8 +15,14 @@ from probatio import (
     MultipleInvalid,
     Required,
     Schema,
+    VirtualPathComponent,
 )
-from probatio.error import ExclusiveInvalid, InclusiveInvalid, RequiredFieldInvalid
+from probatio.error import (
+    ExclusiveInvalid,
+    InclusiveInvalid,
+    RequiredFieldInvalid,
+    render_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -289,3 +295,200 @@ def test_group_message_shows_str_enum_keys_by_value(
     error = enum.value.errors[0]
     assert error.error_message == plain.value.errors[0].error_message
     assert all(type(key) is str for key in error.placeholders["keys"])
+
+
+class _IntGroup(IntEnum):
+    """A group name that is an enum member but not a string."""
+
+    G = 1
+
+
+@pytest.mark.parametrize(
+    ("marker", "data"),
+    [
+        pytest.param(Exclusive, {"a": 1, "b": 2}, id="exclusive"),
+        pytest.param(Inclusive, {"a": 1}, id="inclusive"),
+    ],
+)
+@pytest.mark.parametrize("field", [_Field, _LegacyField])
+def test_group_message_shows_str_enum_group_by_value(
+    marker: type[Exclusive | Inclusive],
+    data: dict[str, int],
+    field: type[_Field | _LegacyField],
+) -> None:
+    """A string enum group name renders in the error like a plain string group."""
+    with pytest.raises(MultipleInvalid) as plain:
+        Schema({marker("a", "a"): int, marker("b", "a"): int})(data)
+    with pytest.raises(MultipleInvalid) as enum:
+        Schema({marker("a", field.A): int, marker("b", field.A): int})(data)
+
+    error = enum.value.errors[0]
+    expected = plain.value.errors[0]
+    assert "'a'" in expected.msg
+    assert error.msg == expected.msg
+    assert error.error_message == expected.error_message
+    assert type(error.placeholders["group"]) is str
+    assert error.as_dict()["message"] == expected.as_dict()["message"]
+    assert error.as_dict()["placeholders"] == {"group": "a"}
+
+
+@pytest.mark.parametrize(
+    ("marker", "data", "message"),
+    [
+        pytest.param(
+            Exclusive,
+            {"a": 1, "b": 2},
+            "two or more values in the same group of exclusion 'to' at '<to>'",
+            id="exclusive",
+        ),
+        pytest.param(
+            Inclusive,
+            {"a": 1},
+            "some but not all values in the same group of inclusion 'to' at '<to>'",
+            id="inclusive",
+        ),
+    ],
+)
+def test_group_message_names_a_str_enum_group_in_the_error_string(
+    marker: type[Exclusive | Inclusive],
+    data: dict[str, int],
+    message: str,
+) -> None:
+    """``str(error)`` quotes a ``StrEnum`` group by its value, not its repr."""
+    group = StrEnum("Argument", {"TO": "to"}).TO
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema({marker("a", group): int, marker("b", group): int})(data)
+
+    assert str(caught.value.errors[0]) == message
+
+
+@pytest.mark.parametrize(
+    ("marker", "data", "message"),
+    [
+        pytest.param(
+            Exclusive,
+            {"a": 1, "b": 2},
+            "two or more values in the same group of exclusion <_IntGroup.G: 1>",
+            id="exclusive",
+        ),
+        pytest.param(
+            Inclusive,
+            {"a": 1},
+            "some but not all values in the same group of inclusion <_IntGroup.G: 1>",
+            id="inclusive",
+        ),
+    ],
+)
+def test_group_message_keeps_a_non_string_group_as_given(
+    marker: type[Exclusive | Inclusive],
+    data: dict[str, int],
+    message: str,
+) -> None:
+    """A group name that is not a string keeps its repr and its placeholder."""
+    schema = Schema({marker("a", _IntGroup.G): int, marker("b", _IntGroup.G): int})
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    error = caught.value.errors[0]
+    assert error.msg == message
+    assert error.placeholders["group"] is _IntGroup.G
+
+
+@pytest.mark.parametrize("field", [_Field, _LegacyField])
+def test_str_enum_group_and_its_value_are_the_same_group(
+    field: type[_Field | _LegacyField],
+) -> None:
+    """A string enum member and its plain value still name one group."""
+    exclusive = Schema({Exclusive("a", field.A): int, Exclusive("b", "a"): int})
+    assert exclusive({"a": 1}) == {"a": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        exclusive({"a": 1, "b": 2})
+    assert len(caught.value.errors) == 1
+    assert isinstance(caught.value.errors[0], ExclusiveInvalid)
+
+    inclusive = Schema({Inclusive("a", field.A): int, Inclusive("b", "a"): int})
+    assert inclusive({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    with pytest.raises(MultipleInvalid) as caught:
+        inclusive({"a": 1})
+    assert len(caught.value.errors) == 1
+    assert isinstance(caught.value.errors[0], InclusiveInvalid)
+
+
+_GROUP_FAILURES = [
+    pytest.param(
+        lambda group: {Exclusive("a", group): int, Exclusive("b", group): int},
+        {"a": 1, "b": 2},
+        id="exclusive",
+    ),
+    pytest.param(
+        lambda group: {Inclusive("a", group): int, Inclusive("b", group): int},
+        {"a": 1},
+        id="inclusive",
+    ),
+    pytest.param(
+        lambda group: {
+            Exclusive("a", group, required=True): int,
+            Exclusive("b", group, required=True): int,
+        },
+        {},
+        id="exclusive_required",
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "data"), _GROUP_FAILURES)
+@pytest.mark.parametrize(
+    "group",
+    [
+        pytest.param("a", id="str"),
+        pytest.param(_Field.A, id="str_enum"),
+        pytest.param(_LegacyField.A, id="str_mixin_enum"),
+    ],
+)
+def test_group_path_names_a_string_group_by_value(
+    build: Callable[[object], dict[object, object]],
+    data: dict[str, int],
+    group: str,
+) -> None:
+    """A string enum group's path segment holds its value, like a plain string."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(build(group))(data)
+
+    error = caught.value.errors[0]
+    (segment,) = error.path
+    assert type(segment) is VirtualPathComponent
+    assert segment == group
+    assert error.path == ["a"]
+    assert str.__str__(segment) == "a"
+    assert render_path(error.path) == "<a>"
+    assert str(error).endswith(" at '<a>'")
+    assert error.as_dict()["path"] == ["a"]
+    assert str(error.as_dict()["path"][0]) == "<a>"
+
+
+@pytest.mark.parametrize(("build", "data"), _GROUP_FAILURES)
+@pytest.mark.parametrize(
+    ("group", "segment", "rendered"),
+    [
+        pytest.param(_IntGroup.G, "1", "[<1>]", id="int_enum"),
+        pytest.param(1, "1", "[<1>]", id="int"),
+        pytest.param(("a", 1), "('a', 1)", "[<('a', 1)>]", id="tuple"),
+    ],
+)
+def test_group_path_keeps_a_non_string_group_as_given(
+    build: Callable[[object], dict[object, object]],
+    data: dict[str, int],
+    group: object,
+    segment: str,
+    rendered: str,
+) -> None:
+    """A group name that is not a string keeps the ``str()`` of it as its segment."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(build(group))(data)
+
+    error = caught.value.errors[0]
+    assert error.path == [segment]
+    assert type(error.path[0]) is VirtualPathComponent
+    assert render_path(error.path) == rendered
+    assert str(error).endswith(f" at '{rendered}'")
+    assert error.as_dict()["path"] == [segment]
