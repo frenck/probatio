@@ -395,6 +395,34 @@ def test_lazy_subclass_normalizing_settings_validates_as_eager() -> None:
     assert str(_outcome(lazy, {"a": 1})).startswith("error: required key not provided")
 
 
+def test_lazy_subclass_with_unreadable_settings_builds_from_the_snapshot() -> None:
+    """A deferred subclass never reads the live settings once it saved them."""
+
+    class _ForgettingSchema(Schema):
+        """Back ``required`` by state that is dropped once construction is done."""
+
+        @property
+        def required(self) -> bool:
+            """Read the temporary backing value."""
+            return self._required
+
+        @required.setter
+        def required(self, value: bool) -> None:
+            """Store the backing value."""
+            self._required = value
+
+        def __init__(self, schema: TypingAny) -> None:
+            """Build, then drop the backing state."""
+            super().__init__(schema, required=True)
+            del self._required
+
+    eager, lazy = _eager_and_lazy(lambda: _ForgettingSchema({"a": int}))
+    assert lazy._built is False
+    for data in [{}, {"a": 1}]:
+        assert _outcome(lazy, data) == _outcome(eager, data), data
+    assert str(_outcome(lazy, {})).startswith("error: required key not provided")
+
+
 def test_lazy_subclass_overriding_call_runs_the_override() -> None:
     """A deferred subclass's own ``__call__`` runs, directly and nested as a value."""
     eager, lazy = _eager_and_lazy(lambda: _MarkedSchema({"a": int}))

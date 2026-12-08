@@ -515,10 +515,13 @@ class Schema(_GenericToCheckers[ResultT_co]):
         The compile walk asks too, to tell a bare ``Schema(Self)`` from a ``Self``
         inside a mapping.
         """
-        declaration: tuple[Any, bool, int] = self.__dict__.get(
-            "_deferred_declaration", (self.schema, self.required, self.extra)
-        )
-        return declaration
+        # Not ``dict.get`` with a default: that reads the live attributes even when
+        # a saved declaration exists, and a subclass may have made them unreadable.
+        if "_deferred_declaration" in self.__dict__:
+            declaration: tuple[Any, bool, int] = self.__dict__["_deferred_declaration"]
+            return declaration
+
+        return (self.schema, self.required, self.extra)
 
     def _ensure_built(self) -> None:
         """Force a lazily-deferred schema to build now; a no-op once built.
