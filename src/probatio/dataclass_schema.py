@@ -2193,6 +2193,12 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         # ``built`` carries its own fused engine, but this instance recompiled the
         # ``All`` from scratch in ``super().__init__``, so it fuses again for
         # itself.
+        #
+        # Under LAZY ``super().__init__`` defers, and the fuse forces the build right
+        # here, so a ``DataclassSchema`` stays eager. On purpose: the fused engine
+        # must replace the interpreted one before anything can read it, and
+        # ``create_dataclass_schema`` has already compiled every field above, so
+        # deferring the thin ``All`` around them would save next to nothing.
         _install_fused_interpreted(self)
 
     def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
@@ -2537,6 +2543,10 @@ class TypedDictSchema[TypedDictT](Schema[TypedDictT]):
         # when re-wrapping (the one ``extra`` resolved to, after the TypedDict's own
         # declaration); the dataclass path gets away without it because there the
         # policy is baked into an inner Schema wrapped in ``All``.
+        #
+        # Under LAZY this one defers like any other schema. That is safe: the mapping
+        # it compiles holds the recursive reference ``built`` was bound to, so a
+        # later build resolves exactly as one made here would.
         super().__init__(built.schema, extra=built.extra, compile=compile)
 
     def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:

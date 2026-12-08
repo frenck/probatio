@@ -129,6 +129,10 @@ else:
 #       nested schema compiled into a parent, ``compile()``, a dataclass or
 #       TypedDict schema binding its recursive reference.
 #
+# A deferred subclass also parks the arguments its ``__init__`` received in
+# ``_deferred_declaration`` and builds from those, not from its live attributes;
+# ``_build`` drops them once the walk succeeds.
+#
 # ``compile()`` jumps from DEFERRED, INTERPRETED or ARMED straight to COMPILED.
 # From COUNTING a plain ``Schema`` stays put: the counter is not an engine the
 # generator reads, so it keeps counting and compiles at call N as usual. A
@@ -452,14 +456,12 @@ class Schema(_GenericToCheckers[ResultT_co]):
         # service, trigger, or websocket schema registered at startup) never pays to
         # build and never holds its validator tree. The default stays EAGER, so the
         # drop-in promise holds: a malformed schema still raises where it is defined.
-        # Only a plain top-level schema defers; a combinator branch
-        # (``_INTERNAL_BUILD``), a subclass, or an explicit ``compile=`` request
-        # builds now, since their compiled form is read at once. The plain schemas
+        # A combinator branch (``_INTERNAL_BUILD``) or an explicit ``compile=``
+        # request builds now, since its compiled form is read at once. The schemas
         # the dataclass and TypedDict builders make may defer, and are forced to
         # build by the builder before it reads them.
         if (
-            type(self) is Schema
-            and compile is None
+            compile is None
             and not _INTERNAL_BUILD.get()
             and get_build_policy() is BuildPolicy.LAZY
         ):
@@ -467,6 +469,15 @@ class Schema(_GenericToCheckers[ResultT_co]):
             # read the compiled form directly force a build first. ``_compiled`` is a
             # sentinel until then, so a stray read fails loudly instead of silently.
             self._compiled = _not_built
+            if type(self) is not Schema:
+                # A subclass may reassign ``schema``, ``required`` or ``extra`` once
+                # this returns. ESPHome's does: it builds from a prepared dict and
+                # then puts the declared form back on ``schema`` for introspection.
+                # An eager build has already compiled the arguments by then, so a
+                # deferred one keeps them to compile the very same thing later.
+                # A plain Schema builds from its live attributes instead (the
+                # lazy-building guide documents that window), so it keeps nothing.
+                self._deferred_declaration = (schema, required, self.extra)
         else:
             self._build()
 
@@ -479,12 +490,21 @@ class Schema(_GenericToCheckers[ResultT_co]):
         ``_compile`` as free functions; a small context carries the policies it reads
         and reports back whether a ``Self`` was seen.
         """
-        ctx = CompileCtx(self.extra, self.required)
+        # A deferred subclass compiles what its ``__init__`` was given; everything
+        # else compiles its live attributes. See ``__init__`` for why.
+        schema, required, extra = self.__dict__.get(
+            "_deferred_declaration", (self.schema, self.required, self.extra)
+        )
+        ctx = CompileCtx(extra, required)
         token = _COMPILING_ROOT.set(self)
         try:
-            self._compiled = compile_node(self.schema, ctx)
+            self._compiled = compile_node(schema, ctx)
         finally:
             _COMPILING_ROOT.reset(token)
+        # Released only once the walk succeeded: a malformed declaration raises
+        # again from the same arguments on the next call, and a built schema keeps
+        # no second reference to its declaration alive.
+        self.__dict__.pop("_deferred_declaration", None)
         self._uses_self = ctx.uses_self
         self._built = True
         self._arm_compile()
