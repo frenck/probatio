@@ -110,12 +110,12 @@ that is construction, so reassigning `schema.extra` afterwards changes nothing.
 Under `LAZY` a plain top-level `Schema` waits for its first validation to build,
 and a reassignment made before it still takes effect; one made after it does
 not. A `Schema` subclass waits too, but builds from the `schema`, `required` and
-`extra` it held when `Schema.__init__` returned, so it validates exactly as it
-would have under `EAGER`, and a reassignment never takes effect. That matters for
-a subclass that compiles a prepared declaration and then puts the declared form
-back on `schema` for introspection. What it keeps is the declaration itself, not
-a copy: editing that mapping in place before the first validation still shows,
-as it does for a plain `Schema`. The branches inside a combinator build at construction even
+`extra` it held when `Schema.__init__` returned, so a reassignment never takes
+effect, just as under `EAGER`. That matters for a subclass that compiles a
+prepared declaration and then puts the declared form back on `schema` for
+introspection. What it keeps is the declaration itself, not a copy: editing that
+mapping in place before the first validation still shows, as it does for a plain
+`Schema`, where under `EAGER` it would not. The branches inside a combinator build at construction even
 under `LAZY`, so for them a reassignment never takes effect either. That window
 is not something to plan around (an explicit `compile=` and `.compile()` close
 it early), so build a new schema with the settings you want instead. voluptuous
