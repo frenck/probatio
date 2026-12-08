@@ -850,7 +850,9 @@ def _compile_self() -> CompiledSchema:
         return _deferred_self
 
     root = _COMPILING_ROOT.get()
-    if root is not None and root.schema is not Self:
+    # The declaration the root is building, not its live ``schema``: a deferred
+    # subclass may have put something else on that attribute since.
+    if root is not None and root._build_declaration()[0] is not Self:  # noqa: SLF001
         # Direct Self: bind to the enclosing schema now.
         def validate(data: Any) -> Any:
             """Validate recursively against the enclosing schema, depth-guarded."""

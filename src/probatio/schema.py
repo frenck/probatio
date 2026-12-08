@@ -492,11 +492,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         ``_compile`` as free functions; a small context carries the policies it reads
         and reports back whether a ``Self`` was seen.
         """
-        # A deferred subclass compiles what its ``__init__`` was given; everything
-        # else compiles its live attributes. See ``__init__`` for why.
-        schema, required, extra = self.__dict__.get(
-            "_deferred_declaration", (self.schema, self.required, self.extra)
-        )
+        schema, required, extra = self._build_declaration()
         ctx = CompileCtx(extra, required)
         token = _COMPILING_ROOT.set(self)
         try:
@@ -510,6 +506,19 @@ class Schema(_GenericToCheckers[ResultT_co]):
         self._uses_self = ctx.uses_self
         self._built = True
         self._arm_compile()
+
+    def _build_declaration(self) -> tuple[Any, bool, int]:
+        """Return the ``schema``, ``required`` and ``extra`` a build compiles.
+
+        A deferred subclass compiles what it held once ``Schema.__init__`` assigned
+        it; everything else compiles its live attributes. See ``__init__`` for why.
+        The compile walk asks too, to tell a bare ``Schema(Self)`` from a ``Self``
+        inside a mapping.
+        """
+        declaration: tuple[Any, bool, int] = self.__dict__.get(
+            "_deferred_declaration", (self.schema, self.required, self.extra)
+        )
+        return declaration
 
     def _ensure_built(self) -> None:
         """Force a lazily-deferred schema to build now; a no-op once built.

@@ -488,6 +488,39 @@ def test_deferred_subclass_resolves_self_to_itself() -> None:
     assert _outcome(lazy, {"kids": [{}]}) == {"kids": [{}]}
 
 
+def test_deferred_bare_self_subclass_raises_as_eager() -> None:
+    """A deferred bare ``Self`` stays a definition error after ``schema`` is reassigned."""
+    with pytest.raises(SchemaError, match="not a schema on its own"):
+        _ReassigningSchema(Self)
+
+    set_build_policy(BuildPolicy.LAZY)
+    try:
+        lazy = _ReassigningSchema(Self)
+    finally:
+        set_build_policy(BuildPolicy.EAGER)
+    with pytest.raises(SchemaError, match="not a schema on its own"):
+        lazy({"b": "x"})
+
+
+def test_deferred_recursive_subclass_survives_reassigning_schema_to_self() -> None:
+    """A deferred recursive mapping builds even once ``schema`` reads as ``Self``."""
+
+    class _HidingSchema(Schema):
+        """Build a recursive mapping, then put ``Self`` on ``schema``."""
+
+        def __init__(self, schema: TypingAny) -> None:
+            """Build from the mapping, then reassign ``schema``."""
+            super().__init__(schema)
+            self.schema = Self
+
+    eager, lazy = _eager_and_lazy(
+        lambda: _HidingSchema({"v": int, Optional("kids"): [Self]})
+    )
+    for data in [{"v": 1, "kids": [{"v": 2}]}, {"v": 1, "kids": [{"v": "x"}]}]:
+        assert _outcome(lazy, data) == _outcome(eager, data), data
+    assert _outcome(lazy, {"v": 1, "kids": [{"v": 2}]}) == {"v": 1, "kids": [{"v": 2}]}
+
+
 def test_deferred_subclass_nested_as_a_value_builds_from_its_arguments() -> None:
     """A deferred subclass reused as a value builds with its parent, as eager would."""
     eager, lazy = _eager_and_lazy(
