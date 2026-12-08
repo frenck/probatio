@@ -136,8 +136,11 @@ class _Combinator(_SafeValidator):
         ]
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
-        """Return the raw child schemas this combinator wraps, for ``Self`` detection."""
-        return tuple(self.validators)
+        """Return the raw child schemas this combinator wraps, for ``Self`` detection.
+
+        The branches as compiled, like everything else that reasons about them.
+        """
+        return self._branch_schemas
 
     def __probatio_needs_extra__(self) -> bool:
         """Whether a non-strict extra could reach a nested mapping in the branches.
@@ -146,7 +149,7 @@ class _Combinator(_SafeValidator):
         whose branches hold no mapping (``Any(str, [str])``) compiles identically
         under any policy and need not be rebound, skipping the copy and recompile.
         """
-        return any(_branch_holds_mapping(branch) for branch in self.validators)
+        return any(_branch_holds_mapping(branch) for branch in self._branch_schemas)
 
     def __probatio_with_extra__(self, extra: ExtraPolicy) -> _Combinator:
         """Return a copy of this combinator recompiled under ``extra``.
@@ -157,6 +160,10 @@ class _Combinator(_SafeValidator):
         """
         clone = copy.copy(self)
         clone._extra = extra  # noqa: SLF001
+        # Rebuilt from the branches this combinator compiled, not its live
+        # ``validators``: a caller may have changed that list since, and the
+        # strict policy (which never rebinds) would not see the change either.
+        clone.validators = list(self._branch_schemas)
         clone._compile_branches()  # noqa: SLF001
 
         return clone

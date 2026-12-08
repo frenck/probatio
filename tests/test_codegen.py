@@ -2343,6 +2343,42 @@ def test_generated_code_ignores_a_declaration_mutated_after_the_build(
     assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
 
 
+@pytest.mark.parametrize("combinator", [All, Any])
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize(
+    ("built_from", "changed_to", "data"),
+    [
+        pytest.param([int], [{}], {"a": 1}, id="mapping_added"),
+        pytest.param(
+            [{"b": int}], [int], {"a": {"b": 1, "z": 2}}, id="mapping_removed"
+        ),
+    ],
+)
+def test_a_combinator_changed_before_the_schema_is_what_it_compiled(
+    combinator: type[All | Any],
+    extra: int,
+    built_from: list[object],
+    changed_to: list[object],
+    data: object,
+) -> None:
+    """A combinator changed before the outer Schema exists validates as built.
+
+    Under a non-strict policy the outer Schema rebinds the combinator, which used to
+    recompile from the live ``validators`` while the strict policy kept the build.
+    Both paths, and the generated code, now agree on what the combinator compiled.
+    """
+    strict_reference = combinator(*built_from)
+    reference = Schema({"a": strict_reference}, extra=extra, compile=False)
+    changed = combinator(*built_from)
+    changed.validators[:] = changed_to
+    interpreted = Schema({"a": changed}, extra=extra, compile=False)
+    compiled = Schema({"a": changed}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
 def test_generated_code_ignores_a_subclass_reassigning_its_declaration() -> None:
     """A subclass that replaces ``schema`` after init still generates the built one."""
 
