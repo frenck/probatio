@@ -473,11 +473,13 @@ class Schema(_GenericToCheckers[ResultT_co]):
                 # A subclass may reassign ``schema``, ``required`` or ``extra`` once
                 # this returns. ESPHome's does: it builds from a prepared dict and
                 # then puts the declared form back on ``schema`` for introspection.
-                # An eager build has already compiled the arguments by then, so a
-                # deferred one keeps them to compile the very same thing later.
+                # An eager build has already compiled the attributes as they stood
+                # right here, so a deferred one keeps them to compile the very same
+                # thing later. Read back through the attributes, not the arguments:
+                # a subclass may normalize them through a property or ``__setattr__``.
                 # A plain Schema builds from its live attributes instead (the
                 # lazy-building guide documents that window), so it keeps nothing.
-                self._deferred_declaration = (schema, required, self.extra)
+                self._deferred_declaration = (self.schema, self.required, self.extra)
         else:
             self._build()
 

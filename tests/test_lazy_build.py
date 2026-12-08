@@ -88,6 +88,30 @@ class _ReassigningSchema(Schema):
         self.extra = PREVENT_EXTRA
 
 
+class _NormalizingSchema(Schema):
+    """Normalize the settings as they are assigned, the way a property would.
+
+    ``required`` reads back as always on, and ``__setattr__`` adds a key to any
+    ``schema`` assigned. An eager build compiles what the attributes hold once they
+    are set, so a deferred one has to as well, not the raw arguments.
+    """
+
+    @property
+    def required(self) -> bool:
+        """Every key is required, whatever was passed."""
+        return True
+
+    @required.setter
+    def required(self, value: bool) -> None:
+        """Ignore the passed value."""
+
+    def __setattr__(self, name: str, value: TypingAny) -> None:
+        """Add an ``extra`` key to every mapping assigned to ``schema``."""
+        if name == "schema":
+            value = {**value, "extra": str}
+        super().__setattr__(name, value)
+
+
 class _MarkedSchema(_PreparedSchema):
     """Post-process the validated result in an overriding ``__call__``."""
 
@@ -360,6 +384,15 @@ def test_lazy_subclass_with_passed_settings_validates_as_eager() -> None:
     for data in [{}, {"a": 1, "zzz": 2}]:
         assert _outcome(lazy, data) == _outcome(eager, data), data
     assert _outcome(lazy, {"a": 1, "zzz": 2}) == {"a": 1}
+
+
+def test_lazy_subclass_normalizing_settings_validates_as_eager() -> None:
+    """A deferred subclass builds the settings as normalized on assignment."""
+    eager, lazy = _eager_and_lazy(lambda: _NormalizingSchema({"a": int}))
+    assert lazy._built is False
+    for data in [{}, {"a": 1}, {"a": 1, "extra": "x"}, {"a": 1, "extra": 2}]:
+        assert _outcome(lazy, data) == _outcome(eager, data), data
+    assert str(_outcome(lazy, {"a": 1})).startswith("error: required key not provided")
 
 
 def test_lazy_subclass_overriding_call_runs_the_override() -> None:
