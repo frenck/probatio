@@ -559,7 +559,9 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
 
 
 # What callers pass as ``extra``: the policies, what ``int()`` reads as one, an
-# int naming none, and values ``int()`` refuses.
+# int naming none, and values ``int()`` refuses. A class is among those: it is
+# callable, but only a callable that is not a class is a per-key policy (a
+# Probatio extension, tested in ``test_callable_extra``).
 _EXTRA_ARGUMENTS = {
     "True": True,
     "False": False,
@@ -570,7 +572,7 @@ _EXTRA_ARGUMENTS = {
     "-1": -1,
     "None": None,
     "'x'": "x",
-    "callable": lambda _key: 0,
+    "class": int,
 }
 
 

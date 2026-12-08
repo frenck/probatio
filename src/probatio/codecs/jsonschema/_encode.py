@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from probatio._engine import ExtraPolicy
+
 from probatio.codecs._describe import (
     claimed_on_the_way,
     custom_field,
@@ -80,6 +82,7 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
+    policy_sees_a_name,
     property_names_for,
     reachable_definitions,
     render_self,
@@ -302,7 +305,9 @@ def _imprecise(reason: str) -> None:
     raise SchemaError(message)
 
 
-def _convert(node: Any, *, required_default: bool, extra: int) -> dict[str, Any]:
+def _convert(
+    node: Any, *, required_default: bool, extra: ExtraPolicy
+) -> dict[str, Any]:
     """Dispatch a schema node to the right JSON Schema renderer.
 
     ``extra`` is the extra-key policy in force, the engine's own value, so a
@@ -367,7 +372,7 @@ def _child(node: Any) -> dict[str, Any]:
     return _convert(node, required_default=False, extra=PREVENT_EXTRA)
 
 
-def _branch(node: Any, *, extra: int) -> dict[str, Any]:
+def _branch(node: Any, *, extra: ExtraPolicy) -> dict[str, Any]:
     """Convert a combinator branch, or the schema a ``Maybe`` wraps.
 
     The engine rebinds a combinator and a ``Maybe`` under the enclosing schema's
@@ -469,7 +474,7 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     node: dict[Any, Any],
     *,
     required_default: bool,
-    extra: int,
+    extra: ExtraPolicy,
 ) -> dict[str, Any]:
     """Render a mapping schema as a JSON Schema object.
 
@@ -481,8 +486,12 @@ def _convert_mapping(  # noqa: PLR0912, PLR0915 - one branch per kind of mapping
     """
     # ``REMOVE_EXTRA`` accepts extra keys on input (it strips them from the
     # output), so for input-side fidelity it renders open like ``ALLOW_EXTRA``,
-    # not closed like the strict default.
-    allow_extra = extra in (ALLOW_EXTRA, REMOVE_EXTRA)
+    # not closed like the strict default. A callable policy may keep any key it
+    # is asked about, so it renders open too, and since it may also reject one,
+    # that is wider than the schema whenever a name can reach it.
+    allow_extra = callable(extra) or extra in (ALLOW_EXTRA, REMOVE_EXTRA)
+    if callable(extra) and policy_sees_a_name(node):
+        _imprecise("a per-key extra= callable")
     properties: dict[Any, Any] = {}
     required: list[Any] = []
     # Multiple variable keys ({str: int, int: str}) merge into one
@@ -844,7 +853,7 @@ def _convert_sequence(
     node: Any,
     *,
     required_default: bool = False,
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Render a sequence/set schema as a JSON Schema array.
 
@@ -872,7 +881,7 @@ def _convert_sequence(
     return result
 
 
-def _convert_leaf(node: Any, *, extra: int) -> dict[str, Any]:
+def _convert_leaf(node: Any, *, extra: ExtraPolicy) -> dict[str, Any]:
     """Render a leaf node: a type, a literal, or a validator.
 
     ``extra`` is the enclosing extra-key policy, which a combinator or a
@@ -975,7 +984,7 @@ def _convert_type(node: type) -> dict[str, Any]:
     return _open(f"the type {node.__name__!r}")
 
 
-def _convert_validator(node: Any, *, extra: int) -> dict[str, Any] | None:
+def _convert_validator(node: Any, *, extra: ExtraPolicy) -> dict[str, Any] | None:
     """Render a combinator, or delegate to the constraint validators."""
     if isinstance(node, Coerce):
         target = node.type
@@ -1039,7 +1048,7 @@ def _convert_any(branches: list[dict[str, Any]]) -> dict[str, Any]:
     return {"anyOf": branches}
 
 
-def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
+def _convert_some_of(node: SomeOf, *, extra: ExtraPolicy) -> dict[str, Any]:
     r"""Render a SomeOf for the counts JSON Schema can express, else an open schema.
 
     Exactly one branch (``min == max == 1``) is ``oneOf``; at least one
@@ -1082,7 +1091,7 @@ def _convert_some_of(node: SomeOf, *, extra: int) -> dict[str, Any]:
 
 
 def _convert_all(
-    node: All[Any], *, extra: int, chain: UniqueChain | None = None
+    node: All[Any], *, extra: ExtraPolicy, chain: UniqueChain | None = None
 ) -> dict[str, Any]:
     """Merge an All's validators into one schema, or ``allOf`` when keys conflict.
 
@@ -1135,7 +1144,7 @@ def _convert_all(
     # sees, so it has no rendering against the input; it is left out.
     cut = first_part_dropping_keys(pipeline, extra)
     if cut is not None:
-        _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
+        _open("the parts of an All after one that drops keys")
         pipeline = pipeline[: cut + 1]
     # The same goes for the parts after one that wraps the value in a list or
     # drops items from it: they see the list it made, never the input.
@@ -1261,7 +1270,7 @@ def _merge_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def _all_part(
-    node: Any, *, extra: int, chain: UniqueChain | None = None
+    node: Any, *, extra: ExtraPolicy, chain: UniqueChain | None = None
 ) -> dict[str, Any]:
     """Render one part of an All for the merge, following it in the chain.
 
@@ -1307,7 +1316,7 @@ def _all_part(
     return cast("dict[str, Any]", bare_bounds(node, _convert_range))
 
 
-def _listed_items(node: EnsureList[Any], *, extra: int) -> dict[str, Any]:
+def _listed_items(node: EnsureList[Any], *, extra: ExtraPolicy) -> dict[str, Any]:
     """Render the list an ``EnsureList(item)`` validates: an array of the item.
 
     The item is a schema of its own, which a ``Self`` inside it refers to, so it

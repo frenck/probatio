@@ -204,11 +204,11 @@ def test_repr_mirrors_voluptuous_with_extra_and_required() -> None:
 @pytest.mark.parametrize(
     ("extra", "error"),
     [
-        (lambda _key: 0, TypeError),
+        (int, TypeError),
         (None, TypeError),
         ("x", ValueError),
     ],
-    ids=["callable", "None", "not a number"],
+    ids=["class", "None", "not a number"],
 )
 def test_an_extra_no_policy_is_made_of_fails_where_it_is_written(
     extra: Any, error: type[Exception]
@@ -220,8 +220,8 @@ def test_an_extra_no_policy_is_made_of_fails_where_it_is_written(
 
 @pytest.mark.parametrize(
     ("extra", "error"),
-    [(lambda _key: 0, TypeError), ("x", ValueError)],
-    ids=["callable", "not a number"],
+    [(int, TypeError), ("x", ValueError)],
+    ids=["class", "not a number"],
 )
 def test_extend_reads_extra_like_the_constructor(
     extra: Any, error: type[Exception]

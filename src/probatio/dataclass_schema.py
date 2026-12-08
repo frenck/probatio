@@ -123,6 +123,7 @@ from probatio.schema import (
 from probatio.validators import All, Any, Coerce, ExactSequence, In, Map, Maybe, Union
 
 if TYPE_CHECKING:
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import SelfValidateHook
 
 __all__ = [
@@ -140,7 +141,7 @@ __all__ = [
 _RECURSION_COST = 4
 
 
-def _policy(extra: int | None) -> int:
+def _policy(extra: ExtraPolicy | None) -> ExtraPolicy:
     """Resolve the extra-key policy, where None means nobody chose one.
 
     The translator threads ``None`` down for "not chosen", so a TypedDict's own
@@ -630,7 +631,7 @@ def _bind_parameters(
 def _alias_parts(
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> tuple[TypingAny, list[TypingAny]]:
     """Translate a PEP 695 type alias (``type Positive = int``) into its parts.
 
@@ -744,7 +745,7 @@ def _class_key(annotation: TypingAny, cls: type) -> TypingAny:
     return (cls, tuple(_argument_key(argument) for argument in effective))
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
 class _PolicyKey:
     """Key a dataclass or TypedDict schema being built by its use and extra policy.
 
@@ -752,10 +753,29 @@ class _PolicyKey:
     ``Node`` met again under its own policy refers back to the schema being built,
     while under a different one it builds a schema of its own (at most one per
     policy, so recursion still ends).
+
+    A callable policy is told apart by identity, not by its own ``==`` and hash:
+    it need not be hashable, and the same object is the same policy.
     """
 
     use: TypingAny
-    extra: int | None
+    extra: ExtraPolicy | None
+
+    def _policy_identity(self) -> object:
+        """Return what tells this policy apart: the constant, or the callable's id."""
+        return ("callable", id(self.extra)) if callable(self.extra) else self.extra
+
+    def __eq__(self, other: object) -> bool:
+        """Equal when the use matches and the policy is the same one."""
+        return (
+            isinstance(other, _PolicyKey)
+            and self.use == other.use
+            and self._policy_identity() == other._policy_identity()
+        )
+
+    def __hash__(self) -> int:
+        """Hash the use with the policy's identity."""
+        return hash((self.use, self._policy_identity()))
 
 
 def _class_substitution(
@@ -1072,7 +1092,7 @@ def _literal_values(
 def _typevar_to_schema(
     annotation: TypeVar,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> TypingAny:
     """Validate a TypeVar by what it may stand for.
 
@@ -1099,7 +1119,7 @@ def _typevar_to_schema(
 def _annotation_to_schema(
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> TypingAny:
     """Map a single type annotation to a probatio schema fragment.
 
@@ -1126,7 +1146,7 @@ def _annotation_to_schema(
 def _annotated_parts(
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> tuple[TypingAny, list[TypingAny]]:
     """Split an annotation into its base schema and its ``Annotated`` validators.
 
@@ -1180,7 +1200,7 @@ def _combine(base_schema: TypingAny, extras: list[TypingAny]) -> TypingAny:
 def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
     annotation: TypingAny,
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> TypingAny:
     """Map an annotation with no wrapping layer left to its schema fragment."""
     if annotation is TypingAny:
@@ -1300,7 +1320,7 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
 def _union_to_schema(
     args: tuple[TypingAny, ...],
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> TypingAny:
     """Map a union: ``X | None`` becomes ``Maybe(X)``, a wider union becomes ``Any``.
 
@@ -1411,7 +1431,7 @@ def _make_discriminant(
 def _tuple_to_schema(
     args: tuple[TypingAny, ...],
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> TypingAny:
     """Map a tuple: ``tuple[X, ...]`` is homogeneous, ``tuple[X, Y]`` is positional.
 
@@ -1670,7 +1690,7 @@ def _field_mapping(
     dataclass_type: type,
     constraints: dict[str, TypingAny],
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> dict[TypingAny, TypingAny]:
     """Build the mapping schema for a dataclass's constructor fields.
 
@@ -1786,7 +1806,7 @@ def create_dataclass_schema(
     additional_constraints: dict[str, TypingAny] | None = None,
     *,
     required: bool = False,
-    extra: int | None = None,
+    extra: int | Callable[[TypingAny], int] | None = None,
     _self_refs: dict[TypingAny, _RecursiveSchemaRef] | None = None,
 ) -> Schema:
     """Build a ``Schema`` that validates a dict and constructs a dataclass.
@@ -1833,9 +1853,14 @@ def create_dataclass_schema(
     # Under PREVENT_EXTRA/REMOVE_EXTRA with no Remove fields (the default and the
     # overwhelmingly common case), the mapping is built exclusively from the init
     # fields, so every key surviving validation is an init-field name by
-    # construction and the constructor's filter would be a per-call no-op.
+    # construction and the constructor's filter would be a per-call no-op. A
+    # callable policy may keep an unknown key, so it filters like ALLOW_EXTRA.
     constructor = _Constructor(
-        cls, remove, filter_keys=inner.extra == ALLOW_EXTRA or bool(remove)
+        cls,
+        remove,
+        filter_keys=(
+            callable(inner.extra) or inner.extra == ALLOW_EXTRA or bool(remove)
+        ),
     )
     schema = Schema(All(inner, constructor))
     # Fused before ``bind``, so a recursive field's captured engine is the fused
@@ -2178,7 +2203,7 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         additional_constraints: dict[str, TypingAny] | None = None,
         *,
         required: bool = False,
-        extra: int | None = None,
+        extra: int | Callable[[TypingAny], int] | None = None,
         compile: bool | None = None,  # noqa: A002 - the public, re.compile-style name
     ) -> None:
         """Build and compile the schema for ``dataclass_type``."""
@@ -2302,7 +2327,7 @@ def _typeddict_mapping(
     typeddict_type: TypingAny,
     constraints: dict[str, TypingAny],
     self_refs: dict[TypingAny, _RecursiveSchemaRef],
-    extra: int | None,
+    extra: ExtraPolicy | None,
 ) -> dict[TypingAny, TypingAny]:
     """Build the mapping schema for a TypedDict's fields.
 
@@ -2353,7 +2378,7 @@ def create_typeddict_schema(
     typeddict_type: TypingAny,
     additional_constraints: dict[str, TypingAny] | None = None,
     *,
-    extra: int | None = None,
+    extra: int | Callable[[TypingAny], int] | None = None,
     _self_refs: dict[TypingAny, _RecursiveSchemaRef] | None = None,
 ) -> Schema:
     """Build a ``Schema`` that validates a mapping against a TypedDict.
@@ -2529,7 +2554,7 @@ class TypedDictSchema[TypedDictT](Schema[TypedDictT]):
         typeddict_type: type[TypedDictT],
         additional_constraints: dict[str, TypingAny] | None = None,
         *,
-        extra: int | None = None,
+        extra: int | Callable[[TypingAny], int] | None = None,
         compile: bool | None = None,  # noqa: A002 - the public, re.compile-style name
     ) -> None:
         """Build and compile the schema for ``typeddict_type``."""

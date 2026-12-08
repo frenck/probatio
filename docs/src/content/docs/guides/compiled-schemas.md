@@ -140,7 +140,8 @@ or a recursive JSON Schema `$ref`), an `Exclusive` group with a default, a
 dataclass with a `Remove`, a group, or a `StrEnum` key, a `str` subclass key with
 its own equality or hash, a multi-element list (an "each item matches one of
 these" union), a list whose element does not inline, an exotic key (a type, a
-validator, an `Alias`, `Forbidden`): the schema works exactly as before, just
+validator, an `Alias`, `Forbidden`), a mapping whose `extra` is a callable
+that decides per key: the schema works exactly as before, just
 without the speedup. You never lose
 correctness by compiling; at worst you do not gain speed.
 

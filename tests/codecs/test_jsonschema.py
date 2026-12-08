@@ -104,6 +104,9 @@ from probatio.codecs.jsonschema._nodes import _ContainsCount, _Not, _WhenType
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
 
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
+
 
 def test_primitive_types() -> None:
     """Python types map to JSON Schema types."""
@@ -6648,3 +6651,92 @@ def test_a_reference_inside_literal_data_keeps_no_definition(keyword: str) -> No
 
     assert set(document["$defs"]) == {"mine", "Pet"}
     assert document["$defs"]["mine"] == {keyword: value}
+
+
+def _drop_id_reject_rest(key: object) -> int:
+    """A per-key extra policy: drop ``id``, reject every other unknown key."""
+    return REMOVE_EXTRA if key == "id" else PREVENT_EXTRA
+
+
+def test_a_callable_extra_renders_open_and_strict_refuses_it() -> None:
+    """A callable policy renders open like ALLOW_EXTRA, a widening strict refuses."""
+    schema = Schema({"a": int, "n": {"b": int}}, extra=_drop_id_reject_rest)
+    document = to_json_schema(schema)
+
+    assert document["additionalProperties"] is True
+    assert document["properties"]["n"]["additionalProperties"] is True
+    for value in ({"a": 1, "id": 2}, {"a": 1, "x": 2}, {"n": {"b": 1, "id": 2}}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
+    with pytest.raises(SchemaError, match="per-key extra= callable"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_callable_extra_no_name_reaches_is_exact() -> None:
+    """With a key that takes every name the callable is never asked, so strict allows it."""
+    document = to_json_schema(
+        Schema({str: int}, extra=_drop_id_reject_rest), strict=True
+    )
+
+    assert document == to_json_schema(Schema({str: int}))
+
+
+def test_a_part_after_a_callable_that_drops_keys_is_never_narrower() -> None:
+    """A callable may drop keys, so the parts after it are not read as seeing the input."""
+    schema = Schema(All({"x": int}, {"y": int}), extra=lambda _key: REMOVE_EXTRA)
+    document = to_json_schema(schema)
+
+    assert _accepts(schema, {"x": 1, "y": "bad"})
+    assert _document_validates(document, {"x": 1, "y": "bad"})
+
+
+def _strict_refusal(encode: Callable[[], object]) -> str | None:
+    """Return the error a strict encoding raises, or None when it succeeds."""
+    try:
+        encode()
+    except SchemaError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {Remove(Match("^x")): object, Forbidden(str): object},
+        {Remove(Match("^x")): int, str: object},
+        {Forbidden(str): object},
+    ],
+)
+def test_a_callable_extra_behind_a_catch_all_is_exact(
+    keys: dict[object, object],
+) -> None:
+    """A non-``Remove`` key that takes every name leaves the callable unasked.
+
+    It then renders, and reports, exactly as ``ALLOW_EXTRA`` does: no widening of
+    its own.
+    """
+    schema = Schema({"a": int, **keys}, extra=_drop_id_reject_rest)
+    allowing = Schema({"a": int, **keys}, extra=ALLOW_EXTRA)
+    document = to_json_schema(schema)
+
+    assert document == to_json_schema(allowing)
+    for value in (
+        {"a": 1},
+        {"a": 1, "id": 2},
+        {"a": 1, "xb": 2},
+        {"a": 1, "xb": "s"},
+        {"b": 1},
+    ):
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+    assert _strict_refusal(
+        lambda: to_json_schema(schema, strict=True)
+    ) == _strict_refusal(lambda: to_json_schema(allowing, strict=True))
+
+
+def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
+    """A ``Remove`` that takes every name passes on what it refuses, and the callable sees it."""
+    schema = Schema({"a": int, Remove(str): int}, extra=_drop_id_reject_rest)
+
+    with pytest.raises(SchemaError, match="per-key extra= callable"):
+        to_json_schema(schema, strict=True)

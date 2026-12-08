@@ -60,19 +60,19 @@ fits none of them is a bug in the encoder.
 
 ## Summary
 
-327 rows in all.
+328 rows in all.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
 | exact              | 167         | 161         | 173         |
-| wider              | 61          | 78          | 66          |
+| wider              | 62          | 79          | 67          |
 | narrower           | 26          | 18          | 18          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
 | open, exact        | 15          | 13          | 13          |
-| strict refuses     | 86          | 87          | 79          |
+| strict refuses     | 87          | 88          | 80          |
 
-The field list renders 169 rows, comes back empty on 16 and raises on 142.
+The field list renders 170 rows, comes back empty on 16 and raises on 142.
 
 ## Markers
 
@@ -416,6 +416,7 @@ The field list renders 169 rows, comes back empty on 16 and raises on 142.
 | `{'a': int, 'b': str}`                                       | exact                       | exact                       | exact                       | renders             |
 | `{Required('a', description='d'): int}`                      | exact                       | exact                       | exact                       | renders             |
 | `{}`                                                         | exact                       | exact                       | exact                       | empty               |
+| `Schema({'a': int}, extra=lambda key: PREVENT_EXTRA)`        | wider; strict refuses       | wider; strict refuses       | wider; strict refuses       | renders             |
 | `{'a': {'b': int}}`                                          | exact                       | exact                       | exact                       | raises `ValueError` |
 | `Schema({'a': {'b': int}}, required=True)`                   | exact                       | exact                       | exact                       | raises `ValueError` |
 | `{'a': Schema({'b': int}, extra=ALLOW_EXTRA)}`               | exact                       | exact                       | exact                       | raises `ValueError` |

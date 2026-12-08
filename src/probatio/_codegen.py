@@ -64,7 +64,7 @@ from enum import Enum
 from functools import lru_cache
 from math import isfinite
 from types import CodeType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from probatio import _compile
 from probatio._engine import (
@@ -365,7 +365,10 @@ def _is_generatable(validator: _MappingValidator, *, constructing: bool) -> bool
     """
     if validator._alias_lookup or validator._validators:  # noqa: SLF001
         return False
-    if validator._extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):  # noqa: SLF001
+    # A callable policy decides per key at run time, which only the interpreted
+    # engine asks; it is ruled out by type, so its ``__eq__`` is never consulted.
+    extra = validator._extra  # noqa: SLF001
+    if callable(extra) or extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):
         return False
 
     candidates = validator._candidates  # noqa: SLF001
@@ -1136,7 +1139,10 @@ def compile_mapping(
     constructing = construct is not None
     if not _is_generatable(validator, constructing=constructing):
         return None
-    if constructing and validator._extra == ALLOW_EXTRA:  # noqa: SLF001
+
+    # One of the three constants: ``_is_generatable`` turned a callable away.
+    extra = cast("int", validator._extra)  # noqa: SLF001
+    if constructing and extra == ALLOW_EXTRA:
         return None
 
     candidates = validator._candidates  # noqa: SLF001
@@ -1171,7 +1177,7 @@ def compile_mapping(
         namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
         namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
         namespace["_dict_update"] = dict.update
-        seed = _emit_seed(validator._extra, kept, namespace)  # noqa: SLF001
+        seed = _emit_seed(extra, kept, namespace)
         # The subclass inherits ``dict.update``, which fills it the way the seed
         # fills a dict. The ``dict(data)`` seed is a copy of the input, which the
         # update makes itself, so there the input goes in directly.
@@ -1206,7 +1212,7 @@ def compile_mapping(
                 candidate,
                 namespace,
                 key,
-                seeded=validator._extra != REMOVE_EXTRA,  # noqa: SLF001
+                seeded=extra != REMOVE_EXTRA,
             )
         else:
             if constructing:
@@ -1219,10 +1225,7 @@ def compile_mapping(
             )
         body += ["    " + line for line in field_lines]
     body += ["    " + line for line in _emit_groups(validator, keys)]
-    body += [
-        "    " + line
-        for line in _emit_extra(validator._extra, allowed, namespace)  # noqa: SLF001
-    ]
+    body += ["    " + line for line in _emit_extra(extra, allowed, namespace)]
 
     if not body:
         # A zero-field mapping with REMOVE_EXTRA emits nothing into the ``try``

@@ -34,6 +34,7 @@ from probatio._engine import (
     _MappingValidator,
     _ObjectValidator,
     _SequenceValidator,
+    same_extra_policy,
     stores_its_default,
 )
 from probatio._protocols import child_schemas
@@ -65,6 +66,7 @@ from probatio.markers import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import NeedsExtraHook, SelfValidateHook, WithExtraHook
 
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
@@ -335,7 +337,7 @@ class CompileCtx:
 
     __slots__ = ("extra", "required", "uses_self")
 
-    def __init__(self, extra: int, required: bool) -> None:  # noqa: FBT001
+    def __init__(self, extra: ExtraPolicy, required: bool) -> None:  # noqa: FBT001
         """Start a build with the schema's extra-key and required policies."""
         self.extra = extra
         self.required = required
@@ -375,7 +377,7 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # default extra. When this schema sets a different policy, rebind the
         # combinator so the policy reaches dict schemas nested inside it
         # (matching voluptuous), on a copy so the shared instance is untouched.
-        if ctx.extra != PREVENT_EXTRA:
+        if not same_extra_policy(ctx.extra, PREVENT_EXTRA):
             rebind: WithExtraHook | None = getattr(
                 schema, "__probatio_with_extra__", None
             )

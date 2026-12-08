@@ -383,6 +383,12 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
             lambda: Schema({"a": int}, extra=PREVENT_EXTRA),
         )
     ],
+    "map:extra=callable": [
+        (
+            "Schema({'a': int}, extra=lambda key: PREVENT_EXTRA)",
+            lambda: Schema({"a": int}, extra=lambda _key: PREVENT_EXTRA),
+        )
+    ],
     "map:empty": [("{}", lambda: {})],
     "map:{str: int}": [("{str: int}", lambda: {str: int})],
     "map:{int: str}": [("{int: str}", lambda: {int: str})],

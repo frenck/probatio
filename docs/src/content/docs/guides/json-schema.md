@@ -424,8 +424,12 @@ strict refuses.
 
 ### Keys and the rules between them
 
-A mapping renders as an object. A key that is not a literal name has no
-`properties` entry of its own:
+A mapping renders as an object, closed (`additionalProperties: false`) under
+the default `PREVENT_EXTRA` and open under `ALLOW_EXTRA` and `REMOVE_EXTRA`. A
+[callable `extra`](/guides/dict-schemas-and-markers/#deciding-per-key) decides
+per key, which no keyword can say, so it renders open too: wider wherever the
+callable would reject a key, and strict refuses it. A key that is not a literal
+name has no `properties` entry of its own:
 
 - An `Alias` is one property per accepted name, plus an `anyOf` of `required`
   when it is required. With `accept_canonical=False` the canonical name is an

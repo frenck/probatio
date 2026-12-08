@@ -27,6 +27,8 @@ from probatio.validators.combinators import _branch_holds_mapping
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator
 
+    from probatio._engine import ExtraPolicy
+
 
 class Sorted(_SafeValidator):
     """Require a sequence to be in ascending order, returning it unchanged."""
@@ -381,7 +383,7 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
         if validator is not UNDEFINED:
             self._build_schemas(extra=PREVENT_EXTRA)
 
-    def _build_schemas(self, *, extra: int) -> None:
+    def _build_schemas(self, *, extra: ExtraPolicy) -> None:
         """Compile the item schema, and the list schema built around it.
 
         The list schema wraps the compiled item schema rather than the raw one,
@@ -421,7 +423,7 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
             item = item.schema
         return _branch_holds_mapping(item)
 
-    def __probatio_with_extra__(self, extra: int) -> EnsureList[ItemT_co]:
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> EnsureList[ItemT_co]:
         """Return a copy whose item schema is compiled under ``extra``.
 
         ``All(EnsureList(), [schema])`` hands the enclosing schema's extra policy
@@ -507,7 +509,7 @@ class Maybe[T](_SafeValidator):
         """Whether an enclosing schema's extra policy could reach a nested mapping."""
         return _branch_holds_mapping(self.validator)
 
-    def __probatio_with_extra__(self, extra: int) -> Maybe[T]:
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> Maybe[T]:
         """Return a copy whose wrapped schema is compiled under ``extra``.
 
         voluptuous writes ``Maybe`` as an ``Any``, which hands the enclosing
