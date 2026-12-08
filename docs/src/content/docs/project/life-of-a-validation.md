@@ -49,6 +49,9 @@ and `required=False`) and calls `compile_node` on the dict:
   `compile_node` sees that `All` has `validators` and asks `_schema_uses_self`
   whether a `Self` hides inside. It does not.
 - The candidate keeps the raw `All` as `value_schema`, for the code generator.
+  A list value would be kept as a copy taken now, and `All` keeps its own copy
+  of its branches, so a caller changing either later cannot make the generated
+  code check something the engine does not.
 
 The candidates go into a `_MappingValidator` (`_engine.py`). Its constructor
 indexes the literal keys for lookup and works out what it needs to track. This

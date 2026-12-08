@@ -193,8 +193,10 @@ class _Candidate(NamedTuple):
     alias_input_names: tuple[Any, ...] = ()
     # The raw value schema this candidate compiled (the ``int``, ``Range(...)``,
     # ``All(...)`` written in the schema), kept so the code generator can inline
-    # known validators instead of calling their compiled closures. ``None`` for a
-    # candidate the generator never sees (the Extra catch-all).
+    # known validators instead of calling their compiled closures. Its lists are
+    # copies taken at build time, so a caller mutating the list it passed in
+    # cannot make the generated code disagree with ``check_value``. ``None`` for
+    # a candidate the generator never sees (the Extra catch-all).
     value_schema: Any = None
 
 
@@ -937,11 +939,18 @@ class _SequenceValidator:
         base_type: Any,
         element_checks: list[CompiledSchema],
         remove_flags: list[bool],
+        element_schemas: tuple[Any, ...],
     ) -> None:
-        """Store the sequence category to match and the per-element validators."""
+        """Store the sequence category to match and the per-element validators.
+
+        ``element_schemas`` is the declaration the checks were compiled from, as
+        it was then. The code generator inlines from it, never from the schema's
+        live attribute, so generated code checks what this engine checks.
+        """
         self._base_type = base_type
         self._element_checks = element_checks
         self._remove_flags = remove_flags
+        self._element_schemas = element_schemas
         # A Remove element drops matching items, so the fast single-element paths
         # (which always keep a match) are disabled when any element is a Remove.
         has_remove = any(remove_flags)

@@ -15,6 +15,7 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from probatio._compile import snapshot_declaration
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -107,6 +108,7 @@ class _Combinator(_SafeValidator):
     """
 
     _extra: ExtraPolicy
+    _branch_schemas: tuple[typing.Any, ...]
     required: bool
     validators: list[typing.Any]
 
@@ -119,7 +121,15 @@ class _Combinator(_SafeValidator):
 
         The one place the policy pair is threaded into the branches, so a rebind
         through ``__probatio_with_extra__`` reaches every combinator the same way.
+
+        It also keeps the branches as they were compiled, in ``_branch_schemas``,
+        for the code generator. ``validators`` is public and a caller may change it
+        later; the compiled branches never see that, so generated code must not
+        either.
         """
+        self._branch_schemas = tuple(
+            snapshot_declaration(validator) for validator in self.validators
+        )
         return [
             compile_schema(validator, required=self.required, extra=self._extra)
             for validator in self.validators

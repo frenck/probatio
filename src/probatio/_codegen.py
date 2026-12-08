@@ -79,9 +79,9 @@ from probatio.error import Invalid
 from probatio.markers import Undefined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
-    from probatio._engine import _Candidate
+    from probatio._engine import _Candidate, _SequenceValidator
 
     _Emitter = Callable[[Any, dict[str, Any], str], "list[str] | None"]
 
@@ -668,7 +668,8 @@ def _inline_all(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] |
     """
     chained: list[str] = []
     numeric = False
-    for position, sub in enumerate(schema.validators):
+    # The branches as ``All`` compiled them, not its live ``validators``.
+    for position, sub in enumerate(schema._branch_schemas):  # noqa: SLF001
         sub_tag = f"{tag}_{position}"
         # Ask the same gate ``_inline_validator`` uses, so a subclass that overrides
         # ``__call__`` neither takes the range shortcut nor steers ``numeric``.
@@ -719,7 +720,8 @@ def _inline_any(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] |
             "            raise _Bail",
         ]
 
-    branches = schema.validators
+    # The branches as ``Any`` compiled them, not its live ``validators``.
+    branches = schema._branch_schemas  # noqa: SLF001
     if all(
         branch is None or isinstance(branch, (str, bytes, int)) for branch in branches
     ):
@@ -799,7 +801,7 @@ def _inline_validator(
 
 
 def _inline_sequence(
-    schema: list[Any], namespace: dict[str, Any], tag: str
+    schema: Sequence[Any], namespace: dict[str, Any], tag: str
 ) -> list[str] | None:
     """Inline a single-element list schema (``[str]``, ``[All(Coerce(int), ...)]``).
 
@@ -1269,9 +1271,7 @@ def compile_mapping(
     return define_function("\n".join(lines), namespace, "_validate")
 
 
-def compile_sequence(
-    schema: Any, fallback: Callable[[Any], Any]
-) -> Callable[[Any], Any] | None:
+def compile_sequence(validator: _SequenceValidator) -> Callable[[Any], Any] | None:
     """Generate a fast success-path validator for a single-element list schema.
 
     A top-level ``Schema([element])`` is a sequence of one element schema, validated
@@ -1279,13 +1279,20 @@ def compile_sequence(
     This unrolls it into a generated loop with the element inlined, the same
     ``_inline_sequence`` a list-valued mapping field already uses, so each item costs
     straight-line code rather than a stack of calls. Returns ``None`` (the schema
-    stays interpreted) unless ``schema`` is a single-element list whose element
-    inlines; ``fallback`` is the interpreted validator, used on any bail and for a
-    non-list input (a tuple, a list subclass), which it rebuilds as its own type.
+    stays interpreted) unless ``validator`` was built from a single-element list
+    whose element inlines. ``validator`` is also the fallback, used on any bail and
+    for a non-list input (a tuple, a list subclass), which it rebuilds as its own
+    type.
+
+    The element is read from the declaration ``validator`` was built from, not from
+    the schema's ``schema`` attribute: a caller may have mutated or replaced that
+    since, and the engine this falls back to never saw the change.
     """
-    namespace: dict[str, Any] = {"_Bail": _Bail, "_interpreted": fallback}
+    namespace: dict[str, Any] = {"_Bail": _Bail, "_interpreted": validator}
     inline = (
-        _inline_sequence(schema, namespace, "0") if isinstance(schema, list) else None
+        _inline_sequence(validator._element_schemas, namespace, "0")  # noqa: SLF001
+        if validator._base_type is list  # noqa: SLF001
+        else None
     )
     if inline is None:
         return None
