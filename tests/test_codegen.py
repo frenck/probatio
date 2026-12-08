@@ -2379,6 +2379,53 @@ def test_a_combinator_changed_before_the_schema_is_what_it_compiled(
     assert _exact_outcome(compiled, data) == expected
 
 
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_rebound_union_hands_its_discriminant_the_original_branches(
+    extra: int,
+) -> None:
+    """A Union rebound for a non-strict policy keeps its branches by identity.
+
+    The rebind compiles from a snapshot with its lists copied, but a discriminant
+    picks branches out of ``validators`` with ``is``, so that must still hold the
+    objects the Union was built with.
+    """
+    branch = [{"a": int}]
+    union = Union(
+        branch,
+        str,
+        discriminant=lambda _value, alternatives: [
+            alternative for alternative in alternatives if alternative is branch
+        ],
+    )
+    data = {"k": [{"a": 1}]}
+
+    assert Schema({"k": union}, extra=extra, compile=False)(data) == data
+    assert Schema({"k": union}, extra=extra).compile()(data) == data
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_list_branch_changed_in_place_is_what_the_combinator_compiled(
+    extra: int,
+) -> None:
+    """A list inside a combinator branch, changed in place, changes nothing.
+
+    The branch keeps its identity, so only the snapshot the combinator compiles
+    from (on construction and on every rebind) keeps the change out.
+    """
+    inner = [int]
+    choice = Any(inner, {"z": int})
+    inner[0] = float
+    data = {"k": [1]}
+
+    reference = Schema({"k": Any([int], {"z": int})}, extra=extra, compile=False)
+    interpreted = Schema({"k": choice}, extra=extra, compile=False)
+    compiled = Schema({"k": choice}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
 def test_generated_code_ignores_a_subclass_reassigning_its_declaration() -> None:
     """A subclass that replaces ``schema`` after init still generates the built one."""
 

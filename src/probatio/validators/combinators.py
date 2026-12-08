@@ -108,6 +108,7 @@ class _Combinator(_SafeValidator):
     """
 
     _extra: ExtraPolicy
+    _branch_objects: tuple[typing.Any, ...]
     _branch_schemas: tuple[typing.Any, ...]
     required: bool
     validators: list[typing.Any]
@@ -122,17 +123,23 @@ class _Combinator(_SafeValidator):
         The one place the policy pair is threaded into the branches, so a rebind
         through ``__probatio_with_extra__`` reaches every combinator the same way.
 
-        It also keeps the branches as they were compiled, in ``_branch_schemas``,
-        for the code generator. ``validators`` is public and a caller may change it
-        later; the compiled branches never see that, so generated code must not
-        either.
+        The branches are read once, at construction, and kept twice.
+        ``_branch_objects`` holds them as given, so a rebind hands a discriminant
+        the very objects it was written against. ``_branch_schemas`` holds them
+        with their lists copied, and that is what compiles, here and on every
+        rebind, and what the code generator inlines. ``validators`` is public and a
+        caller may change it (or a list in it) later; neither the engine nor the
+        generated code may see that.
         """
-        self._branch_schemas = tuple(
-            snapshot_declaration(validator) for validator in self.validators
-        )
+        if "_branch_schemas" not in self.__dict__:
+            self._branch_objects = tuple(self.validators)
+            self._branch_schemas = tuple(
+                snapshot_declaration(validator) for validator in self.validators
+            )
+
         return [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
+            compile_schema(branch, required=self.required, extra=self._extra)
+            for branch in self._branch_schemas
         ]
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
@@ -160,10 +167,12 @@ class _Combinator(_SafeValidator):
         """
         clone = copy.copy(self)
         clone._extra = extra  # noqa: SLF001
-        # Rebuilt from the branches this combinator compiled, not its live
-        # ``validators``: a caller may have changed that list since, and the
-        # strict policy (which never rebinds) would not see the change either.
-        clone.validators = list(self._branch_schemas)
+        # The branches this combinator was built with, not its live ``validators``:
+        # a caller may have changed that list since, and the strict policy (which
+        # never rebinds) would not see the change either. The clone inherits the
+        # snapshot it compiles from; ``validators`` gets the original objects back,
+        # so a ``Union`` discriminant still finds its branches by identity.
+        clone.validators = list(self._branch_objects)
         clone._compile_branches()  # noqa: SLF001
 
         return clone
