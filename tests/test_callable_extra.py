@@ -29,6 +29,7 @@ from probatio import (
     Any,
     BuildPolicy,
     DataclassSchema,
+    EnsureList,
     Exclusive,
     Invalid,
     Key,
@@ -623,3 +624,32 @@ def test_schema_mixin_hints_resolve() -> None:
     hints = typing.get_type_hints(SchemaMixin.__init_subclass__)
 
     assert hints["extra"] == int | collections.abc.Callable[[TypingAny], int] | None
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [Maybe, EnsureList, lambda inner: Any(inner, None)],
+    ids=["Maybe", "EnsureList", "Any"],
+)
+def test_a_callable_equal_to_prevent_reaches_wrapped_mappings(
+    wrap: Callable[[TypingAny], TypingAny],
+) -> None:
+    """A callable equal to ``PREVENT_EXTRA`` is still rebound into wrapped mappings."""
+    schema = Schema({"a": wrap({"b": int})}, extra=_CallableInt(PREVENT_EXTRA))
+    removing = Schema({"a": wrap({"b": int})}, extra=REMOVE_EXTRA)
+    data = {"a": {"b": 1, "x": 2}}
+
+    assert schema(data) == removing(data)
+    assert "x" not in str(schema(data))
+
+
+def test_extend_tells_a_callable_from_the_constant_it_equals() -> None:
+    """``extend`` refuses an extension whose callable merely equals the constant."""
+    with pytest.raises(SchemaError, match="extend cannot preserve"):
+        Schema({"a": int}, extra=ALLOW_EXTRA).extend(
+            Schema({"b": int}, extra=_CallableInt(ALLOW_EXTRA))
+        )
+
+    policy = _CallableInt(ALLOW_EXTRA)
+    merged = Schema({"a": int}, extra=policy).extend(Schema({"b": int}, extra=policy))
+    assert merged({"a": 1, "b": 2, "x": 3}) == {"a": 1, "b": 2}

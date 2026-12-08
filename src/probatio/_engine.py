@@ -69,6 +69,19 @@ def extra_policy(extra: Any) -> ExtraPolicy:
     return int(extra)
 
 
+def same_extra_policy(policy: ExtraPolicy, other: ExtraPolicy) -> bool:
+    """Whether two extra-key policies are the same policy.
+
+    Constants compare by value. A callable is only ever itself: its own ``==``
+    may claim to equal a constant (a callable ``int`` subclass does) while it
+    decides something else per key.
+    """
+    if callable(policy) or callable(other):
+        return policy is other
+
+    return policy == other
+
+
 type CompiledSchema = Callable[[Any], Any]
 
 # The markers that carry a ``default`` (``Inclusive`` and ``Exclusive`` are

@@ -49,6 +49,7 @@ from probatio._engine import (
     _MappingValidator,
     _SequenceValidator,
     extra_policy,
+    same_extra_policy,
 )
 from probatio.error import (
     Invalid,
@@ -924,7 +925,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         result_extra = self.extra if extra is None else extra_policy(extra)
 
         if isinstance(schema, Schema):
-            if schema.extra != result_extra:
+            if not same_extra_policy(schema.extra, result_extra):
                 message = (
                     "extend cannot preserve the extension Schema's extra when it "
                     "differs from the resulting Schema's extra; pass its .schema "

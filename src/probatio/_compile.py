@@ -34,6 +34,7 @@ from probatio._engine import (
     _MappingValidator,
     _ObjectValidator,
     _SequenceValidator,
+    same_extra_policy,
     stores_its_default,
 )
 from probatio._protocols import child_schemas
@@ -376,7 +377,7 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # default extra. When this schema sets a different policy, rebind the
         # combinator so the policy reaches dict schemas nested inside it
         # (matching voluptuous), on a copy so the shared instance is untouched.
-        if ctx.extra != PREVENT_EXTRA:
+        if not same_extra_policy(ctx.extra, PREVENT_EXTRA):
             rebind: WithExtraHook | None = getattr(
                 schema, "__probatio_with_extra__", None
             )
