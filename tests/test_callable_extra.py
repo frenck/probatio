@@ -9,10 +9,12 @@ return value that names no policy.
 
 from __future__ import annotations
 
+import collections.abc
 import copy
 import dataclasses
 import functools
 import pickle
+import typing
 from typing import TYPE_CHECKING, Annotated, TypedDict
 from typing import Any as TypingAny
 
@@ -37,6 +39,7 @@ from probatio import (
     Required,
     Schema,
     TypedDictSchema,
+    get_build_policy,
     set_build_policy,
 )
 from probatio._engine import _MappingValidator
@@ -197,11 +200,12 @@ def mode(request: pytest.FixtureRequest) -> Iterator[str]:
         yield request.param
         return
 
+    original = get_build_policy()
     set_build_policy(BuildPolicy.LAZY)
     try:
         yield request.param
     finally:
-        set_build_policy(BuildPolicy.EAGER)
+        set_build_policy(original)
 
 
 @pytest.mark.parametrize("policy", _POLICIES.values(), ids=_POLICIES)
@@ -580,3 +584,42 @@ def test_dataclass_and_typeddict_take_an_unhashable_callable() -> None:
     assert typed(data) == {"name": "a", "children": [{"name": "b", "children": []}]}
     with pytest.raises(MultipleInvalid):
         tree({"name": "a", "children": [{"name": "b", "other": 1}]})
+
+
+class _EqualsEverything:
+    """A callable policy whose ``==`` claims to equal any constant."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        """Claim equality with anything."""
+        return True
+
+    def __call__(self, _key: TypingAny) -> int:
+        """Drop every unknown key."""
+        return REMOVE_EXTRA
+
+
+class _CallableInt(int):
+    """An int that is also callable: being callable is what makes it a policy."""
+
+    def __call__(self, _key: TypingAny) -> int:
+        """Drop every unknown key."""
+        return REMOVE_EXTRA
+
+
+@pytest.mark.parametrize(
+    "policy", [_EqualsEverything(), _CallableInt(ALLOW_EXTRA)], ids=["eq", "int"]
+)
+def test_a_callable_is_asked_whatever_it_compares_equal_to(policy: TypingAny) -> None:
+    """A callable policy is never taken for the constant it claims to equal."""
+    schema = Schema({"a": {"b": int}}, extra=policy)
+
+    assert schema({"a": {"b": 1, "x": 2}, "y": 3}) == {"a": {"b": 1}}
+
+
+def test_schema_mixin_hints_resolve() -> None:
+    """``get_type_hints`` resolves the callable in ``SchemaMixin``'s ``extra`` hint."""
+    hints = typing.get_type_hints(SchemaMixin.__init_subclass__)
+
+    assert hints["extra"] == int | collections.abc.Callable[[TypingAny], int] | None

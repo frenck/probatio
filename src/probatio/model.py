@@ -11,6 +11,9 @@ keeps using ``TypedDictSchema`` directly.
 
 from __future__ import annotations
 
+# At runtime, not under ``TYPE_CHECKING``: ``__init_subclass__`` names it in its
+# ``extra`` annotation, which ``get_type_hints`` resolves.
+from collections.abc import Callable  # noqa: TC003 - see above
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 # ``ExtraPolicy`` rides in a class annotation below, so it is imported at runtime
@@ -25,7 +28,6 @@ from probatio.dataclass_schema import DataclassSchema
 from probatio.schema import Schema  # noqa: TC001 - see above
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from typing import Self
 
 

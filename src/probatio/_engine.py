@@ -185,7 +185,7 @@ class _Candidate(NamedTuple):
     value_schema: Any = None
 
 
-def _decided_policy(decide: Callable[[Any], int], key: Any) -> int:
+def _decided_policy(decide: Callable[[Any], object], key: Any) -> int:
     """Ask a callable ``extra=`` policy what to do with ``key``, and check its answer.
 
     Anything but one of the three constants (or an int equal to one, so ``True``
@@ -222,10 +222,15 @@ class _MappingValidator:
         self._candidates = candidates
         self._extra = extra
         # A callable policy, read only once a key has gone unmatched, so a payload
-        # the schema fully covers never asks it.
-        self._decide_extra: Callable[[Any], int] | None = (
-            None if isinstance(extra, int) else extra
+        # the schema fully covers never asks it. Being callable is what decides,
+        # as in ``extra_policy``: a callable int subclass is a callable here too.
+        # The constant the unmatched-key branch compares is kept apart (``None``
+        # under a callable), so a callable whose ``==`` claims to equal a
+        # constant is still asked rather than taken for that constant.
+        self._decide_extra: Callable[[Any], object] | None = (
+            extra if callable(extra) else None
         )
+        self._constant_extra: int | None = None if callable(extra) else extra
         self._invalid_msg = invalid_msg
         # Everything the validator needs is derived from the candidate list in one
         # pass; the structures below were six separate walks, but each candidate's
@@ -639,7 +644,7 @@ class _MappingValidator:
         A callable policy is asked only once neither constant that keeps or drops
         a key applies, so a schema built with one of those pays nothing for it.
         """
-        extra = self._extra
+        extra = self._constant_extra
         if extra == ALLOW_EXTRA:
             out[key] = value
         elif extra == REMOVE_EXTRA:
@@ -651,7 +656,7 @@ class _MappingValidator:
 
     def _unmatched_decided(  # noqa: PLR0913, PLR0917
         self,
-        decide: Callable[[Any], int],
+        decide: Callable[[Any], object],
         key: Any,
         value: Any,
         key_error: Invalid | None,
