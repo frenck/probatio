@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from probatio._engine import extra_policy
+# ``ExtraPolicy`` rides in a class annotation below, so it is imported at runtime
+# for the same reason as ``Schema``.
+from probatio._engine import ExtraPolicy, extra_policy
 from probatio.dataclass_schema import DataclassSchema
 
 # ``Schema`` is imported at runtime, not under ``TYPE_CHECKING``: the
@@ -23,6 +25,7 @@ from probatio.dataclass_schema import DataclassSchema
 from probatio.schema import Schema  # noqa: TC001 - see above
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
 
@@ -46,10 +49,12 @@ class SchemaMixin:
     """
 
     # None until a class passes ``extra``: the schema's own default then applies.
-    _probatio_extra: ClassVar[int | None] = None
+    _probatio_extra: ClassVar[ExtraPolicy | None] = None
     _probatio_schema: ClassVar[Schema | None] = None
 
-    def __init_subclass__(cls, *, extra: int | None = None, **kwargs: Any) -> None:
+    def __init_subclass__(
+        cls, *, extra: int | Callable[[Any], int] | None = None, **kwargs: Any
+    ) -> None:
         """Record the subclass's extra-key policy, or inherit the parent's.
 
         ``extra`` defaults to ``None`` (not passed), which leaves ``_probatio_extra``

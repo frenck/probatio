@@ -6301,3 +6301,101 @@ def test_a_nested_scope_encoded_again_is_the_one_written_before(version: str) ->
 
     assert again == first
     assert list(components["schemas"]) == ["schema1"]
+
+
+def _drop_id_reject_rest(key: object) -> int:
+    """A per-key extra policy: drop ``id``, reject every other unknown key."""
+    return probatio.REMOVE_EXTRA if key == "id" else probatio.PREVENT_EXTRA
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_callable_extra_renders_open_and_strict_refuses_it(version: str) -> None:
+    """A callable policy renders open like ALLOW_EXTRA, a widening strict refuses."""
+    schema = Schema({"a": int, "n": {"b": int}}, extra=_drop_id_reject_rest)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document["additionalProperties"] is True
+    assert document["properties"]["n"]["additionalProperties"] is True
+    for value in ({"a": 1, "id": 2}, {"a": 1, "x": 2}, {"n": {"b": 1, "id": 2}}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)
+    with pytest.raises(probatio.SchemaError, match="per-key extra= callable"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_a_callable_extra_no_name_reaches_is_exact() -> None:
+    """With a key that takes every name the callable is never asked, so strict allows it."""
+    document = to_openapi(Schema({str: int}, extra=_drop_id_reject_rest), strict=True)
+
+    assert document == to_openapi(Schema({str: int}))
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_part_after_a_callable_that_drops_keys_is_never_narrower(
+    version: str,
+) -> None:
+    """A callable may drop keys, so the parts after it are not read as seeing the input."""
+    schema = Schema(
+        probatio.All({"x": int}, {"y": int}), extra=lambda _key: probatio.REMOVE_EXTRA
+    )
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, {"x": 1, "y": "bad"})
+    assert _validates(document, version, {"x": 1, "y": "bad"})
+
+
+def _strict_refusal(encode: Callable[[], object]) -> str | None:
+    """Return the error a strict encoding raises, or None when it succeeds."""
+    try:
+        encode()
+    except probatio.SchemaError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {
+            probatio.Remove(probatio.Match("^x")): object,
+            probatio.Forbidden(str): object,
+        },
+        {probatio.Remove(probatio.Match("^x")): int, str: object},
+        {probatio.Forbidden(str): object},
+    ],
+)
+def test_a_callable_extra_behind_a_catch_all_is_exact(
+    keys: dict[object, object],
+) -> None:
+    """A non-``Remove`` key that takes every name leaves the callable unasked.
+
+    It then renders, and reports, exactly as ``ALLOW_EXTRA`` does: no widening of
+    its own.
+    """
+    schema = Schema({"a": int, **keys}, extra=_drop_id_reject_rest)
+    allowing = Schema({"a": int, **keys}, extra=probatio.ALLOW_EXTRA)
+    document = to_openapi(schema, openapi_version="3.1.0")
+
+    assert document == to_openapi(allowing, openapi_version="3.1.0")
+    for value in (
+        {"a": 1},
+        {"a": 1, "id": 2},
+        {"a": 1, "xb": 2},
+        {"a": 1, "xb": "s"},
+        {"b": 1},
+    ):
+        if _accepts(schema, value):
+            assert _validates(document, "3.1.0", value), value
+    assert _strict_refusal(
+        lambda: to_openapi(schema, openapi_version="3.1.0", strict=True)
+    ) == _strict_refusal(
+        lambda: to_openapi(allowing, openapi_version="3.1.0", strict=True)
+    )
+
+
+def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
+    """A ``Remove`` that takes every name passes on what it refuses, and the callable sees it."""
+    schema = Schema({"a": int, probatio.Remove(str): int}, extra=_drop_id_reject_rest)
+
+    with pytest.raises(probatio.SchemaError, match="per-key extra= callable"):
+        to_openapi(schema, openapi_version="3.1.0", strict=True)

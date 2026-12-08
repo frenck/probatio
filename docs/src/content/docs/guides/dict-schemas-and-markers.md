@@ -146,6 +146,102 @@ Schema({"name": str}, extra=ALLOW_EXTRA)(
 Schema({"name": str}, extra=REMOVE_EXTRA)({"name": "app", "x": 1})  # {'name': 'app'}
 ```
 
+### Deciding per key
+
+When the answer depends on the key, pass a callable as `extra`. It is called
+once for each key no schema key took, with that key as its only argument, and
+returns the policy for that one key: `ALLOW_EXTRA` keeps it, `REMOVE_EXTRA`
+drops it, and `PREVENT_EXTRA` rejects it with exactly the error (and the "did
+you mean" suggestion) the constant gives.
+
+ESPHome stamps an `id` on component configs that most component schemas have no
+use for. Dropping that one key while keeping everything else strict is a
+one-liner:
+
+```python
+from probatio import PREVENT_EXTRA, REMOVE_EXTRA, Invalid, Schema
+
+
+def drop_id(key):
+    return REMOVE_EXTRA if key == "id" else PREVENT_EXTRA
+
+
+schema = Schema({"name": str, "port": int}, extra=drop_id)
+
+schema({"name": "app", "port": 80, "id": "node"})  # {'name': 'app', 'port': 80}
+
+try:
+    schema({"name": "app", "prot": 80})
+except Invalid as err:
+    print(err)  # not a valid option, did you mean 'port'? at 'prot'
+```
+
+The callable can mix all three in one payload. Here vendor `x-` keys are kept,
+private `_` keys are dropped, and anything else is rejected:
+
+```python
+from probatio import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
+
+
+def vendor_keys(key):
+    if key.startswith("x-"):
+        return ALLOW_EXTRA
+    if key.startswith("_"):
+        return REMOVE_EXTRA
+    return PREVENT_EXTRA
+
+
+schema = Schema({"name": str}, extra=vendor_keys)
+
+schema(
+    {"name": "app", "x-trace": "on", "_cache": 1}
+)  # {'name': 'app', 'x-trace': 'on'}
+```
+
+To reject a key with a message of your own, raise `Invalid` from the callable.
+The error is reported at that key's path and collected with the other errors,
+like any key error:
+
+```python
+from probatio import PREVENT_EXTRA, Invalid, Schema
+
+
+def renamed(key):
+    if key == "host":
+        raise Invalid("renamed to 'address'")
+    return PREVENT_EXTRA
+
+
+schema = Schema({"address": str}, extra=renamed)
+
+try:
+    schema({"host": "example.com"})
+except Invalid as err:
+    print(err)  # renamed to 'address' at 'host'
+```
+
+A few things to know:
+
+- A key the schema matches never reaches the callable, so a payload without
+  unknown keys costs nothing extra.
+- The callable travels into nested mappings exactly as the constants do: mapping
+  values, lists of mappings, `Maybe` and combinator branches. A nested `Schema`
+  with its own `extra` keeps its own.
+- The answer must be one of the three constants, or an int equal to one, so
+  `True` and `False` work as `ALLOW_EXTRA` and `PREVENT_EXTRA`. Anything else,
+  like a `None` from a callable that forgot to return, raises `SchemaError`
+  naming the key and the value: it is a bug in the callable, not in the data.
+- `schema.extra` holds the callable, and `extend()` keeps it unless you pass an
+  `extra` of your own. A schema with a callable policy pickles when the callable
+  does (a module-level function, not a lambda).
+- A [compiled schema](/guides/compiled-schemas/) leaves a mapping with a callable
+  policy on the interpreted engine, since the answer is only known at run time.
+- `to_json_schema` and `to_openapi` render such a mapping open, like
+  `ALLOW_EXTRA`. That is wider than the schema wherever the callable would reject
+  a key, so `strict=True` refuses it.
+- This is a Probatio extension. voluptuous takes only the constants (it raises
+  `TypeError` for a callable), so no working voluptuous code changes meaning.
+
 For finer control than a whole-schema policy, `Extra` is a catch-all key:
 `{Extra: validator}` validates every otherwise-unmatched key against `validator`.
 Use `{Extra: object}` to allow anything.

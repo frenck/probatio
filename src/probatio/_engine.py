@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from probatio._messages import plain_strings
 from probatio.error import (
@@ -42,15 +42,30 @@ PREVENT_EXTRA = 0  # reject them (the default)
 ALLOW_EXTRA = 1  # keep them as-is
 REMOVE_EXTRA = 2  # drop them from the result
 
+# What a callable policy may answer for a key. A set, so ``True`` and ``False``
+# (equal to ``ALLOW_EXTRA`` and ``PREVENT_EXTRA``) are in it, like any int that
+# equals one of the three.
+_EXTRA_DECISIONS = frozenset({PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA})
 
-def extra_policy(extra: Any) -> int:
+# An ``extra=`` policy once read: one of the constants, or a callable that picks
+# one per unknown key (a Probatio extension; voluptuous takes only the constants).
+type ExtraPolicy = int | Callable[[Any], int]
+
+
+def extra_policy(extra: Any) -> ExtraPolicy:
     """Read an ``extra=`` argument as the extra-key policy it names.
 
     voluptuous runs it through ``int()`` when the schema is built, so ``True`` and
     ``"1"`` mean ``ALLOW_EXTRA``, and a value ``int()`` refuses raises its
     ``TypeError`` or ``ValueError`` there and then, not on the first unknown key.
     An int that names no policy rejects unknown keys, as ``PREVENT_EXTRA`` does.
+
+    A callable is kept as it is: it decides per unknown key. A class is callable
+    too, but voluptuous hands it to ``int()`` and so does this, which keeps
+    ``extra=int`` the ``TypeError`` it always was.
     """
+    if callable(extra) and not isinstance(extra, type):
+        return cast("Callable[[Any], int]", extra)
     return int(extra)
 
 
@@ -170,13 +185,33 @@ class _Candidate(NamedTuple):
     value_schema: Any = None
 
 
+def _decided_policy(decide: Callable[[Any], int], key: Any) -> int:
+    """Ask a callable ``extra=`` policy what to do with ``key``, and check its answer.
+
+    Anything but one of the three constants (or an int equal to one, so ``True``
+    and ``False`` count) is a bug in the callable, not in the data, so it raises
+    ``SchemaError`` rather than an ``Invalid`` a caller would show as a validation
+    failure. A ``None`` from a callable that forgot to return is the case this
+    exists for.
+    """
+    decision = decide(key)
+    if isinstance(decision, int) and decision in _EXTRA_DECISIONS:
+        return decision
+
+    message = (
+        f"extra= callable {decide!r} returned {decision!r} for key {key!r}; "
+        "it must return ALLOW_EXTRA, REMOVE_EXTRA or PREVENT_EXTRA"
+    )
+    raise SchemaError(message)
+
+
 class _MappingValidator:
     """Validate a mapping against an ordered set of compiled key candidates."""
 
     def __init__(
         self,
         candidates: list[_Candidate],
-        extra: int,
+        extra: ExtraPolicy,
         invalid_msg: str = "dictionary value",
     ) -> None:
         """Index literal keys for O(1) lookup; keep validator keys as a list.
@@ -186,6 +221,11 @@ class _MappingValidator:
         """
         self._candidates = candidates
         self._extra = extra
+        # A callable policy, read only once a key has gone unmatched, so a payload
+        # the schema fully covers never asks it.
+        self._decide_extra: Callable[[Any], int] | None = (
+            None if isinstance(extra, int) else extra
+        )
         self._invalid_msg = invalid_msg
         # Everything the validator needs is derived from the candidate list in one
         # pass; the structures below were six separate walks, but each candidate's
@@ -595,25 +635,70 @@ class _MappingValidator:
         match (voluptuous 0.16.0, PR #524). Otherwise (``PREVENT_EXTRA``) the key
         validator's own rejection is reported, or the generic extra-key error when
         no validator had an opinion.
+
+        A callable policy is asked only once neither constant that keeps or drops
+        a key applies, so a schema built with one of those pays nothing for it.
         """
-        if self._extra == ALLOW_EXTRA:
+        extra = self._extra
+        if extra == ALLOW_EXTRA:
             out[key] = value
-        elif self._extra == REMOVE_EXTRA:
+        elif extra == REMOVE_EXTRA:
             return
-        elif key_error is not None:
-            # A key validator like Any raises MultipleInvalid; report its leaf
-            # errors (keyed by this key), not the wrapper. Key failures are not
-            # tagged "dictionary value": they are about the key, not a value.
-            leaf = (
-                key_error.errors
-                if isinstance(key_error, MultipleInvalid)
-                else [key_error]
-            )
-            for error in leaf:
-                error.prepend([key])
-                errors.append(error)
+        elif (decide := self._decide_extra) is not None:
+            self._unmatched_decided(decide, key, value, key_error, out, errors)
+        else:
+            self._reject_unmatched(key, key_error, errors)
+
+    def _unmatched_decided(  # noqa: PLR0913, PLR0917
+        self,
+        decide: Callable[[Any], int],
+        key: Any,
+        value: Any,
+        key_error: Invalid | None,
+        out: dict[Any, Any],
+        errors: list[Invalid],
+    ) -> None:
+        """Handle an unmatched key the way the callable policy says for this key.
+
+        The answer is applied exactly as the constant it names would be. An
+        ``Invalid`` the callable raises is that key's error, reported at its path.
+        """
+        try:
+            decision = _decided_policy(decide, key)
+        except Invalid as exc:
+            self._collect_key_error(key, exc, errors)
+            return
+
+        if decision == ALLOW_EXTRA:
+            out[key] = value
+        elif decision != REMOVE_EXTRA:
+            self._reject_unmatched(key, key_error, errors)
+
+    def _reject_unmatched(
+        self, key: Any, key_error: Invalid | None, errors: list[Invalid]
+    ) -> None:
+        """Report an unmatched key under ``PREVENT_EXTRA``.
+
+        A wildcard key validator's own rejection wins; without one, it is the
+        generic extra-key error.
+        """
+        if key_error is not None:
+            self._collect_key_error(key, key_error, errors)
         else:
             errors.append(self._extra_key_error(key))
+
+    @staticmethod
+    def _collect_key_error(key: Any, exc: Invalid, errors: list[Invalid]) -> None:
+        """Gather an error about ``key`` itself, prefixed with the key.
+
+        A key validator like Any raises MultipleInvalid; its leaf errors are
+        reported (keyed by this key), not the wrapper. Key failures are not
+        tagged "dictionary value": they are about the key, not a value.
+        """
+        leaf = exc.errors if isinstance(exc, MultipleInvalid) else [exc]
+        for error in leaf:
+            error.prepend([key])
+            errors.append(error)
 
     def _extra_key_error(self, key: Any) -> ExtraKeysInvalid:
         """Build the unmatched-key error, suggesting close schema keys when any.

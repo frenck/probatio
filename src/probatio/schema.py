@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import threading
 import warnings
+
+# Imported at runtime, not under TYPE_CHECKING: ``Schema.__init__`` is public, so
+# ``typing.get_type_hints`` must resolve its ``extra`` annotation.
+from collections.abc import Callable  # noqa: TC003
 from contextvars import ContextVar
 from types import GenericAlias
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -79,6 +83,8 @@ if TYPE_CHECKING:
     from typing import Generic as _GenericToCheckers
 
     from typing_extensions import TypeVar as _DefaultedTypeVar
+
+    from probatio._engine import ExtraPolicy
 
     ResultT_co = _DefaultedTypeVar("ResultT_co", covariant=True, default=Any)
 else:
@@ -243,6 +249,20 @@ _EXTRA_TO_NAME = {
     ALLOW_EXTRA: "ALLOW_EXTRA",
     REMOVE_EXTRA: "REMOVE_EXTRA",
 }
+
+
+def _extra_name(extra: ExtraPolicy) -> str:
+    """Name an extra policy for ``repr``: a constant by its public name.
+
+    A callable reads as the name it was written under; one without a name (a
+    ``functools.partial``, a callable instance) falls back to its own repr.
+    """
+    if isinstance(extra, int):
+        return _EXTRA_TO_NAME.get(extra, "??")
+
+    name = getattr(extra, "__qualname__", None)
+    return name if isinstance(name, str) else repr(extra)
+
 
 # Under the AUTO policy, a schema validates interpreted until it has been called
 # this many times, then compiles once. Compiling saves roughly 1 us per validation,
@@ -415,14 +435,17 @@ class Schema(_GenericToCheckers[ResultT_co]):
         self,
         schema: Any,
         required: bool = False,  # noqa: FBT001, FBT002
-        extra: int = PREVENT_EXTRA,
+        extra: int | Callable[[Any], int] = PREVENT_EXTRA,
         *,
         compile: bool | None = None,  # noqa: A002 - the public, re.compile-style name
     ) -> None:
         """Compile ``schema``; ``required`` and ``extra`` govern mapping keys.
 
         ``required`` and ``extra`` are positional to match voluptuous, so
-        ``Schema({...}, True, ALLOW_EXTRA)`` keeps working.
+        ``Schema({...}, True, ALLOW_EXTRA)`` keeps working. Besides the three
+        constants, ``extra`` may be a callable that decides per unknown key: it is
+        called with each key no schema key took and returns the constant to apply
+        to that one key, or raises ``Invalid`` to reject it with its own error.
 
         ``compile`` opts this schema into a specialized, faster validator: ``True``
         always, ``False`` never, ``None`` (the default) defers to the process-wide
@@ -510,7 +533,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         self._built = True
         self._arm_compile()
 
-    def _build_declaration(self) -> tuple[Any, bool, int]:
+    def _build_declaration(self) -> tuple[Any, bool, ExtraPolicy]:
         """Return the ``schema``, ``required`` and ``extra`` a build compiles.
 
         A deferred subclass compiles what it held once ``Schema.__init__`` assigned
@@ -521,7 +544,9 @@ class Schema(_GenericToCheckers[ResultT_co]):
         # Not ``dict.get`` with a default: that reads the live attributes even when
         # a saved declaration exists, and a subclass may have made them unreadable.
         if "_deferred_declaration" in self.__dict__:
-            declaration: tuple[Any, bool, int] = self.__dict__["_deferred_declaration"]
+            declaration: tuple[Any, bool, ExtraPolicy] = self.__dict__[
+                "_deferred_declaration"
+            ]
             return declaration
 
         return (self.schema, self.required, self.extra)
@@ -597,9 +622,8 @@ class Schema(_GenericToCheckers[ResultT_co]):
 
     def __repr__(self) -> str:
         """Render as voluptuous does: the inner schema, extra policy, and required."""
-        extra = _EXTRA_TO_NAME.get(self.extra, "??")
         return (
-            f"<Schema({self.schema}, extra={extra}, "
+            f"<Schema({self.schema}, extra={_extra_name(self.extra)}, "
             f"required={self.required}) object at 0x{id(self):x}>"
         )
 
@@ -874,7 +898,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         self,
         schema: Schemable,
         required: bool | None = None,  # noqa: FBT001
-        extra: int | None = None,
+        extra: int | Callable[[Any], int] | None = None,
     ) -> TypingSelf:
         """Return a new Schema with ``schema``'s keys merged into this mapping.
 
@@ -1004,7 +1028,7 @@ def _merge_mappings(base: dict[Any, Any], extension: dict[Any, Any]) -> dict[Any
 def compile_schema(
     schema: Any,
     required: bool = False,  # noqa: FBT001, FBT002
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> CompiledSchema:
     """Compile a schemable into its raw validating callable.
 

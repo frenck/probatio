@@ -65,6 +65,7 @@ from probatio.markers import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import NeedsExtraHook, SelfValidateHook, WithExtraHook
 
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
@@ -335,7 +336,7 @@ class CompileCtx:
 
     __slots__ = ("extra", "required", "uses_self")
 
-    def __init__(self, extra: int, required: bool) -> None:  # noqa: FBT001
+    def __init__(self, extra: ExtraPolicy, required: bool) -> None:  # noqa: FBT001
         """Start a build with the schema's extra-key and required policies."""
         self.extra = extra
         self.required = required

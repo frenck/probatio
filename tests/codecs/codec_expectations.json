@@ -2677,6 +2677,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "map:extra=callable :: Schema({'a': int}, extra=lambda key: PREVENT_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
   "map:nested :: {'a': {'b': int}}": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",

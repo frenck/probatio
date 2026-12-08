@@ -19,6 +19,7 @@ from urllib.parse import quote, unquote
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Generator, Iterable, Iterator
 
+    from probatio._engine import ExtraPolicy
     from probatio.codecs._mapping_keys import MappingKey, MappingKeys
     from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
 
@@ -1200,12 +1201,38 @@ def either(values: list[dict[str, Any]]) -> Any:
     return {"anyOf": values}
 
 
-def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node kind
+def may_drop_unknown_keys(extra: ExtraPolicy) -> bool:
+    """Whether the policy ``extra`` can drop a key its mapping does not declare.
+
+    ``REMOVE_EXTRA`` drops every one. A callable policy decides per key, and any
+    key it is asked about may be one it removes.
+    """
+    return callable(extra) or extra == REMOVE_EXTRA
+
+
+def policy_sees_a_name(node: dict[Any, Any]) -> bool:
+    """Whether some property name can reach the extra-key policy of mapping ``node``.
+
+    A key that catches every name, and is not a ``Remove``, takes every name the
+    schema does not declare, so the policy has nothing left to decide. That holds
+    for a ``Forbidden`` catch-all too, and with a ``Remove`` before it: a name the
+    ``Remove`` passes on goes to the catch-all, not to the policy. A ``Remove``
+    that catches every name passes on what its value schema refuses, and that
+    does reach the policy. A marker around a key is looked through: it changes
+    presence rules, not which names the key matches.
+    """
+    return not any(
+        covers_every_property_name(facets.key) and not isinstance(facets.marker, Remove)
+        for facets in (resolve_described_key(key)[0] for key in node)
+    )
+
+
+def drops_keys(node: Any, extra: ExtraPolicy) -> bool:  # noqa: PLR0911 - one per node kind
     """Whether validating with ``node`` under ``extra`` can drop keys from the value.
 
     ``All`` and ``SomeOf`` hand each part's output on to the next part. A mapping
-    compiled under ``REMOVE_EXTRA`` strips the keys it does not declare, so the
-    parts after it validate a value the document never sees. This finds such a
+    compiled under ``REMOVE_EXTRA`` strips the keys it does not declare (and one
+    under a callable policy may), so the parts after it validate a value the document never sees. This finds such a
     mapping by walking the schema the way the engine compiles it, never by
     calling a validator.
 
@@ -1229,15 +1256,14 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         return drops_keys(node.schema, node.extra)
 
     if isinstance(node, dict):
-        # A key that catches every name leaves the policy nothing to drop,
-        # unless a ``Remove`` key sits beside it and drops what it matches.
-        # A marker around either key is looked through: it changes presence
-        # rules, not which names the key matches.
-        keys = [resolve_described_key(key)[0] for key in node]
-        keeps_every_key = any(
-            covers_every_property_name(facets.key) for facets in keys
-        ) and not any(isinstance(facets.marker, Remove) for facets in keys)
-        if extra == REMOVE_EXTRA and not keeps_every_key:
+        # A ``Remove`` key drops what it takes whatever the policy, so beside a
+        # dropping policy it counts even when the policy itself is never asked.
+        if may_drop_unknown_keys(extra) and (
+            policy_sees_a_name(node)
+            or any(
+                isinstance(resolve_described_key(key)[0].marker, Remove) for key in node
+            )
+        ):
             return True
 
         return any(drops_keys(value, extra) for value in node.values())
@@ -1246,7 +1272,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
         return any(_element_drops_keys(element, extra) for element in node)
 
     if node is Self:
-        return extra == REMOVE_EXTRA
+        return may_drop_unknown_keys(extra)
 
     if isinstance(node, All | AnyValidator | Union | SomeOf):
         return any(drops_keys(branch, extra) for branch in node.validators)
@@ -1263,7 +1289,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     return False
 
 
-def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
+def first_part_dropping_keys(parts: list[Any], extra: ExtraPolicy) -> int | None:
     """Return where an ``All`` or ``SomeOf`` first hands on a value with keys dropped.
 
     That is the index of the first part that drops keys (see ``drops_keys``)
@@ -1319,7 +1345,7 @@ def _wraps_in_list(node: Any) -> bool:
     )
 
 
-def _element_drops_keys(element: Any, extra: int) -> bool:
+def _element_drops_keys(element: Any, extra: ExtraPolicy) -> bool:
     """Whether a sequence element can drop keys, read as what it is described as.
 
     A ``Remove`` element compiles as the schema it wraps, also when an element
@@ -1358,7 +1384,7 @@ def _drops_items(node: Any) -> bool:
 def some_of_after_dropped_keys(
     node: SomeOf,
     branches: list[dict[str, Any]],
-    extra: int,
+    extra: ExtraPolicy,
     *,
     widen: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any] | None:
@@ -1385,7 +1411,7 @@ def some_of_after_dropped_keys(
         return None
 
     if node.min_valid == node.max_valid == count:
-        widen("the branches of a SomeOf after one that drops keys under REMOVE_EXTRA")
+        widen("the branches of a SomeOf after one that drops keys")
         return {"allOf": branches[: cut + 1]}
 
     widen("the count of a SomeOf with a branch after one that drops keys")

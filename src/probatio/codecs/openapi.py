@@ -40,6 +40,7 @@ from typing import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from probatio._engine import ExtraPolicy
     from probatio.codecs._shared import _EncodingState
 
 from probatio.codecs._describe import (
@@ -104,6 +105,7 @@ from probatio.codecs._shared import (
     overridden_call,
     passing_on_is_exact,
     pipeline_parts,
+    policy_sees_a_name,
     property_names_for,
     reachable_definitions,
     renamed_references,
@@ -742,7 +744,7 @@ def _oa(
     version: str,
     *,
     required_default: bool = False,
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Convert one schema node into an OpenAPI Schema object.
 
@@ -809,13 +811,18 @@ def _oa(
 
     if isinstance(node, dict):
         # The strict default (``PREVENT_EXTRA``) closes the object; ``ALLOW_EXTRA``
-        # and ``REMOVE_EXTRA`` both accept extra keys, so they stay open.
+        # and ``REMOVE_EXTRA`` both accept extra keys, so they stay open. A
+        # callable policy may keep any key, so it renders as ``ALLOW_EXTRA`` does,
+        # which is wider than the schema whenever a name can reach the callable.
+        keeps_unknown = callable(extra) or extra == ALLOW_EXTRA
+        if callable(extra) and policy_sees_a_name(node):
+            _imprecise("a per-key extra= callable")
         return _oa_mapping(
             node,
             custom,
             version,
-            True if extra == ALLOW_EXTRA else None,
-            closed=extra not in (ALLOW_EXTRA, REMOVE_EXTRA),
+            True if keeps_unknown else None,
+            closed=not keeps_unknown and extra != REMOVE_EXTRA,
             required_default=required_default,
             extra=extra,
         )
@@ -976,7 +983,7 @@ def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policie
     *,
     closed: bool = True,
     required_default: bool = False,
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Render a mapping as an OpenAPI object, mirroring convert()'s key rules.
 
@@ -1517,7 +1524,7 @@ def _oa_sequence(
     version: str,
     *,
     required_default: bool = False,
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Render a sequence schema as an OpenAPI array.
 
@@ -1537,7 +1544,9 @@ def _oa_sequence(
     return {"type": "array", "items": {"anyOf": items}}
 
 
-def _oa_leaf(node: Any, custom: Any, version: str, *, extra: int) -> dict[str, Any]:
+def _oa_leaf(
+    node: Any, custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
     """Render a leaf node: a validator, a literal, a type, or None."""
     decoded = _oa_decoded(node, custom, version)
     if decoded is not None:
@@ -1618,7 +1627,7 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
 
 
 def _oa_combinator(
-    node: Any, custom: Any, version: str, *, extra: int
+    node: Any, custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any] | None:
     """Render the combinators and constraint validators, or None if not one.
 
@@ -1692,7 +1701,7 @@ def _oa_combinator(
 
 
 def _oa_some_of(
-    node: SomeOf, custom: Any, version: str, *, extra: int
+    node: SomeOf, custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any]:
     r"""Render a SomeOf for the counts OpenAPI can express, else an open schema.
 
@@ -1885,7 +1894,7 @@ def _oa_all(
     custom: Any,
     version: str,
     *,
-    extra: int,
+    extra: ExtraPolicy,
     chain: UniqueChain | None = None,
 ) -> dict[str, Any]:
     """Merge an All's parts, falling back to allOf when keys conflict.
@@ -1923,7 +1932,7 @@ def _oa_all(
     # sees, so it has no rendering against the input; it is left out.
     cut = first_part_dropping_keys(pipeline, extra)
     if cut is not None:
-        _open("the parts of an All after one that drops keys under REMOVE_EXTRA")
+        _open("the parts of an All after one that drops keys")
         pipeline = pipeline[: cut + 1]
     # The same goes for the parts after one that wraps the value in a list or
     # drops items from it: they see the list it made, never the input.
@@ -2101,7 +2110,7 @@ def _with_type_scoped(
 
 
 def _oa_ensure_list(
-    node: EnsureList[Any], custom: Any, version: str, *, extra: int
+    node: EnsureList[Any], custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any]:
     """Render an ``EnsureList(item)``: one item, a list of them, or null.
 
@@ -2113,7 +2122,7 @@ def _oa_ensure_list(
 
 
 def _oa_listed_items(
-    node: EnsureList[Any], custom: Any, version: str, *, extra: int
+    node: EnsureList[Any], custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any]:
     """Render the list an ``EnsureList(item)`` validates: an array of the item.
 
@@ -2222,7 +2231,7 @@ def _oa_all_part(
     custom: Any,
     version: str,
     *,
-    extra: int,
+    extra: ExtraPolicy,
     chain: UniqueChain | None = None,
 ) -> dict[str, Any]:
     """Render one part of an All for the merge, following it in the chain.
@@ -2430,7 +2439,7 @@ def _oa_null(version: str) -> dict[str, Any]:
 
 
 def _oa_any(
-    validators: list[Any], custom: Any, version: str, *, extra: int
+    validators: list[Any], custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any]:
     """Render an Any (or Maybe), a faithful port of voluptuous-openapi's Any block.
 
@@ -2457,7 +2466,7 @@ def _oa_any(
 
 
 def _oa_maybe(
-    node: Maybe[Any], custom: Any, version: str, *, extra: int
+    node: Maybe[Any], custom: Any, version: str, *, extra: ExtraPolicy
 ) -> dict[str, Any]:
     """Render a Maybe the way ``_oa_any`` renders ``Any(None, validator)``.
 

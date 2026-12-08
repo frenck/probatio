@@ -180,7 +180,8 @@ Where voluptuous-openapi rejects values the schema accepts, or says less than
 it could, `to_openapi` does not follow it. A closed object emits `additionalProperties: false`, which
 voluptuous-openapi leaves out. An `ALLOW_EXTRA` object emits
 `additionalProperties: true`, and a `REMOVE_EXTRA` object omits the keyword (it
-accepts extra keys but strips them, so the wire shape is open). A value that
+accepts extra keys but strips them, so the wire shape is open). A callable
+`extra` renders like `ALLOW_EXTRA`, a widening strict refuses. A value that
 accepts anything (`object`, a callable without a type hint) renders as `{}`,
 where voluptuous-openapi gives `object` a JSON object and any other untyped
 property `type: string`. A bound with no type beside it (`Range`, `Clamp`,

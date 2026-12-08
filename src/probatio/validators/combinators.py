@@ -32,6 +32,7 @@ from probatio.validators._base import _SafeValidator
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import NeedsExtraHook
     from probatio.schema import CompiledSchema
 
@@ -105,7 +106,7 @@ class _Combinator(_SafeValidator):
     shared combinator instance.
     """
 
-    _extra: int
+    _extra: ExtraPolicy
     required: bool
     validators: list[typing.Any]
 
@@ -137,7 +138,7 @@ class _Combinator(_SafeValidator):
         """
         return any(_branch_holds_mapping(branch) for branch in self.validators)
 
-    def __probatio_with_extra__(self, extra: int) -> _Combinator:
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> _Combinator:
         """Return a copy of this combinator recompiled under ``extra``.
 
         The enclosing ``Schema`` only rebinds when its policy differs from the

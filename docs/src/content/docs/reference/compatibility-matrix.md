@@ -267,6 +267,12 @@ carries forward an upstream request.
   previous value (passed as the call's `context`), rejecting a change to an
   immutable field or a second write to a write-once one. voluptuous has no
   equivalent.
+- A callable `extra=`: decides per unknown key, returning `ALLOW_EXTRA`,
+  `REMOVE_EXTRA` or `PREVENT_EXTRA` for that key (or raising `Invalid`), so one
+  schema can drop a known stray key and still reject the rest. voluptuous takes
+  only the constants and raises `TypeError` for a callable at construction, so no
+  working voluptuous code is affected. A class is still read through `int()`, as
+  voluptuous reads it.
 - `ExtraKeysInvalid` with `.candidates`: an unknown key under `PREVENT_EXTRA`
   reports the closest known keys ("did you mean ...?") and carries them on the
   error, instead of a bare "extra keys not allowed". ESPHome forks voluptuous
