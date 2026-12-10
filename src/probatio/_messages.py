@@ -197,16 +197,19 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     if len(_inside) >= _MAX_REBUILT_DEPTH:
         return f"<{type(value).__name__}>"
 
+    # The items are read through the base type's own methods, so a subclass
+    # that overrides ``__iter__`` or ``items`` to raise cannot escape.
     inside = _inside | {id(value)}
     if isinstance(value, list):
-        return "[" + ", ".join(safe_repr(item, inside) for item in value) + "]"
+        items = [safe_repr(item, inside) for item in list.__iter__(value)]
+        return "[" + ", ".join(items) + "]"
     if isinstance(value, tuple):
-        items = [safe_repr(item, inside) for item in value]
+        items = [safe_repr(item, inside) for item in tuple.__iter__(value)]
         return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
     if isinstance(value, dict):
         pairs = (
             f"{safe_repr(key, inside)}: {safe_repr(item, inside)}"
-            for key, item in value.items()
+            for key, item in dict.items(value)
         )
         return "{" + ", ".join(pairs) + "}"
     return f"<{type(value).__name__}>"

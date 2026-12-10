@@ -6,6 +6,7 @@ import ast
 import re
 from pathlib import Path
 from string import Formatter
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -26,6 +27,9 @@ from probatio import (
 )
 from probatio._messages import CATALOG, render, safe_repr, safe_str
 from probatio.humanize import humanize_error
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _DOCS_TABLE = (
     Path(__file__).parent.parent
@@ -302,12 +306,47 @@ class _Interrupts:
         raise KeyboardInterrupt
 
 
+class _ListRefuses(list[int]):
+    """A list whose ``__repr__`` and ``__iter__`` raise."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+    def __iter__(self) -> Iterator[int]:
+        raise RuntimeError
+
+
+class _TupleRefuses(tuple[int, ...]):
+    """A tuple whose ``__repr__`` and ``__iter__`` raise."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+    def __iter__(self) -> Iterator[int]:
+        raise RuntimeError
+
+
+class _DictRefuses(dict[str, int]):
+    """A dict whose ``__repr__`` and ``items`` raise."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+    def items(self) -> NoReturn:
+        raise RuntimeError
+
+
 @pytest.mark.parametrize(
     ("value", "rendered"),
     [
         pytest.param(_ReprRefuses(), "<_ReprRefuses>", id="object"),
         pytest.param([1, _ReprRefuses()], "[1, <_ReprRefuses>]", id="list"),
         pytest.param({"a": _ReprRefuses()}, "{'a': <_ReprRefuses>}", id="dict"),
+        pytest.param(_ListRefuses([1]), "[1]", id="list-subclass"),
+        pytest.param(_TupleRefuses((1,)), "(1,)", id="tuple-subclass"),
+        pytest.param(_DictRefuses(a=1), "{'a': 1}", id="dict-subclass"),
     ],
 )
 def test_safe_repr_names_a_value_whose_repr_raises(

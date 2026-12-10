@@ -121,8 +121,9 @@ def render_path(path: list[Any]) -> str:
         elif isinstance(segment, int) and not isinstance(segment, bool):
             try:
                 text = f"{segment}"
-            except ValueError:
-                # An integer key too long to print in decimal (see ``safe_repr``).
+            except Exception:  # noqa: BLE001 - a subclass's __format__ may raise anything
+                # An integer key too long to print in decimal (see ``safe_repr``),
+                # or a subclass that refuses: render the plain integer it holds.
                 text = safe_repr(int.__int__(segment))
             # Capped like any other segment: an integer key is input too.
             parts.append(f"[{_capped(text)}]")
