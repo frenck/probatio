@@ -161,3 +161,50 @@ def test_humanize_error_locator_returning_none_adds_no_location() -> None:
         rendered = humanize_error({"port": "nope"}, err, locator=lambda _path: None)
 
     assert "(at" not in rendered
+
+
+class _ReprRefuses:
+    """A value or key whose ``__repr__`` raises."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+class _StrRefuses(str):
+    """A ``str`` subclass whose ``__str__`` and ``__repr__`` raise."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        raise RuntimeError
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+@pytest.mark.parametrize(
+    "key",
+    [_ReprRefuses(), _StrRefuses("xy"), _StrRefuses("x y")],
+    ids=["repr", "str-bare", "str-bracketed"],
+)
+def test_humanize_renders_a_key_whose_repr_raises(key: object) -> None:
+    """A key whose str or repr raises renders by type name, with or without a locator."""
+    data = {key: "nope"}
+    with pytest.raises(Error) as caught:
+        Schema({object: int})(data)
+    name = type(key).__name__
+    expected = f"expected int at '[<{name}>]'. Got 'nope'"
+
+    assert humanize_error(data, caught.value) == expected
+    assert humanize_error(data, caught.value, locator=lambda _path: None) == expected
+
+
+def test_humanize_renders_a_value_whose_repr_raises() -> None:
+    """An offending value whose repr raises renders as its type name."""
+    data = {"port": _ReprRefuses()}
+    with pytest.raises(Error) as caught:
+        Schema({"port": int})(data)
+
+    assert humanize_error(data, caught.value) == (
+        "expected int at 'port'. Got <_ReprRefuses>"
+    )

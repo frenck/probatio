@@ -14,6 +14,8 @@ from probatio import (
     All,
     Any,
     Check,
+    Equal,
+    In,
     Invalid,
     Maybe,
     MultipleInvalid,
@@ -277,6 +279,94 @@ class _TooDeep:
 def test_safe_repr_names_a_value_too_deep_for_repr() -> None:
     """A value whose repr overflows the recursion limit renders as its type name."""
     assert safe_repr(_TooDeep()) == "<_TooDeep>"
+
+
+class _ReprRefuses:
+    """A value whose ``__repr__`` and ``__str__`` raise."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+    def __str__(self) -> str:
+        raise RuntimeError
+
+
+# One instance, so Unique sees the same item twice.
+_DUPLICATE = _ReprRefuses()
+
+
+class _Interrupts:
+    """A value whose ``__repr__`` is interrupted from the keyboard."""
+
+    def __repr__(self) -> str:
+        raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("value", "rendered"),
+    [
+        pytest.param(_ReprRefuses(), "<_ReprRefuses>", id="object"),
+        pytest.param([1, _ReprRefuses()], "[1, <_ReprRefuses>]", id="list"),
+        pytest.param({"a": _ReprRefuses()}, "{'a': <_ReprRefuses>}", id="dict"),
+    ],
+)
+def test_safe_repr_names_a_value_whose_repr_raises(
+    value: object, rendered: str
+) -> None:
+    """A repr that raises renders as the type name, rebuilt inside a container."""
+    assert safe_repr(value) == rendered
+
+
+def test_safe_str_names_a_value_whose_str_raises() -> None:
+    """A str that raises falls back to safe_repr and so to the type name."""
+    assert safe_str(_ReprRefuses()) == "<_ReprRefuses>"
+
+
+def test_safe_repr_lets_a_keyboard_interrupt_through() -> None:
+    """Only ordinary exceptions are swallowed; KeyboardInterrupt propagates."""
+    with pytest.raises(KeyboardInterrupt):
+        safe_repr(_Interrupts())
+    with pytest.raises(KeyboardInterrupt):
+        render("value_not_equal", {"target": _Interrupts()})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data", "message"),
+    [
+        pytest.param(
+            Schema(Equal(_ReprRefuses())),
+            1,
+            "value is not equal to <_ReprRefuses>",
+            id="equal",
+        ),
+        pytest.param(
+            Schema(In([_ReprRefuses()])),
+            1,
+            "value must be one of [<_ReprRefuses>]",
+            id="in",
+        ),
+        pytest.param(
+            Schema(Unique()),
+            [_DUPLICATE, _DUPLICATE],
+            "contains duplicate items: [<_ReprRefuses>]",
+            id="unique",
+        ),
+    ],
+)
+def test_a_placeholder_whose_repr_raises_renders_by_type_name(
+    schema: Schema[object], data: object, message: str
+) -> None:
+    """An error quoting a value whose repr raises renders it by type name."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    error = caught.value
+
+    assert str(error) == message
+    assert error.msg == message
+    assert error.error_message == message
+    assert humanize_error(data, error).startswith(f"{message}. Got ")
+    assert message in repr(error)
+    assert error.as_dict()["errors"][0]["message"] == message
 
 
 def test_safe_repr_and_str_pass_ordinary_values_through() -> None:

@@ -102,7 +102,12 @@ def render_path(path: list[Any]) -> str:
     for segment in path:
         if isinstance(segment, str):
             # str(...) honors subclasses like VirtualPathComponent (``<group>``).
-            text = str(segment)
+            try:
+                text = str(segment)
+            except Exception:  # noqa: BLE001 - a caller's __str__ may raise anything
+                # No text matches a bare key, so this falls through to the
+                # bracketed form, which renders the segment by its type's name.
+                text = ""
             if len(text) <= _MAX_PATH_SEGMENT_LENGTH and (
                 _BARE_KEY.fullmatch(text)
                 or (

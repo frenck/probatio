@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple, cast
 
-from probatio._messages import plain_strings
+from probatio._messages import plain_strings, safe_repr
 from probatio.error import (
     DictInvalid,
     ExclusiveInvalid,
@@ -214,7 +214,8 @@ def _decided_policy(decide: Callable[[Any], object], key: Any) -> int:
         return decision
 
     message = (
-        f"extra= callable {decide!r} returned {decision!r} for key {key!r}; "
+        f"extra= callable {safe_repr(decide)} returned {safe_repr(decision)} "
+        f"for key {safe_repr(key)}; "
         "it must return ALLOW_EXTRA, REMOVE_EXTRA or PREVENT_EXTRA"
     )
     raise SchemaError(message)

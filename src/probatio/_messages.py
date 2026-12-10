@@ -177,15 +177,17 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     not raise, so it is written in hex, which has no limit. A container is
     rebuilt around its items only when its own ``repr`` refused; ``_inside``
     holds the containers being rebuilt, so one holding itself reads ``...``.
-    Anything else that refuses renders as its type's name, and so does a value
-    nested too deep for ``repr`` or past ``_MAX_REBUILT_DEPTH``.
+    The same rebuild covers a container holding an object whose own
+    ``__repr__`` raises. Anything else that refuses renders as its type's name,
+    and so does a value nested too deep for ``repr`` or past
+    ``_MAX_REBUILT_DEPTH``.
     """
     try:
         return repr(value)
     except RecursionError:
         # Nested too deep for ``repr`` itself; rebuilding would go deeper still.
         return f"<{type(value).__name__}>"
-    except ValueError:
+    except Exception:  # noqa: BLE001, S110 - a caller's __repr__ may raise anything
         pass
 
     if isinstance(value, int):
@@ -214,7 +216,7 @@ def safe_str(value: Any) -> str:
     """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
     try:
         return str(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001 - a caller's __str__ may raise anything
         return safe_repr(value)
 
 
@@ -276,8 +278,9 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     shown = {name: _display(value) for name, value in placeholders.items()}
     try:
         return template.format(**shown)
-    except ValueError:
-        # A placeholder holds an integer too long to print (see ``safe_repr``).
+    except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything
+        # A placeholder holds an integer too long to print (see ``safe_repr``),
+        # or an object whose own ``__str__`` or ``__repr__`` refuses.
         return template.format(
             **{name: _Rendered(value) for name, value in shown.items()},
         )

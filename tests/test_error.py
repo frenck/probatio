@@ -98,6 +98,39 @@ def test_invalid_renders_bool_key_bracketed() -> None:
     assert str(err) == "expected int at '[True]'"
 
 
+class _ReprRefuses:
+    """A hashable key whose ``__repr__`` raises."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+class _StrRefuses(str):
+    """A ``str`` subclass whose ``__str__`` and ``__repr__`` raise."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        raise RuntimeError
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+def test_invalid_renders_a_key_whose_repr_raises_by_type_name() -> None:
+    """A path key whose repr raises renders as its type name in brackets."""
+    err = Invalid("bad", path=["server", _ReprRefuses()])
+    assert str(err) == "bad at 'server[<_ReprRefuses>]'"
+
+
+@pytest.mark.parametrize("text", ["xy", "x y"], ids=["bare", "bracketed"])
+def test_invalid_renders_a_str_key_whose_str_raises_by_type_name(text: str) -> None:
+    """A str subclass key whose str and repr raise renders bracketed, not as a group."""
+    err = Invalid("bad", path=[_StrRefuses(text)])
+    assert str(err) == "bad at '[<_StrRefuses>]'"
+    assert error_module.render_path(err.path) == "[<_StrRefuses>]"
+
+
 def test_invalid_does_not_render_error_type() -> None:
     """The error type attribute is kept, but no longer rendered (ADR-015)."""
     err = Invalid("nope", error_type="dictionary value")
