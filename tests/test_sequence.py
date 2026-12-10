@@ -6,7 +6,17 @@ import collections
 
 import pytest
 
-from probatio import Coerce, MultipleInvalid, Remove, Schema
+from probatio import (
+    ALLOW_EXTRA,
+    REMOVE_EXTRA,
+    All,
+    Any,
+    Coerce,
+    MultipleInvalid,
+    Remove,
+    Schema,
+    Self,
+)
 from probatio.error import SequenceTypeInvalid
 
 
@@ -58,6 +68,43 @@ def test_remove_drops_matching_list_items_by_value() -> None:
 def test_remove_drops_matching_list_items_by_type() -> None:
     """A Remove element matching by type drops those items, order respected."""
     assert Schema([Remove(str), int])([1, "a", 2, "b", 3]) == [1, 2, 3]
+
+
+def test_remove_element_ignores_the_enclosing_required_policy() -> None:
+    """A mapping in a Remove element never requires its keys, as in voluptuous."""
+    assert Schema([Remove({"a": int})], required=True)([{}]) == []
+    assert Schema([Remove({"a": int}), dict], required=True)([{}]) == []
+
+
+@pytest.mark.parametrize("extra", [ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_element_ignores_the_enclosing_extra_policy(extra: int) -> None:
+    """A mapping in a Remove element rejects an unknown key, as in voluptuous."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema([Remove({"a": {"b": int}})], extra=extra)([{"a": {"b": 1, "z": 2}}])
+    assert caught.value.errors[0].path == [0, "a", "z"]
+
+    with pytest.raises(MultipleInvalid):
+        Schema({"x": [Remove({"a": int})]}, extra=extra)({"x": [{"z": 2}]})
+    with pytest.raises(MultipleInvalid):
+        Schema({"x": All([Remove({"a": int})])}, extra=extra)({"x": [{"z": 2}]})
+
+
+def test_plain_element_still_inherits_the_enclosing_policy() -> None:
+    """Only a Remove element is set apart; a plain mapping element inherits."""
+    assert Schema([{"a": int}], extra=ALLOW_EXTRA)([{"z": 2}]) == [{"z": 2}]
+    with pytest.raises(MultipleInvalid):
+        Schema([{"a": int}], required=True)([{}])
+
+
+def test_remove_element_keeps_self_pointing_at_the_root() -> None:
+    """A Self inside a Remove element still refers to the enclosing schema."""
+    # Behind a combinator, so the ``Self`` resolves at validation time and the
+    # schema has to know it holds one.
+    schema = Schema([Remove({"a": Any(Self, int)}), str])
+
+    assert schema(["s", {"a": 1}, {"a": ["t", {"a": []}]}]) == ["s"]
+    with pytest.raises(MultipleInvalid):
+        schema([{"a": [1.5]}])
 
 
 def test_namedtuple_data_round_trips_through_a_tuple_schema() -> None:

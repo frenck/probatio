@@ -465,17 +465,17 @@ def test_tagged_union_list_form_needs_a_plain_literal_tag(bad_tag: object) -> No
         TaggedUnion("type", [{Required("type"): bad_tag, "v": int}])
 
 
-def test_the_extra_policy_reaches_a_dict_in_a_remove_element() -> None:
-    """A combinator hands the policy to a mapping wrapped in a sequence ``Remove``."""
+def test_the_extra_policy_stays_out_of_a_dict_in_a_remove_element() -> None:
+    """A combinator leaves a mapping in a sequence ``Remove`` on the default policy."""
     elements = [Remove({"a": int}), dict]
-    data = {"rows": [{"a": 1, "other": 2}]}
+    data = {"rows": [{"a": 1, "other": 2}, {"a": 1}]}
 
     bare = Schema({"rows": elements}, extra=ALLOW_EXTRA)
     combined = Schema({"rows": All(elements)}, extra=ALLOW_EXTRA)
 
-    # With extra keys allowed the item matches the ``Remove`` and is dropped,
-    # the same with and without the combinator around the sequence.
-    assert bare(data) == combined(data) == {"rows": []}
+    # The ``Remove`` mapping rejects the unknown key, so ``dict`` keeps that
+    # item and only the exact match is dropped, with or without the combinator.
+    assert bare(data) == combined(data) == {"rows": [{"a": 1, "other": 2}]}
 
 
 class _SubFloat(float):

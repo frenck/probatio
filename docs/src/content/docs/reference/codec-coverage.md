@@ -60,19 +60,19 @@ fits none of them is a bug in the encoder.
 
 ## Summary
 
-328 rows in all.
+331 rows in all.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
 | exact              | 167         | 161         | 173         |
-| wider              | 62          | 79          | 67          |
+| wider              | 65          | 82          | 70          |
 | narrower           | 26          | 18          | 18          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
 | open, exact        | 15          | 13          | 13          |
-| strict refuses     | 87          | 88          | 80          |
+| strict refuses     | 90          | 91          | 83          |
 
-The field list renders 170 rows, comes back empty on 16 and raises on 142.
+The field list renders 170 rows, comes back empty on 16 and raises on 145.
 
 ## Markers
 
@@ -430,6 +430,9 @@ The field list renders 170 rows, comes back empty on 16 and raises on 142.
 | `{'a': str, str: int}`                                       | exact                       | exact                       | exact                       | renders             |
 | `(int,)`                                                     | wider                       | wider                       | wider                       | raises `ValueError` |
 | `(int, str)`                                                 | wider                       | wider                       | wider                       | raises `ValueError` |
+| `Schema([Remove({'a': int}), str], extra=ALLOW_EXTRA)`       | wider; strict refuses       | wider; strict refuses       | wider; strict refuses       | raises `ValueError` |
+| `Schema([Remove({'a': int})], required=True)`                | wider; strict refuses       | wider; strict refuses       | wider; strict refuses       | raises `ValueError` |
+| `[Remove({'a': int}), str]`                                  | wider; strict refuses       | wider; strict refuses       | wider; strict refuses       | raises `ValueError` |
 | `[]`                                                         | exact                       | exact                       | exact                       | raises `ValueError` |
 | `[int, str]`                                                 | exact                       | exact                       | exact                       | raises `ValueError` |
 | `[int]`                                                      | exact                       | exact                       | exact                       | raises `ValueError` |
