@@ -2298,7 +2298,19 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
 
         It reads the mapping and the dataclass recorded at build time, not the live
         ``schema``, so generated code validates what ``interpreted`` validates.
+        Handed a function it generated before (a second ``compile()``), it
+        returns that as is: generating again would stack a new layer in front of
+        the old one, and a failing input would walk every layer. It remembers every
+        function it generated, not only the last: two calls crossing the ``AUTO``
+        threshold at once can each generate one, and either may be the one that
+        ends up installed.
         """
+        generated_before: set[CompiledSchema] = self.__dict__.setdefault(
+            "_generated", set()
+        )
+        if interpreted in generated_before:
+            return interpreted
+
         mapping, dataclass_type = self._generation_source
         if not isinstance(
             mapping, _MappingValidator
@@ -2308,7 +2320,11 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         generated = compile_mapping(
             mapping, construct=dataclass_type, fallback=interpreted
         )
-        return generated if generated is not None else interpreted
+        if generated is None:
+            return interpreted
+
+        generated_before.add(generated)
+        return generated
 
 
 # The presence each TypedDict qualifier sets. ``ReadOnly`` (PEP 705) only forbids

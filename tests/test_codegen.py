@@ -527,6 +527,54 @@ def test_compile_is_idempotent() -> None:
     assert schema._compiled is first
 
 
+def test_dataclass_compile_is_idempotent() -> None:
+    """A second compile() on a dataclass keeps its generated validator, unlayered."""
+    schema = DataclassSchema(_DeclaredPoint).compile()
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
+    assert _is_compiled(schema)
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
+def test_dataclass_compile_after_auto_keeps_the_generated_validator() -> None:
+    """compile() on a dataclass AUTO already compiled keeps that validator, unlayered."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = DataclassSchema(_DeclaredPoint)
+    for _ in range(_AUTO_COMPILE_THRESHOLD):
+        schema({"x": 1})
+    assert _is_compiled(schema)
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
+def test_dataclass_compile_keeps_whichever_racing_generation_was_installed() -> None:
+    """Two generations racing over the AUTO threshold, then compile(), add no layer.
+
+    Both racers generate from the engine; either one may be the one installed. A
+    later compile() must recognize that one too, not only the last generated.
+    """
+    schema = DataclassSchema(_DeclaredPoint)
+    engine = schema._interpreted_validator()
+    installed = schema._compile_from(engine)
+    schema._compile_from(engine)  # the other racer, generated last
+    schema._install_validator(installed)
+
+    schema.compile()
+
+    assert schema._compiled is installed
+
+
 def test_invalid_extra_policy_stays_interpreted() -> None:
     """An out-of-range extra policy is not generated; the engine still handles it."""
     schema = Schema({"a": int}, extra=99).compile()
