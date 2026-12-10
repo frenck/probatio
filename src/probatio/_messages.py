@@ -177,15 +177,17 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     not raise, so it is written in hex, which has no limit. A container is
     rebuilt around its items only when its own ``repr`` refused; ``_inside``
     holds the containers being rebuilt, so one holding itself reads ``...``.
-    Anything else that refuses renders as its type's name, and so does a value
-    nested too deep for ``repr`` or past ``_MAX_REBUILT_DEPTH``.
+    The same rebuild covers a container holding an object whose own
+    ``__repr__`` raises. Anything else that refuses renders as its type's name,
+    and so does a value nested too deep for ``repr`` or past
+    ``_MAX_REBUILT_DEPTH``.
     """
     try:
         return repr(value)
     except RecursionError:
         # Nested too deep for ``repr`` itself; rebuilding would go deeper still.
         return f"<{type(value).__name__}>"
-    except ValueError:
+    except Exception:  # noqa: BLE001, S110 - a caller's __repr__ may raise anything
         pass
 
     if isinstance(value, int):
@@ -195,16 +197,19 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     if len(_inside) >= _MAX_REBUILT_DEPTH:
         return f"<{type(value).__name__}>"
 
+    # The items are read through the base type's own methods, so a subclass
+    # that overrides ``__iter__`` or ``items`` to raise cannot escape.
     inside = _inside | {id(value)}
     if isinstance(value, list):
-        return "[" + ", ".join(safe_repr(item, inside) for item in value) + "]"
+        items = [safe_repr(item, inside) for item in list.__iter__(value)]
+        return "[" + ", ".join(items) + "]"
     if isinstance(value, tuple):
-        items = [safe_repr(item, inside) for item in value]
+        items = [safe_repr(item, inside) for item in tuple.__iter__(value)]
         return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
     if isinstance(value, dict):
         pairs = (
             f"{safe_repr(key, inside)}: {safe_repr(item, inside)}"
-            for key, item in value.items()
+            for key, item in dict.items(value)
         )
         return "{" + ", ".join(pairs) + "}"
     return f"<{type(value).__name__}>"
@@ -214,7 +219,7 @@ def safe_str(value: Any) -> str:
     """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
     try:
         return str(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001 - a caller's __str__ may raise anything
         return safe_repr(value)
 
 
@@ -276,8 +281,9 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     shown = {name: _display(value) for name, value in placeholders.items()}
     try:
         return template.format(**shown)
-    except ValueError:
-        # A placeholder holds an integer too long to print (see ``safe_repr``).
+    except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything
+        # A placeholder holds an integer too long to print (see ``safe_repr``),
+        # or an object whose own ``__str__`` or ``__repr__`` refuses.
         return template.format(
             **{name: _Rendered(value) for name, value in shown.items()},
         )

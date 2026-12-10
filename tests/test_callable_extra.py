@@ -341,6 +341,21 @@ def test_a_return_that_names_no_policy_is_a_schema_error(answer: TypingAny) -> N
     assert repr(answer) in str(caught.value)
 
 
+def test_a_bad_return_names_a_key_whose_repr_raises_by_its_type() -> None:
+    """A key whose ``__repr__`` raises still gets the SchemaError, naming the key's type."""
+
+    class Unprintable:
+        """A hashable key whose ``repr`` raises."""
+
+        def __repr__(self) -> str:
+            raise RuntimeError
+
+    schema = Schema({"a": int}, extra=lambda _key: None)
+
+    with pytest.raises(SchemaError, match="for key <Unprintable>"):
+        schema({"a": 1, Unprintable(): 2})
+
+
 def test_a_bad_return_is_not_swallowed_by_a_combinator() -> None:
     """The SchemaError is a bug report, so an Any branch does not treat it as a miss."""
     schema = Schema(Any({"a": int}, {"b": int}), extra=lambda _key: None)
