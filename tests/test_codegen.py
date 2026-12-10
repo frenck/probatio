@@ -527,27 +527,32 @@ def test_compile_is_idempotent() -> None:
     assert schema._compiled is first
 
 
-@pytest.mark.parametrize(
-    "build",
-    [
-        pytest.param(
-            lambda: DataclassSchema(_DeclaredPoint).compile(), id="compiled-eagerly"
-        ),
-        pytest.param(lambda: DataclassSchema(_DeclaredPoint), id="counting"),
-    ],
-)
-def test_dataclass_compile_is_idempotent(
-    build: Callable[[], DataclassSchema[_DeclaredPoint]],
-) -> None:
+def test_dataclass_compile_is_idempotent() -> None:
     """A second compile() on a dataclass keeps its generated validator, unlayered."""
-    schema = build()
-    schema.compile()
+    schema = DataclassSchema(_DeclaredPoint).compile()
     first = schema._compiled
 
     schema.compile()
     schema.compile()
 
     assert _is_compiled(schema)
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
+def test_dataclass_compile_after_auto_keeps_the_generated_validator() -> None:
+    """compile() on a dataclass AUTO already compiled keeps that validator, unlayered."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = DataclassSchema(_DeclaredPoint)
+    for _ in range(_AUTO_COMPILE_THRESHOLD):
+        schema({"x": 1})
+    assert _is_compiled(schema)
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
     assert schema._compiled is first
     with pytest.raises(MultipleInvalid):
         schema({"x": "no"})
