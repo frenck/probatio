@@ -610,6 +610,19 @@ Probatio does.
   key's marker on every validation would cost the common case. This applies to
   `Optional`, `Inclusive`, `Exclusive`, and `Alias`. Give the marker its default
   before you build the schema, or compute it in a property.
+- **Changing a validator's settings after the schema is built.** voluptuous
+  reads a validator's settings each time it runs, so reassigning `Coerce.type`,
+  a `Range` or `Length` bound, `Match.pattern`, or `In.container` changes the
+  next validation. Probatio's regular engine does the same. A compiled schema
+  does not: its generated code bakes in the settings of `Coerce`, `Range`,
+  `Length`, `Match`, and `In` as they were when the code was generated, and keeps
+  using them for values it accepts. Under the default `AUTO` policy a schema
+  compiles on its own after enough calls, so this applies without asking for
+  compilation. Changing the contents of an `In`
+  container in place is still seen, since the compiled code holds the container
+  itself. Reading every setting live would cost every compiled call, for a
+  change real schemas do not make: build a new validator and a new schema
+  instead.
 - **How often a marker's `default` is read.** voluptuous reads it twice for a
   missing key, and once more for every key that is present. Probatio reads it
   once, and only when the key is missing. So a `default` property that raises
