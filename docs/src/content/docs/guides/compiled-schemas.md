@@ -175,9 +175,12 @@ pure, which is the right shape for a validator regardless of compilation.
 :::note[Settings are read once]
 Generated code bakes in the settings of the validators it inlines (`Coerce`,
 `Range`, `Length`, `Match`, `In`) as they are when the code is generated.
-Reassigning one of those later, like `Coerce.type` or a `Range` bound, changes
-the regular engine but not a schema that already compiled. Treat a validator as
-fixed once it is in a schema; to change one, build a new schema. See the
+Reassigning one of those later, like `Coerce.type` or a `Range` bound, is seen
+by the regular engine, but a schema that already compiled keeps accepting what
+the old settings accepted. Only the values the generated code hands back to the
+regular engine (a failure, or a case it defers) see the new settings, so the
+result depends on which path a value takes. Treat a validator as fixed once it
+is in a schema; to change one, build a new schema. See the
 [compatibility matrix](/reference/compatibility-matrix/#intentional-deviations).
 :::
 
