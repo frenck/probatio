@@ -9,6 +9,7 @@ generate.
 from __future__ import annotations
 
 import gc
+import re
 import weakref
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, TypedDict
+from typing import Any as TypingAny
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -426,6 +428,57 @@ def test_compiled_membership_reflects_a_mutated_container() -> None:
     assert compiled({"x": "a"}) == {"x": "a"}  # compiles and accepts a member
     choices.clear()
     assert _outcome(interpreted, {"x": "a"}) == _outcome(compiled, {"x": "a"})
+
+
+def _replace_pattern(validator: Match) -> None:
+    """Point a ``Match`` at a pattern that no longer matches ``"a"``."""
+    validator.pattern = re.compile("b")
+
+
+@pytest.mark.parametrize(
+    ("build", "mutate", "value"),
+    [
+        pytest.param(
+            lambda: Coerce(int), lambda v: setattr(v, "type", float), "1", id="coerce"
+        ),
+        pytest.param(
+            lambda: Range(max=10), lambda v: setattr(v, "max", 0), 5, id="range"
+        ),
+        pytest.param(
+            lambda: Length(max=10), lambda v: setattr(v, "max", 1), "abc", id="length"
+        ),
+        pytest.param(lambda: Match("a"), _replace_pattern, "a", id="match"),
+        pytest.param(
+            lambda: In(["a"]), lambda v: setattr(v, "container", ["b"]), "a", id="in"
+        ),
+    ],
+)
+def test_generated_code_keeps_the_validator_settings_it_was_built_with(
+    build: Callable[[], TypingAny],
+    mutate: Callable[[TypingAny], None],
+    value: object,
+) -> None:
+    """Generated code keeps an inlined validator's settings; the engine reads them live.
+
+    A documented deviation (compatibility matrix): voluptuous and the interpreted
+    engine read ``Coerce.type``, ``Range`` and ``Length`` bounds, ``Match.pattern``
+    and ``In.container`` on every call, while generated code bakes them in. Reading
+    them live would cost every compiled call, for a mutation real schemas never make.
+    """
+    interpreted_validator, compiled_validator = build(), build()
+    interpreted = Schema({"x": interpreted_validator}, compile=False)
+    compiled = Schema({"x": compiled_validator}, compile=True).compile()
+    before = compiled({"x": value})
+
+    mutate(interpreted_validator)
+    mutate(compiled_validator)
+
+    assert _is_compiled(compiled)
+    assert repr(compiled({"x": value})) == repr(before)
+    # ``repr``, not ``==``: ``{"x": 1} == {"x": 1.0}`` would hide the Coerce case.
+    assert repr(_outcome(interpreted, {"x": value})) != repr(
+        _outcome(compiled, {"x": value})
+    )
 
 
 @pytest.mark.parametrize(
