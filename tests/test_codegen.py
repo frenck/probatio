@@ -527,6 +527,32 @@ def test_compile_is_idempotent() -> None:
     assert schema._compiled is first
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: DataclassSchema(_DeclaredPoint).compile(), id="compiled-eagerly"
+        ),
+        pytest.param(lambda: DataclassSchema(_DeclaredPoint), id="counting"),
+    ],
+)
+def test_dataclass_compile_is_idempotent(
+    build: Callable[[], DataclassSchema[_DeclaredPoint]],
+) -> None:
+    """A second compile() on a dataclass keeps its generated validator, unlayered."""
+    schema = build()
+    schema.compile()
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
+    assert _is_compiled(schema)
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
 def test_invalid_extra_policy_stays_interpreted() -> None:
     """An out-of-range extra policy is not generated; the engine still handles it."""
     schema = Schema({"a": int}, extra=99).compile()
