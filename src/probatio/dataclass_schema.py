@@ -2298,12 +2298,17 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
 
         It reads the mapping and the dataclass recorded at build time, not the live
         ``schema``, so generated code validates what ``interpreted`` validates.
-        Handed the function it generated before (a second ``compile()``), it
+        Handed a function it generated before (a second ``compile()``), it
         returns that as is: generating again would stack a new layer in front of
-        the old one, and a failing input would walk every layer.
+        the old one, and a failing input would walk every layer. It remembers every
+        function it generated, not only the last: two calls crossing the ``AUTO``
+        threshold at once can each generate one, and either may be the one that
+        ends up installed.
         """
-        previous: CompiledSchema | None = self.__dict__.get("_generated")
-        if interpreted is previous:
+        generated_before: set[CompiledSchema] = self.__dict__.setdefault(
+            "_generated", set()
+        )
+        if interpreted in generated_before:
             return interpreted
 
         mapping, dataclass_type = self._generation_source
@@ -2318,7 +2323,7 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         if generated is None:
             return interpreted
 
-        self._generated: CompiledSchema = generated
+        generated_before.add(generated)
         return generated
 
 
