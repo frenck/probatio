@@ -79,12 +79,12 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
     if isinstance(node, dict):
         return True
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps, so look inside it.
+        # A ``Remove`` element compiles under the default policy whatever
+        # encloses it, so the rebind never reaches inside one.
         return any(
-            _branch_holds_mapping(
-                element.schema if isinstance(element, Remove) else element
-            )
+            _branch_holds_mapping(element)
             for element in node
+            if not isinstance(element, Remove)
         )
 
     # A validator class used as a schema is a type check, not a validator that

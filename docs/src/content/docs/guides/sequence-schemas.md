@@ -106,6 +106,35 @@ One caveat for sets: a failing element still gets an index in the error path,
 but a set has no order, so that index reflects iteration order, not a position
 you can count on.
 
+## Removing elements
+
+A `Remove` element drops the items it matches from the result. An item it does
+not match moves on to the other alternatives:
+
+```python
+from probatio import Schema, Remove
+
+Schema([Remove(None), int])([1, None, 2])  # [1, 2]
+```
+
+A plain element inherits the schema's `required` and `extra` policy. A mapping
+inside a `Remove` element does not: it is built with the defaults whatever the
+schema says, so it requires no key and rejects one it does not declare. That is
+how voluptuous builds it too.
+
+```python
+from probatio import ALLOW_EXTRA, Schema, Remove, Invalid
+
+schema = Schema([Remove({"tmp": bool}), str], required=True, extra=ALLOW_EXTRA)
+
+schema([{}, "a", {"tmp": True}])  # ['a']
+
+try:
+    Schema([Remove({"tmp": bool})], extra=ALLOW_EXTRA)([{"tmp": True, "size": 3}])
+except Invalid as err:
+    print(err)  # not a valid option at '[0].size'
+```
+
 ## Error paths into sequences
 
 A failing element is reported by its index. In `error.path` the index is an

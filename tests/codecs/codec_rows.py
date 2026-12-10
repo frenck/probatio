@@ -426,6 +426,19 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     "seq:{int}": [("{int}", lambda: {int})],
     "seq:frozenset": [("frozenset({int})", lambda: frozenset({int}))],
     "seq:[{..}]": [("[{'a': int}]", lambda: [{"a": int}])],
+    # A ``Remove`` element compiles under the default policy, whatever the
+    # enclosing schema says, so the policy variants must render no narrower.
+    "seq:Remove": [
+        ("[Remove({'a': int}), str]", lambda: [Remove({"a": int}), str]),
+        (
+            "Schema([Remove({'a': int}), str], extra=ALLOW_EXTRA)",
+            lambda: Schema([Remove({"a": int}), str], extra=ALLOW_EXTRA),
+        ),
+        (
+            "Schema([Remove({'a': int})], required=True)",
+            lambda: Schema([Remove({"a": int})], required=True),
+        ),
+    ],
     "seq:[literal]": [("['a', 'b']", lambda: ["a", "b"])],
     # Recursion.
     "Self": [

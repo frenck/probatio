@@ -631,14 +631,16 @@ def test_ensure_list_remove_item_keeps_the_list_schema_marker_semantics() -> Non
         ) == _ensure_list_outcome(Schema([Remove(int)]), value)
 
 
-def test_ensure_list_remove_item_hands_the_extra_policy_on() -> None:
-    """A mapping inside a Remove item is as open as the mapping around it."""
+def test_ensure_list_remove_item_keeps_the_default_policy() -> None:
+    """A mapping inside a Remove item stays strict, as in a list schema."""
     schema = Schema({"k": EnsureList(Remove({"a": int}))}, extra=ALLOW_EXTRA)
 
-    assert schema({"k": {"a": 1, "b": 2}}) == {"k": []}
-    assert schema({"k": [{"a": 1, "b": 2}]}) == {"k": []}
-    assert EnsureList(Remove({"a": int})).__probatio_needs_extra__() is True
-    assert EnsureList(Remove(int)).__probatio_needs_extra__() is False
+    assert schema({"k": {"a": 1}}) == {"k": []}
+    assert schema({"k": [{"a": 1}]}) == {"k": []}
+    for data in ({"k": {"a": 1, "b": 2}}, {"k": [{"a": 1, "b": 2}]}):
+        with pytest.raises(MultipleInvalid):
+            schema(data)
+    assert EnsureList(Remove({"a": int})).__probatio_needs_extra__() is False
 
 
 def test_ensure_list_item_hands_the_extra_policy_on() -> None:

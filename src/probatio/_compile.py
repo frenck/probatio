@@ -503,7 +503,7 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     element_schemas: list[Any] = []
     for element in schema:
         if isinstance(element, Remove):
-            element_checks.append(compile_node(element.schema, ctx))
+            element_checks.append(_compile_removed_element(element.schema, ctx))
             remove_flags.append(True)
         else:
             element_checks.append(compile_node(element, ctx))
@@ -521,6 +521,22 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     return _SequenceValidator(
         base_type, element_checks, remove_flags, tuple(element_schemas)
     )
+
+
+def _compile_removed_element(schema: Any, ctx: CompileCtx) -> CompiledSchema:
+    """Compile the schema a ``Remove`` sequence element wraps.
+
+    A plain element inherits the enclosing schema's ``required`` and ``extra``,
+    but voluptuous compiles a ``Remove`` element under the defaults whatever the
+    enclosing schema says: a mapping in it never requires a key and rejects one
+    it does not declare. So it gets a build state of its own. Only ``uses_self``
+    flows back, so a ``Self`` inside still reaches the enclosing schema.
+    """
+    removed_ctx = CompileCtx(PREVENT_EXTRA, required=False)
+    compiled = compile_node(schema, removed_ctx)
+    ctx.uses_self = ctx.uses_self or removed_ctx.uses_self
+
+    return compiled
 
 
 def _snapshot_compiled(declaration: Any, compiled: CompiledSchema) -> Any:

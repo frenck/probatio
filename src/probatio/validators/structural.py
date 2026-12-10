@@ -389,10 +389,12 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
         The list schema wraps the compiled item schema rather than the raw one,
         so both forms agree on what a ``Self`` inside refers to. A ``Remove`` is
         a marker only a list schema reads, so its schema is the item, and the
-        list gets the marker back around it.
+        list gets the marker back around it. A list schema compiles a ``Remove``
+        element under the default policy whatever encloses it, so its item
+        ignores ``extra`` here as well.
         """
         if isinstance(self.validator, Remove):
-            item_schema = Schema(self.validator.schema, extra=extra)
+            item_schema = Schema(self.validator.schema)
             self._list_schema = Schema([Remove(item_schema)])
         else:
             item_schema = Schema(self.validator, extra=extra)
@@ -418,10 +420,11 @@ class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
         if self.validator is UNDEFINED:
             return False
 
-        item = self.validator
-        if isinstance(item, Remove):
-            item = item.schema
-        return _branch_holds_mapping(item)
+        # A ``Remove`` item keeps the default policy, so nothing reaches it.
+        if isinstance(self.validator, Remove):
+            return False
+
+        return _branch_holds_mapping(self.validator)
 
     def __probatio_with_extra__(self, extra: ExtraPolicy) -> EnsureList[ItemT_co]:
         """Return a copy whose item schema is compiled under ``extra``.

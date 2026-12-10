@@ -558,6 +558,59 @@ def test_the_extra_policy_reaches_the_same_nested_mappings(
         assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
 
 
+# Sequence elements: a ``Remove`` one compiles under the default policy whatever
+# the schema says, a plain one inherits it. Each sits in a list at the top, as a
+# mapping value, and behind a combinator.
+_SEQUENCE_ELEMENTS = {
+    "Remove": lambda lib: [lib.Remove({"a": int})],
+    "nested Remove": lambda lib: [lib.Remove({"a": {"b": int}})],
+    "Remove beside dict": lambda lib: [lib.Remove({"a": int}), dict],
+    "plain": lambda _lib: [{"a": int}],
+}
+
+_SEQUENCE_POSITIONS = {
+    "top": lambda _lib, elements: elements,
+    "value": lambda _lib, elements: {"x": elements},
+    "All": lambda lib, elements: {"x": lib.All(elements)},
+    "Any": lambda lib, elements: {"x": lib.Any(elements, None)},
+}
+
+# A ``Remove`` beside a ``dict`` is left out of the items a strict ``Remove``
+# rejects below the item: voluptuous stops there, Probatio lets ``dict`` take it
+# (the documented widening for several element schemas).
+_SEQUENCE_ITEMS = {
+    "Remove": [{"a": 1}, {}, {"a": 1, "z": 2}, {"z": 2}, {"a": "x"}],
+    "nested Remove": [{"a": {"b": 1}}, {"a": {}}, {"a": {"b": 1, "z": 2}}],
+    "Remove beside dict": [{"a": 1}, {}],
+    "plain": [{"a": 1}, {}, {"a": 1, "z": 2}, {"a": "x"}],
+}
+
+
+@pytest.mark.parametrize("position", _SEQUENCE_POSITIONS)
+@pytest.mark.parametrize("element", _SEQUENCE_ELEMENTS)
+def test_sequence_elements_take_the_policy_voluptuous_gives_them(
+    element: str, position: str
+) -> None:
+    """A Remove element keeps the default policy and a plain one inherits, as in voluptuous."""
+    for policy, required in itertools.product(
+        ("PREVENT_EXTRA", "ALLOW_EXTRA", "REMOVE_EXTRA"), (False, True)
+    ):
+
+        def builder(
+            lib: Any, *, policy: str = policy, required: bool = required
+        ) -> Any:
+            wrap = _SEQUENCE_POSITIONS[position]
+            return lib.Schema(
+                wrap(lib, _SEQUENCE_ELEMENTS[element](lib)),
+                extra=getattr(lib, policy),
+                required=required,
+            )
+
+        for item in _SEQUENCE_ITEMS[element]:
+            data = [item] if position == "top" else {"x": [item]}
+            assert _run(builder, data, probatio) == _run(builder, data, voluptuous)
+
+
 # What callers pass as ``extra``: the policies, what ``int()`` reads as one, an
 # int naming none, and values ``int()`` refuses. A class is among those: it is
 # callable, but only a callable that is not a class is a per-key policy (a

@@ -2812,6 +2812,33 @@
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
   },
+  "seq:Remove :: Schema([Remove({'a': int}), str], extra=ALLOW_EXTRA)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "seq:Remove :: Schema([Remove({'a': int})], required=True)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "seq:Remove :: [Remove({'a': int}), str]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
   "seq:[] :: []": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",
