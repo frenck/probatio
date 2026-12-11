@@ -979,19 +979,25 @@ def test_non_string_literal_key_is_skipped() -> None:
 
 
 @pytest.mark.parametrize(
-    "key",
+    ("key", "refusal"),
     [
-        Any(Coerce(int), Match(r"^x")),
-        All(str, Any(Coerce(int), Match(r"^x"))),
+        (Any(Coerce(int), Match(r"^x")), "cannot match a property name"),
+        # The ``All`` itself is cut at the union, which may hand on an integer.
+        (
+            All(str, Any(Coerce(int), Match(r"^x"))),
+            "a converter after another part",
+        ),
     ],
     ids=["alone", "merged beside type string"],
 )
-def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
+def test_key_union_with_a_converting_branch_is_dropped(
+    key: object, refusal: str
+) -> None:
     """A union branch no name satisfies may still take names by converting them."""
     schema = Schema({key: int})
 
     assert "propertyNames" not in to_json_schema(schema)
-    with pytest.raises(SchemaError, match="cannot match a property name"):
+    with pytest.raises(SchemaError, match=refusal):
         to_json_schema(schema, strict=True)
 
 
@@ -6808,6 +6814,51 @@ _CONVERTER_AFTER_A_PART = {
         {"type": "string", "minLength": 2},
         ["8080", "0", "1", 8080],
     ),
+    "inside a first part": (
+        All(All(str, Coerce(int)), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Msg": (
+        All(Msg(All(str, Coerce(int)), "bad"), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "in an Any branch of a first part": (
+        All(Any(Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in an Any branch of a later part": (
+        All(str, Any(Coerce(int), str), int),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "in an Any branch beside a float": (
+        All(str, Any(Coerce(int), float)),
+        {"type": "string"},
+        ["8", "x", 8.5],
+    ),
+    "in a Maybe of a later part": (
+        All(str, Maybe(Coerce(int))),
+        {"type": "string"},
+        ["8", "x", None],
+    ),
+    "in a Union branch": (
+        All(Union(Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in a SomeOf branch": (
+        All(SomeOf([Coerce(int), str], min_valid=1), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "inside a later part": (
+        All(str, All(str, Length(min=2), Coerce(int)), Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
 }
 
 
@@ -6847,12 +6898,38 @@ def test_a_converter_after_a_leading_ensure_list_ends_the_all() -> None:
         (All(Coerce(dict), dict), {"type": "object"}),
         (All(Msg(Coerce(int), "bad"), Range(min=1)), {"type": "integer", "minimum": 1}),
         (All(Coerce(int)), {"type": "integer"}),
+        (
+            All(All(Coerce(int), Range(min=1)), Range(max=9)),
+            {"type": "integer", "minimum": 1, "maximum": 9},
+        ),
     ],
-    ids=["before a range", "before a dict", "in a Msg", "alone"],
+    ids=[
+        "before a range",
+        "before a dict",
+        "in a Msg",
+        "alone",
+        "first in a first part",
+    ],
 )
 def test_a_converter_first_renders_its_target(node: object, expected: object) -> None:
     """A converter that sees the input renders its target and the parts after it."""
     assert to_json_schema(Schema(node), strict=True) == expected
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(Any(None, str), Length(min=1)),
+        All(Maybe(str), Length(max=3)),
+        All(Maybe(Coerce(int)), Maybe(Range(min=1))),
+    ],
+    ids=["Any with None", "Maybe", "Maybe(Coerce(int)) first"],
+)
+def test_branches_without_a_late_converter_cut_nothing(node: object) -> None:
+    """Branches with no converter, or a ``Maybe`` converting first, render in full."""
+    document = to_json_schema(Schema(node), strict=True)
+
+    assert len(document["allOf"]) == 2
 
 
 def test_a_plain_callable_after_a_part_is_no_converter() -> None:
@@ -6886,21 +6963,85 @@ def test_a_custom_answer_for_a_converter_part_stays() -> None:
     assert document == {"type": "string", "pattern": "^[0-9]+$"}
 
 
-def test_a_unique_after_a_cut_converter_is_reported(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_unique_after_a_part_converting_inside_is_left_out() -> None:
+    """A ``Unique`` after a part that converts inside it sees what the document never does."""
+    schema = Schema(All(All([str], Coerce(list)), Unique()))
+
+    assert to_json_schema(schema) == {"type": "array", "items": {"type": "string"}}
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+def _digits_serializer() -> tuple[Callable[[object], object], list[object]]:
+    """Return a serializer that renders a ``Coerce`` as digit strings, and its log.
+
+    The log holds every node the serializer was offered, so a test can check
+    that none was offered twice.
+    """
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render a Coerce as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if isinstance(node, Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    return serializer, offered
+
+
+def _offered_once(offered: list[object]) -> bool:
+    """Whether no node was offered to the serializer twice."""
+    return len({id(node) for node in offered}) == len(offered)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(str, Coerce(int)),
+        All(str, Msg(Coerce(int), "bad")),
+        All(str, All(Coerce(int))),
+        All(str, _described_coerce),
+    ],
+    ids=["bare", "in a Msg", "in a nested All", "described"],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_on_the_way_to_a_converter_stays(
+    node: object, *, strict: bool
 ) -> None:
-    """The items a cut converter hands on are never followed, so ``Unique`` cannot vouch."""
-    reasons: list[str] = []
-    monkeypatch.setattr(encoder_module, "_imprecise", reasons.append)
+    """A claim anywhere on the way to the converter stands, asked once, and nothing is cut."""
+    serializer, offered = _digits_serializer()
 
-    document = to_json_schema(Schema(All(All([str], Coerce(list)), Unique())))
+    document = to_json_schema(Schema(node), custom_serializer=serializer, strict=strict)
 
-    assert UNIQUE_REASON in reasons
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_branch_stays(*, strict: bool) -> None:
+    """A claimed converter branch of a SomeOf keeps its answer, asked once."""
+    serializer, offered = _digits_serializer()
+    schema = Schema(SomeOf([str, Coerce(int)], min_valid=2))
+
+    document = to_json_schema(schema, custom_serializer=serializer, strict=strict)
+
     assert document == {
-        "type": "array",
-        "items": {"type": "string"},
-        "uniqueItems": True,
+        "allOf": [{"type": "string"}, {"type": "string", "pattern": "^[0-9]+$"}]
     }
+    assert _offered_once(offered)
+
+
+def test_a_branch_converting_inside_ends_a_someof_after_it() -> None:
+    """A branch that converts inside renders, and the branches after it are left out."""
+    schema = Schema(SomeOf([All(str, Coerce(int)), int], min_valid=2))
+    document = to_json_schema(schema)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _document_validates(document, "8080")
+    with pytest.raises(SchemaError, match="a converter after another"):
+        to_json_schema(schema, strict=True)
 
 
 def test_a_converter_branch_after_another_ends_a_someof() -> None:

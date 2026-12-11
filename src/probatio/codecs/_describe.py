@@ -327,6 +327,22 @@ def claimed(node: Any) -> bool:
     return _answer(state, node).claimed
 
 
+def claimed_ahead(node: Any) -> bool:
+    """Tell whether the custom serializer claims ``node``, before it is rendered.
+
+    For a check that has to look inside a node before rendering it, like
+    whether it converts the value. Any node may be asked, not only one that may
+    describe itself. The serializer is asked once, and its answer is kept for
+    when the node is rendered (see ``custom_field``), so it still sees the
+    node once.
+    """
+    state = _DESCRIPTIONS.get()
+    if state is None or state.custom is None:
+        return False
+
+    return _answer(state, node).claimed
+
+
 def has_its_own_say(node: Any) -> bool:
     """Whether the custom serializer claims ``node``, or the node describes itself.
 
@@ -483,7 +499,12 @@ def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
         return None
 
     state = _DESCRIPTIONS.get()
-    if state is not None and state.custom is custom and _carries(state, node):
+    # A node asked ahead (see ``claimed_ahead``) has its answer kept too.
+    if (
+        state is not None
+        and state.custom is custom
+        and (id(node) in state.answers or _carries(state, node))
+    ):
         known = _answer(state, node)
         if not known.claimed:
             return None

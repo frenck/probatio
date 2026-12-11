@@ -47,7 +47,6 @@ from probatio.codecs._shared import (
     bare_bounds,
     compared_members,
     conditional_required_constraint,
-    converts,
     covers_every_property_name,
     decoded_renderer,
     default_to_schema,
@@ -57,6 +56,7 @@ from probatio.codecs._shared import (
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
+    first_branch_converting,
     first_part_dropping_keys,
     first_part_reshaping_list,
     forbid_listed_names,
@@ -1067,10 +1067,15 @@ def _convert_some_of(node: SomeOf, *, extra: ExtraPolicy) -> dict[str, Any]:
     alone, and ``oneOf`` accepts what the validator counted twice.
     """
     before = inexact_renderings()
+    # Before the branches render, so the custom hook's answers on the way to a
+    # converter are kept for them.
+    converted = first_branch_converting(node)
     branches = [_branch(validator, extra=extra) for validator in node.validators]
     count = len(branches)
 
-    chained = some_of_as_a_pipeline(node, branches, extra, widen=_open)
+    chained = some_of_as_a_pipeline(
+        node, branches, extra, converted=converted, widen=_open
+    )
     if chained is not None:
         return chained
 
@@ -1177,12 +1182,8 @@ def _convert_all(
     if listed is not None:
         parts.insert(0, listed)
     # A part with its own ``__call__`` never reaches ``_all_part``, and nobody
-    # knows what it hands on, so a ``Unique`` after this ``All`` has no say. Nor
-    # after a converter, which may be left out without being followed.
-    if any(
-        overridden_base(encoded_as(member)) is not None or converts(member)
-        for member in members
-    ):
+    # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
+    if any(overridden_base(encoded_as(member)) is not None for member in members):
         chain.changed = True
 
     # Keywords scoped to one type join only after the length bounds are moved

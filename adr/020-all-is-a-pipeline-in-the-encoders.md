@@ -46,12 +46,29 @@ same kind of point and was not treated as one.
   like any other, and `strict=True` refuses it. `All(str, Coerce(int))` is a
   string.
 - A converter is a `Coerce`, also inside a `Msg`, first in a nested `All`, or
-  reached through a description (ADR-019). A `custom_serializer` answer for one
-  is the caller's rendering of what it does, so it stays and nothing is cut.
+  reached through a description (ADR-019).
+- A part that converts later inside it, like the nested `All(str, Coerce(int))`,
+  renders as what it takes and hands on something else. It stays, and the parts
+  after it are left out, reported the same way: `All(All(str, Coerce(int)), int)`
+  is a string.
+- An `Any`, `Union` or `SomeOf` part with a converter in any branch, at any
+  depth, hands on a value whose type depends on the branch that passed. First
+  in the `All`, it renders and the parts after it are left out, reported:
+  `All(Any(Coerce(int), str), int)` is integer or string. After another part,
+  a branch that converts first renders its target, not what it takes, so the
+  part is left out with the rest: `All(str, Any(Coerce(int), float))` is a
+  string. A `Maybe` hands on `None` or what it wraps, so it counts as what it
+  wraps: `Maybe(Coerce(int))` first in an `All` keeps its rendering.
+  Branches without a converter change nothing.
+- A `custom_serializer` answer for a converter, or for any node on the way to
+  it (the `Msg` around it, the `All` holding it), is the caller's rendering of
+  what it does, so it stays and nothing is cut. The encoders ask about those
+  nodes before rendering the part and keep the answers for it, so the
+  serializer still sees each node once.
 - Any other callable is taken to hand on the value it got. Home Assistant's
   `cv.string` stays a part like `str`; the pipeline is not cut at it.
 - A `SomeOf` that needs every branch to pass is the same pipeline, and is cut the
-  same way.
+  same way, claims included.
 - An open object part in `to_openapi` is absorbed only when another part is an
   object itself. Elsewhere it types the merge: `All(dict)` is the open object,
   and `All(dict, int)` an `allOf` nothing satisfies, as nothing is both.

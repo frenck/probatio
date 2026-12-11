@@ -283,9 +283,14 @@ part, the parts before it describe the input and its target describes the
 output, which no value need be both. So the converter and every part after it
 are left out: `All(str, Coerce(int))` renders as a string, which is wider, and
 strict refuses it. A converter is a `Coerce`, also inside a `Msg`, first in a
-nested `All`, or reached through a description. A plain callable, like Home
+nested `All`, or reached through a description. A part that converts later
+inside it, like a nested `All(str, Coerce(int))`, renders as what it takes, and
+the parts after it are left out the same way. So does an `Any`, `Union` or
+`SomeOf` with a converter in a branch, since the branch that passes decides the
+type it hands on. A `Maybe` counts as what it wraps. A plain callable, like Home
 Assistant's `cv.string`, is taken to hand on the value it got, and the pipeline
-goes on past it.
+goes on past it. A `custom_serializer` answer for a converter, or for a node
+around it, stands, and nothing is cut.
 
 ```python
 from probatio import All, Coerce, Range, Schema, to_json_schema
