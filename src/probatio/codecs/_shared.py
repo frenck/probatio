@@ -45,6 +45,7 @@ from probatio.markers import (
     UNDEFINED,
     Extra,
     Forbidden,
+    Marker,
     Remove,
     Self,
 )
@@ -200,6 +201,9 @@ def pipeline_parts(
     widening. A part that converts later inside it (see ``converts_later``)
     renders as its input, and hands on something else, so the parts after it
     are left out and reported: ``All(All(str, Coerce(int)), int)`` is a string.
+    A list or mapping part counts by what it holds, one level down. Only a part
+    that rendered as something counts as one before: after an unknown callable,
+    taken to hand on what it got, a converter still describes the input.
     ``after_a_part`` says the encoder rendered a part before ``parts`` already,
     so a converter first among them comes after one too.
 
@@ -215,7 +219,11 @@ def pipeline_parts(
     for index, part in enumerate(parts):
         effective = encoded_as(part)
         base = overridden_base(effective)
-        converts_late = (index > 0 or after_a_part) and converts_first(part)
+        # Parts that rendered as nothing describe nothing a converter could
+        # contradict: after an unknown callable, taken to hand on what it got,
+        # the converter still describes the input.
+        follows_a_part = after_a_part or any(map(_describes_something, rendered))
+        converts_late = follows_a_part and converts_first(part)
         if base is None and not converts_late:
             # Asked before rendering, so the custom hook's answers on the way
             # are kept for the rendering instead of asked twice.
@@ -1355,6 +1363,15 @@ def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | No
     return None
 
 
+def _describes_something(rendered: dict[str, Any]) -> bool:
+    """Whether a rendered part constrains the value at all.
+
+    An empty one does not, except the bounds of a ``Range`` with only an
+    infinite end, which still turn every non-number away.
+    """
+    return bool(rendered) or (isinstance(rendered, RawNumber) and rendered.compares)
+
+
 def _wrapped_validator(node: Any) -> Any:
     """Return what a ``Msg``, ``Maybe`` or ``Schema`` wraps, or None for anything else.
 
@@ -1370,17 +1387,76 @@ def _wrapped_validator(node: Any) -> Any:
     return None
 
 
-def converts_first(node: Any) -> bool:
+@dataclass(frozen=True)
+class _Contents:
+    """The schemas a list or mapping part applies to what it holds.
+
+    ``schemas`` are the item schemas of a list, or the value schemas of a
+    mapping. ``single`` says each item or value meets exactly one of them, so
+    it runs through that one as through a part of its own. ``renames`` says
+    the part may hand on other keys than it took.
+    """
+
+    schemas: list[Any]
+    single: bool
+    renames: bool
+
+
+def _contents(node: Any) -> _Contents | None:
+    """Return what a list or mapping part applies to its items or values, or None.
+
+    A list with one element runs every item through it, so a converter there
+    is a converter one level down, and ``All([str], [Coerce(int)])`` is the
+    pipeline ``All(str, Coerce(int))`` per item. A list of several elements
+    tries them in turn, the way an ``Any`` does. A mapping runs each value
+    through the one value schema of the key that took its name. A key that
+    converts the name hands on another key than it took.
+    """
+    if isinstance(node, list | tuple | set | frozenset):
+        schemas = [
+            element.schema if isinstance(element, Remove) else element
+            for element in node
+        ]
+        return _Contents(schemas, single=len(schemas) == 1, renames=False)
+
+    if isinstance(node, dict):
+        return _Contents(
+            list(node.values()),
+            single=True,
+            renames=any(map(_renames_keys, node)),
+        )
+
+    return None
+
+
+def _renames_keys(key: Any) -> bool:
+    """Whether a mapping key converts the name it takes into another one.
+
+    A literal name or a type converts nothing, and is never offered to the
+    custom hook here.
+    """
+    while isinstance(key, Marker):
+        key = key.schema
+
+    if isinstance(key, type) or not callable(key):
+        return False
+
+    return converts_first(key) or converts_later(key)
+
+
+def converts_first(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
     """Whether ``node`` may convert the value before anything else checks it.
 
     That is a ``Coerce``, also inside a ``Msg``, which only swaps the message,
-    a ``Schema``, which only wraps it, or a ``Maybe``, which hands on ``None`` as it came. It is one first in an
-    ``All``, which hands its own first part the value, and one in any branch of
-    an ``Any``, ``Union`` or ``SomeOf``, which may be the branch that passes.
-    Such a node renders, at least in part, as the form it converts to. A
-    described node is its description. Any other callable is taken to hand on
-    the value it got, as the encoders render it: ``cv.string`` stays a part
-    like ``str``.
+    a ``Schema``, which only wraps it, or a ``Maybe``, which hands on ``None``
+    as it came. It is one first in an ``All``, which hands its own first part
+    the value, and one in any branch of an ``Any``, ``Union`` or ``SomeOf``,
+    which may be the branch that passes. A list or mapping is one when an item
+    or value schema in it is, or when a key converts the name (see
+    ``_contents``). Such a node renders, at least in part, as the form it
+    converts to. A described node is its description. Any other callable is
+    taken to hand on the value it got, as the encoders render it:
+    ``cv.string`` stays a part like ``str``.
 
     A node the custom serializer claims converts nothing here: its answer is
     the caller's account of it. Each node on the way is asked about once, and
@@ -1404,6 +1480,10 @@ def converts_first(node: Any) -> bool:
     if isinstance(node, AnyValidator | Union | SomeOf):
         return any(converts_first(branch) for branch in node.validators)
 
+    contents = _contents(node)
+    if contents is not None:
+        return contents.renames or any(map(converts_first, contents.schemas))
+
     return (
         isinstance(node, All)
         and bool(node.validators)
@@ -1411,17 +1491,19 @@ def converts_first(node: Any) -> bool:
     )
 
 
-def converts_later(node: Any) -> bool:
+def converts_later(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
     """Whether what ``node`` hands on may not be what its rendering describes.
 
     That is an ``All`` with a converter past its first step, at any depth: its
     rendering describes what it takes, and it hands on something else. It is
     also an ``Any``, ``Union`` or ``SomeOf`` with a converter in any branch:
     which branch passes decides the type it hands on, so the parts after it
-    see a value of a type nobody can name. A ``Maybe`` is not one by itself:
-    it hands on ``None`` or what its validator does. Through a ``Msg``, a
-    ``Maybe``, a ``Schema`` or a description, it is what they wrap. Claims count as in
-    ``converts_first``.
+    see a value of a type nobody can name. A list or mapping is one when the
+    schema each item or value runs through is, when a list of several
+    elements holds a converter at all, or when a key converts the name. A
+    ``Maybe`` is not one by itself: it hands on ``None`` or what its validator
+    does. Through a ``Msg``, a ``Maybe``, a ``Schema`` or a description, it is
+    what they wrap. Claims count as in ``converts_first``.
     """
     if claimed_ahead(node):
         return False
@@ -1439,6 +1521,17 @@ def converts_later(node: Any) -> bool:
         return any(
             converts_first(branch) or converts_later(branch)
             for branch in node.validators
+        )
+
+    contents = _contents(node)
+    if contents is not None:
+        if contents.renames:
+            return True
+        if contents.single:
+            return any(map(converts_later, contents.schemas))
+        return any(
+            converts_first(schema) or converts_later(schema)
+            for schema in contents.schemas
         )
 
     if not isinstance(node, All) or not node.validators:
