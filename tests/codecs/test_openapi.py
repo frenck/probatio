@@ -6501,6 +6501,16 @@ _CONVERTER_AFTER_A_PART = {
         {"type": "string", "minLength": 2},
         ["8080", "0", "1", 8080],
     ),
+    "in a Schema": (
+        All(str, probatio.Schema(probatio.Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Schema": (
+        All(probatio.Schema(All(str, probatio.Coerce(int))), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
     "inside a first part": (
         All(All(str, probatio.Coerce(int)), int),
         {"type": "string"},

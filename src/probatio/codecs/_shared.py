@@ -1355,11 +1355,26 @@ def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | No
     return None
 
 
+def _wrapped_validator(node: Any) -> Any:
+    """Return what a ``Msg``, ``Maybe`` or ``Schema`` wraps, or None for anything else.
+
+    A ``Msg`` only swaps the message, a ``Schema`` only wraps its validator, and a
+    ``Maybe`` hands on ``None`` as it came, so each converts when what it wraps does.
+    """
+    if isinstance(node, Msg | Maybe):
+        return node.validator
+
+    if isinstance(node, Schema):
+        return node.schema
+
+    return None
+
+
 def converts_first(node: Any) -> bool:
     """Whether ``node`` may convert the value before anything else checks it.
 
     That is a ``Coerce``, also inside a ``Msg``, which only swaps the message,
-    or a ``Maybe``, which hands on ``None`` as it came. It is one first in an
+    a ``Schema``, which only wraps it, or a ``Maybe``, which hands on ``None`` as it came. It is one first in an
     ``All``, which hands its own first part the value, and one in any branch of
     an ``Any``, ``Union`` or ``SomeOf``, which may be the branch that passes.
     Such a node renders, at least in part, as the form it converts to. A
@@ -1382,8 +1397,9 @@ def converts_first(node: Any) -> bool:
     if isinstance(node, Coerce):
         return True
 
-    if isinstance(node, Msg | Maybe):
-        return converts_first(node.validator)
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_first(wrapped)
 
     if isinstance(node, AnyValidator | Union | SomeOf):
         return any(converts_first(branch) for branch in node.validators)
@@ -1404,7 +1420,7 @@ def converts_later(node: Any) -> bool:
     which branch passes decides the type it hands on, so the parts after it
     see a value of a type nobody can name. A ``Maybe`` is not one by itself:
     it hands on ``None`` or what its validator does. Through a ``Msg``, a
-    ``Maybe`` or a description, it is what they wrap. Claims count as in
+    ``Maybe``, a ``Schema`` or a description, it is what they wrap. Claims count as in
     ``converts_first``.
     """
     if claimed_ahead(node):
@@ -1415,8 +1431,9 @@ def converts_later(node: Any) -> bool:
         with describing(node):
             return converts_later(description)
 
-    if isinstance(node, Msg | Maybe):
-        return converts_later(node.validator)
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_later(wrapped)
 
     if isinstance(node, AnyValidator | Union | SomeOf):
         return any(
