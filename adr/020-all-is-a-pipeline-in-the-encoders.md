@@ -89,7 +89,7 @@ same kind of point and was not treated as one.
 - Other validators that change the value (`Clamp`, `Boolean`, `Lower`) are not
   converters under this rule, and render as they did. Widening the rule to them
   is a later decision, made on its own evidence.
-- A converter inside a container element is not followed. `All([str],
-[Coerce(int)])` accepts `["8"]`, yet its item schemas still merge into one
-  nothing satisfies. Following converters into list items and mapping values is
-  the same rule one level down, left for a later change.
+- A converter inside a container element is not followed. For example,
+  `All([str], [Coerce(int)])` accepts `["8"]`, yet its item schemas still merge
+  into one nothing satisfies. Following converters into list items and mapping
+  values is the same rule one level down, left for a later change.
