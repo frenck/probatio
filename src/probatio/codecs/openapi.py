@@ -78,6 +78,7 @@ from probatio.codecs._shared import (
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
+    first_branch_converting,
     first_part_dropping_keys,
     first_part_reshaping_list,
     forbid_listed_names,
@@ -116,7 +117,7 @@ from probatio.codecs._shared import (
     self_is_document_root,
     settle_bounds,
     single_item_type,
-    some_of_after_dropped_keys,
+    some_of_as_a_pipeline,
     standalone,
     string_format,
     tagged_format,
@@ -1719,12 +1720,17 @@ def _oa_some_of(
     alone, and ``oneOf`` accepts what the validator counted twice.
     """
     before = inexact_renderings()
+    # Before the branches render, so the custom hook's answers on the way to a
+    # converter are kept for them.
+    converted = first_branch_converting(node)
     branches = [
         _oa(validator, custom, version, extra=extra) for validator in node.validators
     ]
     count = len(branches)
 
-    chained = some_of_after_dropped_keys(node, branches, extra, widen=_open)
+    chained = some_of_as_a_pipeline(
+        node, branches, extra, converted=converted, widen=_open
+    )
     if chained is not None:
         return chained
 
@@ -1959,6 +1965,7 @@ def _oa_all(
             _oa_all_part, custom=custom, version=version, extra=extra, chain=chain
         ),
         widen=_open,
+        after_a_part=head is not None,
     )
     if claimed is not None:
         parts.insert(0, claimed)
@@ -2003,6 +2010,14 @@ def _oa_merge_parts(
     if any(_shuts_out_null(part) for part in parts):
         parts = [_without_null(part) for part in parts]
 
+    # A ``dict`` part says "an object" and nothing more. Beside a part that is an
+    # object itself, that adds nothing, and its ``additionalProperties: true``
+    # would only clash with a closed mapping's. Anywhere else it is what types
+    # the merge: ``All(dict, Length(min=1))`` takes objects alone.
+    absorbs_open_object = any(
+        part.get("type") == "object" and part != _OPEN_OBJECT for part in parts
+    )
+
     merged: dict[str, Any] = {}
     all_of: list[dict[str, Any]] = []
     fallback = False
@@ -2014,7 +2029,7 @@ def _oa_merge_parts(
         compares = isinstance(part, RawNumber) and part.compares
         if (not part and not compares) or _listed(part, all_of):
             continue
-        if part == _OPEN_OBJECT:
+        if absorbs_open_object and part == _OPEN_OBJECT:
             continue
         if any(
             not _json_equal(part[key], merged[key])

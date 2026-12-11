@@ -22,3 +22,4 @@ Each record captures what was chosen, the alternatives considered, and why.
 | [ADR-017](017-numeric-tower-for-float.md)                       | Honor the numeric tower for a bare `float`                     |
 | [ADR-018](018-generic-schema-result.md)                         | A `Schema` generic in its result, by annotation only           |
 | [ADR-019](019-callables-describe-themselves-to-the-encoders.md) | Callables describe themselves to the encoders                  |
+| [ADR-020](020-all-is-a-pipeline-in-the-encoders.md)             | `All` is a pipeline in the encoders                            |

@@ -564,6 +564,9 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("All(str, Lower, Length(max=5))", lambda: All(str, Lower, Length(max=5))),
         ("All(EnsureList(), [int])", lambda: All(EnsureList(), [int])),
         ("All()", lambda: All()),
+        ("All(dict)", lambda: All(dict)),
+        ("All(str, Coerce(int))", lambda: All(str, Coerce(int))),
+        ("All(list, Coerce(dict))", lambda: All(list, Coerce(dict))),
     ],
     "And": [("And(int, Range(min=0))", lambda: And(int, Range(min=0)))],
     "Any": [

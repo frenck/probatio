@@ -56,6 +56,7 @@ from probatio.codecs._shared import (
     encoding_root,
     ensure_list_branches,
     exclusive_constraint,
+    first_branch_converting,
     first_part_dropping_keys,
     first_part_reshaping_list,
     forbid_listed_names,
@@ -91,7 +92,7 @@ from probatio.codecs._shared import (
     report_unpaired_values,
     settle_bounds,
     single_item_type,
-    some_of_after_dropped_keys,
+    some_of_as_a_pipeline,
     standalone,
     string_format,
     tagged_format,
@@ -1066,10 +1067,15 @@ def _convert_some_of(node: SomeOf, *, extra: ExtraPolicy) -> dict[str, Any]:
     alone, and ``oneOf`` accepts what the validator counted twice.
     """
     before = inexact_renderings()
+    # Before the branches render, so the custom hook's answers on the way to a
+    # converter are kept for them.
+    converted = first_branch_converting(node)
     branches = [_branch(validator, extra=extra) for validator in node.validators]
     count = len(branches)
 
-    chained = some_of_after_dropped_keys(node, branches, extra, widen=_open)
+    chained = some_of_as_a_pipeline(
+        node, branches, extra, converted=converted, widen=_open
+    )
     if chained is not None:
         return chained
 
@@ -1169,6 +1175,7 @@ def _convert_all(
         _options().custom,
         render=partial(_all_part, extra=extra, chain=chain),
         widen=_open,
+        after_a_part=head is not None,
     )
     if claimed is not None:
         parts.insert(0, claimed)

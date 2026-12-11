@@ -60,19 +60,19 @@ fits none of them is a bug in the encoder.
 
 ## Summary
 
-331 rows in all.
+334 rows in all.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
-| exact              | 167         | 161         | 173         |
-| wider              | 65          | 82          | 70          |
+| exact              | 168         | 163         | 175         |
+| wider              | 67          | 83          | 71          |
 | narrower           | 26          | 18          | 18          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
 | open, exact        | 15          | 13          | 13          |
-| strict refuses     | 90          | 91          | 83          |
+| strict refuses     | 92          | 93          | 85          |
 
-The field list renders 170 rows, comes back empty on 16 and raises on 145.
+The field list renders 171 rows, comes back empty on 16 and raises on 147.
 
 ## Markers
 
@@ -109,7 +109,10 @@ The field list renders 170 rows, comes back empty on 16 and raises on 145.
 | `All(Coerce(int), Range(min=1, max=65535))`                                   | narrower (`converts`) | narrower (`converts`) | narrower (`converts`) | renders             |
 | `All(EnsureList(), [int])`                                                    | exact                 | wider; strict refuses | exact                 | raises `ValueError` |
 | `All([int], Length(min=1))`                                                   | exact                 | exact                 | exact                 | raises `ValueError` |
+| `All(dict)`                                                                   | exact                 | exact                 | exact                 | raises `ValueError` |
 | `All(int, Range(min=0, max=10))`                                              | exact                 | exact                 | exact                 | renders             |
+| `All(list, Coerce(dict))`                                                     | wider; strict refuses | wider; strict refuses | wider; strict refuses | raises `ValueError` |
+| `All(str, Coerce(int))`                                                       | wider; strict refuses | wider; strict refuses | wider; strict refuses | renders             |
 | `All(str, Length(min=1, max=3))`                                              | exact                 | exact                 | exact                 | renders             |
 | `All(str, Lower, Length(max=5))`                                              | exact                 | exact                 | exact                 | renders             |
 | `Maybe(All(int, Range(min=0)))`                                               | exact                 | exact                 | exact                 | renders             |
@@ -191,7 +194,7 @@ The field list renders 170 rows, comes back empty on 16 and raises on 145.
 | `Sorted()`                                                 | open; strict refuses                                 | open; strict refuses                                 | open; strict refuses                                 | empty               |
 | `Length()`                                                 | open, exact                                          | open, exact                                          | open, exact                                          | empty               |
 | `Length(min=1, max=3)`                                     | exact                                                | exact                                                | exact                                                | renders             |
-| `All(dict, Length(min=1))`                                 | exact                                                | wider                                                | wider                                                | raises `ValueError` |
+| `All(dict, Length(min=1))`                                 | exact                                                | exact                                                | exact                                                | raises `ValueError` |
 | `All(list, Length(max=2))`                                 | exact                                                | exact                                                | exact                                                | raises `ValueError` |
 | `All([int], NonEmpty())`                                   | exact                                                | exact                                                | exact                                                | raises `ValueError` |
 | `All(str, NonEmpty())`                                     | exact                                                | exact                                                | exact                                                | renders             |

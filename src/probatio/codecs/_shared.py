@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from probatio._compile import MRO_OF, NAMESPACE_OF
 from probatio.codecs._describe import (
     claimed,
+    claimed_ahead,
     claimed_on_the_way,
     defined_by_probatio,
     describing,
@@ -67,6 +68,7 @@ from probatio.validators import (
     Base64,
     ByteLength,
     Clamp,
+    Coerce,
     CreditCard,
     DataURI,
     Date,
@@ -177,6 +179,7 @@ def pipeline_parts(
     *,
     render: Callable[[Any], dict[str, Any]],
     widen: Callable[[str], dict[str, Any]],
+    after_a_part: bool,
 ) -> list[dict[str, Any]]:
     """Render the parts of an ``All`` in order, up to one whose output is unknown.
 
@@ -187,17 +190,40 @@ def pipeline_parts(
     would reject it. Those parts are left out. The open part reports the
     widening, so leaving them out needs no report of its own.
 
+    A converter that comes after another part ends the pipeline the same way.
+    It renders as the form it converts to, which a value may take when the
+    converter is the first to see it. After another part, the parts before it
+    describe the input and its target describes the output, and no value need
+    be both: ``All(str, Coerce(int))`` accepts ``"8080"``, and no string is also
+    an integer. A part that starts with a converter (see ``converts_first``)
+    after another part is left out with the parts after it, reported as one
+    widening. A part that converts later inside it (see ``converts_later``)
+    renders as its input, and hands on something else, so the parts after it
+    are left out and reported: ``All(All(str, Coerce(int)), int)`` is a string.
+    ``after_a_part`` says the encoder rendered a part before ``parts`` already,
+    so a converter first among them comes after one too.
+
     A custom serializer's answer for such a part is the caller's rendering of
-    what it does, so the parts after it stay. ``render`` converts any other part
-    and ``widen`` is the encoder's report of a widening. A part is judged by what
-    it renders as (see ``encoded_as``), so a described part is its description.
+    what it does, so the parts after it stay. One for a node on the way to a
+    converter (the ``Msg`` around it, the ``All`` holding it, the converter
+    itself) is the same: the converter is the caller's to describe. ``render``
+    converts any other part and ``widen`` is the encoder's report of a
+    widening. A part is judged by what it renders as (see ``encoded_as``), so a
+    described part is its description.
     """
     rendered: list[dict[str, Any]] = []
-    for part in parts:
+    for index, part in enumerate(parts):
         effective = encoded_as(part)
         base = overridden_base(effective)
-        if base is None:
+        converts_late = (index > 0 or after_a_part) and converts_first(part)
+        if base is None and not converts_late:
+            # Asked before rendering, so the custom hook's answers on the way
+            # are kept for the rendering instead of asked twice.
+            hands_on_converted = index + 1 < len(parts) and converts_later(part)
             rendered.append(render(part))
+            if hands_on_converted:
+                rendered.append(widen("a converter after another part of an All"))
+                break
             continue
 
         # Asked here rather than through ``render``, so the hook sees each node
@@ -207,7 +233,10 @@ def pipeline_parts(
             rendered.append(claimed)
             continue
 
-        rendered.append(widen(overridden_call(effective, base)))
+        if base is not None:
+            rendered.append(widen(overridden_call(effective, base)))
+        else:
+            rendered.append(widen("a converter after another part of an All"))
         break
 
     return rendered
@@ -1326,6 +1355,127 @@ def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | No
     return None
 
 
+def _wrapped_validator(node: Any) -> Any:
+    """Return what a ``Msg``, ``Maybe`` or ``Schema`` wraps, or None for anything else.
+
+    A ``Msg`` only swaps the message, a ``Schema`` only wraps its validator, and a
+    ``Maybe`` hands on ``None`` as it came, so each converts when what it wraps does.
+    """
+    if isinstance(node, Msg | Maybe):
+        return node.validator
+
+    if isinstance(node, Schema):
+        return node.schema
+
+    return None
+
+
+def converts_first(node: Any) -> bool:
+    """Whether ``node`` may convert the value before anything else checks it.
+
+    That is a ``Coerce``, also inside a ``Msg``, which only swaps the message,
+    a ``Schema``, which only wraps it, or a ``Maybe``, which hands on ``None`` as it came. It is one first in an
+    ``All``, which hands its own first part the value, and one in any branch of
+    an ``Any``, ``Union`` or ``SomeOf``, which may be the branch that passes.
+    Such a node renders, at least in part, as the form it converts to. A
+    described node is its description. Any other callable is taken to hand on
+    the value it got, as the encoders render it: ``cv.string`` stays a part
+    like ``str``.
+
+    A node the custom serializer claims converts nothing here: its answer is
+    the caller's account of it. Each node on the way is asked about once, and
+    the answer kept for its rendering (see ``claimed_ahead``).
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return converts_first(description)
+
+    if isinstance(node, Coerce):
+        return True
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_first(wrapped)
+
+    if isinstance(node, AnyValidator | Union | SomeOf):
+        return any(converts_first(branch) for branch in node.validators)
+
+    return (
+        isinstance(node, All)
+        and bool(node.validators)
+        and converts_first(node.validators[0])
+    )
+
+
+def converts_later(node: Any) -> bool:
+    """Whether what ``node`` hands on may not be what its rendering describes.
+
+    That is an ``All`` with a converter past its first step, at any depth: its
+    rendering describes what it takes, and it hands on something else. It is
+    also an ``Any``, ``Union`` or ``SomeOf`` with a converter in any branch:
+    which branch passes decides the type it hands on, so the parts after it
+    see a value of a type nobody can name. A ``Maybe`` is not one by itself:
+    it hands on ``None`` or what its validator does. Through a ``Msg``, a
+    ``Maybe``, a ``Schema`` or a description, it is what they wrap. Claims count as in
+    ``converts_first``.
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return converts_later(description)
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_later(wrapped)
+
+    if isinstance(node, AnyValidator | Union | SomeOf):
+        return any(
+            converts_first(branch) or converts_later(branch)
+            for branch in node.validators
+        )
+
+    if not isinstance(node, All) or not node.validators:
+        return False
+
+    head, *rest = node.validators
+    return converts_later(head) or any(
+        converts_first(part) or converts_later(part) for part in rest
+    )
+
+
+def first_branch_converting(node: SomeOf) -> int | None:
+    """Return where a ``SomeOf`` that needs every branch stops describing the input.
+
+    That is the end of the branches its ``allOf`` can keep, or None. Each branch
+    that passes hands its output to the next, as the parts of an ``All`` do, so
+    a converter ends what the branches describe the same way (see
+    ``pipeline_parts``): a branch that starts with one after another branch is
+    left out, and a branch that converts later is the last one kept. Under any
+    other count it returns None, and a converter renders as its target.
+
+    Call it before rendering the branches: the custom hook's answers on the way
+    are kept for that rendering (see ``claimed_ahead``).
+    """
+    count = len(node.validators)
+    if not node.min_valid == node.max_valid == count:
+        return None
+
+    for index, branch in enumerate(node.validators):
+        if index > 0 and converts_first(branch):
+            return index
+        if index + 1 < count and converts_later(branch):
+            return index + 1
+
+    return None
+
+
 def _wraps_in_list(node: Any) -> bool:
     """Whether ``node`` hands on its value wrapped by an ``EnsureList``.
 
@@ -1381,11 +1531,12 @@ def _drops_items(node: Any) -> bool:
     )
 
 
-def some_of_after_dropped_keys(
+def some_of_as_a_pipeline(
     node: SomeOf,
     branches: list[dict[str, Any]],
     extra: ExtraPolicy,
     *,
+    converted: int | None,
     widen: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Render a SomeOf whose branches see a value with keys dropped, or None.
@@ -1403,14 +1554,23 @@ def some_of_after_dropped_keys(
     one needs some branch to accept the input, which is ``anyOf``. Both are
     wider than the validator, and reported through ``widen``. A count of zero
     has no such bound and is left to the plain rendering, which opens it.
+
+    A converter ends what ``allOf`` can say the same way it ends an ``All``.
+    ``converted`` is where, from ``first_branch_converting``: the branches
+    before it render, and the rest are left out.
     """
-    cut = first_part_dropping_keys(node.validators, extra)
     count = len(branches)
+    every = node.min_valid == node.max_valid == count
+    cut = first_part_dropping_keys(node.validators, extra)
+    if converted is not None and (cut is None or converted <= cut):
+        widen("a converter after another branch of a SomeOf")
+        return {"allOf": branches[:converted]}
+
     at_least_one = node.min_valid == 1 and node.max_valid == count
     if cut is None or node.min_valid == 0 or at_least_one:
         return None
 
-    if node.min_valid == node.max_valid == count:
+    if every:
         widen("the branches of a SomeOf after one that drops keys")
         return {"allOf": branches[: cut + 1]}
 

@@ -269,13 +269,37 @@ schemas and the decoders never read it.
 
 ### All, and types that travel with a bound
 
-The parts of an `All` are rendered together, as one description of one value.
-They are not chained the way validation chains them, where each part gets what
-the part before it returned. So a pipeline whose parts expect different forms,
-like `All(str, Coerce(int))`, renders a document nothing satisfies. Where the
+An `All` is a pipeline: each part gets what the part before it returned. The
+document describes the input, so the parts are rendered together as one
+description of the value sent, for as long as they see that value. Where the
 encoder knows a part changes the value in a way the later parts depend on (a
-mapping that drops unknown keys, a subclass with its own `__call__`), it leaves
-those later parts out and strict refuses it.
+mapping that drops unknown keys, a list made or thinned out, a subclass with its
+own `__call__`), it leaves those later parts out and strict refuses it.
+
+A converter is one such part. First in the `All`, it renders as its target with
+the parts after it, since sending the target form passes through unchanged:
+`All(Coerce(int), Range(min=1))` is an integer of at least 1. After another
+part, the parts before it describe the input and its target describes the
+output, which no value need be both. So the converter and every part after it
+are left out: `All(str, Coerce(int))` renders as a string, which is wider, and
+strict refuses it. A converter is a `Coerce`, also inside a `Msg`, first in a
+nested `All`, or reached through a description. A part that converts later
+inside it, like a nested `All(str, Coerce(int))`, renders as what it takes, and
+the parts after it are left out the same way. So does an `Any`, `Union` or
+`SomeOf` with a converter in a branch, since the branch that passes decides the
+type it hands on. A `Maybe` counts as what it wraps. A plain callable, like Home
+Assistant's `cv.string`, is taken to hand on the value it got, and the pipeline
+goes on past it. A `custom_serializer` answer for a converter, or for a node
+around it, stands, and nothing is cut.
+
+```python
+from probatio import All, Coerce, Range, Schema, to_json_schema
+
+to_json_schema(Schema(All(Coerce(int), Range(min=1))))
+# {'type': 'integer', 'minimum': 1}
+to_json_schema(Schema(All(str, Coerce(int))))
+# {'type': 'string'}
+```
 
 `Range`, `Clamp`, `MultipleOf` and `Length` reject a value they cannot measure,
 so their keywords travel with a type. On its own a `Range` is a `number`. A
@@ -286,10 +310,7 @@ bounded `Length` on its own is one branch per sized type (`string`, `array`,
 takes the `type` a sibling gives, and a `Length` takes a sibling's `string`,
 `array` or `object`; beside any other type the length keeps its branches. Parts
 that conflict stay apart under `allOf`, each typed on its own. An unbounded
-`Range()` or `Length()` checks nothing and renders as `{}`. One exception, a
-known bug: `to_openapi` drops a bare `dict` sibling, so
-`All(dict, Length(min=1))` renders all three length branches instead of an
-object with `minProperties`. That is wider, and strict lets it pass.
+`Range()` or `Length()` checks nothing and renders as `{}`.
 
 ```python
 from probatio import All, Length, Range, Schema, to_json_schema
@@ -388,31 +409,31 @@ The named validators map onto JSON Schema keywords like this. Whether each one
 is exact, wider or narrower is on the [codec
 coverage](/reference/codec-coverage/) page.
 
-| Probatio construct                     | JSON Schema output                                                                                                                                  |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Equal` / `Literal`                    | `const` (`type: null` for a `None` target)                                                                                                          |
-| `In`, an `enum.Enum` class             | `enum` of the members (values); with `fold_case` or `space` a plain string (open with a non-string member), since an enum cannot list the spellings |
-| `NotIn`                                | `not` over an `enum`, with `true` beside a `1` and `false` beside a `0`, and the other way round                                                    |
-| `Contains`                             | `contains`                                                                                                                                          |
-| `Unique`                               | `uniqueItems`                                                                                                                                       |
-| `ExactSequence`                        | `prefixItems` with `items: false`, and `minItems`/`maxItems` pinning the length; an empty one leaves `prefixItems` out, since it cannot be empty    |
-| `Email`, `Url` / `FqdnUrl`             | `format: email`, `format: uri`                                                                                                                      |
-| `Datetime` / `Date` / `Time`           | `format: date-time` / `date` / `time` (ISO form only)                                                                                               |
-| `Duration` / `AsTimedelta`             | `format: duration`                                                                                                                                  |
-| `IPv4Address` / `IPv6Address` / `UUID` | `format: ipv4` / `ipv6` / `uuid`                                                                                                                    |
-| `Hostname` / `Fqdn`                    | `format: hostname`                                                                                                                                  |
-| `Base64`                               | `contentEncoding: base64`                                                                                                                           |
-| `Port`                                 | an `integer` from 1 to 65535                                                                                                                        |
-| `MultipleOf`                           | a `number` with `multipleOf`                                                                                                                        |
-| `Secret` key                           | its property with `writeOnly: true`                                                                                                                 |
-| Variable key validator                 | `propertyNames` (see [property names](#property-names))                                                                                             |
-| `Any` / `Or`                           | `anyOf`; one branch renders as that branch alone, none as `not: {}`                                                                                 |
-| `Union` / `Switch` / `TaggedUnion`     | `anyOf` (the discriminant is an optimization, so any branch is allowed)                                                                             |
-| `All` / `And`                          | one merged schema, or `allOf` where the parts disagree on a keyword                                                                                 |
-| `Maybe`                                | `anyOf` with `{"type": "null"}`                                                                                                                     |
-| `SomeOf`                               | `oneOf` (exactly one), `anyOf` (at least one), or `allOf` (all)                                                                                     |
-| `Msg`                                  | the wrapped validator's shape (the message has no JSON Schema form)                                                                                 |
-| `Self`                                 | a `$ref` (see [definitions](#definitions-self-and-ref))                                                                                             |
+| Probatio construct                     | JSON Schema output                                                                                                                                              |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Equal` / `Literal`                    | `const` (`type: null` for a `None` target)                                                                                                                      |
+| `In`, an `enum.Enum` class             | `enum` of the members (values); with `fold_case` or `space` a plain string (open with a non-string member), since an enum cannot list the spellings             |
+| `NotIn`                                | `not` over an `enum`, with `true` beside a `1` and `false` beside a `0`, and the other way round                                                                |
+| `Contains`                             | `contains`                                                                                                                                                      |
+| `Unique`                               | `uniqueItems`                                                                                                                                                   |
+| `ExactSequence`                        | `prefixItems` with `items: false`, and `minItems`/`maxItems` pinning the length; an empty one leaves `prefixItems` out, since it cannot be empty                |
+| `Email`, `Url` / `FqdnUrl`             | `format: email`, `format: uri`                                                                                                                                  |
+| `Datetime` / `Date` / `Time`           | `format: date-time` / `date` / `time` (ISO form only)                                                                                                           |
+| `Duration` / `AsTimedelta`             | `format: duration`                                                                                                                                              |
+| `IPv4Address` / `IPv6Address` / `UUID` | `format: ipv4` / `ipv6` / `uuid`                                                                                                                                |
+| `Hostname` / `Fqdn`                    | `format: hostname`                                                                                                                                              |
+| `Base64`                               | `contentEncoding: base64`                                                                                                                                       |
+| `Port`                                 | an `integer` from 1 to 65535                                                                                                                                    |
+| `MultipleOf`                           | a `number` with `multipleOf`                                                                                                                                    |
+| `Secret` key                           | its property with `writeOnly: true`                                                                                                                             |
+| Variable key validator                 | `propertyNames` (see [property names](#property-names))                                                                                                         |
+| `Any` / `Or`                           | `anyOf`; one branch renders as that branch alone, none as `not: {}`                                                                                             |
+| `Union` / `Switch` / `TaggedUnion`     | `anyOf` (the discriminant is an optimization, so any branch is allowed)                                                                                         |
+| `All` / `And`                          | one merged schema, or `allOf` where the parts disagree on a keyword; cut at a converter after another part (see [All](#all-and-types-that-travel-with-a-bound)) |
+| `Maybe`                                | `anyOf` with `{"type": "null"}`                                                                                                                                 |
+| `SomeOf`                               | `oneOf` (exactly one), `anyOf` (at least one), or `allOf` (all)                                                                                                 |
+| `Msg`                                  | the wrapped validator's shape (the message has no JSON Schema form)                                                                                             |
+| `Self`                                 | a `$ref` (see [definitions](#definitions-self-and-ref))                                                                                                         |
 
 A leading `EnsureList` renders as an `anyOf` of the forms it wraps beside the
 list. `EnsureList(item)` accepts what `All(EnsureList(), [item])` does, and
