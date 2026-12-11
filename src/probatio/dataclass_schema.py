@@ -81,6 +81,7 @@ from typing import (
     Literal,
     LiteralString,
     Never,
+    NewType,
     NoReturn,
     NotRequired,
     Self,
@@ -1976,9 +1977,11 @@ def _mentions_dataclass(
 ) -> bool:
     """Whether a dataclass type appears (or may hide) anywhere in ``annotation``.
 
-    Wrappers are looked through with ``_unwrap``. A ``TypeVar`` may stand for a
-    dataclass, so it counts. ``seen`` holds the aliases already being explored, so a
-    recursive alias ends instead of looping.
+    Wrappers are looked through with ``_unwrap``, a ``NewType`` is followed to the
+    type it wraps, and a TypedDict is searched through its fields, the same places
+    validation goes to build a dataclass. A ``TypeVar`` may stand for a dataclass,
+    so it counts. ``seen`` holds the aliases and TypedDicts already being explored,
+    so a recursive one ends instead of looping.
     """
     unwrapped = _unwrap(annotation)
     if any(key in seen for key in unwrapped.aliases):
@@ -1986,8 +1989,39 @@ def _mentions_dataclass(
     base = unwrapped.base
     if _dataclass_class(base) is not None or isinstance(base, TypeVar):
         return True
+
     seen = seen | set(unwrapped.aliases)
+    if isinstance(base, NewType):
+        return _mentions_dataclass(base.__supertype__, seen)
+    if _typeddict_mentions_dataclass(base, seen):
+        return True
     return any(_mentions_dataclass(arg, seen) for arg in get_args(base))
+
+
+def _typeddict_mentions_dataclass(
+    annotation: TypingAny, seen: frozenset[TypingAny]
+) -> bool:
+    """Whether ``annotation`` is a TypedDict with a dataclass in its values.
+
+    Validation builds a dataclass nested in a TypedDict field or in its PEP 728
+    ``extra_items``, so the trusted constructor must not pass that dict through
+    untouched. A TypedDict whose types do not resolve is assumed to hide one, which
+    only costs a fallback.
+    """
+    typeddict = _typeddict_class(annotation)
+    if typeddict is None or typeddict in seen:
+        return False
+
+    try:
+        values = list(get_type_hints(typeddict, include_extras=True).values())
+        extra_items = _declared_extra_items(typeddict, {})
+    except Exception:  # noqa: BLE001 - any resolution failure means "cannot tell"
+        return True
+    if extra_items is not _UNDECLARED and extra_items is not _CLOSED:
+        values.append(extra_items)
+
+    seen = seen | {typeddict}
+    return any(_mentions_dataclass(value, seen) for value in values)
 
 
 def _may_accept_dict(annotation: TypingAny) -> bool:
@@ -2029,12 +2063,16 @@ def _union_expr(
 ) -> str | None:
     """Build a value from a ``Union`` (including ``Optional``), or ``None``.
 
-    Handles the two shapes worth fast-building: a single non-``None`` member (an
+    Handles three shapes: a union with no dataclass in it (``int | str``), whose
+    value passes through like any plain value; a single non-``None`` member (an
     ``Optional[X]``), guarded so a ``None`` passes through; and one dataclass among
     plain alternatives (``IssueLabel | str``), told apart at runtime by being a dict.
     Several dataclasses, or a dict-shaped alternative, are ambiguous and fall back.
     """
     members = get_args(annotation)
+    if not any(_mentions_dataclass(member) for member in members):
+        return var  # nothing to build: a plain value is trusted as-is
+
     non_none = [member for member in members if member is not types.NoneType]
     has_none = len(non_none) != len(members)
 
@@ -2042,11 +2080,9 @@ def _union_expr(
         inner = _value_expr(non_none[0], var, namespace, building, tag)
         if inner is None:
             return None
-        # A passed-through value already carries a ``None`` fine; only a real
-        # construction (a dataclass build) has to be guarded against it.
-        if has_none and inner != var:
-            return f"({inner} if {var} is not None else None)"
-        return inner
+        # A lone member beside ``None`` that holds a dataclass (a union holding none
+        # passed through above) is always a real build, so guard it against ``None``.
+        return f"({inner} if {var} is not None else None)"
 
     bases = [_unwrap(member, through_annotated=False).base for member in non_none]
     in_dataclasses = [base for base in bases if _dataclass_class(base) is not None]
@@ -2114,7 +2150,8 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     if origin is TypingUnion or origin is types.UnionType:
         return _union_expr(annotation, var, namespace, building, tag)
     if _mentions_dataclass(annotation):
-        return None  # a tuple, set, or dict hiding a dataclass: left to validation
+        # A tuple, set, dict, NewType, or TypedDict hiding a dataclass: validate it.
+        return None
     return var  # a plain value is trusted as-is
 
 
