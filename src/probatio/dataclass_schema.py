@@ -2029,12 +2029,16 @@ def _union_expr(
 ) -> str | None:
     """Build a value from a ``Union`` (including ``Optional``), or ``None``.
 
-    Handles the two shapes worth fast-building: a single non-``None`` member (an
+    Handles three shapes: a union with no dataclass in it (``int | str``), whose
+    value passes through like any plain value; a single non-``None`` member (an
     ``Optional[X]``), guarded so a ``None`` passes through; and one dataclass among
     plain alternatives (``IssueLabel | str``), told apart at runtime by being a dict.
     Several dataclasses, or a dict-shaped alternative, are ambiguous and fall back.
     """
     members = get_args(annotation)
+    if not any(_mentions_dataclass(member) for member in members):
+        return var  # nothing to build: a plain value is trusted as-is
+
     non_none = [member for member in members if member is not types.NoneType]
     has_none = len(non_none) != len(members)
 
@@ -2042,11 +2046,9 @@ def _union_expr(
         inner = _value_expr(non_none[0], var, namespace, building, tag)
         if inner is None:
             return None
-        # A passed-through value already carries a ``None`` fine; only a real
-        # construction (a dataclass build) has to be guarded against it.
-        if has_none and inner != var:
-            return f"({inner} if {var} is not None else None)"
-        return inner
+        # A lone member beside ``None`` that holds a dataclass (a union holding none
+        # passed through above) is always a real build, so guard it against ``None``.
+        return f"({inner} if {var} is not None else None)"
 
     bases = [_unwrap(member, through_annotated=False).base for member in non_none]
     in_dataclasses = [base for base in bases if _dataclass_class(base) is not None]

@@ -939,6 +939,10 @@ def test_initvar_type_is_enforced() -> None:
 # --- construct(): the opt-in trusted fast path (no validation) ---
 
 
+# A recursive alias with no dataclass in it. Module level, so the hints resolve.
+type _Json = int | str | list[_Json] | dict[str, _Json] | None
+
+
 @dataclass
 class _Loc:
     x: int
@@ -1074,6 +1078,47 @@ def test_construct_builds_optional_and_union_fields() -> None:
     assert other.loc is None
     assert other.tagged == "label"
     assert other.count is None
+
+
+def test_construct_fast_builds_a_union_without_a_dataclass() -> None:
+    """A union holding no dataclass passes its value through, as a plain field does."""
+
+    @dataclass
+    class Plain:
+        value: int | str
+        maybe: int | str | None = None
+        nested: list[int | str] | None = None
+
+    schema = DataclassSchema(Plain)
+    assert schema._fast_constructor() is not None
+
+    data = {"value": "x", "maybe": 3, "nested": [1, "a"]}
+    assert schema.construct(data) == schema(data)
+    assert schema.construct({"value": 1}) == Plain(1)
+
+
+def test_construct_fast_builds_a_recursive_alias_without_a_dataclass() -> None:
+    """A recursive JSON-style alias holds no dataclass, so its value passes through."""
+
+    @dataclass
+    class Doc:
+        body: _Json
+
+    schema = DataclassSchema(Doc)
+    assert schema._fast_constructor() is not None
+
+    data = {"body": {"a": [1, "b", None]}}
+    assert schema.construct(data) == schema(data)
+
+
+def test_construct_falls_back_for_a_union_with_a_type_variable() -> None:
+    """A TypeVar member may stand for a dataclass, so the union still falls back."""
+
+    @dataclass
+    class Box[T]:
+        value: int | T
+
+    assert DataclassSchema(Box)._fast_constructor() is None
 
 
 def test_construct_falls_back_for_optional_unbuildable() -> None:
