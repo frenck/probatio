@@ -7029,6 +7029,29 @@ def test_a_custom_answer_on_the_way_to_a_converter_stays(
 
 
 @pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_schema_wrapping_a_converter_stays(
+    *, strict: bool
+) -> None:
+    """A claimed ``Schema`` around the converter keeps its answer, asked once."""
+    wrapper = Schema(Coerce(int))
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render the wrapper as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if node is wrapper:
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(str, wrapper)), custom_serializer=serializer, strict=strict
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
 def test_a_custom_answer_for_a_converter_branch_stays(*, strict: bool) -> None:
     """A claimed converter branch of a SomeOf keeps its answer, asked once."""
     serializer, offered = _digits_serializer()

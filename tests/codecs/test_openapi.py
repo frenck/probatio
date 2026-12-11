@@ -6720,6 +6720,33 @@ def test_a_custom_answer_on_the_way_to_a_converter_stays(
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 @pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_schema_wrapping_a_converter_stays(
+    version: str, *, strict: bool
+) -> None:
+    """A claimed ``Schema`` around the converter keeps its answer, asked once."""
+    wrapper = probatio.Schema(probatio.Coerce(int))
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render the wrapper as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if node is wrapper:
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return probatio.UNSUPPORTED
+
+    document = to_openapi(
+        Schema(All(str, wrapper)),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
 def test_a_custom_answer_for_a_converter_branch_stays(
     version: str, *, strict: bool
 ) -> None:

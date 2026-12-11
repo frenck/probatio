@@ -349,13 +349,14 @@ def has_its_own_say(node: Any) -> bool:
     For a wrapper the encoders would otherwise look straight through (a
     ``Schema``): either one decides what it renders as instead. A node that
     cannot carry a description is not asked about here, so the serializer sees
-    it where it always did.
+    it where it always did, unless it was asked ahead already (see
+    ``claimed_ahead``): then its answer is known, and a claim stands.
     """
     state = _DESCRIPTIONS.get()
     if (
         state is not None
         and state.custom is not None
-        and _carries(state, node)
+        and (id(node) in state.answers or _carries(state, node))
         and _answer(state, node).claimed
     ):
         return True
