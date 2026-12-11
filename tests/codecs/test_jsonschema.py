@@ -6869,6 +6869,26 @@ _CONVERTER_AFTER_A_PART = {
         {"type": "string", "minLength": 2},
         ["8080", "0", "1", 8080],
     ),
+    "first in a nested All after a type": (
+        All(str, All(object, Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All after a bound": (
+        All(str, All(Length(), Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All after an empty All": (
+        All(str, All(All(), Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All in an Any branch": (
+        All(str, Any(All(Length(), Coerce(int)), float)),
+        {"type": "string", "anyOf": [{}, {"type": "number"}]},
+        ["8", "x", 8, 8.5],
+    ),
 }
 
 
@@ -7173,6 +7193,11 @@ _CONTAINER_CONVERTER_CUTS = {
         },
         [{"a": "8"}, {"a": "x"}, {"a": 8}],
     ),
+    "list item converting after a part that renders nothing": (
+        All([str], [All(All(), Coerce(int))]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
 }
 
 
@@ -7287,3 +7312,60 @@ def test_a_custom_answer_for_a_converter_in_a_container_stays(*, strict: bool) -
         ]
     }
     assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(str, All(object, Coerce(int))),
+            {"type": "string", "pattern": "^[0-9]+$"},
+        ),
+        (
+            All([str], [All(All(), Coerce(int))]),
+            {
+                "allOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {
+                        "type": "array",
+                        "items": {"type": "string", "pattern": "^[0-9]+$"},
+                    },
+                ]
+            },
+        ),
+    ],
+    ids=["first in a nested All", "first in a nested All in a list"],
+)
+def test_a_custom_answer_for_a_converter_in_a_nested_all_stays(
+    node: object, expected: object, *, strict: bool
+) -> None:
+    """A claimed converter a nested All would cut is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_json_schema(Schema(node), custom_serializer=serializer, strict=strict)
+
+    assert document == expected
+    assert _offered_once(offered)
+
+
+def test_a_converter_after_a_bound_at_the_root_renders_its_target() -> None:
+    """A bare length bound describes nothing, so the converter after it still sees the input."""
+    schema = Schema(All(Length(), Coerce(int)))
+
+    assert to_json_schema(schema, strict=True) == {"type": "integer"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_converter_under_a_forbidden_key_is_never_reached(*, strict: bool) -> None:
+    """The value of a forbidden key is never validated, so it cuts nothing."""
+    schema = Schema(All(dict, {Forbidden("x"): Coerce(int)}))
+    document = to_json_schema(schema, strict=strict)
+
+    assert document == {
+        "type": "object",
+        "properties": {"x": False},
+        "additionalProperties": False,
+    }
+    for value in ({}, {"x": "8"}, {"y": 1}):
+        assert _document_validates(document, value) is _accepts(schema, value), value

@@ -78,7 +78,17 @@ same kind of point and was not treated as one.
   contradict. A converter after only such parts, like an unknown callable
   taken to hand on what it got, still describes the input, so nothing is cut:
   Home Assistant's `All(cv.ensure_list, [vol.Coerce(int)])` stays an array of
-  integers.
+  integers. What counts is what came before, not where the converter sits. A
+  nested `All` that sees a value the enclosing one already described counts
+  that as a part before it, through a `Msg`, a `Maybe` or the branches of an
+  `Any`: `All(str, All(Length(), Coerce(int)))` accepts `"8080"`, so it is a
+  string, reported, while `All(Length(), Coerce(int))` alone stays an integer.
+  The items and values of a container count the same way: once a part may
+  have said something about them, a later part whose items convert is cut, so
+  `All([str], [All(All(), Coerce(int))])` is an array of strings. Only types,
+  bounds and plain callables are taken to say nothing about them.
+- The value of a `Forbidden` key is never validated, so a converter there
+  changes nothing: `All(dict, {Forbidden("x"): Coerce(int)})` is cut nowhere.
 - A `custom_serializer` answer for a converter, or for any node on the way to
   it (the `Msg` around it, the `All` holding it), is the caller's rendering of
   what it does, so it stays and nothing is cut. The encoders ask about those

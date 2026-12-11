@@ -293,7 +293,9 @@ the same pipeline one level down, per item and per key:
 `All([Coerce(int)], [int])` stays an array of integers. A plain callable, like
 Home Assistant's `cv.string`, is taken to hand on the value it got, and the
 pipeline goes on past it. A converter after parts that render as nothing, like
-such a callable, still sees the input, so nothing is cut. A `custom_serializer` answer for a converter, or for a node
+such a callable, still sees the input, so nothing is cut. A nested `All` counts
+what the enclosing one described before it: `All(str, All(Length(), Coerce(int)))`
+renders as a string, reported. A `custom_serializer` answer for a converter, or for a node
 around it, stands, and nothing is cut.
 
 ```python

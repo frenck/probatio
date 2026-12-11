@@ -45,7 +45,6 @@ from probatio.markers import (
     UNDEFINED,
     Extra,
     Forbidden,
-    Marker,
     Remove,
     Self,
 )
@@ -174,13 +173,14 @@ def overridden_call(node: Any, base: type) -> str:
     return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
 
 
-def pipeline_parts(
+def pipeline_parts(  # noqa: PLR0913 - what came before, for the value and its items
     parts: list[Any],
     custom: Any,
     *,
     render: Callable[[Any], dict[str, Any]],
     widen: Callable[[str], dict[str, Any]],
     after_a_part: bool,
+    items_described: bool,
 ) -> list[dict[str, Any]]:
     """Render the parts of an ``All`` in order, up to one whose output is unknown.
 
@@ -205,7 +205,17 @@ def pipeline_parts(
     that rendered as something counts as one before: after an unknown callable,
     taken to hand on what it got, a converter still describes the input.
     ``after_a_part`` says the encoder rendered a part before ``parts`` already,
-    so a converter first among them comes after one too.
+    so a converter first among them comes after one too. An enclosing ``All``
+    counts: a nested ``All`` that sees a value its parts before described is
+    rendered with that said (see ``follows_a_part``).
+
+    The items and values a container holds are their own values, with their own
+    parts before. Once a part may have said something about them (a list or
+    mapping, or anything that is not a type, a bound, or a plain callable), a
+    later part whose items or values convert, first or later, is left out the
+    same way: ``All([str], [All(All(), Coerce(int))])`` takes ``["8"]``.
+    ``items_described`` says the encoder rendered the items already, from a
+    leading ``EnsureList`` or a custom answer for it.
 
     A custom serializer's answer for such a part is the caller's rendering of
     what it does, so the parts after it stay. One for a node on the way to a
@@ -216,19 +226,24 @@ def pipeline_parts(
     described part is its description.
     """
     rendered: list[dict[str, Any]] = []
+    # Whether a part before rendered something, and whether one may have said
+    # something about the items or values, each kept as the parts go by.
+    described = after_a_part
+    contents_described = items_described
     for index, part in enumerate(parts):
         effective = encoded_as(part)
         base = overridden_base(effective)
-        # Parts that rendered as nothing describe nothing a converter could
-        # contradict: after an unknown callable, taken to hand on what it got,
-        # the converter still describes the input.
-        follows_a_part = after_a_part or any(map(_describes_something, rendered))
-        converts_late = follows_a_part and converts_first(part)
+        converts_late = (described and converts_first(part)) or (
+            contents_described and _converts_in_contents(part)
+        )
+        contents_described = contents_described or _describes_contents(part)
         if base is None and not converts_late:
             # Asked before rendering, so the custom hook's answers on the way
             # are kept for the rendering instead of asked twice.
             hands_on_converted = index + 1 < len(parts) and converts_later(part)
-            rendered.append(render(part))
+            with _following(part, described=described):
+                rendered.append(render(part))
+            described = described or _describes_something(rendered[-1])
             if hands_on_converted:
                 rendered.append(widen("a converter after another part of an All"))
                 break
@@ -239,6 +254,7 @@ def pipeline_parts(
         claimed = claimed_on_the_way(part, custom)
         if claimed is not None:
             rendered.append(claimed)
+            described = described or _describes_something(claimed)
             continue
 
         if base is not None:
@@ -248,6 +264,66 @@ def pipeline_parts(
         break
 
     return rendered
+
+
+# The ``All`` nodes that validate the value a part of an enclosing ``All`` sees,
+# when a part before that one rendered something. Such a nested ``All`` starts
+# its own pipeline after a part, so a converter first in it is cut there too.
+_FOLLOWING: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "_FOLLOWING", default=frozenset()
+)
+
+
+@contextmanager
+def _following(part: Any, *, described: bool) -> Generator[None]:
+    """Mark the ``All`` nodes in ``part`` that see its value, while it renders.
+
+    Only when a part before it rendered something; otherwise any marks from an
+    enclosing ``All`` are cleared, so they do not reach further down.
+    """
+    marked = frozenset(_same_value_alls(part)) if described else frozenset()
+    token = _FOLLOWING.set(marked)
+    try:
+        yield
+    finally:
+        _FOLLOWING.reset(token)
+
+
+def _same_value_alls(node: Any) -> Iterator[int]:
+    """Yield the ids of the ``All`` nodes that validate the same value as ``node``.
+
+    Through descriptions, a ``Msg``, ``Maybe`` or ``Schema``, and the branches
+    of an ``Any``, ``Union`` or ``SomeOf``. The parts of an ``All`` are its own
+    pipeline's to mark, and the items and values of a container are another
+    value.
+    """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            yield from _same_value_alls(description)
+        return
+
+    if isinstance(node, All):
+        yield id(node)
+        return
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        yield from _same_value_alls(wrapped)
+    elif isinstance(node, AnyValidator | Union | SomeOf):
+        for branch in node.validators:
+            yield from _same_value_alls(branch)
+
+
+def follows_a_part(node: All[Any]) -> bool:
+    """Whether an ``All`` sees a value an enclosing ``All`` already described.
+
+    An encoder passes it on to ``pipeline_parts`` as ``after_a_part``, so a
+    converter first in the nested ``All`` is cut as one after a part would be:
+    ``All(str, All(Length(), Coerce(int)))`` takes ``"8"``, which no integer
+    rendering would.
+    """
+    return id(node) in _FOLLOWING.get()
 
 
 def passing_on_is_exact(
@@ -1420,28 +1496,96 @@ def _contents(node: Any) -> _Contents | None:
         return _Contents(schemas, single=len(schemas) == 1, renames=False)
 
     if isinstance(node, dict):
+        # A ``Forbidden`` key refuses the name, so its value is never validated
+        # and the encoders never render it.
+        facets = [resolve_described_key(key)[0] for key in node]
+        kept = [
+            (key_facets, value)
+            for key_facets, value in zip(facets, node.values(), strict=True)
+            if not isinstance(key_facets.marker, Forbidden)
+        ]
         return _Contents(
-            list(node.values()),
+            [value for _key_facets, value in kept],
             single=True,
-            renames=any(map(_renames_keys, node)),
+            renames=any(_renames_keys(key_facets.key) for key_facets, _ in kept),
         )
 
     return None
 
 
 def _renames_keys(key: Any) -> bool:
-    """Whether a mapping key converts the name it takes into another one.
+    """Whether a bare mapping key converts the name it takes into another one.
 
     A literal name or a type converts nothing, and is never offered to the
     custom hook here.
     """
-    while isinstance(key, Marker):
-        key = key.schema
-
     if isinstance(key, type) or not callable(key):
         return False
 
     return converts_first(key) or converts_later(key)
+
+
+def _converts_in_contents(node: Any) -> bool:
+    """Whether a list or mapping in ``node``, as it validates the value, converts.
+
+    It looks through what validates the same value (a wrapper, a combinator,
+    the parts of an ``All``) to the lists and mappings there, and asks whether
+    what they hold converts, first or later (see ``_contents``).
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _converts_in_contents(description)
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return _converts_in_contents(wrapped)
+
+    if isinstance(node, All | AnyValidator | Union | SomeOf):
+        return any(map(_converts_in_contents, node.validators))
+
+    contents = _contents(node)
+    if contents is None:
+        return False
+
+    return contents.renames or any(
+        converts_first(schema) or converts_later(schema) for schema in contents.schemas
+    )
+
+
+def _describes_contents(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
+    """Whether a part may say something about the items or values it holds.
+
+    A list or mapping does, and so does anything this cannot read, to be safe:
+    a ``Contains``, a ``Unique``, a custom serializer's answer. A type, a
+    literal, a bound on the size, or a plain callable (taken to hand on what it
+    got) does not. A wrapper or a combinator does when what it holds does.
+    """
+    if claimed_ahead(node):
+        return True
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _describes_contents(description)
+
+    if isinstance(node, type | str | int | float) or node is None:
+        return False
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return _describes_contents(wrapped)
+
+    if isinstance(node, All | AnyValidator | Union | SomeOf):
+        return any(map(_describes_contents, node.validators))
+
+    if is_bounds_validator(node):
+        return False
+
+    return not (callable(node) and not defined_by_probatio(type(node)))
 
 
 def converts_first(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
