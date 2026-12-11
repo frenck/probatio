@@ -21,6 +21,7 @@ from dataclasses import InitVar, dataclass, field
 from typing import Annotated, Any, Literal, NewType, TypedDict, TypeVar
 
 import pytest
+import typing_extensions
 
 from probatio import (
     ALLOW_EXTRA,
@@ -966,6 +967,14 @@ class _NoLocHolder(TypedDict):
     name: str
 
 
+class _ExtraLocHolder(typing_extensions.TypedDict, extra_items=_Loc):
+    name: str
+
+
+class _ExtraIntHolder(typing_extensions.TypedDict, extra_items=int):
+    name: str
+
+
 class _SelfHolder(TypedDict):
     child: _SelfHolder | None
 
@@ -1002,6 +1011,11 @@ class _ViaTypedDict:
 @dataclass
 class _ViaTypedDictUnion:
     value: int | _LocHolder
+
+
+@dataclass
+class _ViaExtraItemsUnion:
+    value: int | _ExtraLocHolder
 
 
 @dataclass
@@ -1175,6 +1189,7 @@ def test_construct_fast_builds_a_recursive_alias_without_a_dataclass() -> None:
         (_ViaNewTypeList, {"value": [{"x": 1, "y": 2}]}),
         (_ViaTypedDict, {"value": {"loc": {"x": 1, "y": 2}}}),
         (_ViaTypedDictUnion, {"value": {"loc": {"x": 1, "y": 2}}}),
+        (_ViaExtraItemsUnion, {"value": {"name": "a", "here": {"x": 1, "y": 2}}}),
     ],
 )
 def test_construct_builds_a_dataclass_behind_a_newtype_or_typeddict(
@@ -1192,11 +1207,16 @@ def test_construct_fast_builds_a_typeddict_without_a_dataclass() -> None:
     class Holder:
         plain: _NoLocHolder
         nested: _SelfHolder
+        extras: _ExtraIntHolder
 
     schema = DataclassSchema(Holder)
     assert schema._fast_constructor() is not None
 
-    data = {"plain": {"name": "a"}, "nested": {"child": {"child": None}}}
+    data = {
+        "plain": {"name": "a"},
+        "nested": {"child": {"child": None}},
+        "extras": {"name": "b", "count": 1},
+    }
     assert schema.construct(data) == schema(data)
 
 

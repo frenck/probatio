@@ -25,8 +25,9 @@ the code as it is today:
   a union of two or more non-`None` members, unless it is one dataclass among
   alternatives that cannot arrive as a dict (a `dict`, a `Mapping`, a TypedDict
   can), or it holds no dataclass at all: an `int | str` passes its value through
-  like any plain field (2026-12-10). A dataclass behind a `NewType` or inside a
-  TypedDict field falls back too, since validation builds it there (2026-12-11). An `X | None` builds `X` and passes a `None` through, so a
+  like any plain field (2026-12-10). A dataclass behind a `NewType`, or inside a
+  TypedDict field or its `extra_items`, falls back too, since validation builds it
+  there (2026-12-11). An `X | None` builds `X` and passes a `None` through, so a
   `dict[str, int] | None` passes its dict through unvalidated.
 - **TypedDicts.** `TypedDictSchema.construct` reads nothing field by field. A
   TypedDict is a plain dict at runtime, so it returns the trusted input unchanged.

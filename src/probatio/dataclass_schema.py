@@ -2001,22 +2001,27 @@ def _mentions_dataclass(
 def _typeddict_mentions_dataclass(
     annotation: TypingAny, seen: frozenset[TypingAny]
 ) -> bool:
-    """Whether ``annotation`` is a TypedDict with a dataclass in one of its fields.
+    """Whether ``annotation`` is a TypedDict with a dataclass in its values.
 
-    Validation builds a dataclass nested in a TypedDict field, so the trusted
-    constructor must not pass that dict through untouched. A TypedDict whose hints
-    do not resolve is assumed to hide one, which only costs a fallback.
+    Validation builds a dataclass nested in a TypedDict field or in its PEP 728
+    ``extra_items``, so the trusted constructor must not pass that dict through
+    untouched. A TypedDict whose types do not resolve is assumed to hide one, which
+    only costs a fallback.
     """
     typeddict = _typeddict_class(annotation)
     if typeddict is None or typeddict in seen:
         return False
 
     try:
-        hints = get_type_hints(typeddict, include_extras=True)
+        values = list(get_type_hints(typeddict, include_extras=True).values())
+        extra_items = _declared_extra_items(typeddict, {})
     except Exception:  # noqa: BLE001 - any resolution failure means "cannot tell"
         return True
+    if extra_items is not _UNDECLARED and extra_items is not _CLOSED:
+        values.append(extra_items)
+
     seen = seen | {typeddict}
-    return any(_mentions_dataclass(hint, seen) for hint in hints.values())
+    return any(_mentions_dataclass(value, seen) for value in values)
 
 
 def _may_accept_dict(annotation: TypingAny) -> bool:
