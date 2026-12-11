@@ -6560,6 +6560,26 @@ _CONVERTER_AFTER_A_PART = {
         {"type": "string", "minLength": 2},
         ["8080", "0", "1", 8080],
     ),
+    "first in a nested All after a type": (
+        All(str, All(object, probatio.Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All after a bound": (
+        All(str, All(probatio.Length(), probatio.Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All after an empty All": (
+        All(str, All(All(), probatio.Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All in an Any branch": (
+        All(str, probatio.Any(All(probatio.Length(), probatio.Coerce(int)), float)),
+        {"type": "string", "anyOf": [{}, {"type": "number"}]},
+        ["8", "x", 8, 8.5],
+    ),
 }
 
 
@@ -6798,3 +6818,239 @@ def test_a_converter_branch_first_in_a_someof_renders_its_target(version: str) -
     assert to_openapi(schema, openapi_version=version, strict=True) == {
         "allOf": [{"type": "integer"}, {"type": "integer"}]
     }
+
+
+def _passes_on(value: object) -> object:
+    """Hand the value on unchanged, like an unannotated Home Assistant helper."""
+    return value
+
+
+# An ``All`` with a converter in a list item or mapping value of a part after
+# another one, what it renders as, and values to try. The part and every part
+# after it are left out, as for a converter in the part itself.
+_CONTAINER_CONVERTER_CUTS = {
+    "list item after a list": (
+        All([str], [probatio.Coerce(int)]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8], []],
+    ),
+    "mapping value after a mapping": (
+        All({"a": str}, {"a": probatio.Coerce(int)}),
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        [{"a": "8"}, {"a": "x"}, {"a": 8}, {}],
+    ),
+    "list item with a length after it": (
+        All(list, [probatio.Coerce(int)], probatio.Length(min=1)),
+        {"type": "array", "items": {}},
+        [["8"], [], [8], "8"],
+    ),
+    "list item after a list of several": (
+        All([str, int], [probatio.Coerce(int)]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        },
+        [["8", 8], ["x"], []],
+    ),
+    "list of several with a converter first": (
+        All([probatio.Coerce(int), str], [int]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        },
+        [["8"], ["x"], [8]],
+    ),
+    "nested list item": (
+        All([[str]], [[probatio.Coerce(int)]]),
+        {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        [[["8"]], [["x"]], [[8]]],
+    ),
+    "list item converting inside": (
+        All([All(str, probatio.Coerce(int))], [int]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+    "value of a type key": (
+        All({str: str}, {str: probatio.Coerce(int)}),
+        {"type": "object", "additionalProperties": {"type": "string"}},
+        [{"a": "8"}, {"a": "x"}, {"a": 8}],
+    ),
+    "list item converting after a part that renders nothing": (
+        All([str], [All(All(), probatio.Coerce(int))]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONTAINER_CONVERTER_CUTS.values(),
+    ids=list(_CONTAINER_CONVERTER_CUTS),
+)
+def test_a_converter_in_a_container_part_ends_the_all(
+    node: object, expected: object, values: list[object], version: str
+) -> None:
+    """The parts before the container render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert canonical_openapi(document) == canonical_openapi(expected)
+    for value in values:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All([probatio.Coerce(int)], [int]),
+            {"type": "array", "items": {"type": "integer"}},
+        ),
+        (
+            All([probatio.Coerce(int)], probatio.Length(min=1)),
+            {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        ),
+    ],
+    ids=["list before a list", "list before a length"],
+)
+def test_a_container_converting_first_renders_its_target(
+    node: object, expected: object, version: str
+) -> None:
+    """A first container whose items convert first renders its target and what follows."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(_passes_on, [probatio.Coerce(int)]),
+            {"type": "array", "items": {"type": "integer"}},
+        ),
+        (
+            All(_passes_on, [Schema({"x": probatio.Coerce(int)})]),
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            },
+        ),
+        (All(_passes_on, probatio.Coerce(int)), {"type": "integer"}),
+    ],
+    ids=["list after a callable", "nested Schema after a callable", "bare"],
+)
+def test_a_converter_after_an_unknown_callable_still_sees_the_input(
+    node: object, expected: object, version: str
+) -> None:
+    """A callable taken to pass its value on describes nothing, so nothing is cut."""
+    document = to_openapi(Schema(node), openapi_version=version, strict=True)
+
+    assert document == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_in_a_container_stays(
+    version: str, *, strict: bool
+) -> None:
+    """A claimed converter inside a container part is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_openapi(
+        Schema(All([str], [probatio.Coerce(int)])),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == {
+        "allOf": [
+            {"type": "array", "items": {"type": "string"}},
+            {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+$"}},
+        ]
+    }
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(str, All(object, probatio.Coerce(int))),
+            {"type": "string", "pattern": "^[0-9]+$"},
+        ),
+        (
+            All([str], [All(All(), probatio.Coerce(int))]),
+            {
+                "allOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {
+                        "type": "array",
+                        "items": {"type": "string", "pattern": "^[0-9]+$"},
+                    },
+                ]
+            },
+        ),
+    ],
+    ids=["first in a nested All", "first in a nested All in a list"],
+)
+def test_a_custom_answer_for_a_converter_in_a_nested_all_stays(
+    node: object, expected: object, version: str, *, strict: bool
+) -> None:
+    """A claimed converter a nested All would cut is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_openapi(
+        Schema(node),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == expected
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_after_a_bound_at_the_root_renders_its_target(version: str) -> None:
+    """A bare length bound describes nothing, so the converter after it still sees the input."""
+    schema = Schema(All(probatio.Length(), probatio.Coerce(int)))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "type": "integer"
+    }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_converter_under_a_forbidden_key_is_never_reached(
+    version: str, *, strict: bool
+) -> None:
+    """The value of a forbidden key is never validated, so it cuts nothing."""
+    schema = Schema(All(dict, {probatio.Forbidden("x"): probatio.Coerce(int)}))
+    document = to_openapi(schema, openapi_version=version, strict=strict)
+
+    forbidden = {"not": {}} if version == "3.0" else False
+    assert document == {
+        "type": "object",
+        "properties": {"x": forbidden},
+        "additionalProperties": False,
+    }
+    for value in ({}, {"x": "8"}, {"y": 1}):
+        assert _validates(document, version, value) is _accepts(schema, value), value

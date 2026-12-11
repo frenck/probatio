@@ -60,6 +60,35 @@ same kind of point and was not treated as one.
   string. A `Maybe` hands on `None` or what it wraps, so it counts as what it
   wraps: `Maybe(Coerce(int))` first in an `All` keeps its rendering.
   Branches without a converter change nothing.
+- A list or mapping part is the same pipeline one level down (2026-12-11).
+  Every item of a list runs through its element, and every value of a mapping
+  through the value schema of the key that took its name, so a part with a
+  converter there converts first or later as that element or value does:
+  `All([str], [Coerce(int)])` is an array of strings, and
+  `All({"a": str}, {"a": Coerce(int)})` an object whose `a` is a string, both
+  reported. `All([Coerce(int)], [int])` keeps its array of integers. A list of
+  several elements tries them in turn, so it counts as an `Any` of them. A
+  key that converts the name may make two names one, so a mapping with one
+  is cut after, whatever comes next. Nested containers follow the same rule.
+  Where the rule cuts, the parts after are left out whole, even one like
+  `Length` that the per-item view would keep, so
+  `All(list, [Coerce(int)], Length(min=1))` is a plain array. Precise where
+  each item or value runs through one schema, conservative everywhere else.
+- A part that rendered as nothing describes nothing a converter could
+  contradict. A converter after only such parts, like an unknown callable
+  taken to hand on what it got, still describes the input, so nothing is cut:
+  Home Assistant's `All(cv.ensure_list, [vol.Coerce(int)])` stays an array of
+  integers. What counts is what came before, not where the converter sits. A
+  nested `All` that sees a value the enclosing one already described counts
+  that as a part before it, through a `Msg`, a `Maybe` or the branches of an
+  `Any`: `All(str, All(Length(), Coerce(int)))` accepts `"8080"`, so it is a
+  string, reported, while `All(Length(), Coerce(int))` alone stays an integer.
+  The items and values of a container count the same way: once a part may
+  have said something about them, a later part whose items convert is cut, so
+  `All([str], [All(All(), Coerce(int))])` is an array of strings. Only types,
+  bounds and plain callables are taken to say nothing about them.
+- The value of a `Forbidden` key is never validated, so a converter there
+  changes nothing: `All(dict, {Forbidden("x"): Coerce(int)})` is cut nowhere.
 - A `custom_serializer` answer for a converter, or for any node on the way to
   it (the `Msg` around it, the `All` holding it), is the caller's rendering of
   what it does, so it stays and nothing is cut. The encoders ask about those
@@ -89,7 +118,3 @@ same kind of point and was not treated as one.
 - Other validators that change the value (`Clamp`, `Boolean`, `Lower`) are not
   converters under this rule, and render as they did. Widening the rule to them
   is a later decision, made on its own evidence.
-- A converter inside a container element is not followed. For example,
-  `All([str], [Coerce(int)])` accepts `["8"]`, yet its item schemas still merge
-  into one nothing satisfies. Following converters into list items and mapping
-  values is the same rule one level down, left for a later change.

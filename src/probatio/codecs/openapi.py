@@ -81,6 +81,7 @@ from probatio.codecs._shared import (
     first_branch_converting,
     first_part_dropping_keys,
     first_part_reshaping_list,
+    follows_a_part,
     forbid_listed_names,
     forbids_every_other_name,
     hoisted_reference,
@@ -1965,7 +1966,8 @@ def _oa_all(
             _oa_all_part, custom=custom, version=version, extra=extra, chain=chain
         ),
         widen=_open,
-        after_a_part=head is not None,
+        after_a_part=head is not None or follows_a_part(node),
+        items_described=items_head is not None or claimed is not None,
     )
     if claimed is not None:
         parts.insert(0, claimed)
