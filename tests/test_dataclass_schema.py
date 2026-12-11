@@ -49,7 +49,11 @@ from probatio import (
     to_json_schema,
 )
 from probatio import Any as AnyOf
-from probatio.dataclass_schema import _build_discriminant, _literal_tags
+from probatio.dataclass_schema import (
+    _build_discriminant,
+    _literal_tags,
+    _mentions_dataclass,
+)
 from probatio.humanize import humanize_error
 
 _TypeVarT = TypeVar("_TypeVarT")
@@ -949,6 +953,57 @@ class _Loc:
     y: int
 
 
+# Places a dataclass hides from a plain look at the annotation: behind a NewType,
+# or in a TypedDict field. Module level, so the hints resolve.
+_WrappedLoc = NewType("_WrappedLoc", _Loc)
+
+
+class _LocHolder(TypedDict):
+    loc: _Loc
+
+
+class _NoLocHolder(TypedDict):
+    name: str
+
+
+class _SelfHolder(TypedDict):
+    child: _SelfHolder | None
+
+
+class _BrokenHolder(TypedDict):
+    loc: _NoSuchName  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclass
+class _ViaNewType:
+    value: _WrappedLoc
+
+
+@dataclass
+class _ViaNewTypeUnion:
+    value: int | _WrappedLoc
+
+
+@dataclass
+class _ViaNewTypeOptional:
+    value: _WrappedLoc | None
+
+
+@dataclass
+class _ViaNewTypeList:
+    value: list[_WrappedLoc]
+
+
+@dataclass
+class _ViaTypedDict:
+    value: _LocHolder
+
+
+@dataclass
+class _ViaTypedDictUnion:
+    value: int | _LocHolder
+
+
 @dataclass
 class _Rec:
     name: str
@@ -1109,6 +1164,45 @@ def test_construct_fast_builds_a_recursive_alias_without_a_dataclass() -> None:
 
     data = {"body": {"a": [1, "b", None]}}
     assert schema.construct(data) == schema(data)
+
+
+@pytest.mark.parametrize(
+    ("cls", "data"),
+    [
+        (_ViaNewType, {"value": {"x": 1, "y": 2}}),
+        (_ViaNewTypeUnion, {"value": {"x": 1, "y": 2}}),
+        (_ViaNewTypeOptional, {"value": {"x": 1, "y": 2}}),
+        (_ViaNewTypeList, {"value": [{"x": 1, "y": 2}]}),
+        (_ViaTypedDict, {"value": {"loc": {"x": 1, "y": 2}}}),
+        (_ViaTypedDictUnion, {"value": {"loc": {"x": 1, "y": 2}}}),
+    ],
+)
+def test_construct_builds_a_dataclass_behind_a_newtype_or_typeddict(
+    cls: type, data: dict[str, Any]
+) -> None:
+    """A dataclass behind a NewType or in a TypedDict field is built, not passed on."""
+    schema = DataclassSchema(cls)
+    assert repr(schema.construct(data)) == repr(schema(data))
+
+
+def test_construct_fast_builds_a_typeddict_without_a_dataclass() -> None:
+    """A TypedDict field holding no dataclass, recursive or not, passes through."""
+
+    @dataclass
+    class Holder:
+        plain: _NoLocHolder
+        nested: _SelfHolder
+
+    schema = DataclassSchema(Holder)
+    assert schema._fast_constructor() is not None
+
+    data = {"plain": {"name": "a"}, "nested": {"child": {"child": None}}}
+    assert schema.construct(data) == schema(data)
+
+
+def test_construct_assumes_a_dataclass_in_an_unresolvable_typeddict() -> None:
+    """A TypedDict whose hints do not resolve may hide a dataclass, so it falls back."""
+    assert _mentions_dataclass(_BrokenHolder)
 
 
 def test_construct_falls_back_for_a_union_with_a_type_variable() -> None:

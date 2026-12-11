@@ -81,6 +81,7 @@ from typing import (
     Literal,
     LiteralString,
     Never,
+    NewType,
     NoReturn,
     NotRequired,
     Self,
@@ -1976,9 +1977,11 @@ def _mentions_dataclass(
 ) -> bool:
     """Whether a dataclass type appears (or may hide) anywhere in ``annotation``.
 
-    Wrappers are looked through with ``_unwrap``. A ``TypeVar`` may stand for a
-    dataclass, so it counts. ``seen`` holds the aliases already being explored, so a
-    recursive alias ends instead of looping.
+    Wrappers are looked through with ``_unwrap``, a ``NewType`` is followed to the
+    type it wraps, and a TypedDict is searched through its fields, the same places
+    validation goes to build a dataclass. A ``TypeVar`` may stand for a dataclass,
+    so it counts. ``seen`` holds the aliases and TypedDicts already being explored,
+    so a recursive one ends instead of looping.
     """
     unwrapped = _unwrap(annotation)
     if any(key in seen for key in unwrapped.aliases):
@@ -1986,8 +1989,34 @@ def _mentions_dataclass(
     base = unwrapped.base
     if _dataclass_class(base) is not None or isinstance(base, TypeVar):
         return True
+
     seen = seen | set(unwrapped.aliases)
+    if isinstance(base, NewType):
+        return _mentions_dataclass(base.__supertype__, seen)
+    if _typeddict_mentions_dataclass(base, seen):
+        return True
     return any(_mentions_dataclass(arg, seen) for arg in get_args(base))
+
+
+def _typeddict_mentions_dataclass(
+    annotation: TypingAny, seen: frozenset[TypingAny]
+) -> bool:
+    """Whether ``annotation`` is a TypedDict with a dataclass in one of its fields.
+
+    Validation builds a dataclass nested in a TypedDict field, so the trusted
+    constructor must not pass that dict through untouched. A TypedDict whose hints
+    do not resolve is assumed to hide one, which only costs a fallback.
+    """
+    typeddict = _typeddict_class(annotation)
+    if typeddict is None or typeddict in seen:
+        return False
+
+    try:
+        hints = get_type_hints(typeddict, include_extras=True)
+    except Exception:  # noqa: BLE001 - any resolution failure means "cannot tell"
+        return True
+    seen = seen | {typeddict}
+    return any(_mentions_dataclass(hint, seen) for hint in hints.values())
 
 
 def _may_accept_dict(annotation: TypingAny) -> bool:
@@ -2116,7 +2145,8 @@ def _value_expr(  # noqa: PLR0911 - a dispatch with one return per value shape
     if origin is TypingUnion or origin is types.UnionType:
         return _union_expr(annotation, var, namespace, building, tag)
     if _mentions_dataclass(annotation):
-        return None  # a tuple, set, or dict hiding a dataclass: left to validation
+        # A tuple, set, dict, NewType, or TypedDict hiding a dataclass: validate it.
+        return None
     return var  # a plain value is trusted as-is
 
 
