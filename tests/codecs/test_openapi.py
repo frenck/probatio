@@ -191,10 +191,14 @@ def build(lib: Any) -> dict[str, Any]:
 # branch; the oracle leaves them bare, which lets a string through. A tuple of
 # mixed types (``tuple[int, str]``) declares no single item type and renders a plain
 # array; the oracle renders an array of its first type, rejecting the declared
-# ``str``. They are asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
-# covers them property-based.
+# ``str``. ``All(dict, int)`` keeps both types in an ``allOf`` nothing satisfies,
+# as no value is both; the oracle drops the open object and renders ``integer``,
+# which accepts the ``1`` the schema rejects. They are asserted directly below,
+# and the behavioral oracle in ``test_openapi_oracle.py`` covers them
+# property-based.
 _DIVERGING = frozenset(
     {
+        "all_open",
         "any_three",
         "any_open",
         "any_open_nullable",
@@ -6399,3 +6403,213 @@ def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
 
     with pytest.raises(probatio.SchemaError, match="per-key extra= callable"):
         to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+
+_OPEN_OBJECT = {"type": "object", "additionalProperties": True}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(dict), _OPEN_OBJECT),
+        (All(dict, probatio.Length(min=1)), {**_OPEN_OBJECT, "minProperties": 1}),
+        (All(probatio.Length(min=1), dict), {**_OPEN_OBJECT, "minProperties": 1}),
+        (All(dict, int), {"allOf": [_OPEN_OBJECT, {"type": "integer"}]}),
+        (
+            All(dict, probatio.Range(min=1)),
+            {"allOf": [_OPEN_OBJECT, {"type": "number", "minimum": 1}]},
+        ),
+        (
+            All(dict, {"a": int}),
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+        ),
+    ],
+    ids=[
+        "alone",
+        "before a length",
+        "after a length",
+        "beside an integer",
+        "beside a range",
+        "beside a mapping",
+    ],
+)
+def test_a_dict_part_types_the_all(
+    node: object, expected: object, version: str
+) -> None:
+    """A ``dict`` part is the object it says, and only a mapping beside it absorbs it."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_dict_part_beside_an_integer_takes_nothing(version: str) -> None:
+    """``All(dict, int)`` accepts no value, and neither does its document."""
+    schema = Schema(All(dict, int))
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in ({}, {"a": 1}, 1, "s", [1], None):
+        assert not _accepts(schema, value)
+        assert not _validates(document, version, value)
+
+
+def _described_coerce(value: object) -> int:
+    """Convert a value to an integer, described to the encoders as ``Coerce(int)``."""
+    return int(value)  # type: ignore[call-overload]
+
+
+_described_coerce.__probatio_encode_as__ = probatio.Coerce(int)  # type: ignore[attr-defined]
+
+
+# An ``All`` with a converter after another part, what it renders as, and values
+# to try. The converter and every part after it are left out.
+_CONVERTER_AFTER_A_PART = {
+    "Coerce(int) after str": (
+        All(str, probatio.Coerce(int)),
+        {"type": "string"},
+        ["8080", "x", 8080, None],
+    ),
+    "Coerce(dict) after list": (
+        All(list, probatio.Coerce(dict)),
+        {"type": "array", "items": {}},
+        [[("a", 1)], [1], {"a": 1}, "ab"],
+    ),
+    "in a Msg": (
+        All(str, probatio.Msg(probatio.Coerce(int), "not a number")),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All": (
+        All(str, All(probatio.Coerce(int), probatio.Range(min=1))),
+        {"type": "string"},
+        ["8080", "0", "x", 8080],
+    ),
+    "described": (
+        All(str, _described_coerce),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "with parts after it": (
+        All(str, probatio.Length(min=2), probatio.Coerce(int), probatio.Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONVERTER_AFTER_A_PART.values(),
+    ids=list(_CONVERTER_AFTER_A_PART),
+)
+def test_a_converter_after_another_part_ends_the_all(
+    node: object, expected: object, values: list[object], version: str
+) -> None:
+    """The parts before the converter render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert canonical_openapi(document) == canonical_openapi(expected)
+    for value in values:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_after_a_leading_ensure_list_ends_the_all(version: str) -> None:
+    """The leading ``EnsureList`` is a part before the converter, so the converter is cut."""
+    schema = Schema(All(probatio.EnsureList(str), probatio.Coerce(tuple)))
+
+    assert to_openapi(schema, openapi_version=version) == to_openapi(
+        Schema(probatio.EnsureList(str)), openapi_version=version
+    )
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(probatio.Coerce(int), probatio.Range(min=1)),
+            {"type": "integer", "minimum": 1},
+        ),
+        (All(probatio.Coerce(dict), dict), _OPEN_OBJECT),
+        (
+            All(probatio.Msg(probatio.Coerce(int), "bad"), probatio.Range(min=1)),
+            {"type": "integer", "minimum": 1},
+        ),
+        (All(probatio.Coerce(int)), {"type": "integer"}),
+    ],
+    ids=["before a range", "before a dict", "in a Msg", "alone"],
+)
+def test_a_converter_first_renders_its_target(
+    node: object, expected: object, version: str
+) -> None:
+    """A converter that sees the input renders its target and the parts after it."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_plain_callable_after_a_part_is_no_converter(version: str) -> None:
+    """A callable the encoders know nothing about hands its value on, so nothing is cut."""
+
+    def string(value: str) -> str:
+        """Pass a string on, the way Home Assistant's ``cv.string`` does."""
+        return str(value)
+
+    document = to_openapi(
+        Schema(All(str, string)), openapi_version=version, strict=True
+    )
+
+    assert document == {"type": "string"}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_custom_answer_for_a_converter_part_stays(version: str) -> None:
+    """A serializer's answer for the converter is its rendering, so nothing is cut."""
+
+    def serializer(node: object) -> object:
+        """Render a Coerce(int) as the digit strings it takes."""
+        if isinstance(node, probatio.Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    document = to_openapi(
+        Schema(All(str, probatio.Coerce(int))),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=True,
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_branch_after_another_ends_a_someof(version: str) -> None:
+    """When every branch passes in turn, a converter after another one ends the allOf."""
+    schema = Schema(probatio.SomeOf([str, probatio.Coerce(int)], min_valid=2))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _validates(document, version, "8080")
+    with pytest.raises(probatio.SchemaError, match="a converter after another branch"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_branch_first_in_a_someof_renders_its_target(version: str) -> None:
+    """A converter as the first branch sees the input, so every branch renders."""
+    schema = Schema(probatio.SomeOf([probatio.Coerce(int), int], min_valid=2))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "allOf": [{"type": "integer"}, {"type": "integer"}]
+    }

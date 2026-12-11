@@ -6740,3 +6740,197 @@ def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
 
     with pytest.raises(SchemaError, match="per-key extra= callable"):
         to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(dict), {"type": "object"}),
+        (All(dict, Length(min=1)), {"type": "object", "minProperties": 1}),
+        (All(Length(min=1), dict), {"type": "object", "minProperties": 1}),
+        (All(dict, int), {"allOf": [{"type": "object"}, {"type": "integer"}]}),
+        (
+            All(dict, Range(min=1)),
+            {"allOf": [{"type": "object"}, {"type": "number", "minimum": 1}]},
+        ),
+    ],
+    ids=[
+        "alone",
+        "before a length",
+        "after a length",
+        "beside an integer",
+        "beside a range",
+    ],
+)
+def test_a_dict_part_types_the_all(node: object, expected: object) -> None:
+    """A ``dict`` part is the object it says, as ``to_openapi`` renders it too."""
+    assert to_json_schema(Schema(node), strict=True) == expected
+
+
+def _described_coerce(value: object) -> int:
+    """Convert a value to an integer, described to the encoders as ``Coerce(int)``."""
+    return int(value)  # type: ignore[call-overload]
+
+
+_described_coerce.__probatio_encode_as__ = Coerce(int)  # type: ignore[attr-defined]
+
+
+# An ``All`` with a converter after another part, what it renders as, and values
+# to try. The converter and every part after it are left out.
+_CONVERTER_AFTER_A_PART = {
+    "Coerce(int) after str": (
+        All(str, Coerce(int)),
+        {"type": "string"},
+        ["8080", "x", 8080, None],
+    ),
+    "Coerce(dict) after list": (
+        All(list, Coerce(dict)),
+        {"type": "array"},
+        [[("a", 1)], [1], {"a": 1}, "ab"],
+    ),
+    "in a Msg": (
+        All(str, Msg(Coerce(int), "not a number")),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All": (
+        All(str, All(Coerce(int), Range(min=1))),
+        {"type": "string"},
+        ["8080", "0", "x", 8080],
+    ),
+    "described": (
+        All(str, _described_coerce),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "with parts after it": (
+        All(str, Length(min=2), Coerce(int), Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONVERTER_AFTER_A_PART.values(),
+    ids=list(_CONVERTER_AFTER_A_PART),
+)
+def test_a_converter_after_another_part_ends_the_all(
+    node: object, expected: object, values: list[object]
+) -> None:
+    """The parts before the converter render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert document == expected
+    for value in values:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_after_a_leading_ensure_list_ends_the_all() -> None:
+    """The leading ``EnsureList`` is a part before the converter, so the converter is cut."""
+    schema = Schema(All(EnsureList(str), Coerce(tuple)))
+
+    assert to_json_schema(schema) == to_json_schema(Schema(EnsureList(str)))
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(Coerce(int), Range(min=1)), {"type": "integer", "minimum": 1}),
+        (All(Coerce(dict), dict), {"type": "object"}),
+        (All(Msg(Coerce(int), "bad"), Range(min=1)), {"type": "integer", "minimum": 1}),
+        (All(Coerce(int)), {"type": "integer"}),
+    ],
+    ids=["before a range", "before a dict", "in a Msg", "alone"],
+)
+def test_a_converter_first_renders_its_target(node: object, expected: object) -> None:
+    """A converter that sees the input renders its target and the parts after it."""
+    assert to_json_schema(Schema(node), strict=True) == expected
+
+
+def test_a_plain_callable_after_a_part_is_no_converter() -> None:
+    """A callable the encoders know nothing about hands its value on, so nothing is cut."""
+
+    def string(value: str) -> str:
+        """Pass a string on, the way Home Assistant's ``cv.string`` does."""
+        return str(value)
+
+    schema = Schema(All(str, string))
+    with pytest.raises(SchemaError) as refused:
+        to_json_schema(schema, strict=True)
+
+    assert to_json_schema(schema) == {"type": "string"}
+    assert "a converter after another part" not in str(refused.value)
+
+
+def test_a_custom_answer_for_a_converter_part_stays() -> None:
+    """A serializer's answer for the converter is its rendering, so nothing is cut."""
+
+    def serializer(node: object) -> object:
+        """Render a Coerce(int) as the digit strings it takes."""
+        if isinstance(node, Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(str, Coerce(int))), custom_serializer=serializer, strict=True
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+
+
+def test_a_unique_after_a_cut_converter_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The items a cut converter hands on are never followed, so ``Unique`` cannot vouch."""
+    reasons: list[str] = []
+    monkeypatch.setattr(encoder_module, "_imprecise", reasons.append)
+
+    document = to_json_schema(Schema(All(All([str], Coerce(list)), Unique())))
+
+    assert UNIQUE_REASON in reasons
+    assert document == {
+        "type": "array",
+        "items": {"type": "string"},
+        "uniqueItems": True,
+    }
+
+
+def test_a_converter_branch_after_another_ends_a_someof() -> None:
+    """When every branch passes in turn, a converter after another one ends the allOf."""
+    schema = Schema(SomeOf([str, Coerce(int)], min_valid=2))
+    document = to_json_schema(schema)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _document_validates(document, "8080")
+    with pytest.raises(SchemaError, match="a converter after another branch"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_branch_before_dropped_keys_ends_a_someof_first() -> None:
+    """The earlier of a converter and a branch that drops keys decides where it ends."""
+    schema = Schema(
+        SomeOf([dict, Coerce(dict), {"x": int}, {"y": int}], min_valid=4),
+        extra=REMOVE_EXTRA,
+    )
+
+    assert to_json_schema(schema) == {"allOf": [{"type": "object"}]}
+    with pytest.raises(SchemaError, match="a converter after another branch"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_branch_first_in_a_someof_renders_its_target() -> None:
+    """A converter as the first branch sees the input, so every branch renders."""
+    schema = Schema(SomeOf([Coerce(int), int], min_valid=2))
+
+    assert to_json_schema(schema, strict=True) == {
+        "allOf": [{"type": "integer"}, {"type": "integer"}]
+    }

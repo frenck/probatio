@@ -67,6 +67,7 @@ from probatio.validators import (
     Base64,
     ByteLength,
     Clamp,
+    Coerce,
     CreditCard,
     DataURI,
     Date,
@@ -177,6 +178,7 @@ def pipeline_parts(
     *,
     render: Callable[[Any], dict[str, Any]],
     widen: Callable[[str], dict[str, Any]],
+    after_a_part: bool,
 ) -> list[dict[str, Any]]:
     """Render the parts of an ``All`` in order, up to one whose output is unknown.
 
@@ -187,16 +189,27 @@ def pipeline_parts(
     would reject it. Those parts are left out. The open part reports the
     widening, so leaving them out needs no report of its own.
 
+    A converter (see ``converts``) that comes after another part ends the
+    pipeline the same way. It renders as the form it converts to, which a value
+    may take when the converter is the first to see it. After another part, the
+    parts before it describe the input and its target describes the output, and
+    no value need be both: ``All(str, Coerce(int))`` accepts ``"8080"``, and
+    no string is also an integer. The parts before it stay, and
+    it and the parts after it are left out, reported as one widening.
+    ``after_a_part`` says the encoder rendered a part before ``parts`` already,
+    so a converter first among them comes after one too.
+
     A custom serializer's answer for such a part is the caller's rendering of
     what it does, so the parts after it stay. ``render`` converts any other part
     and ``widen`` is the encoder's report of a widening. A part is judged by what
     it renders as (see ``encoded_as``), so a described part is its description.
     """
     rendered: list[dict[str, Any]] = []
-    for part in parts:
+    for index, part in enumerate(parts):
         effective = encoded_as(part)
         base = overridden_base(effective)
-        if base is None:
+        converts_late = (index > 0 or after_a_part) and converts(part)
+        if base is None and not converts_late:
             rendered.append(render(part))
             continue
 
@@ -207,7 +220,10 @@ def pipeline_parts(
             rendered.append(claimed)
             continue
 
-        rendered.append(widen(overridden_call(effective, base)))
+        if base is not None:
+            rendered.append(widen(overridden_call(effective, base)))
+        else:
+            rendered.append(widen("a converter after another part of an All"))
         break
 
     return rendered
@@ -1326,6 +1342,45 @@ def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | No
     return None
 
 
+def converts(node: Any) -> bool:
+    """Whether ``node`` hands on a value converted to another type.
+
+    That is a ``Coerce``, also inside a ``Msg``, which only swaps the message,
+    or first in an ``All``, which hands its own first part the value. A
+    described node is its description. Any other callable is taken to hand on
+    the value it got, as the encoders render it: ``cv.string`` stays a part
+    like ``str``.
+    """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return converts(description)
+
+    if isinstance(node, Coerce):
+        return True
+
+    if isinstance(node, Msg):
+        return converts(node.validator)
+
+    return (
+        isinstance(node, All) and bool(node.validators) and converts(node.validators[0])
+    )
+
+
+def first_branch_converting(branches: list[Any]) -> int | None:
+    """Return where a ``SomeOf`` first has a converter after another branch, or None.
+
+    Each branch that passes hands its output to the next, as the parts of an
+    ``All`` do, so a converter there ends what the branches before it describe
+    (see ``pipeline_parts``). A converter first sees the input, so it never counts.
+    """
+    for index, branch in enumerate(branches[1:], start=1):
+        if converts(branch):
+            return index
+
+    return None
+
+
 def _wraps_in_list(node: Any) -> bool:
     """Whether ``node`` hands on its value wrapped by an ``EnsureList``.
 
@@ -1381,7 +1436,7 @@ def _drops_items(node: Any) -> bool:
     )
 
 
-def some_of_after_dropped_keys(
+def some_of_as_a_pipeline(
     node: SomeOf,
     branches: list[dict[str, Any]],
     extra: ExtraPolicy,
@@ -1403,14 +1458,25 @@ def some_of_after_dropped_keys(
     one needs some branch to accept the input, which is ``anyOf``. Both are
     wider than the validator, and reported through ``widen``. A count of zero
     has no such bound and is left to the plain rendering, which opens it.
+
+    A converter after another branch ends what ``allOf`` can say the same way it
+    ends an ``All`` (see ``pipeline_parts``): when every branch has to pass, the
+    branches before it render and it and the rest are left out. Under any other
+    count a converter renders as its target, as it does on its own.
     """
-    cut = first_part_dropping_keys(node.validators, extra)
     count = len(branches)
+    every = node.min_valid == node.max_valid == count
+    converted = first_branch_converting(node.validators) if every else None
+    cut = first_part_dropping_keys(node.validators, extra)
+    if converted is not None and (cut is None or converted <= cut):
+        widen("a converter after another branch of a SomeOf")
+        return {"allOf": branches[:converted]}
+
     at_least_one = node.min_valid == 1 and node.max_valid == count
     if cut is None or node.min_valid == 0 or at_least_one:
         return None
 
-    if node.min_valid == node.max_valid == count:
+    if every:
         widen("the branches of a SomeOf after one that drops keys")
         return {"allOf": branches[: cut + 1]}
 
