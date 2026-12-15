@@ -443,6 +443,10 @@ Probatio does.
   input carried (the `__config_file__` and `__line__` slots of a
   `NodeDictClass`) are not copied over, in either library. A strict superset, so
   existing dict code is unaffected.
+- **An `Object` schema on a class with a single string slot
+  (`__slots__ = "name"`).** voluptuous reads the string as one slot per character
+  and fails with an `AttributeError`. Probatio reads it as the one slot it names,
+  the way Python does.
 - **A callable validator raising `ValueError("reason")`.** voluptuous reports a
   bare "not a valid value", dropping the reason. Probatio appends it: "not a valid
   value: reason". A `ValueError` with no message stays bare.
