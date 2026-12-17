@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import sys
 import warnings
@@ -15,6 +16,7 @@ from probatio._vol_shim.schema_builder import _compile_scalar
 from probatio.compat import install_as_voluptuous
 
 if TYPE_CHECKING:
+    import types
     from collections.abc import Iterator
 
 _VOLUPTUOUS_KEYS = [
@@ -228,3 +230,102 @@ def test_subclass_call_raising_value_error_matches_voluptuous() -> None:
         return type(error).__name__, [str(segment) for segment in error.path]
 
     assert outcome(probatio) == outcome(voluptuous)
+
+
+# Annotations that say nothing to a caller: a parameter voluptuous types like this
+# has no narrower contract for probatio to keep.
+_UNTYPED_ANNOTATIONS = frozenset(
+    {"Any", "Any | None", "Optional[Any]", "Schemable", "'Schemable'", "_empty"}
+)
+# Where probatio stays at ``Any`` against a narrower voluptuous annotation, on purpose.
+_LOOSER_THAN_VOLUPTUOUS = {
+    # voluptuous says ``object``, which accepts exactly what ``Any`` accepts.
+    ("Object", "cls"),
+}
+# The methods besides ``__init__`` whose signatures are part of the shared surface.
+_COMPARED_METHODS = ("__call__", "extend", "infer", "prepend", "add")
+
+
+def _annotation_text(annotation: object) -> str:
+    """Render an annotation as comparable text, with no ``typing.`` prefix or quotes."""
+    if annotation is inspect.Parameter.empty:
+        return "_empty"
+    return str(annotation).replace("typing.", "").strip("'")
+
+
+def _shared_signatures(
+    voluptuous: types.ModuleType,
+) -> Iterator[tuple[str, inspect.Signature, inspect.Signature]]:
+    """Yield ``(label, voluptuous signature, probatio signature)`` across the surface."""
+    from probatio._vol_shim import _surface  # noqa: PLC0415
+
+    for name in sorted(_surface.TOP):
+        theirs, ours = getattr(voluptuous, name), getattr(probatio, name)
+        if not callable(theirs):
+            continue
+
+        pairs = [(name, theirs, ours)]
+        if inspect.isclass(theirs):
+            pairs = [(name, theirs.__init__, ours.__init__)]
+            pairs.extend(
+                (f"{name}.{method}", getattr(theirs, method), getattr(ours, method))
+                for method in _COMPARED_METHODS
+                if method in vars(theirs) and hasattr(ours, method)
+            )
+
+        for label, their_function, our_function in pairs:
+            try:
+                signatures = (
+                    inspect.signature(their_function),
+                    inspect.signature(our_function),
+                )
+            except (TypeError, ValueError):
+                # A builtin slot, or a marker instance (``Self``) that is not a
+                # function, has no signature to compare.
+                continue
+            yield label, *signatures
+
+
+@pytest.mark.usefixtures("_restore_voluptuous")
+def test_no_annotation_is_looser_than_voluptuous() -> None:
+    """No shared parameter or return is ``Any`` in probatio where voluptuous is narrower."""
+    # Drop any shim registration so the real voluptuous loads from disk.
+    for key in [
+        k for k in sys.modules if k == "voluptuous" or k.startswith("voluptuous.")
+    ]:
+        del sys.modules[key]
+    voluptuous = pytest.importorskip("voluptuous")
+
+    looser = []
+    allowed = set()
+    for label, theirs, ours in _shared_signatures(voluptuous):
+        our_parameters = list(ours.parameters.values())
+        for position, their_parameter in enumerate(theirs.parameters.values()):
+            their_text = _annotation_text(their_parameter.annotation)
+            if their_parameter.name == "self" or their_text in _UNTYPED_ANNOTATIONS:
+                continue
+
+            # Matched by name, else by position: a positional parameter may be
+            # named differently (voluptuous's ``v`` is probatio's ``value``).
+            our_parameter = ours.parameters.get(their_parameter.name) or (
+                our_parameters[position] if position < len(our_parameters) else None
+            )
+            if our_parameter is None:
+                continue
+            if _annotation_text(our_parameter.annotation) in _UNTYPED_ANNOTATIONS:
+                if (label, their_parameter.name) in _LOOSER_THAN_VOLUPTUOUS:
+                    allowed.add((label, their_parameter.name))
+                else:
+                    looser.append((label, their_parameter.name, their_text))
+
+        their_return = _annotation_text(theirs.return_annotation)
+        our_return = _annotation_text(ours.return_annotation)
+        if their_return not in {*_UNTYPED_ANNOTATIONS, "None"} and our_return in {
+            "Any",
+            "_empty",
+        }:
+            looser.append((label, "<return>", their_return))
+
+    assert looser == []
+    # An entry that no longer matches anything is stale; drop it from the list.
+    assert allowed == _LOOSER_THAN_VOLUPTUOUS

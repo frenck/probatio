@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from probatio import Error, Required, Schema, Secret
+from probatio import Error, Exclusive, Inclusive, Required, Schema, Secret
 from probatio.humanize import (
     MAX_VALIDATION_ERROR_ITEM_LENGTH,
     humanize_error,
@@ -83,6 +83,38 @@ def test_humanize_missing_key_renders_none() -> None:
     assert "Got None" in message
 
 
+def test_humanize_group_error_does_not_show_a_same_named_key() -> None:
+    """A group error does not show the value of a key named like the group."""
+    schema = Schema(
+        {Exclusive("a", "g"): int, Exclusive("b", "g"): int, "g": int},
+    )
+    data = {"a": 1, "b": 2, "g": 5}
+    with pytest.raises(Error) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value).endswith("at '<g>'. Got None")
+
+
+def test_humanize_group_error_does_not_show_a_secret_sibling() -> None:
+    """A group error does not print the mapping, so a Secret sibling stays hidden."""
+    schema = Schema(
+        {
+            "x": {
+                Inclusive("a", "g"): int,
+                Inclusive("b", "g"): int,
+                Secret("password"): str,
+            },
+        },
+    )
+    data = {"x": {"a": 1, "password": "hunter2"}}
+    with pytest.raises(Error) as caught:
+        schema(data)
+
+    message = humanize_error(data, caught.value)
+    assert message.endswith("at 'x.<g>'. Got None")
+    assert "hunter2" not in message
+
+
 def test_max_length_constant_is_exposed() -> None:
     """The truncation constant is part of the public surface."""
     assert isinstance(MAX_VALIDATION_ERROR_ITEM_LENGTH, int)
@@ -129,3 +161,50 @@ def test_humanize_error_locator_returning_none_adds_no_location() -> None:
         rendered = humanize_error({"port": "nope"}, err, locator=lambda _path: None)
 
     assert "(at" not in rendered
+
+
+class _ReprRefuses:
+    """A value or key whose ``__repr__`` raises."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+class _StrRefuses(str):
+    """A ``str`` subclass whose ``__str__`` and ``__repr__`` raise."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        raise RuntimeError
+
+    def __repr__(self) -> str:
+        raise RuntimeError
+
+
+@pytest.mark.parametrize(
+    "key",
+    [_ReprRefuses(), _StrRefuses("xy"), _StrRefuses("x y")],
+    ids=["repr", "str-bare", "str-bracketed"],
+)
+def test_humanize_renders_a_key_whose_repr_raises(key: object) -> None:
+    """A key whose str or repr raises renders by type name, with or without a locator."""
+    data = {key: "nope"}
+    with pytest.raises(Error) as caught:
+        Schema({object: int})(data)
+    name = type(key).__name__
+    expected = f"expected int at '[<{name}>]'. Got 'nope'"
+
+    assert humanize_error(data, caught.value) == expected
+    assert humanize_error(data, caught.value, locator=lambda _path: None) == expected
+
+
+def test_humanize_renders_a_value_whose_repr_raises() -> None:
+    """An offending value whose repr raises renders as its type name."""
+    data = {"port": _ReprRefuses()}
+    with pytest.raises(Error) as caught:
+        Schema({"port": int})(data)
+
+    assert humanize_error(data, caught.value) == (
+        "expected int at 'port'. Got <_ReprRefuses>"
+    )

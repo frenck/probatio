@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
-from probatio._messages import plain_string, plain_strings
+from probatio._messages import plain_string, plain_strings, safe_repr
 from probatio.error import (
     DictInvalid,
     ExclusiveInvalid,
@@ -42,6 +42,46 @@ PREVENT_EXTRA = 0  # reject them (the default)
 ALLOW_EXTRA = 1  # keep them as-is
 REMOVE_EXTRA = 2  # drop them from the result
 
+# What a callable policy may answer for a key. A set, so ``True`` and ``False``
+# (equal to ``ALLOW_EXTRA`` and ``PREVENT_EXTRA``) are in it, like any int that
+# equals one of the three.
+_EXTRA_DECISIONS = frozenset({PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA})
+
+# An ``extra=`` policy once read: one of the constants, or a callable that picks
+# one per unknown key (a Probatio extension; voluptuous takes only the constants).
+type ExtraPolicy = int | Callable[[Any], int]
+
+
+def extra_policy(extra: Any) -> ExtraPolicy:
+    """Read an ``extra=`` argument as the extra-key policy it names.
+
+    voluptuous runs it through ``int()`` when the schema is built, so ``True`` and
+    ``"1"`` mean ``ALLOW_EXTRA``, and a value ``int()`` refuses raises its
+    ``TypeError`` or ``ValueError`` there and then, not on the first unknown key.
+    An int that names no policy rejects unknown keys, as ``PREVENT_EXTRA`` does.
+
+    A callable is kept as it is: it decides per unknown key. A class is callable
+    too, but voluptuous hands it to ``int()`` and so does this, which keeps
+    ``extra=int`` the ``TypeError`` it always was.
+    """
+    if callable(extra) and not isinstance(extra, type):
+        return cast("Callable[[Any], int]", extra)
+    return int(extra)
+
+
+def same_extra_policy(policy: ExtraPolicy, other: ExtraPolicy) -> bool:
+    """Whether two extra-key policies are the same policy.
+
+    Constants compare by value. A callable is only ever itself: its own ``==``
+    may claim to equal a constant (a callable ``int`` subclass does) while it
+    decides something else per key.
+    """
+    if callable(policy) or callable(other):
+        return policy is other
+
+    return policy == other
+
+
 type CompiledSchema = Callable[[Any], Any]
 
 # The markers that carry a ``default`` (``Inclusive`` and ``Exclusive`` are
@@ -68,6 +108,28 @@ def stores_its_default(marker: DefaultMarker) -> bool:
 # Shared empty set for the common mapping that has no secret keys, so building one
 # does not allocate a fresh frozenset per compiled mapping.
 _NO_SECRET_KEYS: frozenset[Any] = frozenset()
+
+
+def _is_missing_key(error: Invalid) -> bool:
+    """Whether an error under a secret key is the engine's own missing-key error.
+
+    Its message is the catalog's or the schema author's (a marker ``msg``), never
+    the value, so redaction only flags it: the message stays readable instead of
+    being scrubbed down to "not a valid value", and ``humanize_error`` still
+    shows ``<redacted>``, because the data it is handed may hold the value (an
+    alias that refused its canonical name, or an earlier step that removed it).
+
+    This is asked, not inferred. The error must be the one the engine builds for
+    an absent key: a value validator can raise ``RequiredFieldInvalid`` too
+    (``AtLeastOne`` does), about a value or a default that is there. And it must
+    sit at exactly ``[key]``: a nested mapping's error keeps its tag when the
+    parent key is prefixed, and then the parent's value (a default) is there.
+    """
+    return (
+        len(error.path) == 1
+        and isinstance(error, RequiredFieldInvalid)
+        and error._absent_key  # noqa: SLF001
+    )
 
 
 def _type_error(expected: str, path: list[Any], error_type: str | None) -> TypeInvalid:
@@ -131,9 +193,32 @@ class _Candidate(NamedTuple):
     alias_input_names: tuple[Any, ...] = ()
     # The raw value schema this candidate compiled (the ``int``, ``Range(...)``,
     # ``All(...)`` written in the schema), kept so the code generator can inline
-    # known validators instead of calling their compiled closures. ``None`` for a
-    # candidate the generator never sees (the Extra catch-all).
+    # known validators instead of calling their compiled closures. Its lists are
+    # copies taken at build time, so a caller mutating the list it passed in
+    # cannot make the generated code disagree with ``check_value``. ``None`` for
+    # a candidate the generator never sees (the Extra catch-all).
     value_schema: Any = None
+
+
+def _decided_policy(decide: Callable[[Any], object], key: Any) -> int:
+    """Ask a callable ``extra=`` policy what to do with ``key``, and check its answer.
+
+    Anything but one of the three constants (or an int equal to one, so ``True``
+    and ``False`` count) is a bug in the callable, not in the data, so it raises
+    ``SchemaError`` rather than an ``Invalid`` a caller would show as a validation
+    failure. A ``None`` from a callable that forgot to return is the case this
+    exists for.
+    """
+    decision = decide(key)
+    if isinstance(decision, int) and decision in _EXTRA_DECISIONS:
+        return decision
+
+    message = (
+        f"extra= callable {safe_repr(decide)} returned {safe_repr(decision)} "
+        f"for key {safe_repr(key)}; "
+        "it must return ALLOW_EXTRA, REMOVE_EXTRA or PREVENT_EXTRA"
+    )
+    raise SchemaError(message)
 
 
 class _MappingValidator:
@@ -142,7 +227,7 @@ class _MappingValidator:
     def __init__(
         self,
         candidates: list[_Candidate],
-        extra: int,
+        extra: ExtraPolicy,
         invalid_msg: str = "dictionary value",
     ) -> None:
         """Index literal keys for O(1) lookup; keep validator keys as a list.
@@ -152,6 +237,16 @@ class _MappingValidator:
         """
         self._candidates = candidates
         self._extra = extra
+        # A callable policy, read only once a key has gone unmatched, so a payload
+        # the schema fully covers never asks it. Being callable is what decides,
+        # as in ``extra_policy``: a callable int subclass is a callable here too.
+        # The constant the unmatched-key branch compares is kept apart (``None``
+        # under a callable), so a callable whose ``==`` claims to equal a
+        # constant is still asked rather than taken for that constant.
+        self._decide_extra: Callable[[Any], object] | None = (
+            extra if callable(extra) else None
+        )
+        self._constant_extra: int | None = None if callable(extra) else extra
         self._invalid_msg = invalid_msg
         # Everything the validator needs is derived from the candidate list in one
         # pass; the structures below were six separate walks, but each candidate's
@@ -353,16 +448,24 @@ class _MappingValidator:
             errors.clear()
 
     def _redact_secrets(self, errors: list[Invalid]) -> None:
-        """Tag every error under a secret key so its value is redacted, not echoed.
+        """Mark every error under a secret key, which scrubs it of the value.
 
         An error's leading path element is the top-level key it happened under, so
         an error anywhere in a secret key's value (a leaf, or deep in a nested
-        structure) is caught by matching ``path[0]`` against the secret keys. This
-        runs only when validation has already failed, so it never touches the hot
-        success path.
+        structure) is caught by matching ``path[0]`` against the secret keys. A
+        collection a validator nested by hand is marked as a whole, which marks
+        every error inside it. This runs only when validation has already failed,
+        so it never touches the hot success path.
         """
         for error in errors:
-            if error.path and error.path[0] in self._secret_keys:
+            path = error.path
+            if not path or path[0] not in self._secret_keys:
+                continue
+
+            if _is_missing_key(error):
+                # Flag without scrubbing: there is nothing in it to scrub.
+                error._secret = True  # noqa: SLF001
+            else:
                 error.secret = True
 
     def _resolve_aliases(self, data: Mapping[Any, Any]) -> dict[Any, Any]:
@@ -553,25 +656,70 @@ class _MappingValidator:
         match (voluptuous 0.16.0, PR #524). Otherwise (``PREVENT_EXTRA``) the key
         validator's own rejection is reported, or the generic extra-key error when
         no validator had an opinion.
+
+        A callable policy is asked only once neither constant that keeps or drops
+        a key applies, so a schema built with one of those pays nothing for it.
         """
-        if self._extra == ALLOW_EXTRA:
+        extra = self._constant_extra
+        if extra == ALLOW_EXTRA:
             out[key] = value
-        elif self._extra == REMOVE_EXTRA:
+        elif extra == REMOVE_EXTRA:
             return
-        elif key_error is not None:
-            # A key validator like Any raises MultipleInvalid; report its leaf
-            # errors (keyed by this key), not the wrapper. Key failures are not
-            # tagged "dictionary value": they are about the key, not a value.
-            leaf = (
-                key_error.errors
-                if isinstance(key_error, MultipleInvalid)
-                else [key_error]
-            )
-            for error in leaf:
-                error.prepend([key])
-                errors.append(error)
+        elif (decide := self._decide_extra) is not None:
+            self._unmatched_decided(decide, key, value, key_error, out, errors)
+        else:
+            self._reject_unmatched(key, key_error, errors)
+
+    def _unmatched_decided(  # noqa: PLR0913, PLR0917
+        self,
+        decide: Callable[[Any], object],
+        key: Any,
+        value: Any,
+        key_error: Invalid | None,
+        out: dict[Any, Any],
+        errors: list[Invalid],
+    ) -> None:
+        """Handle an unmatched key the way the callable policy says for this key.
+
+        The answer is applied exactly as the constant it names would be. An
+        ``Invalid`` the callable raises is that key's error, reported at its path.
+        """
+        try:
+            decision = _decided_policy(decide, key)
+        except Invalid as exc:
+            self._collect_key_error(key, exc, errors)
+            return
+
+        if decision == ALLOW_EXTRA:
+            out[key] = value
+        elif decision != REMOVE_EXTRA:
+            self._reject_unmatched(key, key_error, errors)
+
+    def _reject_unmatched(
+        self, key: Any, key_error: Invalid | None, errors: list[Invalid]
+    ) -> None:
+        """Report an unmatched key under ``PREVENT_EXTRA``.
+
+        A wildcard key validator's own rejection wins; without one, it is the
+        generic extra-key error.
+        """
+        if key_error is not None:
+            self._collect_key_error(key, key_error, errors)
         else:
             errors.append(self._extra_key_error(key))
+
+    @staticmethod
+    def _collect_key_error(key: Any, exc: Invalid, errors: list[Invalid]) -> None:
+        """Gather an error about ``key`` itself, prefixed with the key.
+
+        A key validator like Any raises MultipleInvalid; its leaf errors are
+        reported (keyed by this key), not the wrapper. Key failures are not
+        tagged "dictionary value": they are about the key, not a value.
+        """
+        leaf = exc.errors if isinstance(exc, MultipleInvalid) else [exc]
+        for error in leaf:
+            error.prepend([key])
+            errors.append(error)
 
     def _extra_key_error(self, key: Any) -> ExtraKeysInvalid:
         """Build the unmatched-key error, suggesting close schema keys when any.
@@ -643,13 +791,13 @@ class _MappingValidator:
                 # A finalizer reaching here is required and unfilled: it has no
                 # default, or its default callable declined. A Required marker's
                 # own ``msg`` wins, matching voluptuous.
-                errors.append(
-                    RequiredFieldInvalid(
-                        candidate.msg,
-                        path=[candidate.key_schema],
-                        translation_key="required",
-                    ),
+                missing = RequiredFieldInvalid(
+                    candidate.msg,
+                    path=[candidate.key_schema],
+                    translation_key="required",
                 )
+                missing._absent_key = True  # noqa: SLF001
+                errors.append(missing)
 
     def _empty_exclusive_group(
         self,
@@ -688,7 +836,13 @@ class _MappingValidator:
                 RequiredFieldInvalid(
                     path=[VirtualPathComponent(plain_string(group))],
                     translation_key="required_one_of",
-                    placeholders={"keys": plain_strings(keys)},
+                    # The template names only the keys; the group rides along so
+                    # a consumer of ``as_dict``, which drops the group segment
+                    # from the path, still learns which group failed.
+                    placeholders={
+                        "keys": plain_strings(keys),
+                        "group": plain_string(group),
+                    },
                 ),
             )
 
@@ -750,7 +904,14 @@ def _iterate_object(obj: Any) -> Any:
         # A namedtuple (or similar) has no ``__dict__`` but exposes ``_asdict``.
         attributes = obj._asdict() if hasattr(obj, "_asdict") else {}
     yield from attributes.items()
-    for key in getattr(obj, "__slots__", ()):
+
+    slots = getattr(obj, "__slots__", ())
+    # A single slot may be declared as a plain string, which names one slot, not
+    # one per character.
+    if isinstance(slots, str):
+        slots = (slots,)
+
+    for key in slots:
         if key != "__dict__":
             yield (key, getattr(obj, key))
 
@@ -789,11 +950,18 @@ class _SequenceValidator:
         base_type: Any,
         element_checks: list[CompiledSchema],
         remove_flags: list[bool],
+        element_schemas: tuple[Any, ...],
     ) -> None:
-        """Store the sequence category to match and the per-element validators."""
+        """Store the sequence category to match and the per-element validators.
+
+        ``element_schemas`` is the declaration the checks were compiled from, as
+        it was then. The code generator inlines from it, never from the schema's
+        live attribute, so generated code checks what this engine checks.
+        """
         self._base_type = base_type
         self._element_checks = element_checks
         self._remove_flags = remove_flags
+        self._element_schemas = element_schemas
         # A Remove element drops matching items, so the fast single-element paths
         # (which always keep a match) are disabled when any element is a Remove.
         has_remove = any(remove_flags)

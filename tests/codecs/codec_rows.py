@@ -304,6 +304,19 @@ class FormattedValidator:
 FORMATTED = FormattedValidator()
 
 
+def described_port(value: Any) -> Any:
+    """Accept a port number: a non-boolean integer from 1 to 65535."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        msg = "not a port"
+        raise Invalid(msg)
+
+    return value
+
+
+# A plain function is opaque to every encoder; this one says what it validates to.
+described_port.__probatio_encode_as__ = All(int, Range(min=1, max=65535))  # type: ignore[attr-defined]
+
+
 ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     # Plain Python types and literals.
     "type:int": [("int", lambda: int)],
@@ -370,6 +383,12 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
             lambda: Schema({"a": int}, extra=PREVENT_EXTRA),
         )
     ],
+    "map:extra=callable": [
+        (
+            "Schema({'a': int}, extra=lambda key: PREVENT_EXTRA)",
+            lambda: Schema({"a": int}, extra=lambda _key: PREVENT_EXTRA),
+        )
+    ],
     "map:empty": [("{}", lambda: {})],
     "map:{str: int}": [("{str: int}", lambda: {str: int})],
     "map:{int: str}": [("{int: str}", lambda: {int: str})],
@@ -407,6 +426,19 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     "seq:{int}": [("{int}", lambda: {int})],
     "seq:frozenset": [("frozenset({int})", lambda: frozenset({int}))],
     "seq:[{..}]": [("[{'a': int}]", lambda: [{"a": int}])],
+    # A ``Remove`` element compiles under the default policy, whatever the
+    # enclosing schema says, so the policy variants must render no narrower.
+    "seq:Remove": [
+        ("[Remove({'a': int}), str]", lambda: [Remove({"a": int}), str]),
+        (
+            "Schema([Remove({'a': int}), str], extra=ALLOW_EXTRA)",
+            lambda: Schema([Remove({"a": int}), str], extra=ALLOW_EXTRA),
+        ),
+        (
+            "Schema([Remove({'a': int})], required=True)",
+            lambda: Schema([Remove({"a": int})], required=True),
+        ),
+    ],
     "seq:[literal]": [("['a', 'b']", lambda: ["a", "b"])],
     # Recursion.
     "Self": [
@@ -532,6 +564,9 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         ("All(str, Lower, Length(max=5))", lambda: All(str, Lower, Length(max=5))),
         ("All(EnsureList(), [int])", lambda: All(EnsureList(), [int])),
         ("All()", lambda: All()),
+        ("All(dict)", lambda: All(dict)),
+        ("All(str, Coerce(int))", lambda: All(str, Coerce(int))),
+        ("All(list, Coerce(dict))", lambda: All(list, Coerce(dict))),
     ],
     "And": [("And(int, Range(min=0))", lambda: And(int, Range(min=0)))],
     "Any": [
@@ -797,7 +832,15 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
         # duplicates before ``Unique`` compares them.
         ("All([Lower], Unique())", lambda: All([Lower], Unique())),
     ],
-    "EnsureList": [("EnsureList()", lambda: EnsureList())],
+    "EnsureList": [
+        ("EnsureList()", lambda: EnsureList()),
+        ("EnsureList(int)", lambda: EnsureList(int)),
+        ("EnsureList({'a': int})", lambda: EnsureList({"a": int})),
+        (
+            "All(EnsureList(int), Length(min=1))",
+            lambda: All(EnsureList(int), Length(min=1)),
+        ),
+    ],
     "Set": [("Set()", lambda: Set())],
     "Sort": [("Sort()", lambda: Sort())],
     "Sorted": [("Sorted()", lambda: Sorted())],
@@ -936,6 +979,9 @@ ROWS: dict[str, list[tuple[str, Callable[[], object]]]] = {
     ],
     "custom:__probatio_json_format__": [
         ("validator with __probatio_json_format__='email'", lambda: FORMATTED)
+    ],
+    "custom:__probatio_encode_as__": [
+        ("function with __probatio_encode_as__", lambda: described_port)
     ],
     "Self:top-level-seq": [("{'tree': [Self]}", lambda: {"tree": [Self]})],
     "map:Remove+closed": [("{Remove('a'): object}", lambda: {Remove("a"): object})],

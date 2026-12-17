@@ -82,7 +82,7 @@ include = [
 test = [
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
-  "syrupy==7.0.3",
+  "syrupy==7.0.4",
   "covdefaults==2.3.0",
   # voluptuous is a dev-only oracle for the conformance tests: probatio and
   # voluptuous run the same schemas and inputs and their results are compared.
@@ -108,13 +108,17 @@ test = [
   "mashumaro==3.23",
   # Hypothesis drives the property-based and differential fuzz tests (the engine
   # and the codecs are hammered with generated schemas and data). Dev-only.
-  "hypothesis==6.170.27",
+  "hypothesis==6.177.1",
+  # typing_extensions is a test-only input: its TypedDict (PEP 728's closed and
+  # extra_items) and qualifiers are accepted when present. probatio never imports
+  # it, so it is never a runtime dependency.
+  "typing-extensions==4.16.0",
 ]
-typing = ["mypy==2.4.1", "ty==1.0.0"]
-lint = ["ruff==0.17.6", "codespell==2.4.3", "zizmor==1.33.1"]
+typing = ["mypy==2.5.0", "ty==1.5.0"]
+lint = ["ruff==0.17.7", "codespell==2.4.3", "zizmor==1.33.1"]
 # Continuous performance testing (bench/) measured by CodSpeed. Includes the test
 # group for voluptuous, which the benchmarks compare against.
-codspeed = [{ include-group = "test" }, "pytest-codspeed==5.0.4"]
+codspeed = [{ include-group = "test" }, "pytest-codspeed==5.1.0"]
 # Cross-library comparison for the "rest of the world" benchmark (bench_world.py).
 # Benchmark-only, installed on demand (just bench-world syncs this group); none is a
 # runtime or test dependency, and none is a correctness oracle. pydantic v1 is read
@@ -231,9 +235,10 @@ ignore = [
 # library's branchiness (PLR0911/PLR0912/C901). A002: `type` mirrors the
 # Coerce/validator attribute names from the voluptuous API.
 "src/probatio/codecs/openapi.py" = ["PLR0911", "PLR0912", "C901", "A002"]
-# The decode dispatchers (_from_node, _from_typed) branch once per JSON Schema
-# keyword/type they recognize, so they exceed the return-count threshold (PLR0911).
-"src/probatio/codecs/jsonschema.py" = ["PLR0911"]
+# The encode and decode dispatchers (_convert, _from_node, _from_typed) branch once
+# per node kind or JSON Schema keyword/type they recognize, so they exceed the
+# return-count threshold (PLR0911).
+"src/probatio/codecs/jsonschema/*.py" = ["PLR0911"]
 
 [tool.ruff.lint.flake8-pytest-style]
 mark-parentheses = false
@@ -266,16 +271,17 @@ addopts = "-q --cov -p no:probatio"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src/probatio"]
+files = ["src/probatio", "tests/test_typing.py"]
 
 [tool.ty.environment]
 python-version = "3.12"
 
-# The typed, enforced surface is the package itself. Scope a bare `ty check` to
-# the same surface (mirroring mypy's `files = ["src/probatio"]`) so an unscoped
-# run does not crawl the test tree and report noise that is never enforced.
+# The typed, enforced surface is the package itself, plus the `assert_type`
+# regressions in tests/test_typing.py. Scope a bare `ty check` to the same surface
+# (mirroring mypy's `files`) so an unscoped run does not crawl the rest of the test
+# tree and report noise that is never enforced.
 [tool.ty.src]
-include = ["src/probatio"]
+include = ["src/probatio", "tests/test_typing.py"]
 
 [tool.codespell]
 skip = "*.lock,*package-lock.json,./docs/node_modules,./docs/dist,./.git,./compat/json-schema-suite/suite"

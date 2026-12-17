@@ -15,6 +15,7 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from probatio._compile import snapshot_declaration
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -26,12 +27,13 @@ from probatio.error import (
     settle_hints,
 )
 from probatio.markers import Remove
-from probatio.schema import PREVENT_EXTRA, Schema, compile_schema
+from probatio.schema import PREVENT_EXTRA, Schema, Schemable, compile_schema
 from probatio.validators._base import _SafeValidator
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import NeedsExtraHook
     from probatio.schema import CompiledSchema
 
@@ -77,12 +79,12 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
     if isinstance(node, dict):
         return True
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps, so look inside it.
+        # A ``Remove`` element compiles under the default policy whatever
+        # encloses it, so the rebind never reaches inside one.
         return any(
-            _branch_holds_mapping(
-                element.schema if isinstance(element, Remove) else element
-            )
+            _branch_holds_mapping(element)
             for element in node
+            if not isinstance(element, Remove)
         )
 
     # A validator class used as a schema is a type check, not a validator that
@@ -105,7 +107,9 @@ class _Combinator(_SafeValidator):
     shared combinator instance.
     """
 
-    _extra: int
+    _extra: ExtraPolicy
+    _branch_objects: tuple[typing.Any, ...]
+    _branch_schemas: tuple[typing.Any, ...]
     required: bool
     validators: list[typing.Any]
 
@@ -118,15 +122,32 @@ class _Combinator(_SafeValidator):
 
         The one place the policy pair is threaded into the branches, so a rebind
         through ``__probatio_with_extra__`` reaches every combinator the same way.
+
+        The branches are read once, at construction, and kept twice.
+        ``_branch_objects`` holds them as given, so a rebind hands a discriminant
+        the very objects it was written against. ``_branch_schemas`` holds them
+        with their lists copied, and that is what compiles, here and on every
+        rebind, and what the code generator inlines. ``validators`` is public and a
+        caller may change it (or a list in it) later; neither the engine nor the
+        generated code may see that.
         """
+        if "_branch_schemas" not in self.__dict__:
+            self._branch_objects = tuple(self.validators)
+            self._branch_schemas = tuple(
+                snapshot_declaration(validator) for validator in self.validators
+            )
+
         return [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
+            compile_schema(branch, required=self.required, extra=self._extra)
+            for branch in self._branch_schemas
         ]
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
-        """Return the raw child schemas this combinator wraps, for ``Self`` detection."""
-        return tuple(self.validators)
+        """Return the raw child schemas this combinator wraps, for ``Self`` detection.
+
+        The branches as compiled, like everything else that reasons about them.
+        """
+        return self._branch_schemas
 
     def __probatio_needs_extra__(self) -> bool:
         """Whether a non-strict extra could reach a nested mapping in the branches.
@@ -135,9 +156,9 @@ class _Combinator(_SafeValidator):
         whose branches hold no mapping (``Any(str, [str])``) compiles identically
         under any policy and need not be rebound, skipping the copy and recompile.
         """
-        return any(_branch_holds_mapping(branch) for branch in self.validators)
+        return any(_branch_holds_mapping(branch) for branch in self._branch_schemas)
 
-    def __probatio_with_extra__(self, extra: int) -> _Combinator:
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> _Combinator:
         """Return a copy of this combinator recompiled under ``extra``.
 
         The enclosing ``Schema`` only rebinds when its policy differs from the
@@ -146,6 +167,12 @@ class _Combinator(_SafeValidator):
         """
         clone = copy.copy(self)
         clone._extra = extra  # noqa: SLF001
+        # The branches this combinator was built with, not its live ``validators``:
+        # a caller may have changed that list since, and the strict policy (which
+        # never rebinds) would not see the change either. The clone inherits the
+        # snapshot it compiles from; ``validators`` gets the original objects back,
+        # so a ``Union`` discriminant still finds its branches by identity.
+        clone.validators = list(self._branch_objects)
         clone._compile_branches()  # noqa: SLF001
 
         return clone
@@ -842,7 +869,7 @@ class SomeOf(_Combinator):
 
     def __init__(
         self,
-        validators: typing.Any,
+        validators: list[Schemable],
         min_valid: int | None = None,
         max_valid: int | None = None,
         msg: str | None = None,
@@ -859,7 +886,9 @@ class SomeOf(_Combinator):
             raise ValueError(message)
         self.validators = list(validators)
         self.min_valid = min_valid or 0
-        self.max_valid = max_valid if max_valid is not None else len(self.validators)
+        # A falsy ``max_valid`` (0 included) means no upper bound, as in voluptuous:
+        # ``SomeOf(..., max_valid=0)`` caps at the number of validators.
+        self.max_valid = max_valid or len(self.validators)
         self.msg = msg
         self.required = required
         self._extra = PREVENT_EXTRA
@@ -868,6 +897,17 @@ class SomeOf(_Combinator):
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
         self._compiled = self._compile_validators()
+
+    def __repr__(self) -> str:
+        """Render as a constructor call, in voluptuous's keyword order.
+
+        The bounds shown are the resolved ones, so an omitted ``max_valid`` reads
+        as the validator count, as it does in voluptuous.
+        """
+        return (
+            f"SomeOf(min_valid={self.min_valid!r}, validators={self.validators!r}, "
+            f"max_valid={self.max_valid!r}, msg={self.msg!r})"
+        )
 
     def __call__(self, value: typing.Any) -> typing.Any:
         """Run every validator, returning the value if the pass count is in range.

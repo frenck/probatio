@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, make_dataclass
 from typing import Annotated
 
 import pytest
+import typing_extensions
 
 from probatio import (
     ALLOW_EXTRA,
@@ -78,6 +79,27 @@ def test_default_policy_is_prevent_extra() -> None:
         Point.from_dict({"x": 1, "junk": 2})
 
 
+class Counters(typing_extensions.TypedDict, extra_items=int):
+    """A PEP 728 TypedDict: any extra key holds an int."""
+
+    name: str
+
+
+@dataclass
+class Report(SchemaMixin):
+    """A model that sets no policy, holding a TypedDict that declares its own."""
+
+    counters: Counters
+
+
+def test_default_policy_leaves_a_nested_declaration_alone() -> None:
+    """Without an extra argument, a nested TypedDict's extra_items still applies."""
+    report = Report.from_dict({"counters": {"name": "a", "hits": 3}})
+    assert report.counters == {"name": "a", "hits": 3}
+    with pytest.raises(MultipleInvalid):
+        Report.from_dict({"counters": {"name": "a", "hits": "many"}})
+
+
 def test_extra_policy_is_applied() -> None:
     """extra=REMOVE_EXTRA on the class drops an unknown key."""
     assert Loose.from_dict({"name": "app", "junk": 1}) == Loose(name="app")
@@ -135,3 +157,22 @@ def test_the_cached_schema_does_not_pin_a_throwaway_class() -> None:
     del tmp
     gc.collect()
     assert ref() is None
+
+
+def test_an_extra_no_policy_is_made_of_fails_at_class_creation() -> None:
+    """The mixin reads ``extra`` with ``int()`` when the class is made, like a Schema."""
+    with pytest.raises(ValueError, match="invalid literal"):
+
+        @dataclass
+        class Broken(SchemaMixin, extra="x"):  # type: ignore[arg-type]
+            value: int
+
+
+def test_an_extra_string_names_the_policy_it_converts_to() -> None:
+    """``extra="1"`` lets unknown keys through the mixin, and the dataclass ignores them."""
+
+    @dataclass
+    class Loose(SchemaMixin, extra="1"):  # type: ignore[arg-type]
+        value: int
+
+    assert Loose.from_dict({"value": 1, "other": 2}) == Loose(value=1)

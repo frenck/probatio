@@ -2,53 +2,29 @@
   "commit": "e2a68a15cd490750fd6b95e604e4054d7d978d1f",
   "dialects": {
     "draft2019-09": {
-      "pass": 841,
+      "pass": 894,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
         },
         "anchor": {
-          "non-local-$ref": 18
+          "non-local-$ref": 16
         },
         "contains": {
-          "non-integer-count": 4,
           "unsupported-keyword": 2
-        },
-        "dependentRequired": {
-          "asymmetric-dependentRequired": 17
         },
         "dependentSchemas": {
           "unsupported-keyword": 20
         },
         "id": {
-          "non-local-$ref": 40
+          "duplicate-anchor": 2,
+          "non-local-$ref": 38
         },
         "if-then-else": {
           "unsupported-keyword": 26
         },
         "items": {
           "items-array-form": 27
-        },
-        "maxItems": {
-          "non-integer-count": 2
-        },
-        "maxLength": {
-          "non-integer-count": 2
-        },
-        "maxProperties": {
-          "non-integer-count": 2
-        },
-        "minItems": {
-          "non-integer-count": 2
-        },
-        "minLength": {
-          "non-integer-count": 2
-        },
-        "minProperties": {
-          "non-integer-count": 2
-        },
-        "multipleOf": {
-          "multipleOf-non-integer": 10
         },
         "not": {
           "unsupported-keyword": 2
@@ -68,7 +44,6 @@
         },
         "ref": {
           "non-local-$ref": 13,
-          "unresolvable-pointer": 8,
           "unsupported-keyword": 3
         },
         "ref-legacy": {
@@ -111,57 +86,30 @@
       }
     },
     "draft2020-12": {
-      "pass": 858,
+      "pass": 946,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 11
         },
         "anchor": {
-          "non-local-$ref": 18
+          "non-local-$ref": 16
         },
         "contains": {
-          "non-integer-count": 4,
           "unsupported-keyword": 2
-        },
-        "dependentRequired": {
-          "asymmetric-dependentRequired": 17
         },
         "dependentSchemas": {
           "unsupported-keyword": 20
         },
         "dynamicRef": {
-          "non-local-$ref": 29,
+          "non-local-$ref": 27,
           "unsupported-keyword": 15
         },
         "id": {
-          "non-local-$ref": 40
+          "duplicate-anchor": 2,
+          "non-local-$ref": 38
         },
         "if-then-else": {
           "unsupported-keyword": 26
-        },
-        "items": {
-          "open-prefixItems": 15
-        },
-        "maxItems": {
-          "non-integer-count": 2
-        },
-        "maxLength": {
-          "non-integer-count": 2
-        },
-        "maxProperties": {
-          "non-integer-count": 2
-        },
-        "minItems": {
-          "non-integer-count": 2
-        },
-        "minLength": {
-          "non-integer-count": 2
-        },
-        "minProperties": {
-          "non-integer-count": 2
-        },
-        "multipleOf": {
-          "multipleOf-non-integer": 10
         },
         "not": {
           "unsupported-keyword": 2
@@ -181,21 +129,15 @@
         },
         "ref": {
           "non-local-$ref": 13,
-          "open-prefixItems": 2,
-          "unresolvable-pointer": 8,
           "unsupported-keyword": 3
         },
         "unevaluatedItems": {
           "non-local-$ref": 2,
-          "open-prefixItems": 3,
-          "unsupported-keyword": 66
+          "unsupported-keyword": 69
         },
         "unevaluatedProperties": {
           "non-local-$ref": 2,
           "unsupported-keyword": 127
-        },
-        "uniqueItems": {
-          "open-prefixItems": 16
         }
       },
       "wrong-reject": {
@@ -222,13 +164,14 @@
       }
     },
     "draft7": {
-      "pass": 757,
+      "pass": 787,
       "refused": {
         "additionalProperties": {
           "unsupported-keyword": 8
         },
         "anchor-legacy": {
-          "non-local-$ref": 14
+          "missing-anchor": 2,
+          "non-local-$ref": 12
         },
         "contains": {
           "unsupported-keyword": 2
@@ -251,27 +194,6 @@
         "items": {
           "items-array-form": 27
         },
-        "maxItems": {
-          "non-integer-count": 2
-        },
-        "maxLength": {
-          "non-integer-count": 2
-        },
-        "maxProperties": {
-          "non-integer-count": 2
-        },
-        "minItems": {
-          "non-integer-count": 2
-        },
-        "minLength": {
-          "non-integer-count": 2
-        },
-        "minProperties": {
-          "non-integer-count": 2
-        },
-        "multipleOf": {
-          "multipleOf-non-integer": 10
-        },
         "optional/ecmascript-regex": {
           "regex-not-python": 4,
           "unsupported-keyword": 10
@@ -288,8 +210,7 @@
         },
         "ref-legacy": {
           "items-array-form": 2,
-          "non-local-$ref": 9,
-          "unresolvable-pointer": 8
+          "non-local-$ref": 9
         },
         "uniqueItems": {
           "items-array-form": 26

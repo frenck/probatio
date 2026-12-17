@@ -101,6 +101,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "All :: All(dict)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "All :: All(int, Range(min=0, max=10))": {
     "field_list": "rendered",
     "json_schema": "exact",
@@ -109,6 +118,24 @@
     "openapi_3.0_strict": "ok",
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
+  },
+  "All :: All(list, Coerce(dict))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "All :: All(str, Coerce(int))": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
   },
   "All :: All(str, Length(min=1, max=3))": {
     "field_list": "rendered",
@@ -542,10 +569,10 @@
     "field_list": "raises:ValueError",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open=exact",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open=exact",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "Divide :: Divide(2)": {
     "field_list": "raises:ValueError",
@@ -591,10 +618,10 @@
     "field_list": "raises:ValueError",
     "json_schema": "wider",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
   },
   "EmptyToNone :: EmptyToNone()": {
     "field_list": "raises:ValueError",
@@ -614,6 +641,15 @@
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
   },
+  "EnsureList :: All(EnsureList(int), Length(min=1))": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "EnsureList :: EnsureList()": {
     "field_list": "empty",
     "json_schema": "open=exact",
@@ -622,6 +658,24 @@
     "openapi_3.0_strict": "refuses",
     "openapi_3.1": "open=exact",
     "openapi_3.1_strict": "refuses"
+  },
+  "EnsureList :: EnsureList(int)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
+  "EnsureList :: EnsureList({'a': int})": {
+    "field_list": "raises:ValueError",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "Equal :: Equal(5)": {
     "field_list": "raises:ValueError",
@@ -781,10 +835,10 @@
     "field_list": "raises:ValueError",
     "json_schema": "wider",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
   },
   "FromEpoch :: FromEpoch()": {
     "field_list": "rendered",
@@ -1174,9 +1228,9 @@
     "field_list": "raises:ValueError",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "Length:on-list :: All(list, Length(max=2))": {
@@ -1481,28 +1535,28 @@
     "field_list": "raises:ValueError",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "wider",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "NonEmpty :: All(str, NonEmpty())": {
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "wider",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "wider",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "NonEmpty :: NonEmpty()": {
     "field_list": "rendered",
     "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
   },
   "NonNegative :: NonNegative()": {
     "field_list": "rendered",
@@ -2305,10 +2359,10 @@
     "field_list": "raises:ValueError",
     "json_schema": "wider",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
   },
   "Without :: Without(1)": {
     "field_list": "raises:ValueError",
@@ -2395,14 +2449,23 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "custom:__probatio_encode_as__ :: function with __probatio_encode_as__": {
+    "field_list": "rendered",
+    "json_schema": "exact",
+    "json_schema_strict": "ok",
+    "openapi_3.0": "exact",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "exact",
+    "openapi_3.1_strict": "ok"
+  },
   "custom:__probatio_json_format__ :: validator with __probatio_json_format__='email'": {
     "field_list": "raises:ValueError",
     "json_schema": "wider",
     "json_schema_strict": "ok",
-    "openapi_3.0": "open",
-    "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "open",
-    "openapi_3.1_strict": "refuses"
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "ok",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "ok"
   },
   "default:non-json :: {Optional('a', default=b'x'): object}": {
     "field_list": "raises:ValueError",
@@ -2641,6 +2704,15 @@
     "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
+  "map:extra=callable :: Schema({'a': int}, extra=lambda key: PREVENT_EXTRA)": {
+    "field_list": "rendered",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
   "map:nested :: {'a': {'b': int}}": {
     "field_list": "raises:ValueError",
     "json_schema": "exact",
@@ -2766,6 +2838,33 @@
     "openapi_3.0_strict": "ok",
     "openapi_3.1": "wider",
     "openapi_3.1_strict": "ok"
+  },
+  "seq:Remove :: Schema([Remove({'a': int}), str], extra=ALLOW_EXTRA)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "seq:Remove :: Schema([Remove({'a': int})], required=True)": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
+  },
+  "seq:Remove :: [Remove({'a': int}), str]": {
+    "field_list": "raises:ValueError",
+    "json_schema": "wider",
+    "json_schema_strict": "refuses",
+    "openapi_3.0": "wider",
+    "openapi_3.0_strict": "refuses",
+    "openapi_3.1": "wider",
+    "openapi_3.1_strict": "refuses"
   },
   "seq:[] :: []": {
     "field_list": "raises:ValueError",

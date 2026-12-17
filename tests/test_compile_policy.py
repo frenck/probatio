@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import sys
 import threading
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from probatio._compile_policy import _DEFAULT_POLICY
 from probatio.schema import _AUTO_COMPILE_THRESHOLD
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from types import FrameType
 
 
@@ -265,6 +266,95 @@ def test_a_captured_auto_counter_stops_counting_once_it_compiled() -> None:
 
     assert len(compiles) == 1
     assert schema._compiled is not counter
+
+
+@dataclass
+class _Point:
+    """A dataclass for the compile-while-counting tests."""
+
+    x: int
+
+
+@pytest.mark.parametrize(
+    ("build", "data"),
+    [
+        pytest.param(lambda: Schema({"a": int}), {"a": 1}, id="mapping"),
+        pytest.param(lambda: Schema([int]), [1, 2], id="sequence"),
+        pytest.param(lambda: DataclassSchema(_Point), {"x": 1}, id="dataclass"),
+    ],
+)
+@pytest.mark.parametrize("build_policy", [BuildPolicy.EAGER, BuildPolicy.LAZY])
+def test_compile_while_counting_generates_now(
+    build: Callable[[], Schema], data: object, build_policy: BuildPolicy
+) -> None:
+    """compile() on a counting AUTO schema generates now, through the counter.
+
+    A combinator that captured the counter must delegate to the generated validator
+    from then on, and reaching the threshold later must not generate again.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(build_policy)
+    try:
+        schema = build()
+        expected = schema(data)
+    finally:
+        set_build_policy(original_build_policy)
+    counter = schema._compiled
+
+    assert schema.compile() is schema
+
+    generated = schema._compiled
+    assert generated is not counter
+    assert generated.__name__ == "_validate"
+    assert inspect.getclosurevars(counter).nonlocals["current"] is generated
+
+    compiles: list[object] = []
+    original = schema._compile_from
+
+    def counting(interpreted: object) -> object:
+        """Record the compile, then do it."""
+        compiles.append(interpreted)
+        return original(interpreted)
+
+    schema._compile_from = counting  # type: ignore[method-assign]
+    for _ in range(_AUTO_COMPILE_THRESHOLD * 2):
+        assert counter(data) == expected
+
+    assert compiles == []
+    assert schema._compiled is generated
+
+
+@pytest.mark.parametrize("build_policy", [BuildPolicy.EAGER, BuildPolicy.LAZY])
+def test_compile_before_any_call_generates_now(build_policy: BuildPolicy) -> None:
+    """compile() on an armed AUTO schema that never ran generates without counting."""
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(build_policy)
+    try:
+        schema = Schema({"a": int}).compile()
+    finally:
+        set_build_policy(original_build_policy)
+
+    assert schema._compiled.__name__ == "_validate"
+    assert schema({"a": 1}) == {"a": 1}
+
+
+def test_compile_while_counting_leaves_nothing_for_the_collector() -> None:
+    """The counter compile() replaces is freed by its reference count, like the swap."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = Schema({"a": int})
+
+    gc.collect()
+    gc.disable()
+    try:
+        schema({"a": 1})
+        schema.compile()
+        unreachable = gc.collect()
+    finally:
+        gc.enable()
+
+    assert unreachable == 0
 
 
 @pytest.mark.parametrize(

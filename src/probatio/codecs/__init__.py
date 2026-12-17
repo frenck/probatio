@@ -15,7 +15,7 @@ default handling (used by ``to_field_list`` and ``to_openapi``).
 
 from __future__ import annotations
 
-from probatio.codecs._shared import UNSUPPORTED
+from probatio.codecs._describe import UNSUPPORTED
 from probatio.codecs.fields import to_field_list
 from probatio.codecs.jsonschema import (
     from_json_schema,

@@ -309,6 +309,17 @@ def test_validators_without_a_frontend_shape_serialize_empty(validator: object) 
     assert field["name"] == "v"
 
 
+@pytest.mark.parametrize(
+    "validator",
+    [EnsureList(int), probatio.All(EnsureList(), [int])],
+    ids=["item_form", "all_form"],
+)
+def test_ensure_list_with_an_item_has_no_field(validator: object) -> None:
+    """A list of items has no field form, in either spelling of it."""
+    with pytest.raises(ValueError, match="unable to serialize"):
+        to_field_list(Schema({Optional("v"): validator}))
+
+
 def test_string_and_no_shape_validators_serialize() -> None:
     """The new string validators serialize to a string field, NonEmpty to a minimum length."""
     fields = to_field_list(

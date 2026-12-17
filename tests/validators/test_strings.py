@@ -81,6 +81,15 @@ def test_string_transforms() -> None:
     assert Schema(Strip)("  hi  ") == "hi"
 
 
+def test_string_transforms_take_v_by_keyword() -> None:
+    """The transforms name their parameter ``v``, as voluptuous does."""
+    assert Lower(v="ABC") == "abc"
+    assert Upper(v="abc") == "ABC"
+    assert Capitalize(v="hello world") == "Hello world"
+    assert Title(v="hello world") == "Hello World"
+    assert Strip(v="  hi  ") == "hi"
+
+
 def test_transforms_are_identity_comparable() -> None:
     """The transforms are stable callables matchable by name (serializer needs)."""
     assert Lower.__name__ == "Lower"

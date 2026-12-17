@@ -131,6 +131,15 @@ def test_default_factory_handles_each_case() -> None:
     assert default_factory(5)() == 5
 
 
+def test_undefined_stays_a_plain_class_at_runtime() -> None:
+    """Undefined validates by type, as in voluptuous, not as an enum of values."""
+    schema = Schema(Undefined)
+
+    assert schema(UNDEFINED) is UNDEFINED
+    with pytest.raises(MultipleInvalid):
+        schema("undefined")
+
+
 def test_undefined_has_a_readable_repr() -> None:
     """The undefined sentinel renders clearly for debugging."""
     assert isinstance(UNDEFINED, Undefined)

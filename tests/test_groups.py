@@ -462,8 +462,10 @@ def test_group_path_names_a_string_group_by_value(
     assert str.__str__(segment) == "a"
     assert render_path(error.path) == "<a>"
     assert str(error).endswith(" at '<a>'")
-    assert error.as_dict()["path"] == ["a"]
-    assert str(error.as_dict()["path"][0]) == "<a>"
+    # ``as_dict`` drops the group segment; the group rides in the placeholders.
+    assert error.as_dict()["path"] == []
+    assert type(error.placeholders["group"]) is str
+    assert error.placeholders["group"] == "a"
 
 
 @pytest.mark.parametrize(("build", "data"), _GROUP_FAILURES)
@@ -491,4 +493,4 @@ def test_group_path_keeps_a_non_string_group_as_given(
     assert type(error.path[0]) is VirtualPathComponent
     assert render_path(error.path) == rendered
     assert str(error).endswith(f" at '{rendered}'")
-    assert error.as_dict()["path"] == [segment]
+    assert error.as_dict()["path"] == []

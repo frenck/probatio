@@ -7,9 +7,12 @@ pinned in ``codec_expectations.json``, so a change in how any building block
 renders shows up here as a named cell, not as a surprise downstream.
 
 A document narrower than its schema rejects a value the schema accepts. That is
-allowed only for a named reason from ``REASONS``: the document describes the
-values to send, not every value the schema will take (see "What the document
-describes" in the JSON Schema guide).
+allowed only for a named reason from ``codec_matrix.REASONS``: the document
+describes the values to send, not every value the schema will take (see "What
+the document describes" in the JSON Schema guide).
+
+The codec coverage reference page in the docs is generated from the same
+expectations (``codec_page``), and a test here pins it to them.
 
 When a test here fails: add a row for a new public name in ``codec_rows.py``,
 regenerate with ``uv run --no-sync just codec-matrix``, review the diff of
@@ -28,24 +31,13 @@ import probatio
 from tests.codecs.codec_matrix import (
     ENCODERS,
     NARROWER_CLASSES,
+    REASONS,
     compute_matrix,
     expectations_from,
     load_expectations,
 )
+from tests.codecs.codec_page import PAGE_PATH, render_page
 from tests.codecs.codec_rows import NOT_A_SCHEMA_NODE, ROWS
-
-# Why a document may be narrower than its schema. A closed set: a narrower cell
-# that fits none of these is an encoder bug, not a new reason.
-REASONS = {
-    "converts": "The schema converts another type into the rendered one; the document asks for the converted form.",
-    "parses": "The schema parses into a Python object and its parser takes more forms than the one the document describes.",
-    "second-spelling": "The schema takes a spelled-out form next to the plain one (`'75%'` next to `75`); the document renders the plain one.",
-    "json-equality": "Python equality matches across types (`True == 1`); the document compares JSON values, which do not.",
-    "regex-dialect": "Python's `re` reads `\\d`, `\\w`, `.` and `$` more broadly than ECMA-262 (`\\d` takes `'٣'`, `$` a final line break); the document asks for the form senders use.",
-    "parameter-hint": "The schema is a plain callable; the document renders its parameter hint, which the callable does not enforce.",
-    "uncalled-factory": "A validator factory passed uncalled accepts anything; the document renders the validator it would build.",
-    "declared-type": "The document renders a container type as declared; the schema does not check the items, or takes any collection.",
-}
 
 # How many narrow values, and how much of the document, a failure message shows.
 _SHOWN_VALUES = 4
@@ -152,3 +144,15 @@ def test_narrower_cells_name_a_reason() -> None:
                 )
 
     assert not problems, "\n".join(problems)
+
+
+def test_coverage_page_mirrors_the_expectations() -> None:
+    """The codec coverage reference page is exactly what the expectations generate.
+
+    The page is generated, not written: a hand edit, or a changed expectation
+    without a regenerated page, fails here instead of shipping a page that says
+    something the encoders no longer do.
+    """
+    assert PAGE_PATH.read_text(encoding="utf-8") == render_page(load_expectations()), (
+        "The codec coverage page is out of date; run `uv run --no-sync just codec-matrix`."
+    )

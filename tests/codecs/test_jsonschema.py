@@ -15,6 +15,8 @@ from decimal import Decimal
 import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema as codec_package
+import probatio.codecs.jsonschema._encode as encoder_module
 from probatio import (
     ALLOW_EXTRA,
     ASCII,
@@ -40,6 +42,7 @@ from probatio import (
     Contains,
     Date,
     Datetime,
+    DefaultTo,
     Email,
     EnsureList,
     Equal,
@@ -91,21 +94,18 @@ from probatio import (
     Unique,
     Url,
 )
-from probatio.codecs import jsonschema as jsonschema_codec
 from probatio.codecs._shared import (
     UNIQUE_REASON,
     compile_ecma_pattern,
     overridden_base,
 )
-from probatio.codecs.jsonschema import (
-    _ContainsCount,
-    _Not,
-    _WhenType,
-    from_json_schema,
-    to_json_schema,
-)
+from probatio.codecs.jsonschema import from_json_schema, to_json_schema
+from probatio.codecs.jsonschema._nodes import _ContainsCount, _Not, _WhenType
 from probatio.codecs.openapi import to_openapi
 from tests.codecs import call_overrides
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_primitive_types() -> None:
@@ -979,19 +979,25 @@ def test_non_string_literal_key_is_skipped() -> None:
 
 
 @pytest.mark.parametrize(
-    "key",
+    ("key", "refusal"),
     [
-        Any(Coerce(int), Match(r"^x")),
-        All(str, Any(Coerce(int), Match(r"^x"))),
+        (Any(Coerce(int), Match(r"^x")), "cannot match a property name"),
+        # The ``All`` itself is cut at the union, which may hand on an integer.
+        (
+            All(str, Any(Coerce(int), Match(r"^x"))),
+            "a converter after another part",
+        ),
     ],
     ids=["alone", "merged beside type string"],
 )
-def test_key_union_with_a_converting_branch_is_dropped(key: object) -> None:
+def test_key_union_with_a_converting_branch_is_dropped(
+    key: object, refusal: str
+) -> None:
     """A union branch no name satisfies may still take names by converting them."""
     schema = Schema({key: int})
 
     assert "propertyNames" not in to_json_schema(schema)
-    with pytest.raises(SchemaError, match="cannot match a property name"):
+    with pytest.raises(SchemaError, match=refusal):
         to_json_schema(schema, strict=True)
 
 
@@ -1067,6 +1073,118 @@ def test_literal_key_that_may_equal_a_name_never_narrows() -> None:
     assert schema({"a": 1}) == {"a": 1}
     assert jsonschema.Draft202012Validator(document).is_valid({"a": 1})
     with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(schema, strict=True)
+
+
+class _NameSubclass(str):
+    """A ``str`` subclass, a key that spells its own name."""
+
+    __slots__ = ()
+
+
+class _NameEnum(enum.StrEnum):
+    """A ``StrEnum``, whose member spells its value as its name."""
+
+    A = "a"
+
+
+# Keys that compare equal to the name ``a`` without being a plain ``str``, each
+# marker they may sit under, the keys that close or open the object beside them,
+# and the values the document is compared against the schema on.
+_STRING_LIKE_KEYS = {
+    "UserString": collections.UserString("a"),
+    "str subclass": _NameSubclass("a"),
+    "StrEnum": _NameEnum.A,
+}
+_STRING_LIKE_MARKERS = {
+    "Remove": Remove,
+    "Required": Required,
+    "Optional": Optional,
+    "Forbidden": Forbidden,
+    "bare": lambda key: key,
+}
+_STRING_LIKE_NEIGHBOURS: dict[str, dict[typing.Any, typing.Any]] = {
+    "alone": {},
+    "Forbidden(str)": {Forbidden(str): object},
+    "Extra": {Extra: str},
+    "str key": {str: str},
+    "Any of names": {Optional(Any("a", "b")): str},
+    "Remove(str)": {Remove(str): str},
+}
+_STRING_LIKE_SAMPLES = [{}, {"a": 1}, {"a": "x"}, {"b": 1}, {"b": "x"}]
+
+
+@pytest.mark.parametrize("extra", [ALLOW_EXTRA, REMOVE_EXTRA, PREVENT_EXTRA])
+@pytest.mark.parametrize(
+    "neighbours", _STRING_LIKE_NEIGHBOURS.values(), ids=list(_STRING_LIKE_NEIGHBOURS)
+)
+@pytest.mark.parametrize(
+    "marker", _STRING_LIKE_MARKERS.values(), ids=list(_STRING_LIKE_MARKERS)
+)
+@pytest.mark.parametrize("key", _STRING_LIKE_KEYS.values(), ids=list(_STRING_LIKE_KEYS))
+def test_a_key_equal_to_a_name_never_narrows(
+    key: typing.Any,
+    marker: typing.Callable[[typing.Any], typing.Any],
+    neighbours: dict[typing.Any, typing.Any],
+    extra: int,
+) -> None:
+    """A key equal to a name, not a ``str``, renders exact or wider, and strict sees it."""
+    schema = Schema({marker(key): int, **neighbours}, extra=extra)
+    validator = jsonschema.Draft202012Validator(to_json_schema(schema))
+
+    exact = True
+    for sample in _STRING_LIKE_SAMPLES:
+        accepted = _accepts(schema, dict(sample))
+        assert validator.is_valid(sample) or not accepted, sample
+        exact = exact and validator.is_valid(sample) == accepted
+
+    if not exact:
+        with pytest.raises(SchemaError):
+            to_json_schema(schema, strict=True)
+
+
+def test_a_removed_key_equal_to_a_name_stays_open_beside_a_forbidden_rest() -> None:
+    """``Remove(UserString("a"))`` takes ``a`` before ``Forbidden(str)`` is tried."""
+    schema = Schema({Remove(collections.UserString("a")): int, Forbidden(str): object})
+
+    assert schema({"a": 1}) == {}
+    assert to_json_schema(schema) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": {"type": "integer"},
+    }
+    with pytest.raises(SchemaError, match="Remove key that does not match every name"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("group", "sample"),
+    [(Inclusive, {"a": 1}), (Exclusive, {"a": 1, "c": "x"})],
+    ids=["Inclusive", "Exclusive"],
+)
+def test_a_group_member_a_key_equal_to_a_name_may_take_is_dropped(
+    group: type[Inclusive], sample: dict[str, typing.Any]
+) -> None:
+    """``UserString("a")`` may take ``a`` before the group's ``Any`` is tried."""
+    schema = Schema(
+        {
+            collections.UserString("a"): int,
+            group(Any("a", "b"), "g"): str,
+            group("c", "g"): str,
+        }
+    )
+
+    assert _accepts(schema, dict(sample))
+    assert jsonschema.Draft202012Validator(to_json_schema(schema)).is_valid(sample)
+
+
+def test_a_forbidden_key_equal_to_a_name_before_a_remove_is_reported() -> None:
+    """A looked-up ``Forbidden`` hides a name from a ``Remove``, which strict refuses."""
+    schema = Schema({Forbidden(collections.UserString("a")): int, Remove(str): str})
+
+    with pytest.raises(Invalid):
+        schema({"a": "x"})
+    with pytest.raises(SchemaError, match="Forbidden key of an unknown name"):
         to_json_schema(schema, strict=True)
 
 
@@ -2022,6 +2140,201 @@ def test_a_leading_ensure_list_over_a_sequence_is_a_loss() -> None:
     }
 
 
+def _render_or_refuse(schema: Schema, **options: Any) -> object:
+    """Render a schema, or name the error the codec raised instead."""
+    try:
+        return to_json_schema(schema, **options)
+    except SchemaError as exc:
+        return f"SchemaError: {exc}"
+
+
+# Pairs of schemas that accept the same values: ``EnsureList(item)`` against the
+# ``All(EnsureList(), [item])`` it stands for.
+def _unknown_item(value: object) -> object:
+    """Pass anything, as a callable the codec cannot see into."""
+    return value
+
+
+_ENSURE_LIST_TWINS = {
+    "type": (
+        lambda: Schema(EnsureList(int)),
+        lambda: Schema(All(EnsureList(), [int])),
+    ),
+    "mapping": (
+        lambda: Schema(EnsureList({"a": int, Optional("b"): str})),
+        lambda: Schema(All(EnsureList(), [{"a": int, Optional("b"): str}])),
+    ),
+    "nullable_item": (
+        lambda: Schema(EnsureList(Maybe(int))),
+        lambda: Schema(All(EnsureList(), [Maybe(int)])),
+    ),
+    "list_item": (
+        lambda: Schema(EnsureList([int])),
+        lambda: Schema(All(EnsureList(), [[int]])),
+    ),
+    "open_item": (
+        lambda: Schema(EnsureList(_unknown_item)),
+        lambda: Schema(All(EnsureList(), [_unknown_item])),
+    ),
+    "at_the_head": (
+        lambda: Schema(All(EnsureList(int), Length(min=1), Unique())),
+        lambda: Schema(All(EnsureList(), [int], Length(min=1), Unique())),
+    ),
+    "dropping_keys_at_the_head": (
+        lambda: Schema(All(EnsureList({"a": int}), Length(min=1)), extra=REMOVE_EXTRA),
+        lambda: Schema(
+            All(EnsureList(), [{"a": int}], Length(min=1)), extra=REMOVE_EXTRA
+        ),
+    ),
+    "in_an_open_mapping": (
+        lambda: Schema({"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA),
+        lambda: Schema({"x": All(EnsureList(), [{"a": int}])}, extra=ALLOW_EXTRA),
+    ),
+}
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["lenient", "strict"])
+@pytest.mark.parametrize("name", list(_ENSURE_LIST_TWINS))
+def test_ensure_list_with_an_item_renders_as_its_all_twin(
+    name: str, *, strict: bool
+) -> None:
+    """EnsureList(item) renders, and refuses, exactly as All(EnsureList(), [item]).
+
+    Both accept the same values, so the document is the same one, and strict
+    reports the same widening for an item with no exact rendering.
+    """
+    item_form, all_form = _ENSURE_LIST_TWINS[name]
+
+    assert _render_or_refuse(item_form(), strict=strict) == _render_or_refuse(
+        all_form(), strict=strict
+    )
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(int, EnsureList(int), Length(min=1)),
+        All(int, EnsureList(), Length(min=1)),
+        All(int, EnsureList(), [int], Length(min=1)),
+        All(int, All(EnsureList(), [int]), Length(min=1)),
+        All(EnsureList(int), EnsureList(), Length(min=1)),
+        All(All(int, EnsureList(int)), Length(min=1)),
+        All(All(int, EnsureList()), Length(min=1)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_a_later_ensure_list_are_left_out(node: All[Any]) -> None:
+    """Parts after an EnsureList that is not first see a list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema(1) == [1]
+    jsonschema.Draft202012Validator(document).validate(1)
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All([Remove(int)], Length(max=0)),
+        All(EnsureList(), [Remove(int)], Length(max=0)),
+        All(EnsureList(Remove(int)), Length(max=0)),
+        All(All([Remove(int)]), Length(max=0)),
+    ],
+    ids=repr,
+)
+def test_the_parts_after_dropped_items_are_left_out(node: All[Any]) -> None:
+    """Parts after a Remove element see the thinned list, not the input.
+
+    They have no rendering against the input, so they widen, and strict says so.
+    """
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert schema([1]) == []
+    jsonschema.Draft202012Validator(document).validate([1])
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_json_schema(schema, strict=True)
+
+
+def test_ensure_list_with_an_item_offers_one_item_a_list_or_null() -> None:
+    """EnsureList(item) renders the item, a list of items, and null, exactly."""
+    assert to_json_schema(Schema(EnsureList(int)), strict=True) == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null"},
+            {"type": "array", "items": {"type": "integer"}},
+        ],
+    }
+
+
+def test_ensure_list_with_an_open_item_is_refused_by_strict() -> None:
+    """An item with no exact rendering widens, and strict says so."""
+    schema = Schema(EnsureList(_unknown_item))
+
+    assert to_json_schema(schema)["anyOf"][-1] == {"type": "array", "items": {}}
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_json_schema(schema, strict=True)
+
+
+def test_ensure_list_with_an_unreadable_item_is_a_loss() -> None:
+    """A hook may render the item as something unreadable, and strict says so."""
+    item = {"a": int}
+
+    def hook(node: object) -> object:
+        return "anything" if node is item else UNSUPPORTED
+
+    schema = Schema(EnsureList(item))
+
+    assert to_json_schema(schema, custom_serializer=hook) == {}
+    with pytest.raises(SchemaError, match="a leading EnsureList over this list"):
+        to_json_schema(schema, strict=True, custom_serializer=hook)
+
+
+def test_a_custom_serializer_owns_an_ensure_list_with_an_item() -> None:
+    """An override for the node is the caller's answer, and it is asked once."""
+    claimed = EnsureList(int)
+    seen: list[object] = []
+
+    def hook(node: object) -> object:
+        seen.append(node)
+        return {"type": "string"} if node is claimed else UNSUPPORTED
+
+    assert to_json_schema(Schema(claimed), custom_serializer=hook) == {"type": "string"}
+    assert to_json_schema(
+        Schema(All(claimed, Length(min=1))), custom_serializer=hook
+    ) == {"minLength": 1, "type": "string"}
+    assert sum(1 for node in seen if node is claimed) == 2
+
+
+def test_ensure_list_with_an_item_scopes_self_to_the_item() -> None:
+    """A Self in the item refers to the item, so the item becomes the definition."""
+    schema = Schema(EnsureList({"name": str, Optional("children"): [Self]}))
+    node = {"$ref": "#/$defs/schema1"}
+
+    assert to_json_schema(schema, strict=True) == {
+        "anyOf": [
+            {"allOf": [node, {"not": {"type": "array"}}, {"not": {"type": "null"}}]},
+            {"type": "null"},
+            {"type": "array", "items": node},
+        ],
+        "$defs": {
+            "schema1": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "children": {"type": "array", "items": node},
+                },
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 def test_a_conditional_rule_names_each_key_once() -> None:
     """A ``required`` array holds unique names, so a repeated key is folded."""
     base = Schema({Optional(name): str for name in ("a", "b")})
@@ -2613,6 +2926,37 @@ def test_default_to_exports_a_callable_default() -> None:
     assert to_json_schema(Schema(DefaultTo(list))) == {"default": []}
 
 
+@pytest.mark.parametrize(
+    ("validator", "expected"),
+    [
+        pytest.param(All(str, DefaultTo(5)), {"type": "string"}, id="after"),
+        pytest.param(All(DefaultTo(5), str), {"type": "string"}, id="before"),
+        pytest.param(
+            Maybe(All(str, DefaultTo(5))),
+            {"anyOf": [{"type": "null"}, {"type": "string"}]},
+            id="maybe",
+        ),
+        pytest.param(All(int, DefaultTo(True)), {"type": "integer"}, id="bool"),
+        pytest.param(All(int, DefaultTo(2.5)), {"type": "integer"}, id="fraction"),
+        pytest.param(All(str, DefaultTo(dict)), {"type": "string"}, id="object"),
+        pytest.param(
+            All(DefaultTo(5), int), {"default": 5, "type": "integer"}, id="fits"
+        ),
+        pytest.param(
+            All(float, DefaultTo(5)), {"type": "number", "default": 5}, id="number"
+        ),
+        pytest.param(
+            All(list, DefaultTo(list)), {"type": "array", "default": []}, id="array"
+        ),
+    ],
+)
+def test_an_all_drops_a_default_its_type_turns_away(
+    validator: object, expected: dict[str, object]
+) -> None:
+    """A merged ``default`` of another JSON type than ``type`` can never apply."""
+    assert to_json_schema(Schema(validator)) == expected
+
+
 def test_strict_raises_on_an_unrepresentable_validator() -> None:
     """strict=True refuses a construct that would silently widen to an open schema."""
     from probatio.error import SchemaError  # noqa: PLC0415
@@ -3179,6 +3523,51 @@ def test_an_exactly_one_some_of_over_an_ascii_digit_pattern_falls_back() -> None
     }
     with pytest.raises(SchemaError, match="exactly-one SomeOf"):
         to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("branches", "value"),
+    [
+        pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
+        pytest.param([Email(), str], "abc", id="email"),
+        pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Datetime("%Y"), str], "abc", id="custom_datetime"),
+        pytest.param([Date(), str], "abc", id="date"),
+        pytest.param([IPv4Address(), str], "abc", id="ipv4"),
+        pytest.param([UUID(), str], "abc", id="uuid"),
+        pytest.param([Base64(), str], "!", id="base64"),
+    ],
+)
+def test_an_exactly_one_some_of_over_a_format_falls_back(
+    branches: list[object], value: str
+) -> None:
+    """A ``format`` is an annotation, so ``oneOf`` would see two branches match."""
+    schema = Schema(SomeOf(branches, min_valid=1, max_valid=1))
+    document = to_json_schema(schema)
+
+    schema(value)
+    assert "oneOf" not in document
+    assert jsonschema.Draft202012Validator(document).is_valid(value)
+
+
+def test_a_decoded_format_under_one_of_falls_back() -> None:
+    """A decoded ``format`` re-renders wider than its validator, as a built one does."""
+    schema = from_json_schema(
+        {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "string"}]}
+    )
+
+    schema("abc")
+    assert to_json_schema(schema) == {
+        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "string"}]
+    }
+
+
+def test_a_decoded_not_over_a_format_opens() -> None:
+    """Negating an unasserted ``format`` would turn away what the validator takes."""
+    schema = from_json_schema({"not": {"type": "string", "format": "date-time"}})
+
+    schema("abc")
+    assert to_json_schema(schema) == {}
 
 
 def test_a_not_over_an_ascii_digit_pattern_opens() -> None:
@@ -3801,7 +4190,7 @@ def test_unique_after_an_unrenderable_part_is_reported(
 ) -> None:
     """A part nobody can render may hand on anything, ``Unique`` reports its own."""
     reasons: list[str] = []
-    monkeypatch.setattr(jsonschema_codec, "_imprecise", reasons.append)
+    monkeypatch.setattr(encoder_module, "_imprecise", reasons.append)
 
     to_json_schema(Schema(schema))
 
@@ -4855,6 +5244,420 @@ def test_an_export_made_inside_a_custom_serializer_reports_nothing_outward() -> 
     assert document == {"oneOf": [{"type": "integer"}, {"type": "string"}]}
 
 
+# A decoded ``$ref`` goes back out as a reference to a definition under ``$defs``.
+_TREE = {
+    "$defs": {
+        "node": {
+            "type": "object",
+            "properties": {
+                "v": {"type": "integer"},
+                "kids": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+            },
+            "required": ["v"],
+        }
+    },
+    "$ref": "#/$defs/node",
+}
+_SHARED = {
+    "type": "object",
+    "properties": {"a": {"$ref": "#/$defs/p"}, "b": {"$ref": "#/$defs/p"}},
+    "$defs": {"p": {"type": "string", "minLength": 2}},
+}
+_CHAIN = {
+    "$defs": {
+        "c0": {"$ref": "#/$defs/c1"},
+        "c1": {"$ref": "#/$defs/c2"},
+        "c2": {"type": "string"},
+    },
+    "type": "object",
+    "properties": {"a": {"$ref": "#/$defs/c0"}, "b": {"$ref": "#/$defs/c0"}},
+}
+_ROOT = {
+    "type": "object",
+    "properties": {"n": {"$ref": "#"}, "v": {"type": "integer"}},
+}
+_ESCAPED = {
+    "$defs": {"a/b": {"type": "string"}, "c~d": {"type": "integer"}},
+    "type": "object",
+    "properties": {"p": {"$ref": "#/$defs/a~1b"}, "q": {"$ref": "#/$defs/c~0d"}},
+}
+_BOTH_MODES = {
+    "$defs": {"p": {"type": "object", "properties": {"v": {"type": "integer"}}}},
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/p"},
+        "b": {"anyOf": [{"$ref": "#/$defs/p"}, {"type": "null"}]},
+    },
+}
+_BESIDE_KEYWORDS = {
+    "$defs": {"s": {"type": "string"}, "arr": {"type": "array"}},
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/s", "minLength": 2},
+        "b": {"$ref": "#/$defs/arr", "minLength": 2},
+    },
+}
+_EXACTLY_ONE_AROUND = {
+    "$defs": {
+        "e": {
+            "anyOf": [
+                {"type": "integer"},
+                {"type": "object", "properties": {"l": {"$ref": "#/$defs/e"}}},
+            ]
+        }
+    },
+    "oneOf": [{"$ref": "#/$defs/e"}, {"type": "string"}],
+}
+_EXACTLY_ONE_INSIDE = {
+    "$defs": {
+        "t": {
+            "type": "object",
+            "properties": {
+                "n": {"oneOf": [{"$ref": "#/$defs/t"}, {"type": "integer"}]}
+            },
+        }
+    },
+    "$ref": "#/$defs/t",
+}
+
+_DECODED_REFERENCES = {
+    "tree": _TREE,
+    "shared": _SHARED,
+    "chain": _CHAIN,
+    "root": _ROOT,
+    "escaped": _ESCAPED,
+    "both_modes": _BOTH_MODES,
+    "beside_keywords": _BESIDE_KEYWORDS,
+    "exactly_one_around": _EXACTLY_ONE_AROUND,
+    "exactly_one_inside": _EXACTLY_ONE_INSIDE,
+}
+
+_REFERENCE_VALUES = [
+    None,
+    1,
+    2.5,
+    "a",
+    "ab",
+    [],
+    [1],
+    ["ab"],
+    {},
+    {"v": 1},
+    {"v": "x"},
+    {"v": 1, "kids": [{"v": 2, "kids": []}]},
+    {"v": 1, "kids": [{"v": "x"}]},
+    {"v": 1, "kids": [{}]},
+    {"a": "ab", "b": "abc"},
+    {"a": "a"},
+    {"a": "ab", "b": "a"},
+    {"a": 1},
+    {"a": {"v": 1}, "b": {"v": 1, "w": 2}},
+    {"a": {"v": 1, "w": 2}},
+    {"b": None},
+    {"b": [1]},
+    {"b": ["a", "b", "c"]},
+    {"n": {"v": 1}, "v": 1},
+    {"n": {"n": {"v": "x"}}},
+    {"p": "s", "q": 1},
+    {"p": 1},
+    {"l": {"l": 1}},
+    {"l": {"l": "x"}},
+    {"n": 1},
+    {"n": {"n": 1}},
+    {"n": {"n": "x"}},
+]
+
+
+def _round_trip(document: dict[str, object]) -> dict[str, object]:
+    """Decode a JSON Schema document and render it again."""
+    return to_json_schema(from_json_schema(document))
+
+
+def test_a_decoded_recursive_reference_keeps_its_definition() -> None:
+    """A tree reads back as the reference to its definition, under the same name."""
+    assert _round_trip(_TREE) == {
+        "$ref": "#/$defs/node",
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {
+                    "v": {"type": "integer"},
+                    "kids": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+                },
+                "additionalProperties": False,
+                "required": ["v"],
+            }
+        },
+    }
+
+
+def test_a_shared_reference_is_one_definition() -> None:
+    """Two uses of the same definition render it once and refer to it twice."""
+    document = _round_trip(_SHARED)
+
+    assert document["properties"] == {
+        "a": {"$ref": "#/$defs/p"},
+        "b": {"$ref": "#/$defs/p"},
+    }
+    assert document["$defs"] == {"p": {"type": "string", "minLength": 2}}
+
+
+def test_a_chain_of_references_keeps_every_link() -> None:
+    """Each link is its own definition, rendered once, never inlined into the next."""
+    document = _round_trip(_CHAIN)
+
+    assert document["$defs"] == {
+        "c0": {"$ref": "#/$defs/c1"},
+        "c1": {"$ref": "#/$defs/c2"},
+        "c2": {"type": "string"},
+    }
+
+
+def test_a_reference_to_the_document_root_gets_a_generated_name() -> None:
+    """A ``$ref: "#"`` is a definition of its own, never written back as ``#``."""
+    document = _round_trip(_ROOT)
+
+    assert document["properties"]["n"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"]["schema1"]["properties"]["n"] == {
+        "$ref": "#/$defs/schema1"
+    }
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    ["#/properties/y", "#/$defs/p/properties/v"],
+    ids=["outside_defs", "inside_a_definition"],
+)
+def test_a_pointer_that_names_no_definition_gets_a_generated_name(
+    pointer: str,
+) -> None:
+    """Only a pointer to one whole definition has a name worth keeping."""
+    document = _round_trip(
+        {
+            "$defs": {"p": {"properties": {"v": {"type": "string"}}}},
+            "type": "object",
+            "properties": {"x": {"$ref": pointer}, "y": {"type": "string"}},
+        }
+    )
+
+    assert document["properties"]["x"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"] == {"schema1": {"type": "string"}}
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["#/definitions/", "#/components/schemas/"],
+    ids=["definitions", "openapi"],
+)
+def test_a_definition_keeps_its_name_from_any_definitions_section(prefix: str) -> None:
+    """``definitions`` and an OpenAPI ``components/schemas`` keep their names too."""
+    section = {"Pet": {"type": "string"}}
+    nested = (
+        {"definitions": section}
+        if prefix == "#/definitions/"
+        else {"components": {"schemas": section}}
+    )
+    document = _round_trip(
+        {**nested, "type": "array", "items": {"$ref": f"{prefix}Pet"}}
+    )
+
+    assert document["items"] == {"$ref": "#/$defs/Pet"}
+    assert document["$defs"] == {"Pet": {"type": "string"}}
+
+
+def test_a_name_with_a_slash_or_tilde_is_escaped_in_the_reference() -> None:
+    """The definition keeps its name, and the reference escapes it as a JSON pointer."""
+    document = _round_trip(_ESCAPED)
+
+    assert document["properties"] == {
+        "p": {"$ref": "#/$defs/a~1b"},
+        "q": {"$ref": "#/$defs/c~0d"},
+    }
+    assert set(document["$defs"]) == {"a/b", "c~d"}
+    assert _document_validates(document, {"p": "s", "q": 1})
+    assert not _document_validates(document, {"p": 1})
+
+
+@pytest.mark.parametrize("name", ["has space", "50%", "naïve", 'q"uote', "a#b"])
+def test_a_name_a_reference_would_have_to_percent_encode_is_not_kept(
+    name: str,
+) -> None:
+    """The decoder reads a pointer as written, so such a name gets a generated one."""
+    escaped = name.replace("~", "~0").replace("/", "~1")
+    document = _round_trip(
+        {
+            "$defs": {name: {"type": "string"}},
+            "type": "object",
+            "properties": {"p": {"$ref": f"#/$defs/{escaped}"}},
+        }
+    )
+
+    assert document["properties"]["p"] == {"$ref": "#/$defs/schema1"}
+    assert document["$defs"] == {"schema1": {"type": "string"}}
+
+
+def test_a_pointer_decoded_inside_and_outside_a_combinator_is_two_definitions() -> None:
+    """The decoder builds the target twice, open and closed, so each keeps its own."""
+    document = _round_trip(_BOTH_MODES)
+
+    assert document["properties"]["a"] == {"$ref": "#/$defs/p"}
+    assert document["properties"]["b"]["anyOf"][0] == {"$ref": "#/$defs/p_2"}
+    assert document["$defs"]["p"]["additionalProperties"] is False
+    assert document["$defs"]["p_2"]["additionalProperties"] is True
+
+
+_DEFINED_AS_SCHEMA1 = {
+    "$defs": {"schema1": {"type": "string"}},
+    "type": "object",
+    "properties": {"p": {"$ref": "#/$defs/schema1"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("first", "decoded_name", "self_name"),
+    [("d", "schema1", "schema2"), ("s", "schema1_2", "schema1")],
+    ids=["decoded_first", "self_first"],
+)
+def test_a_decoded_name_and_a_nested_self_never_share_a_definition(
+    first: str, decoded_name: str, self_name: str
+) -> None:
+    """A decoded ``schema1`` and a nested ``Self`` get a name each, whichever comes first."""
+    parts = {
+        "d": from_json_schema(_DEFINED_AS_SCHEMA1),
+        "s": Schema({Optional("n"): [Self]}),
+    }
+    order = sorted(parts, key=lambda key: key != first)
+    schema = Schema({key: parts[key] for key in order})
+
+    document = to_json_schema(schema, strict=True)
+
+    assert document["properties"]["d"]["properties"]["p"] == {
+        "$ref": f"#/$defs/{decoded_name}"
+    }
+    assert document["properties"]["s"] == {"$ref": f"#/$defs/{self_name}"}
+    assert document["$defs"][decoded_name] == {"type": "string"}
+    assert document["$defs"][self_name]["properties"]["n"]["items"] == {
+        "$ref": f"#/$defs/{self_name}"
+    }
+
+
+def test_a_decoded_schema_inside_a_self_scope_leaves_the_binding_alone() -> None:
+    """A ``Self`` around a decoded reference still refers to its own scope."""
+    decoded = from_json_schema(_SHARED)
+    schema = Schema({"k": Schema({Optional("n"): [Self], Optional("d"): decoded})})
+
+    document = to_json_schema(schema, strict=True)
+
+    assert document["properties"]["k"] == {"$ref": "#/$defs/schema1"}
+    scope = document["$defs"]["schema1"]["properties"]
+    assert scope["n"]["items"] == {"$ref": "#/$defs/schema1"}
+    assert scope["d"]["properties"]["a"] == {"$ref": "#/$defs/p"}
+
+
+def test_an_exactly_one_inside_a_recursive_definition_falls_back_as_beside_a_self() -> (
+    None
+):
+    """A branch that refers back to the definition still open makes ``oneOf`` an ``anyOf``."""
+    document = _round_trip(_EXACTLY_ONE_INSIDE)
+
+    assert "oneOf" not in json.dumps(document)
+    with pytest.raises(SchemaError, match="exactly-one SomeOf"):
+        to_json_schema(from_json_schema(_EXACTLY_ONE_INSIDE), strict=True)
+
+
+def test_an_exactly_one_around_a_finished_recursive_definition_keeps_one_of() -> None:
+    """The definition is complete and exact by then, so ``oneOf`` can rely on it."""
+    document = to_json_schema(from_json_schema(_EXACTLY_ONE_AROUND), strict=True)
+
+    assert document["oneOf"] == [{"$ref": "#/$defs/e"}, {"type": "string"}]
+
+
+def test_a_definition_settles_what_another_one_refers_back_to_it() -> None:
+    """The references from inside a nested definition count until the outer one is done.
+
+    ``b`` is rendered inside ``a`` and refers back to it, so the ``oneOf`` around
+    ``b``'s first use still keeps its form once ``b`` is done. ``a``, used again
+    later in an exactly-one, was only ever as exact as the open ``b`` around it,
+    which is counted as widened: the safe side.
+    """
+    document = _round_trip(
+        {
+            "$defs": {
+                "a": {"type": "object", "properties": {"b": {"$ref": "#/$defs/b"}}},
+                "b": {"type": "object", "properties": {"a": {"$ref": "#/$defs/a"}}},
+            },
+            "type": "object",
+            "properties": {
+                "x": {"oneOf": [{"$ref": "#/$defs/b"}, {"type": "integer"}]},
+                "y": {"oneOf": [{"$ref": "#/$defs/a"}, {"type": "integer"}]},
+            },
+        }
+    )
+
+    assert "oneOf" in document["properties"]["x"]
+    assert "anyOf" in document["properties"]["y"]
+
+
+def test_keywords_beside_a_reference_stay_where_they_were() -> None:
+    """A ``minLength`` beside a reference to an array is not read as ``minItems``."""
+    document = _round_trip(_BESIDE_KEYWORDS)
+
+    assert document["properties"] == {
+        "a": {"$ref": "#/$defs/s", "minLength": 2},
+        "b": {"$ref": "#/$defs/arr", "minLength": 2},
+    }
+    assert _document_validates(document, {"b": [1]})
+    assert not _document_validates(document, {"a": "x"})
+
+
+@pytest.mark.parametrize(
+    "document", _DECODED_REFERENCES.values(), ids=_DECODED_REFERENCES
+)
+def test_a_decoded_reference_document_is_never_narrower(
+    document: dict[str, object],
+) -> None:
+    """Every value the decoded schema takes is valid against its rendering."""
+    schema = from_json_schema(document)
+    rendered = to_json_schema(schema)
+
+    jsonschema.Draft202012Validator.check_schema(rendered)
+    for value in _REFERENCE_VALUES:
+        if _accepts(schema, value):
+            assert _document_validates(rendered, value), value
+
+
+@pytest.mark.parametrize(
+    "document", _DECODED_REFERENCES.values(), ids=_DECODED_REFERENCES
+)
+def test_a_decoded_reference_document_settles_after_one_trip(
+    document: dict[str, object],
+) -> None:
+    """A second trip gives the first one back, definition names included."""
+    once = _round_trip(document)
+
+    assert _round_trip(once) == once
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_to_openapi_still_renders_a_decoded_reference_open(version: str) -> None:
+    """OpenAPI has no place for the definitions yet, so the reference stays open."""
+    schema = from_json_schema(_SHARED)
+
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document["properties"] == {"a": {}, "b": {}}
+    with pytest.raises(SchemaError, match="would widen to an open schema"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_a_decoded_name_the_document_already_uses_is_refused() -> None:
+    """A clash with a ``$defs`` a serializer returned is an error, as for a ``Self``."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_SHARED)))
+
+    with pytest.raises(SchemaError, match="decoded \\$ref p, which"):
+        to_json_schema(schema, custom_serializer=_claims_defs({"p": {}}))
+
+
 # The wrappers the engine hands an enclosing extra-key policy on through, each
 # holding a mapping that policy reaches. The exactly-one ``SomeOf`` pairs the
 # mapping with a scalar branch, so its ``oneOf`` has only one branch to match,
@@ -5758,3 +6561,811 @@ def test_a_shape_key_that_demands_nothing_stays_exact_under_required(
 
     for value in ({}, {"z": 1}, {"z": "s"}):
         assert _document_validates(document, value) is _accepts(schema, value)
+
+
+def test_package_reexports_the_unsupported_sentinel() -> None:
+    """The JSON Schema codec package still exposes the shared UNSUPPORTED sentinel."""
+    assert codec_package.UNSUPPORTED is UNSUPPORTED
+
+
+# A reference rendered under a ``not`` whose contents then widen: the ``not``
+# opens, and the definition its reference was hoisted into has nobody left.
+_ORPHANING = {
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/Pet"},
+        "b": {"not": {"$ref": "#/$defs/Widens"}},
+    },
+    "$defs": {
+        "Pet": {"type": "object", "properties": {"n": {"type": "string"}}},
+        "Widens": {"type": "object", "properties": {"e": {"$ref": "#/$defs/Email"}}},
+        "Email": {"type": "string", "format": "email"},
+    },
+}
+
+
+def test_a_definition_nothing_refers_to_any_more_is_left_out() -> None:
+    """The widened ``not`` takes its definition, and the one only it reached, along."""
+    document = _round_trip(_ORPHANING)
+
+    assert document["properties"]["b"] == {}
+    assert list(document["$defs"]) == ["Pet"]
+
+
+def test_leaving_out_an_orphan_makes_the_round_trip_a_fixed_point() -> None:
+    """Encoding the decoded document again gives the same document back."""
+    document = _round_trip(_ORPHANING)
+
+    assert _round_trip(document) == document
+
+
+def test_a_nested_self_under_a_widened_not_leaves_no_definition() -> None:
+    """A ``Self`` scope hoisted under the ``not`` goes when the ``not`` opens."""
+    schema = Schema({"a": _Not(Schema({Optional("n"): [Self], "e": Email()}))})
+
+    assert "$defs" not in to_json_schema(schema)
+
+
+def test_a_definition_reached_only_through_another_is_kept() -> None:
+    """The walk follows a reference from one definition into the next."""
+    document = _round_trip(
+        {
+            "type": "array",
+            "items": {"$ref": "#/$defs/a"},
+            "$defs": {
+                "a": {"type": "array", "items": {"$ref": "#/$defs/b"}},
+                "b": {"type": "string"},
+            },
+        }
+    )
+
+    assert set(document["$defs"]) == {"a", "b"}
+
+
+def test_a_defs_entry_from_a_custom_serializer_is_never_left_out() -> None:
+    """Nothing refers to it, but it is the serializer's, so it stays."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+
+    document = to_json_schema(schema, custom_serializer=_claims_defs({"mine": {}}))
+
+    assert list(document["$defs"]) == ["mine", "Pet"]
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["#/$defs/Widens", "#/%24defs/Widens", "#/$defs/Wid%65ns", "#%2F$defs/Widens"],
+)
+def test_a_definition_a_custom_serializer_entry_refers_to_is_kept(ref: str) -> None:
+    """The walk follows references out of the serializer's own entries, however spelled."""
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+    serializer = _claims_defs({"mine": {"$ref": ref}})
+
+    document = to_json_schema(schema, custom_serializer=serializer)
+
+    assert set(document["$defs"]) == {"mine", "Pet", "Widens", "Email"}
+
+
+@pytest.mark.parametrize("keyword", ["enum", "const", "default", "examples", "x-ref"])
+def test_a_reference_inside_literal_data_keeps_no_definition(keyword: str) -> None:
+    """A ``$ref`` written as a value is data, so the orphan it names still goes."""
+    literal = {"$ref": "#/$defs/Widens"}
+    value = [literal] if keyword in {"enum", "examples"} else literal
+    schema = Schema(All(_definitions_marker, from_json_schema(_ORPHANING)))
+    serializer = _claims_defs({"mine": {keyword: value}})
+
+    document = to_json_schema(schema, custom_serializer=serializer)
+
+    assert set(document["$defs"]) == {"mine", "Pet"}
+    assert document["$defs"]["mine"] == {keyword: value}
+
+
+def _drop_id_reject_rest(key: object) -> int:
+    """A per-key extra policy: drop ``id``, reject every other unknown key."""
+    return REMOVE_EXTRA if key == "id" else PREVENT_EXTRA
+
+
+def test_a_callable_extra_renders_open_and_strict_refuses_it() -> None:
+    """A callable policy renders open like ALLOW_EXTRA, a widening strict refuses."""
+    schema = Schema({"a": int, "n": {"b": int}}, extra=_drop_id_reject_rest)
+    document = to_json_schema(schema)
+
+    assert document["additionalProperties"] is True
+    assert document["properties"]["n"]["additionalProperties"] is True
+    for value in ({"a": 1, "id": 2}, {"a": 1, "x": 2}, {"n": {"b": 1, "id": 2}}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value)
+    with pytest.raises(SchemaError, match="per-key extra= callable"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_callable_extra_no_name_reaches_is_exact() -> None:
+    """With a key that takes every name the callable is never asked, so strict allows it."""
+    document = to_json_schema(
+        Schema({str: int}, extra=_drop_id_reject_rest), strict=True
+    )
+
+    assert document == to_json_schema(Schema({str: int}))
+
+
+def test_a_part_after_a_callable_that_drops_keys_is_never_narrower() -> None:
+    """A callable may drop keys, so the parts after it are not read as seeing the input."""
+    schema = Schema(All({"x": int}, {"y": int}), extra=lambda _key: REMOVE_EXTRA)
+    document = to_json_schema(schema)
+
+    assert _accepts(schema, {"x": 1, "y": "bad"})
+    assert _document_validates(document, {"x": 1, "y": "bad"})
+
+
+def _strict_refusal(encode: Callable[[], object]) -> str | None:
+    """Return the error a strict encoding raises, or None when it succeeds."""
+    try:
+        encode()
+    except SchemaError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {Remove(Match("^x")): object, Forbidden(str): object},
+        {Remove(Match("^x")): int, str: object},
+        {Forbidden(str): object},
+    ],
+)
+def test_a_callable_extra_behind_a_catch_all_is_exact(
+    keys: dict[object, object],
+) -> None:
+    """A non-``Remove`` key that takes every name leaves the callable unasked.
+
+    It then renders, and reports, exactly as ``ALLOW_EXTRA`` does: no widening of
+    its own.
+    """
+    schema = Schema({"a": int, **keys}, extra=_drop_id_reject_rest)
+    allowing = Schema({"a": int, **keys}, extra=ALLOW_EXTRA)
+    document = to_json_schema(schema)
+
+    assert document == to_json_schema(allowing)
+    for value in (
+        {"a": 1},
+        {"a": 1, "id": 2},
+        {"a": 1, "xb": 2},
+        {"a": 1, "xb": "s"},
+        {"b": 1},
+    ):
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+    assert _strict_refusal(
+        lambda: to_json_schema(schema, strict=True)
+    ) == _strict_refusal(lambda: to_json_schema(allowing, strict=True))
+
+
+def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
+    """A ``Remove`` that takes every name passes on what it refuses, and the callable sees it."""
+    schema = Schema({"a": int, Remove(str): int}, extra=_drop_id_reject_rest)
+
+    with pytest.raises(SchemaError, match="per-key extra= callable"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(dict), {"type": "object"}),
+        (All(dict, Length(min=1)), {"type": "object", "minProperties": 1}),
+        (All(Length(min=1), dict), {"type": "object", "minProperties": 1}),
+        (All(dict, int), {"allOf": [{"type": "object"}, {"type": "integer"}]}),
+        (
+            All(dict, Range(min=1)),
+            {"allOf": [{"type": "object"}, {"type": "number", "minimum": 1}]},
+        ),
+    ],
+    ids=[
+        "alone",
+        "before a length",
+        "after a length",
+        "beside an integer",
+        "beside a range",
+    ],
+)
+def test_a_dict_part_types_the_all(node: object, expected: object) -> None:
+    """A ``dict`` part is the object it says, as ``to_openapi`` renders it too."""
+    assert to_json_schema(Schema(node), strict=True) == expected
+
+
+def _described_coerce(value: object) -> int:
+    """Convert a value to an integer, described to the encoders as ``Coerce(int)``."""
+    return int(value)  # type: ignore[call-overload]
+
+
+_described_coerce.__probatio_encode_as__ = Coerce(int)  # type: ignore[attr-defined]
+
+
+# An ``All`` with a converter after another part, what it renders as, and values
+# to try. The converter and every part after it are left out.
+_CONVERTER_AFTER_A_PART = {
+    "Coerce(int) after str": (
+        All(str, Coerce(int)),
+        {"type": "string"},
+        ["8080", "x", 8080, None],
+    ),
+    "Coerce(dict) after list": (
+        All(list, Coerce(dict)),
+        {"type": "array"},
+        [[("a", 1)], [1], {"a": 1}, "ab"],
+    ),
+    "in a Msg": (
+        All(str, Msg(Coerce(int), "not a number")),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All": (
+        All(str, All(Coerce(int), Range(min=1))),
+        {"type": "string"},
+        ["8080", "0", "x", 8080],
+    ),
+    "described": (
+        All(str, _described_coerce),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "with parts after it": (
+        All(str, Length(min=2), Coerce(int), Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+    "in a Schema": (
+        All(str, Schema(Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Schema": (
+        All(Schema(All(str, Coerce(int))), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part": (
+        All(All(str, Coerce(int)), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Msg": (
+        All(Msg(All(str, Coerce(int)), "bad"), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "in an Any branch of a first part": (
+        All(Any(Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in an Any branch of a later part": (
+        All(str, Any(Coerce(int), str), int),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "in an Any branch beside a float": (
+        All(str, Any(Coerce(int), float)),
+        {"type": "string"},
+        ["8", "x", 8.5],
+    ),
+    "in a Maybe of a later part": (
+        All(str, Maybe(Coerce(int))),
+        {"type": "string"},
+        ["8", "x", None],
+    ),
+    "in a Union branch": (
+        All(Union(Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in a SomeOf branch": (
+        All(SomeOf([Coerce(int), str], min_valid=1), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "inside a later part": (
+        All(str, All(str, Length(min=2), Coerce(int)), Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+    "first in a nested All after a type": (
+        All(str, All(object, Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All after a bound": (
+        All(str, All(Length(), Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All after an empty All": (
+        All(str, All(All(), Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All in an Any branch": (
+        All(str, Any(All(Length(), Coerce(int)), float)),
+        {"type": "string", "anyOf": [{}, {"type": "number"}]},
+        ["8", "x", 8, 8.5],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONVERTER_AFTER_A_PART.values(),
+    ids=list(_CONVERTER_AFTER_A_PART),
+)
+def test_a_converter_after_another_part_ends_the_all(
+    node: object, expected: object, values: list[object]
+) -> None:
+    """The parts before the converter render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert document == expected
+    for value in values:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_after_a_leading_ensure_list_ends_the_all() -> None:
+    """The leading ``EnsureList`` is a part before the converter, so the converter is cut."""
+    schema = Schema(All(EnsureList(str), Coerce(tuple)))
+
+    assert to_json_schema(schema) == to_json_schema(Schema(EnsureList(str)))
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(Coerce(int), Range(min=1)), {"type": "integer", "minimum": 1}),
+        (All(Coerce(dict), dict), {"type": "object"}),
+        (All(Msg(Coerce(int), "bad"), Range(min=1)), {"type": "integer", "minimum": 1}),
+        (All(Coerce(int)), {"type": "integer"}),
+        (
+            All(All(Coerce(int), Range(min=1)), Range(max=9)),
+            {"type": "integer", "minimum": 1, "maximum": 9},
+        ),
+    ],
+    ids=[
+        "before a range",
+        "before a dict",
+        "in a Msg",
+        "alone",
+        "first in a first part",
+    ],
+)
+def test_a_converter_first_renders_its_target(node: object, expected: object) -> None:
+    """A converter that sees the input renders its target and the parts after it."""
+    assert to_json_schema(Schema(node), strict=True) == expected
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(Any(None, str), Length(min=1)),
+        All(Maybe(str), Length(max=3)),
+        All(Maybe(Coerce(int)), Maybe(Range(min=1))),
+    ],
+    ids=["Any with None", "Maybe", "Maybe(Coerce(int)) first"],
+)
+def test_branches_without_a_late_converter_cut_nothing(node: object) -> None:
+    """Branches with no converter, or a ``Maybe`` converting first, render in full."""
+    document = to_json_schema(Schema(node), strict=True)
+
+    assert len(document["allOf"]) == 2
+
+
+def test_a_plain_callable_after_a_part_is_no_converter() -> None:
+    """A callable the encoders know nothing about hands its value on, so nothing is cut."""
+
+    def string(value: str) -> str:
+        """Pass a string on, the way Home Assistant's ``cv.string`` does."""
+        return str(value)
+
+    schema = Schema(All(str, string))
+    with pytest.raises(SchemaError) as refused:
+        to_json_schema(schema, strict=True)
+
+    assert to_json_schema(schema) == {"type": "string"}
+    assert "a converter after another part" not in str(refused.value)
+
+
+def test_a_custom_answer_for_a_converter_part_stays() -> None:
+    """A serializer's answer for the converter is its rendering, so nothing is cut."""
+
+    def serializer(node: object) -> object:
+        """Render a Coerce(int) as the digit strings it takes."""
+        if isinstance(node, Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(str, Coerce(int))), custom_serializer=serializer, strict=True
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+
+
+def test_a_unique_after_a_part_converting_inside_is_left_out() -> None:
+    """A ``Unique`` after a part that converts inside it sees what the document never does."""
+    schema = Schema(All(All([str], Coerce(list)), Unique()))
+
+    assert to_json_schema(schema) == {"type": "array", "items": {"type": "string"}}
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+def _digits_serializer() -> tuple[Callable[[object], object], list[object]]:
+    """Return a serializer that renders a ``Coerce`` as digit strings, and its log.
+
+    The log holds every node the serializer was offered, so a test can check
+    that none was offered twice.
+    """
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render a Coerce as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if isinstance(node, Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    return serializer, offered
+
+
+def _offered_once(offered: list[object]) -> bool:
+    """Whether no node was offered to the serializer twice."""
+    return len({id(node) for node in offered}) == len(offered)
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(str, Coerce(int)),
+        All(str, Msg(Coerce(int), "bad")),
+        All(str, All(Coerce(int))),
+        All(str, _described_coerce),
+    ],
+    ids=["bare", "in a Msg", "in a nested All", "described"],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_on_the_way_to_a_converter_stays(
+    node: object, *, strict: bool
+) -> None:
+    """A claim anywhere on the way to the converter stands, asked once, and nothing is cut."""
+    serializer, offered = _digits_serializer()
+
+    document = to_json_schema(Schema(node), custom_serializer=serializer, strict=strict)
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_schema_wrapping_a_converter_stays(
+    *, strict: bool
+) -> None:
+    """A claimed ``Schema`` around the converter keeps its answer, asked once."""
+    wrapper = Schema(Coerce(int))
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render the wrapper as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if node is wrapper:
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    document = to_json_schema(
+        Schema(All(str, wrapper)), custom_serializer=serializer, strict=strict
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_branch_stays(*, strict: bool) -> None:
+    """A claimed converter branch of a SomeOf keeps its answer, asked once."""
+    serializer, offered = _digits_serializer()
+    schema = Schema(SomeOf([str, Coerce(int)], min_valid=2))
+
+    document = to_json_schema(schema, custom_serializer=serializer, strict=strict)
+
+    assert document == {
+        "allOf": [{"type": "string"}, {"type": "string", "pattern": "^[0-9]+$"}]
+    }
+    assert _offered_once(offered)
+
+
+def test_a_branch_converting_inside_ends_a_someof_after_it() -> None:
+    """A branch that converts inside renders, and the branches after it are left out."""
+    schema = Schema(SomeOf([All(str, Coerce(int)), int], min_valid=2))
+    document = to_json_schema(schema)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _document_validates(document, "8080")
+    with pytest.raises(SchemaError, match="a converter after another"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_branch_after_another_ends_a_someof() -> None:
+    """When every branch passes in turn, a converter after another one ends the allOf."""
+    schema = Schema(SomeOf([str, Coerce(int)], min_valid=2))
+    document = to_json_schema(schema)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _document_validates(document, "8080")
+    with pytest.raises(SchemaError, match="a converter after another branch"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_branch_before_dropped_keys_ends_a_someof_first() -> None:
+    """The earlier of a converter and a branch that drops keys decides where it ends."""
+    schema = Schema(
+        SomeOf([dict, Coerce(dict), {"x": int}, {"y": int}], min_valid=4),
+        extra=REMOVE_EXTRA,
+    )
+
+    assert to_json_schema(schema) == {"allOf": [{"type": "object"}]}
+    with pytest.raises(SchemaError, match="a converter after another branch"):
+        to_json_schema(schema, strict=True)
+
+
+def test_a_converter_branch_first_in_a_someof_renders_its_target() -> None:
+    """A converter as the first branch sees the input, so every branch renders."""
+    schema = Schema(SomeOf([Coerce(int), int], min_valid=2))
+
+    assert to_json_schema(schema, strict=True) == {
+        "allOf": [{"type": "integer"}, {"type": "integer"}]
+    }
+
+
+def _passes_on(value: object) -> object:
+    """Hand the value on unchanged, like an unannotated Home Assistant helper."""
+    return value
+
+
+# An ``All`` with a converter in a list item or mapping value of a part after
+# another one, what it renders as, and values to try. The part and every part
+# after it are left out, as for a converter in the part itself.
+_CONTAINER_CONVERTER_CUTS = {
+    "list item after a list": (
+        All([str], [Coerce(int)]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8], []],
+    ),
+    "mapping value after a mapping": (
+        All({"a": str}, {"a": Coerce(int)}),
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        [{"a": "8"}, {"a": "x"}, {"a": 8}, {}],
+    ),
+    "list item with a length after it": (
+        All(list, [Coerce(int)], Length(min=1)),
+        {"type": "array"},
+        [["8"], [], [8], "8"],
+    ),
+    "list item after a list of several": (
+        All([str, int], [Coerce(int)]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        },
+        [["8", 8], ["x"], []],
+    ),
+    "list of several with a converter first": (
+        All([Coerce(int), str], [int]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        },
+        [["8"], ["x"], [8]],
+    ),
+    "nested list item": (
+        All([[str]], [[Coerce(int)]]),
+        {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        [[["8"]], [["x"]], [[8]]],
+    ),
+    "list item converting inside": (
+        All([All(str, Coerce(int))], [int]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+    "value of a type key": (
+        All({str: str}, {str: Coerce(int)}),
+        {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": {"type": "string"},
+        },
+        [{"a": "8"}, {"a": "x"}, {"a": 8}],
+    ),
+    "list item converting after a part that renders nothing": (
+        All([str], [All(All(), Coerce(int))]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONTAINER_CONVERTER_CUTS.values(),
+    ids=list(_CONTAINER_CONVERTER_CUTS),
+)
+def test_a_converter_in_a_container_part_ends_the_all(
+    node: object, expected: object, values: list[object]
+) -> None:
+    """The parts before the container render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_json_schema(schema)
+
+    assert document == expected
+    for value in values:
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+    with pytest.raises(SchemaError, match="a converter after another part"):
+        to_json_schema(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All([Coerce(int)], [int]), {"type": "array", "items": {"type": "integer"}}),
+        (
+            All([Coerce(int)], Length(min=1)),
+            {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        ),
+        (
+            All({"a": Coerce(int)}, {"a": int}),
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+        ),
+    ],
+    ids=["list before a list", "list before a length", "mapping before a mapping"],
+)
+def test_a_container_converting_first_renders_its_target(
+    node: object, expected: object
+) -> None:
+    """A first container whose items convert first renders its target and what follows."""
+    assert to_json_schema(Schema(node), strict=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(_passes_on, [Coerce(int)]),
+            {"type": "array", "items": {"type": "integer"}},
+        ),
+        (
+            All(_passes_on, [Schema({"x": Coerce(int)})]),
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            },
+        ),
+        (All(_passes_on, Coerce(int)), {"type": "integer"}),
+    ],
+    ids=["list after a callable", "nested Schema after a callable", "bare"],
+)
+def test_a_converter_after_an_unknown_callable_still_sees_the_input(
+    node: object, expected: object
+) -> None:
+    """A callable taken to pass its value on describes nothing, so nothing is cut."""
+    schema = Schema(node)
+    with pytest.raises(SchemaError) as refused:
+        to_json_schema(schema, strict=True)
+
+    assert to_json_schema(schema) == expected
+    assert "a converter after another part" not in str(refused.value)
+
+
+def test_a_key_that_converts_the_name_ends_the_all() -> None:
+    """Names a key converts may collide, so a length after that mapping is left out."""
+    schema = Schema(All({Coerce(int): str}, Length(min=1)))
+    document = to_json_schema(schema)
+
+    assert document == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": {"type": "string"},
+    }
+    for value in ({"1": "a", "01": "b"}, {"1": "a"}, {}):
+        if _accepts(schema, value):
+            assert _document_validates(document, value), value
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_in_a_container_stays(*, strict: bool) -> None:
+    """A claimed converter inside a container part is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_json_schema(
+        Schema(All([str], [Coerce(int)])), custom_serializer=serializer, strict=strict
+    )
+
+    assert document == {
+        "allOf": [
+            {"type": "array", "items": {"type": "string"}},
+            {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+$"}},
+        ]
+    }
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(str, All(object, Coerce(int))),
+            {"type": "string", "pattern": "^[0-9]+$"},
+        ),
+        (
+            All([str], [All(All(), Coerce(int))]),
+            {
+                "allOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {
+                        "type": "array",
+                        "items": {"type": "string", "pattern": "^[0-9]+$"},
+                    },
+                ]
+            },
+        ),
+    ],
+    ids=["first in a nested All", "first in a nested All in a list"],
+)
+def test_a_custom_answer_for_a_converter_in_a_nested_all_stays(
+    node: object, expected: object, *, strict: bool
+) -> None:
+    """A claimed converter a nested All would cut is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_json_schema(Schema(node), custom_serializer=serializer, strict=strict)
+
+    assert document == expected
+    assert _offered_once(offered)
+
+
+def test_a_converter_after_a_bound_at_the_root_renders_its_target() -> None:
+    """A bare length bound describes nothing, so the converter after it still sees the input."""
+    schema = Schema(All(Length(), Coerce(int)))
+
+    assert to_json_schema(schema, strict=True) == {"type": "integer"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_converter_under_a_forbidden_key_is_never_reached(*, strict: bool) -> None:
+    """The value of a forbidden key is never validated, so it cuts nothing."""
+    schema = Schema(All(dict, {Forbidden("x"): Coerce(int)}))
+    document = to_json_schema(schema, strict=strict)
+
+    assert document == {
+        "type": "object",
+        "properties": {"x": False},
+        "additionalProperties": False,
+    }
+    for value in ({}, {"x": "8"}, {"y": 1}):
+        assert _document_validates(document, value) is _accepts(schema, value), value

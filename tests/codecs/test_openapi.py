@@ -20,7 +20,7 @@ import subprocess
 import sys
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import jsonschema
 import pytest
@@ -33,6 +33,7 @@ import probatio
 from probatio import (
     UNSUPPORTED,
     UUID,
+    All,
     Alpha,
     AsDate,
     AsDatetime,
@@ -40,24 +41,35 @@ from probatio import (
     Base64,
     Contains,
     Date,
+    Datetime,
+    DefaultTo,
+    Email,
     ExactSequence,
     Fqdn,
+    FqdnUrl,
     FromEpoch,
     Hostname,
     IPAddress,
     IPv4Address,
     IPv6Address,
+    Maybe,
     MultipleOf,
+    NonEmpty,
     Percentage,
     Port,
     Schema,
     Secret,
     Slug,
     Time,
+    Url,
     to_openapi,
 )
+from probatio.codecs._shared import COMPONENTS_POINTER, same_up_to_references
 from tests.codecs import call_overrides
 from tests.strategies import canonical_openapi
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ORACLE_VERSION = {"3.0": OpenApiVersion.V3, "3.1.0": OpenApiVersion.V3_1}
 _REFERENCE_VALIDATOR = {"3.0": OAS30Validator, "3.1.0": OAS31Validator}
@@ -179,10 +191,14 @@ def build(lib: Any) -> dict[str, Any]:
 # branch; the oracle leaves them bare, which lets a string through. A tuple of
 # mixed types (``tuple[int, str]``) declares no single item type and renders a plain
 # array; the oracle renders an array of its first type, rejecting the declared
-# ``str``. They are asserted directly below, and the behavioral oracle in ``test_openapi_oracle.py``
-# covers them property-based.
+# ``str``. ``All(dict, int)`` keeps both types in an ``allOf`` nothing satisfies,
+# as no value is both; the oracle drops the open object and renders ``integer``,
+# which accepts the ``1`` the schema rejects. They are asserted directly below,
+# and the behavioral oracle in ``test_openapi_oracle.py`` covers them
+# property-based.
 _DIVERGING = frozenset(
     {
+        "all_open",
         "any_three",
         "any_open",
         "any_open_nullable",
@@ -663,6 +679,191 @@ def test_secret_layer_description_to_openapi_is_kept() -> None:
 def test_date_is_not_exported_as_datetime() -> None:
     """Date (a Datetime subclass) exports format date, not date-time."""
     assert to_openapi(Schema(Date())) == {"type": "string", "format": "date"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "validator",
+    [
+        Datetime("%Y"),
+        Date("%d/%m/%Y"),
+        Time("%H"),
+        AsDatetime("%Y"),
+        AsDate("%d/%m/%Y"),
+        AsTime("%H"),
+    ],
+)
+def test_custom_temporal_format_renders_a_plain_string(
+    validator: object, version: str, *, strict: bool
+) -> None:
+    """A custom strptime format is no ISO form, so it carries no format keyword."""
+    document = to_openapi(Schema(validator), openapi_version=version, strict=strict)
+
+    assert document == {"type": "string"}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "json_format"),
+    [(Email(), "email"), (Url(), "uri"), (FqdnUrl(), "uri")],
+)
+def test_called_format_factory_renders_a_formatted_string(
+    validator: object, json_format: str, version: str, *, strict: bool
+) -> None:
+    """Email(), Url() and FqdnUrl() render the string format they are tagged with."""
+    document = to_openapi(Schema(validator), openapi_version=version, strict=strict)
+
+    assert document == {"type": "string", "format": json_format}
+
+
+_NON_EMPTY_BRANCHES = [
+    {"type": "string", "minLength": 1},
+    {"type": "array", "minItems": 1},
+    {"type": "object", "minProperties": 1},
+]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_non_empty_renders_one_branch_per_sized_type(
+    version: str, *, strict: bool
+) -> None:
+    """NonEmpty alone is a non-empty string, array or object, and nothing else."""
+    document = to_openapi(Schema(NonEmpty()), openapi_version=version, strict=strict)
+
+    # OpenAPI 3.0 demands ``items`` on every array, and any item will do here.
+    array_items = {"items": {}} if version == "3.0" else {}
+    string, array, mapping = _NON_EMPTY_BRANCHES
+    assert document == {"anyOf": [string, array | array_items, mapping]}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (All(str, NonEmpty()), {"type": "string", "minLength": 1}),
+        (
+            All([int], NonEmpty()),
+            {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        ),
+    ],
+)
+def test_non_empty_in_all_lands_on_the_typed_sibling(
+    schema: object, expected: dict[str, Any], version: str, *, strict: bool
+) -> None:
+    """Beside a typed sibling, NonEmpty becomes that type's length keyword."""
+    document = to_openapi(Schema(schema), openapi_version=version, strict=strict)
+
+    assert document == expected
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("default", "expected"),
+    [
+        (5, {"default": 5}),
+        (None, {"default": None}),
+        (list, {"default": []}),
+        ({1}, {"default": [1]}),
+        ({"nullable": True}, {"default": {"nullable": True}}),
+        (float("nan"), {}),
+        (object(), {}),
+    ],
+)
+def test_default_to_renders_its_default_when_json_has_one(
+    default: object, expected: dict[str, Any], version: str, *, strict: bool
+) -> None:
+    """DefaultTo carries its default as an annotation, or nothing with no JSON form."""
+    document = to_openapi(
+        Schema(DefaultTo(default)), openapi_version=version, strict=strict
+    )
+
+    assert document == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("3.0", {"default": {"nullable": True}, "nullable": True}),
+        ("3.1.0", {"anyOf": [{"type": "null"}, {"default": {"nullable": True}}]}),
+    ],
+)
+def test_default_to_under_maybe_keeps_its_default_as_written(
+    version: str, expected: dict[str, Any]
+) -> None:
+    """Admitting null leaves a default alone, even one that looks like a schema."""
+    schema = Schema(Maybe(DefaultTo({"nullable": True})))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("validator", "expected"),
+    [
+        pytest.param(All(str, DefaultTo(5)), {"type": "string"}, id="after"),
+        pytest.param(All(DefaultTo(5), str), {"type": "string"}, id="before"),
+        pytest.param(
+            All(DefaultTo(5), int), {"default": 5, "type": "integer"}, id="fits"
+        ),
+        pytest.param(All(int, DefaultTo(5.0)), {"type": "integer"}, id="float"),
+    ],
+)
+def test_an_all_drops_a_default_its_type_turns_away(
+    validator: object, expected: dict[str, Any], version: str
+) -> None:
+    """A merged ``default`` of another JSON type than ``type`` can never apply."""
+    document = to_openapi(Schema(validator), openapi_version=version)
+
+    assert document == expected
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("3.0", {"type": "string", "nullable": True}),
+        ("3.1.0", {"anyOf": [{"type": "null"}, {"type": "string"}]}),
+    ],
+)
+def test_maybe_around_an_all_with_an_unfit_default_drops_it(
+    version: str, expected: dict[str, Any]
+) -> None:
+    """Admitting null afterwards does not bring back a default the type turned away."""
+    document = to_openapi(
+        Schema(Maybe(All(str, DefaultTo(5)))), openapi_version=version
+    )
+
+    assert document == expected
+    _REFERENCE_VALIDATOR[version].check_schema(document)
+
+
+def test_an_all_drops_a_default_its_3_0_schema_turns_away() -> None:
+    """The 3.0 document is a valid Schema Object, with no default it rejects."""
+    document = to_openapi(Schema(All(str, DefaultTo(5))))
+
+    assert "default" not in document
+    OAS30Validator.check_schema(document)
+    # 3.0 requires a default to satisfy its schema, and this one never did.
+    assert not OAS30Validator(document).is_valid(5)
+
+
+def test_an_all_keeps_a_null_default_beside_nullable() -> None:
+    """On 3.0 ``nullable`` admits a null default beside ``type``."""
+
+    def hook(node: object) -> object:
+        """Render ``str`` as a nullable string with a null default."""
+        if node is str:
+            return {"type": "string", "nullable": True, "default": None}
+        return UNSUPPORTED
+
+    rendered = to_openapi(Schema(All(str)), custom_serializer=hook)
+
+    assert rendered == {"type": "string", "nullable": True, "default": None}
 
 
 def test_new_string_validators_to_openapi() -> None:
@@ -1420,6 +1621,197 @@ def test_a_trailing_ensure_list_describes_the_unwrapped_value() -> None:
     from probatio import EnsureList  # noqa: PLC0415
 
     assert to_openapi(Schema(probatio.All(int, EnsureList()))) == {"type": "integer"}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "later",
+    ["item", "bare", "nested", "nested_later", "removing"],
+)
+def test_the_parts_after_a_reshaped_list_are_left_out(later: str, version: str) -> None:
+    """Parts after one that makes or thins out a list see that list, so they widen."""
+    from probatio import EnsureList, Length, Remove  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    node, value, result = {
+        "item": (probatio.All(int, EnsureList(int), Length(min=1)), 1, [1]),
+        "bare": (probatio.All(int, EnsureList(), Length(min=1)), 1, [1]),
+        "nested": (
+            probatio.All(int, probatio.All(EnsureList(), [int]), Length(min=1)),
+            1,
+            [1],
+        ),
+        "nested_later": (
+            probatio.All(probatio.All(int, EnsureList(int)), Length(min=1)),
+            1,
+            [1],
+        ),
+        "removing": (probatio.All(EnsureList(Remove(int)), Length(max=0)), [1], []),
+    }[later]
+    schema = Schema(node)
+    validator = OAS30Validator if version == "3.0" else OAS31Validator
+
+    assert schema(value) == result
+    validator(to_openapi(schema, openapi_version=version)).validate(value)
+    with pytest.raises(SchemaError, match="one that makes or thins out a list"):
+        to_openapi(schema, strict=True, openapi_version=version)
+
+
+def _render_or_refuse(schema: Schema, **options: Any) -> object:
+    """Render a schema, or name the error the codec raised instead."""
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    try:
+        return to_openapi(schema, **options)
+    except SchemaError as exc:
+        return f"SchemaError: {exc}"
+
+
+def _unknown_item(value):
+    """Pass anything, as a callable with no hint for the codec to read."""
+    return value
+
+
+def _ensure_list_twins() -> dict[str, tuple[Schema, Schema]]:
+    """Pair each ``EnsureList(item)`` with the ``All(EnsureList(), [item])`` it stands for."""
+    from probatio import ALLOW_EXTRA, REMOVE_EXTRA, EnsureList, Length, Unique  # noqa: PLC0415
+    from probatio import Optional as OptionalKey  # noqa: PLC0415
+
+    mapping = {"a": int, OptionalKey("b"): str}
+    return {
+        "type": (
+            Schema(EnsureList(int)),
+            Schema(probatio.All(EnsureList(), [int])),
+        ),
+        "mapping": (
+            Schema(EnsureList(mapping)),
+            Schema(probatio.All(EnsureList(), [mapping])),
+        ),
+        "nullable_item": (
+            Schema(EnsureList(Maybe(int))),
+            Schema(probatio.All(EnsureList(), [Maybe(int)])),
+        ),
+        "list_item": (
+            Schema(EnsureList([int])),
+            Schema(probatio.All(EnsureList(), [[int]])),
+        ),
+        "open_item": (
+            Schema(EnsureList(_unknown_item)),
+            Schema(probatio.All(EnsureList(), [_unknown_item])),
+        ),
+        "at_the_head": (
+            Schema(probatio.All(EnsureList(int), Length(min=1), Unique())),
+            Schema(probatio.All(EnsureList(), [int], Length(min=1), Unique())),
+        ),
+        "dropping_keys_at_the_head": (
+            Schema(
+                probatio.All(EnsureList({"a": int}), Length(min=1)),
+                extra=REMOVE_EXTRA,
+            ),
+            Schema(
+                probatio.All(EnsureList(), [{"a": int}], Length(min=1)),
+                extra=REMOVE_EXTRA,
+            ),
+        ),
+        "in_an_open_mapping": (
+            Schema({"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA),
+            Schema({"x": probatio.All(EnsureList(), [{"a": int}])}, extra=ALLOW_EXTRA),
+        ),
+    }
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["lenient", "strict"])
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("name", list(_ensure_list_twins()))
+def test_ensure_list_with_an_item_renders_as_its_all_twin(
+    name: str, version: str, *, strict: bool
+) -> None:
+    """EnsureList(item) renders, and refuses, exactly as All(EnsureList(), [item])."""
+    item_form, all_form = _ensure_list_twins()[name]
+
+    assert _render_or_refuse(
+        item_form, openapi_version=version, strict=strict
+    ) == _render_or_refuse(all_form, openapi_version=version, strict=strict)
+
+
+def test_ensure_list_with_an_item_offers_what_it_wraps_per_version() -> None:
+    """EnsureList(item) offers the item, a list, and null, each version its own way."""
+    from probatio import EnsureList  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    schema = Schema(EnsureList(int))
+
+    assert to_openapi(schema, openapi_version="3.1.0", strict=True) == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "null"},
+            {"type": "array", "items": {"type": "integer"}},
+        ],
+    }
+    assert to_openapi(schema, openapi_version="3.0") == {
+        "anyOf": [
+            {"type": "integer"},
+            {"type": "array", "items": {"type": "integer"}},
+            {"type": "object", "nullable": True, "description": "Must be null"},
+        ],
+    }
+    with pytest.raises(SchemaError, match="cannot represent"):
+        to_openapi(schema, strict=True, openapi_version="3.0")
+
+
+def test_ensure_list_with_an_open_item_is_refused_by_strict() -> None:
+    """An item with no exact rendering widens, and strict says so on both versions."""
+    from probatio import EnsureList  # noqa: PLC0415
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    schema = Schema(EnsureList(_unknown_item))
+
+    for version in ("3.0", "3.1.0"):
+        with pytest.raises(SchemaError, match="cannot represent"):
+            to_openapi(schema, strict=True, openapi_version=version)
+
+
+def test_a_custom_serializer_owns_an_ensure_list_with_an_item() -> None:
+    """An override for the node is the caller's answer, and it is asked once."""
+    from probatio import EnsureList  # noqa: PLC0415
+
+    claimed = EnsureList(int)
+    seen: list[object] = []
+
+    def hook(node: object) -> object:
+        seen.append(node)
+        return {"type": "string"} if node is claimed else UNSUPPORTED
+
+    assert to_openapi(Schema(claimed), custom_serializer=hook) == {"type": "string"}
+    assert sum(1 for node in seen if node is claimed) == 1
+
+
+def test_ensure_list_with_an_item_scopes_self_to_the_item() -> None:
+    """A Self in the item refers to the item, so the item becomes the component."""
+    from probatio import EnsureList, Self  # noqa: PLC0415
+    from probatio import Optional as OptionalKey  # noqa: PLC0415
+
+    schema = Schema(EnsureList({"name": str, OptionalKey("children"): [Self]}))
+    node = {"$ref": "#/components/schemas/schema1"}
+    components: dict[str, Any] = {}
+
+    assert to_openapi(schema, openapi_version="3.1.0", components=components) == {
+        "anyOf": [
+            {"allOf": [node, {"not": {"type": "array"}}, {"not": {"type": "null"}}]},
+            {"type": "null"},
+            {"type": "array", "items": node},
+        ],
+    }
+    assert components["schemas"] == {
+        "schema1": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {"type": "array", "items": node},
+            },
+            "additionalProperties": False,
+        },
+    }
 
 
 def test_conditional_required_rules_reach_the_document() -> None:
@@ -2276,12 +2668,16 @@ _CONVERTING_UNION = probatio.Any(probatio.Coerce(int), probatio.Match(r"^x"))
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 @pytest.mark.parametrize(
-    "key",
-    [_CONVERTING_UNION, probatio.All(str, _CONVERTING_UNION)],
+    ("key", "refusal"),
+    [
+        (_CONVERTING_UNION, "cannot match a property name"),
+        # The ``All`` itself is cut at the union, which may hand on an integer.
+        (probatio.All(str, _CONVERTING_UNION), "a converter after another part"),
+    ],
     ids=["alone", "merged beside type string"],
 )
 def test_a_key_union_with_a_converting_branch_is_dropped(
-    key: object, version: str
+    key: object, refusal: str, version: str
 ) -> None:
     """A union branch no name satisfies may still take names by converting them."""
     schema = Schema({key: int})
@@ -2291,7 +2687,7 @@ def test_a_key_union_with_a_converting_branch_is_dropped(
     assert "propertyNames" not in document
     assert _accepts(schema, {"1": 1})
     assert _validates(document, version, {"1": 1})
-    with pytest.raises(probatio.SchemaError, match="cannot match a property name"):
+    with pytest.raises(probatio.SchemaError, match=refusal):
         to_openapi(schema, openapi_version=version, strict=True)
 
 
@@ -2397,6 +2793,78 @@ def test_a_literal_key_that_may_equal_a_name_never_narrows(version: str) -> None
     assert _validates(document, version, {"a": 1})
     with pytest.raises(probatio.SchemaError, match="cannot represent"):
         to_openapi(schema, openapi_version=version, strict=True)
+
+
+class _NameSubclass(str):
+    """A ``str`` subclass, a key that spells its own name."""
+
+    __slots__ = ()
+
+
+class _NameEnum(StrEnum):
+    """A ``StrEnum``, whose member spells its value as its name."""
+
+    A = "a"
+
+
+# Keys that compare equal to the name ``a`` without being a plain ``str``, each
+# marker they may sit under, the keys that close or open the object beside them,
+# and the values the document is compared against the schema on.
+_STRING_LIKE_KEYS = {
+    "UserString": collections.UserString("a"),
+    "str subclass": _NameSubclass("a"),
+    "StrEnum": _NameEnum.A,
+}
+_STRING_LIKE_MARKERS = {
+    "Remove": probatio.Remove,
+    "Required": probatio.Required,
+    "Optional": probatio.Optional,
+    "Forbidden": probatio.Forbidden,
+    "bare": lambda key: key,
+}
+_STRING_LIKE_NEIGHBOURS: dict[str, dict[Any, Any]] = {
+    "alone": {},
+    "Forbidden(str)": {probatio.Forbidden(str): object},
+    "Extra": {probatio.Extra: str},
+    "str key": {str: str},
+    "Any of names": {probatio.Optional(probatio.Any("a", "b")): str},
+    "Remove(str)": {probatio.Remove(str): str},
+}
+_STRING_LIKE_SAMPLES = [{}, {"a": 1}, {"a": "x"}, {"b": 1}, {"b": "x"}]
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "extra", [probatio.ALLOW_EXTRA, probatio.REMOVE_EXTRA, probatio.PREVENT_EXTRA]
+)
+@pytest.mark.parametrize(
+    "neighbours", _STRING_LIKE_NEIGHBOURS.values(), ids=list(_STRING_LIKE_NEIGHBOURS)
+)
+@pytest.mark.parametrize(
+    "marker", _STRING_LIKE_MARKERS.values(), ids=list(_STRING_LIKE_MARKERS)
+)
+@pytest.mark.parametrize("key", _STRING_LIKE_KEYS.values(), ids=list(_STRING_LIKE_KEYS))
+def test_a_key_equal_to_a_name_never_narrows(
+    key: Any,
+    marker: Callable[[Any], Any],
+    neighbours: dict[Any, Any],
+    extra: int,
+    version: str,
+) -> None:
+    """A key equal to a name, not a ``str``, renders exact or wider, and strict sees it."""
+    schema = Schema({marker(key): int, **neighbours}, extra=extra)
+    document = to_openapi(schema, openapi_version=version)
+
+    exact = True
+    for sample in _STRING_LIKE_SAMPLES:
+        accepted = _accepts(schema, dict(sample))
+        valid = _validates(document, version, sample)
+        assert valid or not accepted, sample
+        exact = exact and valid == accepted
+
+    if not exact:
+        with pytest.raises(probatio.SchemaError):
+            to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
@@ -2713,6 +3181,42 @@ def test_match_keeps_a_backspace_class_and_an_ascii_pattern() -> None:
         "type": "string",
         "pattern": r"^\D\b",
     }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("branches", "value"),
+    [
+        pytest.param([Url(), FqdnUrl()], "http://localhost", id="url"),
+        pytest.param([Email(), str], "abc", id="email"),
+        pytest.param([Datetime(), str], "abc", id="datetime"),
+        pytest.param([Datetime("%Y"), str], "abc", id="custom_datetime"),
+        pytest.param([Date(), str], "abc", id="date"),
+        pytest.param([IPv4Address(), str], "abc", id="ipv4"),
+        pytest.param([UUID(), str], "abc", id="uuid"),
+        pytest.param([Base64(), str], "!", id="base64"),
+        pytest.param([probatio.Lower, int], 1, id="bare_format"),
+    ],
+)
+def test_an_exactly_one_some_of_over_a_format_falls_back(
+    branches: list[object], value: object, version: str
+) -> None:
+    """A ``format`` is an annotation, so ``oneOf`` would see two branches match."""
+    schema = Schema(probatio.SomeOf(branches, min_valid=1, max_valid=1))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, value)
+    assert "oneOf" not in document
+    assert _validates(document, version, value)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_strict_refuses_an_exactly_one_some_of_over_a_format(version: str) -> None:
+    """The ``anyOf`` fallback passes what two branches match, which strict refuses."""
+    schema = Schema(probatio.SomeOf([Url(), FqdnUrl()], min_valid=1, max_valid=1))
+
+    with pytest.raises(probatio.SchemaError, match="exactly-one SomeOf"):
+        to_openapi(schema, openapi_version=version, strict=True)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
@@ -3606,6 +4110,7 @@ _NULLABLE_PARTS = {
     "maybe_any": lambda: probatio.Maybe(probatio.Any(str, int)),
     "none": lambda: None,
     "length": lambda: probatio.Length(max=3),
+    "str": lambda: str,
 }
 
 
@@ -3655,6 +4160,114 @@ def test_all_of_one_nullable_part_stays_merged(version: str) -> None:
     )
 
     assert "allOf" not in document
+
+
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        pytest.param(
+            lambda: probatio.Maybe(probatio.In(["a"])),
+            {"type": "string", "enum": ["a"]},
+            id="maybe_in",
+        ),
+        pytest.param(
+            lambda: probatio.In(["a", None]),
+            {"type": "string", "enum": ["a"]},
+            id="in_with_none",
+        ),
+        pytest.param(
+            lambda: probatio.In([None]), {"not": {}, "type": "string"}, id="null_alone"
+        ),
+        pytest.param(lambda: None, {"not": {}, "type": "string"}, id="none"),
+    ],
+)
+def test_a_sibling_that_shuts_null_out_merges_a_nullable_part(
+    part: Any, expected: dict[str, Any]
+) -> None:
+    """A typed sibling decides null for the ``All``, so a nullable part merges on 3.0."""
+    schema = Schema(probatio.All(part(), str))
+    document = to_openapi(schema)
+
+    assert document == expected
+    for value in (None, "a", "b", {}):
+        assert _validates(document, "3.0", value) is _accepts(schema, value), value
+
+
+def test_a_serializer_answer_shaped_like_the_null_spelling_keeps_its_objects() -> None:
+    """A nullable object from a serializer is not mistaken for the 3.0 null spelling."""
+
+    def serializer(node: Any) -> Any:
+        if isinstance(node, probatio.Maybe):
+            return {"type": "object", "nullable": True, "description": "Must be null"}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.All(probatio.Maybe(dict), dict))
+    document = to_openapi(schema, custom_serializer=serializer)
+
+    assert _accepts(schema, {})
+    assert _validates(document, "3.0", {})
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_nullable_object_beside_a_string_still_takes_nothing(version: str) -> None:
+    """A nullable object keeps its own branch, so its object still clashes with a string."""
+    schema = Schema(probatio.All(probatio.Maybe(dict), str))
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in (None, "a", {}, 1):
+        assert not _accepts(schema, value), value
+        assert not _validates(document, version, value), value
+
+
+def test_a_decoded_nullable_enum_comes_back_as_it_went_in_on_3_0() -> None:
+    """A nullable enum read back in renders the same 3.0 document every trip."""
+    document = to_openapi(probatio.from_openapi({"enum": [1, None]}))
+
+    assert document == {"type": "integer", "enum": [1, None], "nullable": True}
+    assert to_openapi(probatio.from_openapi(document)) == document
+
+
+_NULLABLE_ENUM_DOCUMENTS = [
+    {"enum": [1, None]},
+    {"enum": ["x", None]},
+    {"enum": [1, "a", None]},
+    {"enum": [None]},
+    {"enum": [True, None]},
+    {"enum": [1.5, None]},
+    {"const": None},
+    {"const": "x", "nullable": True},
+    {"type": "integer", "enum": [1], "nullable": True},
+    {"type": "number", "enum": [1, None], "nullable": True},
+    {"type": "string", "enum": ["x", None], "nullable": True},
+    {"anyOf": [{"type": "null"}, {"const": "x"}]},
+    {"anyOf": [{"enum": [None], "nullable": True}, {"enum": [1, "a"]}]},
+    {"type": "array", "items": {"enum": [1, None]}},
+    {"type": "object", "properties": {"a": {"enum": ["a", None]}}},
+    {"type": "object", "additionalProperties": {"enum": [0, None], "nullable": True}},
+]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(document, id=json.dumps(document))
+        for document in _NULLABLE_ENUM_DOCUMENTS
+    ],
+)
+def test_nullable_enums_reach_a_fixed_point_on_3_0(document: dict[str, Any]) -> None:
+    """A nullable enum or const settles within two 3.0 trips and stays put after."""
+    trips = [document]
+    for _ in range(4):
+        trips.append(to_openapi(probatio.from_openapi(trips[-1])))
+
+    assert trips[2] == trips[3] == trips[4]
+
+    # Settling must not cost a value: each trip still takes what the input took.
+    schema = probatio.from_openapi(document)
+    for value in (None, 0, 1, 1.5, True, "a", "x", {}, [], [1], [None], {"a": None}):
+        if _accepts(schema, value):
+            for trip in trips[1:]:
+                assert _validates(trip, "3.0", value), (trip, value)
 
 
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
@@ -4746,3 +5359,1698 @@ def test_a_required_key_with_a_default_demands_no_match(
 
     assert _accepts(schema, {})
     assert _validates(document, version, {})
+
+
+_VERSIONS = ["3.0", "3.1.0"]
+
+_PETS = {
+    "type": "object",
+    "properties": {
+        "pet": {"$ref": "#/$defs/Pet"},
+        "other": {"$ref": "#/$defs/Pet"},
+    },
+    "$defs": {"Pet": {"type": "object", "properties": {"name": {"type": "string"}}}},
+}
+
+_TREE_COMPONENTS = {
+    "schemas": {
+        "Tree": {
+            "type": "object",
+            "properties": {
+                "value": {"type": "integer"},
+                "kids": {
+                    "type": "array",
+                    "items": {"$ref": "#/components/schemas/Tree"},
+                },
+            },
+            "required": ["value"],
+        }
+    }
+}
+
+_PAIR_COMPONENTS = {
+    "schemas": {
+        "A": {
+            "type": "object",
+            "properties": {"b": {"$ref": "#/components/schemas/B"}},
+        },
+        "B": {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/components/schemas/A"},
+                "n": {"type": "integer"},
+            },
+        },
+    }
+}
+
+
+def _validates_in(
+    document: dict[str, Any],
+    components: dict[str, Any],
+    version: str,
+    value: object,
+) -> bool:
+    """Whether the reference validator accepts the value, with the components in reach.
+
+    The pointers are written against an OpenAPI document, so the schema stands
+    in one that holds the components where they point.
+    """
+    validator = _REFERENCE_VALIDATOR[version]({**document, "components": components})
+    validator.check_schema(validator.schema)
+    return validator.is_valid(value)
+
+
+def _from_component(name: str, components: dict[str, Any]) -> Schema:
+    """Decode the schema that is nothing but a reference to one component."""
+    return probatio.from_openapi(
+        {"$ref": f"#/components/schemas/{name}"}, components=components
+    )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_ref_is_kept_in_components(version: str) -> None:
+    """The target goes into the components once, under its name, and is referenced."""
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        probatio.from_json_schema(_PETS),
+        components=components,
+        openapi_version=version,
+        strict=True,
+    )
+
+    reference = {"$ref": "#/components/schemas/Pet"}
+    assert document["properties"] == {"pet": reference, "other": reference}
+    assert components == {
+        "schemas": {
+            "Pet": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "additionalProperties": False,
+            }
+        }
+    }
+    assert _validates_in(document, components, version, {"pet": {"name": "x"}})
+    assert not _validates_in(document, components, version, {"pet": {"name": 1}})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize("name", ["Tree", "A"])
+def test_recursive_components_round_trip_to_the_same_document(
+    version: str, name: str
+) -> None:
+    """A tree and a mutually recursive pair come back with the same names and shape."""
+    source = _TREE_COMPONENTS if name == "Tree" else _PAIR_COMPONENTS
+    first: dict[str, Any] = {}
+    document = to_openapi(
+        _from_component(name, source), components=first, openapi_version=version
+    )
+
+    second: dict[str, Any] = {}
+    again = to_openapi(
+        probatio.from_openapi(document, components=first),
+        components=second,
+        openapi_version=version,
+    )
+
+    assert document == again == {"$ref": f"#/components/schemas/{name}"}
+    assert first == second
+    assert set(first["schemas"]) == set(source["schemas"])
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_tree_validates_like_its_document(version: str) -> None:
+    """The reference validator and the decoded schema agree on a recursive value."""
+    schema = _from_component("Tree", _TREE_COMPONENTS)
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        schema, components=components, openapi_version=version, strict=True
+    )
+
+    for value in (
+        {"value": 1},
+        {"value": 1, "kids": [{"value": 2, "kids": []}]},
+        {"value": 1, "kids": [{"kids": []}]},
+        {"value": 1, "kids": [{"value": "x"}]},
+    ):
+        assert _validates_in(document, components, version, value) is _accepts(
+            schema, value
+        )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize("name", ["Tree", "A"])
+def test_an_equal_entry_the_caller_has_is_reused(version: str, name: str) -> None:
+    """Encoding into components that already hold the same definitions adds nothing."""
+    components: dict[str, Any] = {}
+    source = _TREE_COMPONENTS if name == "Tree" else _PAIR_COMPONENTS
+    schema = _from_component(name, source)
+    first = to_openapi(schema, components=components, openapi_version=version)
+    before = json.loads(json.dumps(components))
+
+    again = to_openapi(schema, components=components, openapi_version=version)
+
+    assert again == first
+    assert components == before
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_different_entry_by_the_same_name_is_never_replaced(version: str) -> None:
+    """The caller's entry stays, and the definition takes a name of its own."""
+    components: dict[str, Any] = {"schemas": {"Pet": {"type": "string"}}}
+
+    document = to_openapi(
+        probatio.from_json_schema(_PETS),
+        components=components,
+        openapi_version=version,
+    )
+
+    assert document["properties"]["pet"] == {"$ref": "#/components/schemas/Pet_2"}
+    assert components["schemas"]["Pet"] == {"type": "string"}
+    assert components["schemas"]["Pet_2"]["properties"] == {"name": {"type": "string"}}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_an_equal_entry_referring_to_a_replaced_one_is_not_reused(
+    version: str,
+) -> None:
+    """``A`` equals the caller's ``A`` only while ``B`` is the caller's ``B`` too."""
+    components: dict[str, Any] = {}
+    schema = _from_component("A", _PAIR_COMPONENTS)
+    to_openapi(schema, components=components, openapi_version=version)
+    components["schemas"]["B"] = {"type": "string"}
+    caller_a = json.loads(json.dumps(components["schemas"]["A"]))
+
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert document == {"$ref": "#/components/schemas/A_2"}
+    assert components["schemas"]["A"] == caller_a
+    assert components["schemas"]["B"] == {"type": "string"}
+    assert components["schemas"]["A_2"]["properties"]["b"] == {
+        "$ref": "#/components/schemas/B_2"
+    }
+    assert _validates_in(document, components, version, {"b": {"n": 1}})
+    assert not _validates_in(document, components, version, {"b": "x"})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_generated_name_the_caller_has_is_reused_when_equal(version: str) -> None:
+    """A nested ``Self`` encoded twice into the same components is one definition."""
+    components: dict[str, Any] = {}
+    schema = Schema({"a": Schema({probatio.Optional("n"): [probatio.Self]})})
+
+    first = to_openapi(schema, components=components, openapi_version=version)
+    again = to_openapi(schema, components=components, openapi_version=version)
+
+    assert first == again
+    assert list(components["schemas"]) == ["schema1"]
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_decoded_ref_without_components_still_renders_open(version: str) -> None:
+    """With nowhere to keep the target, the reference widens as it always did."""
+    document = to_openapi(probatio.from_json_schema(_PETS), openapi_version=version)
+
+    assert document["properties"] == {"pet": {}, "other": {}}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_strict_says_which_ref_needs_components(version: str) -> None:
+    """The refusal names the reference and what would keep it."""
+    with pytest.raises(
+        probatio.SchemaError,
+        match=r"the \$ref '#/\$defs/Pet' without components= to hold its target",
+    ):
+        to_openapi(
+            probatio.from_json_schema(_PETS), openapi_version=version, strict=True
+        )
+
+
+_ROOT_SELF = Schema({"value": int, probatio.Optional("kids"): [probatio.Self]})
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_root_self_without_components_refers_to_the_document(version: str) -> None:
+    """Without components the schema is the document, and ``#`` points at it."""
+    document = to_openapi(_ROOT_SELF, openapi_version=version, strict=True)
+
+    assert document["properties"]["kids"]["items"] == {"$ref": "#"}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_root_self_with_components_hoists_the_root(version: str) -> None:
+    """``#`` would be the OpenAPI document, so the root becomes a component too."""
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        _ROOT_SELF, components=components, openapi_version=version, strict=True
+    )
+
+    assert document == {"$ref": "#/components/schemas/schema1"}
+    root = components["schemas"]["schema1"]
+    assert root["properties"]["kids"]["items"] == document
+    for value in ({"value": 1, "kids": [{"value": 2}]}, {"value": 1, "kids": [{}]}):
+        assert _validates_in(document, components, version, value) is _accepts(
+            _ROOT_SELF, value
+        )
+
+
+def test_a_schema_without_a_self_or_a_ref_adds_no_components() -> None:
+    """Nothing to hoist leaves the caller's Components Object as it was."""
+    components: dict[str, Any] = {}
+
+    document = to_openapi(Schema({"a": int}), components=components)
+
+    assert document == to_openapi(Schema({"a": int}))
+    assert components == {}
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+@pytest.mark.parametrize(
+    ("schema", "maybe"),
+    [
+        (Schema({"a": [Schema({probatio.Optional("n"): [probatio.Self]})]}), False),
+        (
+            Schema(
+                {"a": Schema({"b": Schema({probatio.Optional("c"): [probatio.Self]})})}
+            ),
+            False,
+        ),
+        (
+            Schema(
+                {
+                    probatio.Optional("k"): probatio.Msg(
+                        {probatio.Optional("n"): [probatio.Self]}, "message"
+                    )
+                }
+            ),
+            False,
+        ),
+        (
+            Schema(
+                {
+                    probatio.Optional("k"): probatio.Maybe(
+                        {probatio.Optional("n"): [probatio.Self]}
+                    )
+                }
+            ),
+            True,
+        ),
+        (Schema(probatio.Maybe({probatio.Optional("n"): [probatio.Self]})), True),
+    ],
+    ids=["sequence", "two_levels", "nested_msg", "nested_maybe", "root_maybe"],
+)
+def test_a_nested_self_with_components_is_hoisted_exactly(
+    version: str, schema: Schema, *, maybe: bool
+) -> None:
+    """Every route to a nested scope gets a component, and strict mode has no objection.
+
+    OpenAPI 3.0 has no null type: the null beside a ``Maybe`` reference is a
+    nullable object, which lets every object through, so there a ``Maybe``
+    document is only checked for never turning away what the schema takes.
+    """
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        schema, components=components, openapi_version=version, strict=True
+    )
+
+    assert components["schemas"]
+    for value in (
+        None,
+        {},
+        {"a": [{"n": [{"n": []}]}]},
+        {"a": [{"n": [{"x": 1}]}]},
+        {"a": {"b": {"c": [{"c": []}]}}},
+        {"k": {"n": [{"n": [None]}]}},
+        {"k": {"n": [None]}},
+        {"n": [{"n": []}, None]},
+    ):
+        validates = _validates_in(document, components, version, value)
+        if version == "3.0" and maybe:
+            assert validates or not _accepts(schema, value), value
+        else:
+            assert validates is _accepts(schema, value), value
+
+
+def test_an_exact_sequence_position_with_components_is_a_scope_of_its_own() -> None:
+    """A ``Self`` in one position refers to that position, never the whole array."""
+    schema = Schema(
+        probatio.ExactSequence([{probatio.Optional("n"): [probatio.Self]}, int])
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components, openapi_version="3.1.0")
+
+    assert document["prefixItems"][0] == {"$ref": "#/components/schemas/schema1"}
+    assert document["prefixItems"][1] == {"type": "integer"}
+    for value in ([{"n": [{"n": []}]}, 1], [{"n": [[{}, 1]]}, 1]):
+        assert _validates_in(document, components, "3.1.0", value) is _accepts(
+            schema, value
+        )
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_nullable_reference_accepts_null(version: str) -> None:
+    """3.0 ignores ``nullable`` beside a ``$ref``, so null gets a branch of its own."""
+    schema = probatio.from_openapi(
+        {"anyOf": [{"$ref": "#/components/schemas/Pet"}], "nullable": True},
+        components={"schemas": {"Pet": {"type": "string"}}},
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert "nullable" not in document
+    assert _validates_in(document, components, version, None)
+    assert _validates_in(document, components, version, "x")
+    assert not _validates_in(document, components, version, 1)
+
+
+def test_a_nullable_root_self_accepts_null_on_3_0() -> None:
+    """The same holds for the reference to the root: 3.0 would ignore the flag."""
+    schema = Schema({probatio.Optional("a"): probatio.Any(None, probatio.Self)})
+    document = to_openapi(schema)
+
+    assert _validates(document, "3.0", {"a": None})
+    assert _validates(document, "3.0", {"a": {"a": None}})
+
+
+def test_a_keyword_beside_a_reference_holds_on_3_0() -> None:
+    """3.0 ignores what sits next to a ``$ref``, so it moves into an ``allOf``."""
+    schema = probatio.from_json_schema(
+        {"$ref": "#/$defs/n", "minimum": 0, "$defs": {"n": {"type": "integer"}}}
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    assert document == {
+        "allOf": [{"$ref": "#/components/schemas/n"}, {"minimum": 0}],
+    }
+    assert _validates_in(document, components, "3.0", 1)
+    assert not _validates_in(document, components, "3.0", -1)
+    assert not _validates_in(document, components, "3.0", "x")
+
+
+def test_a_one_of_over_a_reference_null_widens_relaxes_to_any_of() -> None:
+    """A 3.0 null spelled as an object matches objects, through a chain of references.
+
+    ``Inner`` admits null with a nullable-object branch, which also takes every
+    object. ``Outer`` is only a reference to it, so an object matches both
+    branches of the ``oneOf``, which would then turn away what exactly one
+    branch of the schema accepts.
+    """
+    schema = probatio.from_openapi(
+        {
+            "oneOf": [
+                {"$ref": "#/components/schemas/Outer"},
+                {"type": "object", "properties": {}, "additionalProperties": True},
+            ]
+        },
+        components={
+            "schemas": {
+                "Outer": {"$ref": "#/components/schemas/Inner"},
+                "Inner": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "nullable": True,
+                },
+            }
+        },
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    assert "oneOf" not in json.dumps(document)
+    assert _accepts(schema, {"x": 1})
+    assert _validates_in(document, components, "3.0", {"x": 1})
+
+
+def test_a_failed_encode_writes_nothing_into_components() -> None:
+    """A strict refusal after a definition was hoisted leaves the caller's dict alone."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "pet": {"$ref": "#/$defs/Pet"},
+                "mail": {"not": {"type": "string", "format": "email"}},
+            },
+            "$defs": {"Pet": {"type": "string"}},
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"Other": {"type": "integer"}}}
+
+    with pytest.raises(probatio.SchemaError):
+        to_openapi(schema, components=components, strict=True)
+
+    assert components == {"schemas": {"Other": {"type": "integer"}}}
+
+
+@pytest.mark.parametrize(
+    ("components", "message"),
+    [
+        ([], "must be an OpenAPI Components Object"),
+        ({"schemas": []}, r"components\['schemas'\] must map names"),
+    ],
+    ids=["not_a_dict", "schemas_not_a_dict"],
+)
+def test_components_that_are_no_components_object_are_refused(
+    components: Any, message: str
+) -> None:
+    """A malformed Components Object is an error before anything is rendered."""
+    with pytest.raises(probatio.SchemaError, match=message):
+        to_openapi(probatio.from_json_schema(_PETS), components=components)
+
+
+def test_an_entry_added_while_rendering_is_not_replaced() -> None:
+    """A serializer filling the components by the same name mid-call is refused."""
+    components: dict[str, Any] = {}
+
+    def serializer(node: object) -> object:
+        """Claim the marker by writing a clashing entry into the components."""
+        if node is _components_marker:
+            components["schemas"] = {"Pet": {"type": "integer"}}
+            return {}
+        return UNSUPPORTED
+
+    schema = Schema(probatio.All(_components_marker, probatio.from_json_schema(_PETS)))
+
+    with pytest.raises(probatio.SchemaError, match="added while the schema"):
+        to_openapi(schema, components=components, custom_serializer=serializer)
+
+    assert components == {"schemas": {"Pet": {"type": "integer"}}}
+
+
+def _components_marker(value: object) -> object:
+    """Stand for a part of a schema a custom serializer renders."""
+    return value
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_an_orphaned_component_is_left_out(version: str) -> None:
+    """A reference under a ``not`` that widens leaves no component behind."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/Pet"},
+                "b": {"not": {"$ref": "#/$defs/Mail"}},
+            },
+            "$defs": {
+                "Pet": {"type": "string"},
+                "Mail": {"type": "string", "format": "email"},
+            },
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"Unused": {"type": "integer"}}}
+
+    to_openapi(schema, components=components, openapi_version=version)
+
+    assert list(components["schemas"]) == ["Unused", "Pet"]
+
+
+def test_a_definition_already_widened_stays_widened_through_its_references() -> None:
+    """A definition widened by null on its own, and through what it refers to, is one."""
+    schema = probatio.from_openapi(
+        {"$ref": "#/components/schemas/Outer"},
+        components={
+            "schemas": {
+                "Outer": {
+                    "anyOf": [
+                        {"$ref": "#/components/schemas/Inner"},
+                        {"type": "boolean"},
+                    ],
+                    "nullable": True,
+                },
+                "Inner": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "nullable": True,
+                },
+            }
+        },
+    )
+    components: dict[str, Any] = {}
+    document = to_openapi(schema, components=components)
+
+    for value in (None, 1, "x", True):
+        assert _validates_in(document, components, "3.0", value)
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_reference_the_components_cannot_answer_is_left_as_written(
+    version: str,
+) -> None:
+    """A serializer's reference to a name nobody defines keeps nothing else alive."""
+
+    def serializer(node: object) -> object:
+        """Claim the marker with a reference into the components."""
+        if node is _components_marker:
+            return {"$ref": "#/components/schemas/Elsewhere"}
+        return UNSUPPORTED
+
+    components: dict[str, Any] = {}
+    document = to_openapi(
+        Schema({"a": _components_marker}),
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    assert document["properties"]["a"] == {"$ref": "#/components/schemas/Elsewhere"}
+    assert components == {}
+
+
+_WIDENING_NOT = {
+    "type": "object",
+    "properties": {
+        "a": {"$ref": "#/$defs/Pet"},
+        "b": {"not": {"$ref": "#/$defs/Mail"}},
+    },
+    "$defs": {
+        "Pet": {"type": "string"},
+        "Mail": {"type": "string", "format": "email"},
+    },
+}
+
+
+def _claims_with(rendering: object) -> Any:
+    """Build a custom serializer that renders the marker as ``rendering``."""
+
+    def serializer(node: object) -> object:
+        """Render the marker, defer for the rest."""
+        if node is _components_marker:
+            return rendering
+        return UNSUPPORTED
+
+    return serializer
+
+
+@pytest.mark.parametrize(
+    "ref", ["#/components/schemas/Mail", "#/components/%73chemas/Mai%6c"]
+)
+def test_a_component_a_custom_serializer_refers_to_is_kept(ref: str) -> None:
+    """A reference keeps its component alive, however the pointer is spelled."""
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
+    components: dict[str, Any] = {}
+
+    to_openapi(
+        schema, components=components, custom_serializer=_claims_with({"$ref": ref})
+    )
+
+    assert set(components["schemas"]) == {"Pet", "Mail"}
+
+
+@pytest.mark.parametrize("keyword", ["enum", "const", "default", "example", "x-ref"])
+def test_a_reference_inside_literal_data_keeps_no_component(keyword: str) -> None:
+    """A ``$ref`` written as a value is data, so the orphan it names still goes."""
+    literal = {"$ref": "#/components/schemas/Mail"}
+    rendering = {keyword: [literal] if keyword == "enum" else literal}
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(
+        schema, components=components, custom_serializer=_claims_with(rendering)
+    )
+
+    assert set(components["schemas"]) == {"Pet"}
+    assert document["properties"]["m"] == rendering
+
+
+def test_a_reference_inside_literal_data_is_not_renamed_on_reuse() -> None:
+    """Pointing a definition at the entry it equals leaves an ``enum`` value alone."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+    literal = {"enum": [{"$ref": "#/components/schemas/Pet_2"}]}
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+
+    document = to_openapi(
+        schema, components=components, custom_serializer=_claims_with(literal)
+    )
+
+    assert document["properties"]["m"] == literal
+    assert document["properties"]["p"]["properties"]["pet"] == {
+        "$ref": "#/components/schemas/Pet"
+    }
+    assert set(components["schemas"]) == {"Pet"}
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("#/components/%73chemas/Pet_2", "#/components/schemas/Pet"),
+        (
+            "#/components/schemas/Pet_2/properties/name",
+            "#/components/schemas/Pet/properties/name",
+        ),
+    ],
+    ids=["percent-encoded", "into-the-definition"],
+)
+def test_a_reference_spelled_otherwise_follows_a_reused_entry(
+    written: str, expected: str
+) -> None:
+    """A serializer's reference into a definition that steps aside is retargeted too."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+
+    document = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=_claims_with({"$ref": written}),
+    )
+
+    assert document["properties"]["m"] == {"$ref": expected}
+    assert set(components["schemas"]) == {"Pet"}
+
+
+def test_a_nullable_enum_component_merges_on_3_1() -> None:
+    """On 3.1 a reference to a nullable enum merges with a sibling bound."""
+    schema = probatio.from_openapi(
+        {"allOf": [{"$ref": "#/components/schemas/N"}, {"minLength": 1}]},
+        components={"schemas": {"N": {"enum": ["a", None]}}},
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version="3.1.0")
+
+    assert document == {"$ref": "#/components/schemas/N", "minLength": 1}
+    assert components["schemas"]["N"] == {
+        "type": ["string", "null"],
+        "enum": ["a", None],
+    }
+
+
+def test_an_entry_the_caller_has_keeps_what_it_refers_to() -> None:
+    """Pruning follows references through the caller's entries, and drops none of them."""
+    components: dict[str, Any] = {
+        "schemas": {
+            # One reference here goes nowhere: the caller's to keep, not ours.
+            "Mine": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/Mail"},
+                    {"$ref": "#/components/schemas/Nowhere"},
+                ]
+            },
+        }
+    }
+    schema = Schema(
+        {"m": _components_marker, "p": probatio.from_json_schema(_WIDENING_NOT)}
+    )
+
+    document = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=_claims_with({"$ref": "#/components/schemas/Mine"}),
+    )
+
+    # ``Mail`` is only reached through the caller's ``Mine``: the ``not`` that
+    # referred to it widened away.
+    assert document["properties"]["m"] == {"$ref": "#/components/schemas/Mine"}
+    assert set(components["schemas"]) == {"Mine", "Mail", "Pet"}
+
+
+def test_a_deep_pointer_pairs_with_the_entry_its_definition_reuses() -> None:
+    """A pointer into a definition only matches one into the entry that definition is."""
+    ours = {"$ref": "#/components/schemas/B_2/properties/name"}
+    names = {"B_2"}
+
+    assert same_up_to_references(
+        ours,
+        {"$ref": "#/components/schemas/B/properties/name"},
+        COMPONENTS_POINTER,
+        {("B_2", "B")},
+        names,
+    )
+    # Spelled the same, but ``B_2`` is not what the other side pairs it with.
+    assert not same_up_to_references(
+        ours, dict(ours), COMPONENTS_POINTER, {("B_2", "B")}, names
+    )
+    assert not same_up_to_references(
+        ours,
+        {"$ref": "#/components/schemas/B/properties/other"},
+        COMPONENTS_POINTER,
+        {("B_2", "B")},
+        names,
+    )
+
+
+def test_a_kept_name_that_looks_generated_is_reused_on_the_next_call() -> None:
+    """A decoded ``schema1`` that stepped aside is found again, not written anew."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/schema1"}},
+            "$defs": {"schema1": {"type": "string"}},
+        }
+    )
+    components: dict[str, Any] = {"schemas": {"schema1": {"type": "integer"}}}
+
+    first = to_openapi(schema, components=components)
+    second = to_openapi(schema, components=components)
+
+    assert first == second
+    assert len(components["schemas"]) == 2
+
+
+def test_read_only_stays_on_the_property_beside_a_reference_on_3_0() -> None:
+    """``readOnly`` decides what a request needs, so it stays where 3.0 reads it."""
+    components: dict[str, Any] = {"schemas": {"Mine": {"type": "string"}}}
+    schema = Schema({"m": _components_marker})
+
+    document = to_openapi(
+        schema,
+        components=components,
+        openapi_version="3.0",
+        custom_serializer=_claims_with(
+            {"$ref": "#/components/schemas/Mine", "readOnly": True}
+        ),
+    )
+
+    assert document["properties"]["m"] == {
+        "allOf": [{"$ref": "#/components/schemas/Mine"}],
+        "readOnly": True,
+    }
+
+
+_NULLABLE_COMPONENTS = {
+    "schemas": {
+        "N": {
+            "anyOf": [{"type": "integer"}, {"type": "string"}],
+            "nullable": True,
+        }
+    }
+}
+
+
+def test_a_not_over_a_component_null_widens_opens() -> None:
+    """On 3.0 a nullable ``anyOf`` takes every object, so a ``not`` over it cannot stay."""
+    schema = probatio.from_openapi(
+        {"not": {"$ref": "#/components/schemas/N"}}, components=_NULLABLE_COMPONENTS
+    )
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version="3.0")
+
+    assert _accepts(schema, {})
+    assert _validates_in(document, components, "3.0", {})
+    with pytest.raises(probatio.SchemaError, match="not whose subschema"):
+        to_openapi(schema, components={}, openapi_version="3.0", strict=True)
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_name_a_component_cannot_have_gets_a_generated_one(version: str) -> None:
+    """A Components Object takes letters, digits, ``.``, ``_`` and ``-`` only."""
+    decoded = {
+        "$ref": "#/$defs/a~1b",
+        "$defs": {
+            "a/b": {"type": "object", "properties": {"n": {"$ref": "#/$defs/a~1b"}}}
+        },
+    }
+    schema = probatio.from_json_schema(decoded)
+    components: dict[str, Any] = {}
+
+    document = to_openapi(schema, components=components, openapi_version=version)
+
+    assert document == {"$ref": "#/components/schemas/schema1"}
+    assert list(components["schemas"]) == ["schema1"]
+    assert set(probatio.to_json_schema(schema)["$defs"]) == {"a/b"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "start"),
+    [
+        (probatio.from_json_schema(_PETS), {}),
+        (probatio.from_json_schema(_PETS), {"schemas": {"Pet": {"type": "string"}}}),
+        (_from_component("Tree", _TREE_COMPONENTS), {}),
+        (_from_component("A", _PAIR_COMPONENTS), {}),
+        (
+            _from_component("A", _PAIR_COMPONENTS),
+            {"schemas": {"A": {"type": "string"}}},
+        ),
+    ],
+    ids=["pets", "pets_collision", "tree", "pair", "pair_collision"],
+)
+def test_encoding_again_into_the_same_components_changes_nothing(
+    schema: Schema, start: dict[str, Any]
+) -> None:
+    """The second, third and fourth call reuse what the first one wrote."""
+    components = json.loads(json.dumps(start))
+    first = to_openapi(schema, components=components)
+    written = json.loads(json.dumps(components))
+
+    for _ in range(3):
+        assert to_openapi(schema, components=components) == first
+        assert components == written
+
+
+def test_a_nested_encoding_does_not_count_against_the_outer_one() -> None:
+    """What a serializer's own ``to_openapi`` call widens is not the outer call's."""
+
+    def serializer(node: object) -> object:
+        """Encode a schema that widens on 3.0, then defer."""
+        if node is str:
+            to_openapi(Schema(probatio.Maybe(probatio.Any(int, str))))
+        return UNSUPPORTED
+
+    schema = Schema(probatio.SomeOf([int, str], min_valid=1, max_valid=1))
+
+    document = to_openapi(schema, custom_serializer=serializer, strict=True)
+
+    assert document == {"oneOf": [{"type": "integer"}, {"type": "string"}]}
+
+
+def test_components_replaced_by_a_serializer_are_the_ones_written_against() -> None:
+    """Reuse and pruning look at the entries there are once the schema is rendered."""
+    components: dict[str, Any] = {}
+    to_openapi(probatio.from_json_schema(_PETS), components=components)
+
+    def serializer(node: object) -> object:
+        """Throw the entries away, then render the marker as anything."""
+        if node is _components_marker:
+            components["schemas"] = {}
+            return {}
+        return UNSUPPORTED
+
+    schema = Schema({"m": _components_marker, "p": probatio.from_json_schema(_PETS)})
+    document = to_openapi(schema, components=components, custom_serializer=serializer)
+
+    for value in ({"m": 1, "p": {"pet": {"name": "x"}}}, {"m": 1, "p": {"pet": 1}}):
+        assert _validates_in(document, components, "3.0", value) is _accepts(
+            schema, value
+        )
+
+
+def test_an_annotation_beside_a_reference_is_kept_on_3_0() -> None:
+    """OpenAPI 3.0 ignores what stands beside a ``$ref``, so the reference is wrapped."""
+    schema = probatio.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "t": {"$ref": "#/$defs/T", "writeOnly": True, "description": "d"}
+            },
+            "$defs": {"T": {"type": "string"}},
+        }
+    )
+
+    document = to_openapi(schema, components={}, openapi_version="3.0")
+
+    assert document["properties"]["t"] == {
+        "allOf": [{"$ref": "#/components/schemas/T"}],
+        "description": "d",
+        "writeOnly": True,
+    }
+
+
+@pytest.mark.parametrize("null", [None, type(None)])
+def test_a_maybe_over_null_never_asks_the_serializer_for_null(null: object) -> None:
+    """Null renders as null itself on 3.0, whatever a serializer would make of ``None``."""
+
+    def serializer(node: object) -> object:
+        """Claim ``None`` as a string."""
+        if node is None:
+            return {"type": "string"}
+        return UNSUPPORTED
+
+    document = to_openapi(
+        Schema(probatio.Maybe(null)),
+        custom_serializer=serializer,
+        openapi_version="3.0",
+    )
+
+    assert _validates(document, "3.0", None)
+    assert not _validates(document, "3.0", "x")
+
+
+@pytest.mark.parametrize("version", _VERSIONS)
+def test_a_nested_scope_encoded_again_is_the_one_written_before(version: str) -> None:
+    """An ``enum``, a reference elsewhere, and a reference in a branch all reuse it."""
+    scope = Schema(
+        {
+            probatio.Optional("n"): [probatio.Self],
+            probatio.Optional("c"): probatio.In(["a", "b"]),
+            probatio.Optional("m"): _components_marker,
+        }
+    )
+    schema = Schema({"a": probatio.Any(None, scope)})
+    serializer = _claims_with({"$ref": "https://example.com/m"})
+    components: dict[str, Any] = {}
+    first = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    again = to_openapi(
+        schema,
+        components=components,
+        custom_serializer=serializer,
+        openapi_version=version,
+    )
+
+    assert again == first
+    assert list(components["schemas"]) == ["schema1"]
+
+
+def _drop_id_reject_rest(key: object) -> int:
+    """A per-key extra policy: drop ``id``, reject every other unknown key."""
+    return probatio.REMOVE_EXTRA if key == "id" else probatio.PREVENT_EXTRA
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_callable_extra_renders_open_and_strict_refuses_it(version: str) -> None:
+    """A callable policy renders open like ALLOW_EXTRA, a widening strict refuses."""
+    schema = Schema({"a": int, "n": {"b": int}}, extra=_drop_id_reject_rest)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document["additionalProperties"] is True
+    assert document["properties"]["n"]["additionalProperties"] is True
+    for value in ({"a": 1, "id": 2}, {"a": 1, "x": 2}, {"n": {"b": 1, "id": 2}}):
+        if _accepts(schema, value):
+            assert _validates(document, version, value)
+    with pytest.raises(probatio.SchemaError, match="per-key extra= callable"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+def test_a_callable_extra_no_name_reaches_is_exact() -> None:
+    """With a key that takes every name the callable is never asked, so strict allows it."""
+    document = to_openapi(Schema({str: int}, extra=_drop_id_reject_rest), strict=True)
+
+    assert document == to_openapi(Schema({str: int}))
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_part_after_a_callable_that_drops_keys_is_never_narrower(
+    version: str,
+) -> None:
+    """A callable may drop keys, so the parts after it are not read as seeing the input."""
+    schema = Schema(
+        probatio.All({"x": int}, {"y": int}), extra=lambda _key: probatio.REMOVE_EXTRA
+    )
+    document = to_openapi(schema, openapi_version=version)
+
+    assert _accepts(schema, {"x": 1, "y": "bad"})
+    assert _validates(document, version, {"x": 1, "y": "bad"})
+
+
+def _strict_refusal(encode: Callable[[], object]) -> str | None:
+    """Return the error a strict encoding raises, or None when it succeeds."""
+    try:
+        encode()
+    except probatio.SchemaError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {
+            probatio.Remove(probatio.Match("^x")): object,
+            probatio.Forbidden(str): object,
+        },
+        {probatio.Remove(probatio.Match("^x")): int, str: object},
+        {probatio.Forbidden(str): object},
+    ],
+)
+def test_a_callable_extra_behind_a_catch_all_is_exact(
+    keys: dict[object, object],
+) -> None:
+    """A non-``Remove`` key that takes every name leaves the callable unasked.
+
+    It then renders, and reports, exactly as ``ALLOW_EXTRA`` does: no widening of
+    its own.
+    """
+    schema = Schema({"a": int, **keys}, extra=_drop_id_reject_rest)
+    allowing = Schema({"a": int, **keys}, extra=probatio.ALLOW_EXTRA)
+    document = to_openapi(schema, openapi_version="3.1.0")
+
+    assert document == to_openapi(allowing, openapi_version="3.1.0")
+    for value in (
+        {"a": 1},
+        {"a": 1, "id": 2},
+        {"a": 1, "xb": 2},
+        {"a": 1, "xb": "s"},
+        {"b": 1},
+    ):
+        if _accepts(schema, value):
+            assert _validates(document, "3.1.0", value), value
+    assert _strict_refusal(
+        lambda: to_openapi(schema, openapi_version="3.1.0", strict=True)
+    ) == _strict_refusal(
+        lambda: to_openapi(allowing, openapi_version="3.1.0", strict=True)
+    )
+
+
+def test_a_callable_extra_behind_a_catch_all_remove_is_a_widening() -> None:
+    """A ``Remove`` that takes every name passes on what it refuses, and the callable sees it."""
+    schema = Schema({"a": int, probatio.Remove(str): int}, extra=_drop_id_reject_rest)
+
+    with pytest.raises(probatio.SchemaError, match="per-key extra= callable"):
+        to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+
+_OPEN_OBJECT = {"type": "object", "additionalProperties": True}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (All(dict), _OPEN_OBJECT),
+        (All(dict, probatio.Length(min=1)), {**_OPEN_OBJECT, "minProperties": 1}),
+        (All(probatio.Length(min=1), dict), {**_OPEN_OBJECT, "minProperties": 1}),
+        (All(dict, int), {"allOf": [_OPEN_OBJECT, {"type": "integer"}]}),
+        (
+            All(dict, probatio.Range(min=1)),
+            {"allOf": [_OPEN_OBJECT, {"type": "number", "minimum": 1}]},
+        ),
+        (
+            All(dict, {"a": int}),
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+        ),
+    ],
+    ids=[
+        "alone",
+        "before a length",
+        "after a length",
+        "beside an integer",
+        "beside a range",
+        "beside a mapping",
+    ],
+)
+def test_a_dict_part_types_the_all(
+    node: object, expected: object, version: str
+) -> None:
+    """A ``dict`` part is the object it says, and only a mapping beside it absorbs it."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_dict_part_beside_an_integer_takes_nothing(version: str) -> None:
+    """``All(dict, int)`` accepts no value, and neither does its document."""
+    schema = Schema(All(dict, int))
+    document = to_openapi(schema, openapi_version=version)
+
+    for value in ({}, {"a": 1}, 1, "s", [1], None):
+        assert not _accepts(schema, value)
+        assert not _validates(document, version, value)
+
+
+def _described_coerce(value: object) -> int:
+    """Convert a value to an integer, described to the encoders as ``Coerce(int)``."""
+    return int(value)  # type: ignore[call-overload]
+
+
+_described_coerce.__probatio_encode_as__ = probatio.Coerce(int)  # type: ignore[attr-defined]
+
+
+# An ``All`` with a converter after another part, what it renders as, and values
+# to try. The converter and every part after it are left out.
+_CONVERTER_AFTER_A_PART = {
+    "Coerce(int) after str": (
+        All(str, probatio.Coerce(int)),
+        {"type": "string"},
+        ["8080", "x", 8080, None],
+    ),
+    "Coerce(dict) after list": (
+        All(list, probatio.Coerce(dict)),
+        {"type": "array", "items": {}},
+        [[("a", 1)], [1], {"a": 1}, "ab"],
+    ),
+    "in a Msg": (
+        All(str, probatio.Msg(probatio.Coerce(int), "not a number")),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All": (
+        All(str, All(probatio.Coerce(int), probatio.Range(min=1))),
+        {"type": "string"},
+        ["8080", "0", "x", 8080],
+    ),
+    "described": (
+        All(str, _described_coerce),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "with parts after it": (
+        All(str, probatio.Length(min=2), probatio.Coerce(int), probatio.Range(min=1)),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+    "in a Schema": (
+        All(str, probatio.Schema(probatio.Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Schema": (
+        All(probatio.Schema(All(str, probatio.Coerce(int))), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part": (
+        All(All(str, probatio.Coerce(int)), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "inside a first part in a Msg": (
+        All(probatio.Msg(All(str, probatio.Coerce(int)), "bad"), int),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "in an Any branch of a first part": (
+        All(probatio.Any(probatio.Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in an Any branch of a later part": (
+        All(str, probatio.Any(probatio.Coerce(int), str), int),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "in an Any branch beside a float": (
+        All(str, probatio.Any(probatio.Coerce(int), float)),
+        {"type": "string"},
+        ["8", "x", 8.5],
+    ),
+    "in a Maybe of a later part": (
+        All(str, Maybe(probatio.Coerce(int))),
+        {"type": "string"},
+        ["8", "x", None],
+    ),
+    "in a Union branch": (
+        All(probatio.Union(probatio.Coerce(int), str), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "in a SomeOf branch": (
+        All(probatio.SomeOf([probatio.Coerce(int), str], min_valid=1), int),
+        {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        ["8", "x", 8],
+    ),
+    "inside a later part": (
+        All(
+            str,
+            All(str, probatio.Length(min=2), probatio.Coerce(int)),
+            probatio.Range(min=1),
+        ),
+        {"type": "string", "minLength": 2},
+        ["8080", "0", "1", 8080],
+    ),
+    "first in a nested All after a type": (
+        All(str, All(object, probatio.Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All after a bound": (
+        All(str, All(probatio.Length(), probatio.Coerce(int))),
+        {"type": "string"},
+        ["8080", "x", 8080],
+    ),
+    "first in a nested All after an empty All": (
+        All(str, All(All(), probatio.Coerce(int))),
+        {"type": "string"},
+        ["8", "x", 8],
+    ),
+    "first in a nested All in an Any branch": (
+        All(str, probatio.Any(All(probatio.Length(), probatio.Coerce(int)), float)),
+        {"type": "string", "anyOf": [{}, {"type": "number"}]},
+        ["8", "x", 8, 8.5],
+    ),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONVERTER_AFTER_A_PART.values(),
+    ids=list(_CONVERTER_AFTER_A_PART),
+)
+def test_a_converter_after_another_part_ends_the_all(
+    node: object, expected: object, values: list[object], version: str
+) -> None:
+    """The parts before the converter render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert canonical_openapi(document) == canonical_openapi(expected)
+    for value in values:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_after_a_leading_ensure_list_ends_the_all(version: str) -> None:
+    """The leading ``EnsureList`` is a part before the converter, so the converter is cut."""
+    schema = Schema(All(probatio.EnsureList(str), probatio.Coerce(tuple)))
+
+    assert to_openapi(schema, openapi_version=version) == to_openapi(
+        Schema(probatio.EnsureList(str)), openapi_version=version
+    )
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(probatio.Coerce(int), probatio.Range(min=1)),
+            {"type": "integer", "minimum": 1},
+        ),
+        (All(probatio.Coerce(dict), dict), _OPEN_OBJECT),
+        (
+            All(probatio.Msg(probatio.Coerce(int), "bad"), probatio.Range(min=1)),
+            {"type": "integer", "minimum": 1},
+        ),
+        (All(probatio.Coerce(int)), {"type": "integer"}),
+        (
+            All(
+                All(probatio.Coerce(int), probatio.Range(min=1)), probatio.Range(max=9)
+            ),
+            {"type": "integer", "minimum": 1, "maximum": 9},
+        ),
+    ],
+    ids=[
+        "before a range",
+        "before a dict",
+        "in a Msg",
+        "alone",
+        "first in a first part",
+    ],
+)
+def test_a_converter_first_renders_its_target(
+    node: object, expected: object, version: str
+) -> None:
+    """A converter that sees the input renders its target and the parts after it."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(probatio.Any(None, str), probatio.Length(min=1)),
+        All(Maybe(str), probatio.Length(max=3)),
+        All(Maybe(probatio.Coerce(int)), Maybe(probatio.Range(min=1))),
+    ],
+    ids=["Any with None", "Maybe", "Maybe(Coerce(int)) first"],
+)
+def test_branches_without_a_late_converter_cut_nothing(
+    node: object, version: str
+) -> None:
+    """Branches with no converter, or a ``Maybe`` converting first, render in full."""
+    document = to_openapi(Schema(node), openapi_version=version, strict=True)
+
+    assert len(document["allOf"]) == 2
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_plain_callable_after_a_part_is_no_converter(version: str) -> None:
+    """A callable the encoders know nothing about hands its value on, so nothing is cut."""
+
+    def string(value: str) -> str:
+        """Pass a string on, the way Home Assistant's ``cv.string`` does."""
+        return str(value)
+
+    document = to_openapi(
+        Schema(All(str, string)), openapi_version=version, strict=True
+    )
+
+    assert document == {"type": "string"}
+
+
+def _digits_serializer() -> tuple[Callable[[object], object], list[object]]:
+    """Return a serializer that renders a ``Coerce`` as digit strings, and its log.
+
+    The log holds every node the serializer was offered, so a test can check
+    that none was offered twice.
+    """
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render a Coerce as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if isinstance(node, probatio.Coerce):
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return UNSUPPORTED
+
+    return serializer, offered
+
+
+def _offered_once(offered: list[object]) -> bool:
+    """Whether no node was offered to the serializer twice."""
+    return len({id(node) for node in offered}) == len(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "node",
+    [
+        All(str, probatio.Coerce(int)),
+        All(str, probatio.Msg(probatio.Coerce(int), "bad")),
+        All(str, All(probatio.Coerce(int))),
+        All(str, _described_coerce),
+    ],
+    ids=["bare", "in a Msg", "in a nested All", "described"],
+)
+def test_a_custom_answer_on_the_way_to_a_converter_stays(
+    node: object, version: str, *, strict: bool
+) -> None:
+    """A claim anywhere on the way to the converter stands, asked once, and nothing is cut."""
+    serializer, offered = _digits_serializer()
+
+    document = to_openapi(
+        Schema(node),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_schema_wrapping_a_converter_stays(
+    version: str, *, strict: bool
+) -> None:
+    """A claimed ``Schema`` around the converter keeps its answer, asked once."""
+    wrapper = probatio.Schema(probatio.Coerce(int))
+    offered: list[object] = []
+
+    def serializer(node: object) -> object:
+        """Render the wrapper as the digit strings it takes; defer on anything else."""
+        offered.append(node)
+        if node is wrapper:
+            return {"type": "string", "pattern": "^[0-9]+$"}
+        return probatio.UNSUPPORTED
+
+    document = to_openapi(
+        Schema(All(str, wrapper)),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == {"type": "string", "pattern": "^[0-9]+$"}
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_branch_stays(
+    version: str, *, strict: bool
+) -> None:
+    """A claimed converter branch of a SomeOf keeps its answer, asked once."""
+    serializer, offered = _digits_serializer()
+    schema = Schema(probatio.SomeOf([str, probatio.Coerce(int)], min_valid=2))
+
+    document = to_openapi(
+        schema, openapi_version=version, custom_serializer=serializer, strict=strict
+    )
+
+    assert document == {
+        "allOf": [{"type": "string"}, {"type": "string", "pattern": "^[0-9]+$"}]
+    }
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_branch_converting_inside_ends_a_someof_after_it(version: str) -> None:
+    """A branch that converts inside renders, and the branches after it are left out."""
+    schema = Schema(probatio.SomeOf([All(str, probatio.Coerce(int)), int], min_valid=2))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _validates(document, version, "8080")
+    with pytest.raises(probatio.SchemaError, match="a converter after another"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_branch_after_another_ends_a_someof(version: str) -> None:
+    """When every branch passes in turn, a converter after another one ends the allOf."""
+    schema = Schema(probatio.SomeOf([str, probatio.Coerce(int)], min_valid=2))
+    document = to_openapi(schema, openapi_version=version)
+
+    assert document == {"allOf": [{"type": "string"}]}
+    assert _accepts(schema, "8080")
+    assert _validates(document, version, "8080")
+    with pytest.raises(probatio.SchemaError, match="a converter after another branch"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_branch_first_in_a_someof_renders_its_target(version: str) -> None:
+    """A converter as the first branch sees the input, so every branch renders."""
+    schema = Schema(probatio.SomeOf([probatio.Coerce(int), int], min_valid=2))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "allOf": [{"type": "integer"}, {"type": "integer"}]
+    }
+
+
+def _passes_on(value: object) -> object:
+    """Hand the value on unchanged, like an unannotated Home Assistant helper."""
+    return value
+
+
+# An ``All`` with a converter in a list item or mapping value of a part after
+# another one, what it renders as, and values to try. The part and every part
+# after it are left out, as for a converter in the part itself.
+_CONTAINER_CONVERTER_CUTS = {
+    "list item after a list": (
+        All([str], [probatio.Coerce(int)]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8], []],
+    ),
+    "mapping value after a mapping": (
+        All({"a": str}, {"a": probatio.Coerce(int)}),
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        [{"a": "8"}, {"a": "x"}, {"a": 8}, {}],
+    ),
+    "list item with a length after it": (
+        All(list, [probatio.Coerce(int)], probatio.Length(min=1)),
+        {"type": "array", "items": {}},
+        [["8"], [], [8], "8"],
+    ),
+    "list item after a list of several": (
+        All([str, int], [probatio.Coerce(int)]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        },
+        [["8", 8], ["x"], []],
+    ),
+    "list of several with a converter first": (
+        All([probatio.Coerce(int), str], [int]),
+        {
+            "type": "array",
+            "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        },
+        [["8"], ["x"], [8]],
+    ),
+    "nested list item": (
+        All([[str]], [[probatio.Coerce(int)]]),
+        {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        [[["8"]], [["x"]], [[8]]],
+    ),
+    "list item converting inside": (
+        All([All(str, probatio.Coerce(int))], [int]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+    "value of a type key": (
+        All({str: str}, {str: probatio.Coerce(int)}),
+        {"type": "object", "additionalProperties": {"type": "string"}},
+        [{"a": "8"}, {"a": "x"}, {"a": 8}],
+    ),
+    "list item converting after a part that renders nothing": (
+        All([str], [All(All(), probatio.Coerce(int))]),
+        {"type": "array", "items": {"type": "string"}},
+        [["8"], ["x"], [8]],
+    ),
+}
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected", "values"),
+    _CONTAINER_CONVERTER_CUTS.values(),
+    ids=list(_CONTAINER_CONVERTER_CUTS),
+)
+def test_a_converter_in_a_container_part_ends_the_all(
+    node: object, expected: object, values: list[object], version: str
+) -> None:
+    """The parts before the container render, every accepted value passes, strict refuses."""
+    schema = Schema(node)
+    document = to_openapi(schema, openapi_version=version)
+
+    assert canonical_openapi(document) == canonical_openapi(expected)
+    for value in values:
+        if _accepts(schema, value):
+            assert _validates(document, version, value), value
+    with pytest.raises(probatio.SchemaError, match="a converter after another part"):
+        to_openapi(schema, openapi_version=version, strict=True)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All([probatio.Coerce(int)], [int]),
+            {"type": "array", "items": {"type": "integer"}},
+        ),
+        (
+            All([probatio.Coerce(int)], probatio.Length(min=1)),
+            {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+        ),
+    ],
+    ids=["list before a list", "list before a length"],
+)
+def test_a_container_converting_first_renders_its_target(
+    node: object, expected: object, version: str
+) -> None:
+    """A first container whose items convert first renders its target and what follows."""
+    assert to_openapi(Schema(node), openapi_version=version, strict=True) == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(_passes_on, [probatio.Coerce(int)]),
+            {"type": "array", "items": {"type": "integer"}},
+        ),
+        (
+            All(_passes_on, [Schema({"x": probatio.Coerce(int)})]),
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            },
+        ),
+        (All(_passes_on, probatio.Coerce(int)), {"type": "integer"}),
+    ],
+    ids=["list after a callable", "nested Schema after a callable", "bare"],
+)
+def test_a_converter_after_an_unknown_callable_still_sees_the_input(
+    node: object, expected: object, version: str
+) -> None:
+    """A callable taken to pass its value on describes nothing, so nothing is cut."""
+    document = to_openapi(Schema(node), openapi_version=version, strict=True)
+
+    assert document == expected
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_custom_answer_for_a_converter_in_a_container_stays(
+    version: str, *, strict: bool
+) -> None:
+    """A claimed converter inside a container part is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_openapi(
+        Schema(All([str], [probatio.Coerce(int)])),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == {
+        "allOf": [
+            {"type": "array", "items": {"type": "string"}},
+            {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+$"}},
+        ]
+    }
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (
+            All(str, All(object, probatio.Coerce(int))),
+            {"type": "string", "pattern": "^[0-9]+$"},
+        ),
+        (
+            All([str], [All(All(), probatio.Coerce(int))]),
+            {
+                "allOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {
+                        "type": "array",
+                        "items": {"type": "string", "pattern": "^[0-9]+$"},
+                    },
+                ]
+            },
+        ),
+    ],
+    ids=["first in a nested All", "first in a nested All in a list"],
+)
+def test_a_custom_answer_for_a_converter_in_a_nested_all_stays(
+    node: object, expected: object, version: str, *, strict: bool
+) -> None:
+    """A claimed converter a nested All would cut is the caller's, asked once."""
+    serializer, offered = _digits_serializer()
+
+    document = to_openapi(
+        Schema(node),
+        openapi_version=version,
+        custom_serializer=serializer,
+        strict=strict,
+    )
+
+    assert document == expected
+    assert _offered_once(offered)
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_converter_after_a_bound_at_the_root_renders_its_target(version: str) -> None:
+    """A bare length bound describes nothing, so the converter after it still sees the input."""
+    schema = Schema(All(probatio.Length(), probatio.Coerce(int)))
+
+    assert to_openapi(schema, openapi_version=version, strict=True) == {
+        "type": "integer"
+    }
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_converter_under_a_forbidden_key_is_never_reached(
+    version: str, *, strict: bool
+) -> None:
+    """The value of a forbidden key is never validated, so it cuts nothing."""
+    schema = Schema(All(dict, {probatio.Forbidden("x"): probatio.Coerce(int)}))
+    document = to_openapi(schema, openapi_version=version, strict=strict)
+
+    forbidden = {"not": {}} if version == "3.0" else False
+    assert document == {
+        "type": "object",
+        "properties": {"x": forbidden},
+        "additionalProperties": False,
+    }
+    for value in ({}, {"x": "8"}, {"y": 1}):
+        assert _validates(document, version, value) is _accepts(schema, value), value

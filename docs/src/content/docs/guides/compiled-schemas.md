@@ -69,6 +69,17 @@ schema = Schema({Required("name"): str, Optional("age"): int}).compile()
 clearest win: compiling fuses field validation and object construction into one
 function with no intermediate dict.
 
+A nested dataclass compiles along with the dataclass that holds it when the field
+is the dataclass itself (`Inner`), an optional one (`Inner | None`), or a list of
+them (`list[Inner]`). A tree of dataclasses built from those (an API response,
+say) runs generated from top to bottom. A nested dataclass reached any other way
+stays interpreted: a union member (`Inner | Other`), a dict value
+(`dict[str, Inner]`), a tuple element, an optional list (`list[Inner] | None`),
+or a reference back to a dataclass that holds it (a recursive dataclass). The
+flag of the outer dataclass decides for its nested dataclasses: `compile=False`
+keeps them interpreted too. A nested TypedDict is its own schema and follows the
+process policy instead.
+
 ```python
 from dataclasses import dataclass
 from probatio import DataclassSchema
@@ -128,11 +139,23 @@ inlines the validators that show up most: `Coerce` to `int`/`float`, numeric
 validated value), and `All`/`Any` chains of those. A subclass of one of these that
 overrides `__call__` is not inlined: its override always runs, compiled or not.
 
-Anything it does not handle is simply left interpreted. A recursive schema (`Self`
-or a recursive JSON Schema `$ref`), an exclusive or inclusive group, a multi-element
-list (an "each item matches one of these" union), a list whose element does not
-inline, an exotic key: the schema works exactly as before, just without the speedup.
-You never lose correctness by compiling; at worst you do not gain speed.
+Keys are string literals, plain `str` or a `StrEnum` member. In a plain mapping
+schema, a literal `Remove` key, an `Inclusive` group, and an `Exclusive` group
+without a default compile too, so a Home Assistant entity service schema
+(`Remove("metadata")`, `StrEnum` field names, a brightness group) runs generated.
+A dataclass compiles with plain `str` keys only.
+
+Anything it does not handle is simply left interpreted. A recursive schema (`Self`,
+a recursive JSON Schema `$ref`, or the part of a dataclass or TypedDict reached
+through a reference back to itself), an `Exclusive` group with a default, a
+`Remove` that is also required, defaulted, grouped, or matches by type, a
+dataclass with a `Remove`, a group, or a `StrEnum` key, a `str` subclass key with
+its own equality or hash, a multi-element list (an "each item matches one of
+these" union), a list whose element does not inline, an exotic key (a type, a
+validator, an `Alias`, `Forbidden`), a mapping whose `extra` is a callable
+that decides per key: the schema works exactly as before, just
+without the speedup. You never lose
+correctness by compiling; at worst you do not gain speed.
 
 This is the heart of the design. The generated function is a fast **success path
 only**. The moment anything is off (a missing required key, a type mismatch, a
@@ -159,6 +182,18 @@ log line, an external call) can fire more than once for a single validation. The
 order differs too: generated code calls the validators in schema order, the
 interpreted engine in input order. Keep them
 pure, which is the right shape for a validator regardless of compilation.
+:::
+
+:::note[Settings are read once]
+Generated code bakes in the settings of the validators it inlines (`Coerce`,
+`Range`, `Length`, `Match`, `In`) as they are when the code is generated.
+Reassigning one of those later, like `Coerce.type` or a `Range` bound, is seen
+by the regular engine, but a schema that already compiled keeps accepting what
+the old settings accepted. Only the values the generated code hands back to the
+regular engine (a failure, or a case it defers) see the new settings, so the
+result depends on which path a value takes. Treat a validator as fixed once it
+is in a schema; to change one, build a new schema. See the
+[compatibility matrix](/reference/compatibility-matrix/#intentional-deviations).
 :::
 
 ## The one time to turn it off

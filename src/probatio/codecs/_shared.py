@@ -8,27 +8,45 @@ import math
 import numbers
 import re
 from collections import Counter
-from collections.abc import Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
+from functools import cache, partial
+from typing import TYPE_CHECKING, Any, TypeGuard, get_args, get_origin
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Generator, Iterable
+    from collections.abc import Callable, Container, Generator, Iterable, Iterator
 
-from probatio._compile import MRO_OF, NAMESPACE_OF, matching_rank
+    from probatio._engine import ExtraPolicy
+    from probatio.codecs._mapping_keys import MappingKey, MappingKeys
+    from probatio.codecs.jsonschema._nodes import _JsonMultipleOf
+
+from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio.codecs._describe import (
+    claimed,
+    claimed_ahead,
+    claimed_on_the_way,
+    defined_by_probatio,
+    describing,
+    describing_all,
+    describing_chain,
+    description_of,
+    encoded_as,
+)
+from probatio.codecs._mapping_keys import (
+    KeyKind,
+    literal_any_names,
+    resolve_described_key,
+    unknown_literal,
+)
 from probatio.markers import (
-    Alias,
+    UNDEFINED,
     Extra,
     Forbidden,
-    Optional,
     Remove,
-    Required,
     Self,
-    Undefined,
-    resolve_key,
 )
 from probatio.schema import PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
@@ -41,16 +59,27 @@ from probatio.validators import (
     AllOrNone,
     Alpha,
     Alphanumeric,
+    AsDate,
+    AsDatetime,
+    AsTime,
     AsTimezone,
     AtLeastOne,
     AtMostOne,
+    Base64,
     ByteLength,
+    Clamp,
+    Coerce,
     CreditCard,
     DataURI,
+    Date,
+    Datetime,
+    DefaultTo,
     EndsWith,
+    EnsureList,
     ExactlyOne,
     ExactSequence,
     Fqdn,
+    FromPercentage,
     Hex,
     HexColor,
     Hostname,
@@ -64,35 +93,26 @@ from probatio.validators import (
     MacAddress,
     Maybe,
     Msg,
+    MultipleOf,
     NonEmpty,
     NormalizeMacAddress,
     NoWhitespace,
+    Percentage,
+    Port,
     PrintableASCII,
+    Range,
     RequiredIf,
     RequiredWith,
     RequiredWithout,
     Slug,
     SomeOf,
     StartsWith,
+    Time,
     TimeZone,
     TimeZoneInfo,
     Union,
 )
 from probatio.validators import Any as AnyValidator
-
-
-class _Unsupported:
-    """Sentinel a custom serializer returns to defer to the default handling."""
-
-    def __repr__(self) -> str:
-        """Render clearly in debug output."""
-        return "UNSUPPORTED"
-
-
-# Returned from a ``custom_serializer`` to mean "I do not handle this node, fall
-# back to the default". Shared by ``to_field_list`` and ``to_openapi``.
-UNSUPPORTED = _Unsupported()
-
 
 # Returned from ``json_safe`` for a value with no JSON representation, so the
 # caller can omit the offending keyword rather than emit an unserializable dict.
@@ -142,19 +162,10 @@ def overridden_base(node: Any) -> type | None:
     """
     mro = MRO_OF.__get__(type(node))
     owner = next((cls for cls in mro if "__call__" in NAMESPACE_OF.__get__(cls)), None)
-    if owner is None or _defined_by_probatio(owner):
+    if owner is None or defined_by_probatio(owner):
         return None
 
-    return next((cls for cls in mro if _defined_by_probatio(cls)), None)
-
-
-def _defined_by_probatio(cls: type) -> bool:
-    """Whether a class is defined inside the ``probatio`` package."""
-    module = NAMESPACE_OF.__get__(cls).get("__module__")
-    # An exact ``str``: a subclass could answer the comparisons below itself.
-    return type(module) is str and (
-        module == "probatio" or module.startswith("probatio.")
-    )
+    return next((cls for cls in mro if defined_by_probatio(cls)), None)
 
 
 def overridden_call(node: Any, base: type) -> str:
@@ -162,12 +173,14 @@ def overridden_call(node: Any, base: type) -> str:
     return f"{type(node).__name__}, a subclass of {base.__name__} with its own __call__"
 
 
-def pipeline_parts(
+def pipeline_parts(  # noqa: PLR0913 - what came before, for the value and its items
     parts: list[Any],
     custom: Any,
     *,
     render: Callable[[Any], dict[str, Any]],
     widen: Callable[[str], dict[str, Any]],
+    after_a_part: bool,
+    items_described: bool,
 ) -> list[dict[str, Any]]:
     """Render the parts of an ``All`` in order, up to one whose output is unknown.
 
@@ -178,148 +191,139 @@ def pipeline_parts(
     would reject it. Those parts are left out. The open part reports the
     widening, so leaving them out needs no report of its own.
 
+    A converter that comes after another part ends the pipeline the same way.
+    It renders as the form it converts to, which a value may take when the
+    converter is the first to see it. After another part, the parts before it
+    describe the input and its target describes the output, and no value need
+    be both: ``All(str, Coerce(int))`` accepts ``"8080"``, and no string is also
+    an integer. A part that starts with a converter (see ``converts_first``)
+    after another part is left out with the parts after it, reported as one
+    widening. A part that converts later inside it (see ``converts_later``)
+    renders as its input, and hands on something else, so the parts after it
+    are left out and reported: ``All(All(str, Coerce(int)), int)`` is a string.
+    A list or mapping part counts by what it holds, one level down. Only a part
+    that rendered as something counts as one before: after an unknown callable,
+    taken to hand on what it got, a converter still describes the input.
+    ``after_a_part`` says the encoder rendered a part before ``parts`` already,
+    so a converter first among them comes after one too. An enclosing ``All``
+    counts: a nested ``All`` that sees a value its parts before described is
+    rendered with that said (see ``follows_a_part``).
+
+    The items and values a container holds are their own values, with their own
+    parts before. Once a part may have said something about them (a list or
+    mapping, or anything that is not a type, a bound, or a plain callable), a
+    later part whose items or values convert, first or later, is left out the
+    same way: ``All([str], [All(All(), Coerce(int))])`` takes ``["8"]``.
+    ``items_described`` says the encoder rendered the items already, from a
+    leading ``EnsureList`` or a custom answer for it.
+
     A custom serializer's answer for such a part is the caller's rendering of
-    what it does, so the parts after it stay. ``render`` converts any other part
-    and ``widen`` is the encoder's report of a widening.
+    what it does, so the parts after it stay. One for a node on the way to a
+    converter (the ``Msg`` around it, the ``All`` holding it, the converter
+    itself) is the same: the converter is the caller's to describe. ``render``
+    converts any other part and ``widen`` is the encoder's report of a
+    widening. A part is judged by what it renders as (see ``encoded_as``), so a
+    described part is its description.
     """
     rendered: list[dict[str, Any]] = []
-    for part in parts:
-        base = overridden_base(part)
-        if base is None:
-            rendered.append(render(part))
+    # Whether a part before rendered something, and whether one may have said
+    # something about the items or values, each kept as the parts go by.
+    described = after_a_part
+    contents_described = items_described
+    for index, part in enumerate(parts):
+        effective = encoded_as(part)
+        base = overridden_base(effective)
+        converts_late = (described and converts_first(part)) or (
+            contents_described and _converts_in_contents(part)
+        )
+        contents_described = contents_described or _describes_contents(part)
+        if base is None and not converts_late:
+            # Asked before rendering, so the custom hook's answers on the way
+            # are kept for the rendering instead of asked twice.
+            hands_on_converted = index + 1 < len(parts) and converts_later(part)
+            with _following(part, described=described):
+                rendered.append(render(part))
+            described = described or _describes_something(rendered[-1])
+            if hands_on_converted:
+                rendered.append(widen("a converter after another part of an All"))
+                break
             continue
 
-        # Asked here rather than through ``render``, so the hook sees the part once.
-        claimed = custom_field(part, custom)
+        # Asked here rather than through ``render``, so the hook sees each node
+        # on the way to the description once.
+        claimed = claimed_on_the_way(part, custom)
         if claimed is not None:
             rendered.append(claimed)
+            described = described or _describes_something(claimed)
             continue
 
-        rendered.append(widen(overridden_call(part, base)))
+        if base is not None:
+            rendered.append(widen(overridden_call(effective, base)))
+        else:
+            rendered.append(widen("a converter after another part of an All"))
         break
 
     return rendered
 
 
-def literal_any_names(key: Any) -> list[str] | None:
-    """Return the names an ``Any`` key lists, or None when it is not such a key.
+# The ``All`` nodes that validate the value a part of an enclosing ``All`` sees,
+# when a part before that one rendered something. Such a nested ``All`` starts
+# its own pipeline after a part, so a converter first in it is cut there too.
+_FOLLOWING: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "_FOLLOWING", default=frozenset()
+)
 
-    Only an ``Any`` made entirely of string literals names a fixed set of
-    properties. One holding a type or validator (``Any(str, int)``) is a variable
-    key like any other callable, and a non-string literal never matches a JSON
-    key. Shared so both codecs agree on which keys expand; stringifying the
-    members without this check emits a property literally named
-    ``"<class 'str'>"``.
+
+@contextmanager
+def _following(part: Any, *, described: bool) -> Generator[None]:
+    """Mark the ``All`` nodes in ``part`` that see its value, while it renders.
+
+    Only when a part before it rendered something; otherwise any marks from an
+    enclosing ``All`` are cleared, so they do not reach further down.
     """
-    if not isinstance(key, AnyValidator) or not key.validators:
-        return None
-    # A subclass with its own ``__call__`` matches whatever that says, which may
-    # be names it does not list, so it is a key that matches by shape.
-    if type(key).__call__ is not AnyValidator.__call__:
-        return None
-    if not all(isinstance(item, str) for item in key.validators):
-        return None
-    # ``Any("a", "a")`` names one property, so dedupe rather than emit the same
-    # property and the same ``required`` branch twice.
-    return list(dict.fromkeys(key.validators))
+    marked = frozenset(_same_value_alls(part)) if described else frozenset()
+    token = _FOLLOWING.set(marked)
+    try:
+        yield
+    finally:
+        _FOLLOWING.reset(token)
 
 
-def contested_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Names an ``Any`` key of a mapping cannot be assumed to receive.
+def _same_value_alls(node: Any) -> Iterator[int]:
+    """Yield the ids of the ``All`` nodes that validate the same value as ``node``.
 
-    A presence rule is only honest when the key it is written for is the one the
-    engine actually hands the name to, and several things can take it first: a
-    literal key (which wins whatever the declaration order), an ``Alias`` under any
-    of its accepted names, another ``Any`` listing the same name, and a variable
-    key (``{str: ...}``), which matches anything and wins when the engine tries it
-    first. Which key that is depends on the kinds of both keys and on where they
-    are declared, so rather than model the engine's precedence this reports every
-    name it cannot prove is safely owned; the codecs then leave the rule out. ``Extra`` is excluded: it is
-    the catch-all for names nothing else matched, so it never takes one first. A
-    ``Remove(Extra)`` does count, because a ``Remove`` is tried before the rest.
-
-    The properties are unaffected and always emitted. Only the object-level rule,
-    which would otherwise contradict validation in either direction, is dropped.
+    Through descriptions, a ``Msg``, ``Maybe`` or ``Schema``, and the branches
+    of an ``Any``, ``Union`` or ``SomeOf``. The parts of an ``All`` are its own
+    pipeline's to mark, and the items and values of a container are another
+    value.
     """
-    counts: Counter[str] = Counter()
-    listed_by_any: list[str] = []
-    variable_key = False
-    for key in node:
-        facets = resolve_key(key)
-        name = facets.key
-        if isinstance(facets.marker, Alias):
-            # The canonical name is claimed even when it is not accepted: the key
-            # takes the value under it and then rejects it, so nothing else sees it.
-            counts.update(
-                {
-                    claimed
-                    for claimed in (*facets.marker.input_names, name)
-                    if isinstance(claimed, str)
-                }
-            )
-            continue
-        if isinstance(name, str):
-            counts[name] += 1
-            continue
-        if (names := literal_any_names(name)) is not None:
-            counts.update(names)
-            listed_by_any.extend(names)
-            continue
-        if name is Extra:
-            # The catch-all is tried last, so it takes no name from another key.
-            # Unless it is a ``Remove``, which is tried first like any ``Remove``.
-            variable_key = variable_key or isinstance(facets.marker, Remove)
-            continue
-        if isinstance(name, type) or callable(name):
-            # Only a key matching by shape can take a name it does not spell. A
-            # non-string literal (``{1: ...}``) matches no JSON property name.
-            variable_key = True
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            yield from _same_value_alls(description)
+        return
 
-    contested = {name for name, count in counts.items() if count > 1}
-    if variable_key:
-        contested.update(listed_by_any)
-    return frozenset(contested)
+    if isinstance(node, All):
+        yield id(node)
+        return
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        yield from _same_value_alls(wrapped)
+    elif isinstance(node, AnyValidator | Union | SomeOf):
+        for branch in node.validators:
+            yield from _same_value_alls(branch)
 
 
-def names_handed_elsewhere_first(node: dict[Any, Any]) -> frozenset[str]:
-    """Names an ``Any`` key lists that the engine may hand to another key first.
+def follows_a_part(node: All[Any]) -> bool:
+    """Whether an ``All`` sees a value an enclosing ``All`` already described.
 
-    A key that matches by shape is tried in the order the engine ranks them, and
-    the first one that takes a name decides what its value has to be. So the value
-    schema of ``Any("a", "b")`` only describes ``a`` when nothing is tried before
-    that key: with ``{Optional(Any("a", "b")): int, Remove(str): str}`` the
-    ``Remove`` goes first and a string under ``a`` is valid.
-
-    Whether an earlier key really matches a name is a question for the key, which
-    may be any callable, so it is not asked: every key tried earlier counts,
-    except another ``Any`` of names, which takes exactly the names it lists.
-    Literal keys are not in this order at all. They are found by lookup, and the
-    codecs already let a literal key keep its own property.
+    An encoder passes it on to ``pipeline_parts`` as ``after_a_part``, so a
+    converter first in the nested ``All`` is cut as one after a part would be:
+    ``All(str, All(Length(), Coerce(int)))`` takes ``"8"``, which no integer
+    rendering would.
     """
-    tried: list[tuple[int, int, list[str] | None]] = []
-    for position, key in enumerate(node):
-        name = resolve_key(key).key
-        catches_all = name is Extra
-        if not (catches_all or isinstance(name, type) or callable(name)):
-            continue
-
-        rank = matching_rank(key, catches_all=catches_all)
-        tried.append((rank, position, literal_any_names(name)))
-
-    tried.sort(key=lambda entry: entry[:2])
-
-    handed_elsewhere: set[str] = set()
-    names_seen: set[str] = set()
-    shape_key_seen = False
-    for _, _, names in tried:
-        if names is None:
-            shape_key_seen = True
-            continue
-
-        handed_elsewhere.update(names if shape_key_seen else names_seen & set(names))
-        names_seen.update(names)
-
-    return frozenset(handed_elsewhere)
+    return id(node) in _FOLLOWING.get()
 
 
 def passing_on_is_exact(
@@ -350,7 +354,7 @@ _PROPERTY_ANNOTATIONS = frozenset({"description", "title", "default", "writeOnly
 
 
 def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described once
-    node: dict[Any, Any],
+    keys: MappingKeys,
     properties: dict[Any, Any],
     removed: dict[str, dict[str, Any]],
     additional: Any,
@@ -389,17 +393,15 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
     """
     kept_by_any: set[str] = set()
     removed_by_any: Counter[str] = Counter()
-    literal: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.key, str):
-            literal.add(facets.key)
-        elif isinstance(facets.marker, Remove):
-            removed_by_any.update(literal_any_names(facets.key) or ())
+    for entry in keys.entries:
+        if entry.kind is not KeyKind.NAMES:
+            continue
+        if isinstance(entry.marker, Remove):
+            removed_by_any.update(entry.names)
         else:
-            kept_by_any.update(literal_any_names(facets.key) or ())
+            kept_by_any.update(entry.names)
 
-    rejected_when_passed_on = _forbidden_before_any_other_key(node)
+    rejected_when_passed_on = _forbidden_before_any_other_key(keys)
 
     takes_anything = exact and (additional is True or additional == {})
 
@@ -424,7 +426,7 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
         # A literal ``Remove`` wins the property from an ``Any`` key, so every
         # ``Remove`` of names listing it is another key. Otherwise one of them
         # wrote it.
-        written_by_any = name not in literal
+        written_by_any = name not in keys.literal_names
         another_remove = removed_by_any[name] > written_by_any
         if name in kept_by_any or (another_remove and not takes_anything):
             widen("a removed key another Any key also lists")
@@ -441,7 +443,7 @@ def let_removed_properties_pass_on(  # noqa: PLR0913 - one object, described onc
             properties[name] = {**described, "anyOf": [constraint, additional]}
 
 
-def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
+def _forbidden_before_any_other_key(keys: MappingKeys) -> frozenset[str]:
     """Names a forbidden ``Any`` gets before any other key that matches by shape.
 
     Whatever is passed on under such a name is rejected, so a ``Remove`` property
@@ -449,93 +451,11 @@ def _forbidden_before_any_other_key(node: dict[Any, Any]) -> frozenset[str]:
     ``__call__`` is not one of names: it may match names it does not list.
     """
     forbidden: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.marker, Forbidden):
-            forbidden.update(literal_any_names(facets.key) or ())
+    for entry in keys.entries:
+        if isinstance(entry.marker, Forbidden) and entry.kind is KeyKind.NAMES:
+            forbidden.update(entry.names)
 
-    return frozenset(forbidden) - names_handed_elsewhere_first(node)
-
-
-def claimed_canonical_name(marker: Alias, name: Any) -> str | None:
-    """Return the canonical name an ``Alias`` claims without accepting, or None.
-
-    With ``accept_canonical=False`` the engine still reserves the canonical name
-    for the alias: input under it is dropped, never validated and never
-    required. So a document has to let that name through with any value, which
-    a closed object only does when the name is declared as an open property.
-
-    An alias that spells the canonical name accepts it after all, so nothing is
-    claimed. Names are compared with ``str``'s own equality, which also reads a
-    ``StrEnum`` member by its value and runs no code of a subclass.
-    """
-    if marker.accept_canonical or not isinstance(name, str):
-        return None
-
-    for alias in marker.input_names:
-        # An alias may be wrapped in a marker, which the engine reads by its key.
-        spelling = resolve_key(alias).key
-        if isinstance(spelling, str) and str.__eq__(spelling, name) is True:
-            return None
-
-    return name
-
-
-def claimed_canonical_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Collect the canonical names the ``Alias`` keys of a mapping claim unaccepted."""
-    claimed: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        if isinstance(facets.marker, Alias):
-            name = claimed_canonical_name(facets.marker, facets.key)
-            if name is not None:
-                claimed.add(name)
-
-    return frozenset(claimed)
-
-
-def constraint_names(key: Any) -> list[str] | None:
-    """Return the names a key claims, or None when it claims no nameable set.
-
-    A literal key claims its name and an ``Any`` over literals claims all of them.
-    A variable key matches by shape rather than by name, so there is nothing for an
-    object-level constraint to be written about. Whether those names are safely
-    *owned* is a separate question (see ``contested_names``).
-    """
-    return [key] if isinstance(key, str) else literal_any_names(key)
-
-
-def abandoned_group_names(
-    node: dict[Any, Any], contested: frozenset[str]
-) -> frozenset[str]:
-    """Group names holding a member whose presence cannot be written down.
-
-    A group means all of its members or none of them, so rendering the rest
-    without one says something different: an ``Inclusive`` group would tie
-    together fewer keys than it governs, and a required ``Exclusive`` group would
-    demand one of the members that remain, rejecting input the mapping accepts.
-    One unrenderable member therefore abandons the whole group.
-
-    A member is unrenderable when it matches by shape rather than by name, or when
-    a name it lists is contested (see ``contested_names``). Inclusive and exclusive
-    group names share one namespace here; using one string for both kinds would
-    abandon both, which drops a rule rather than emitting a wrong one.
-    """
-    abandoned: set[str] = set()
-    for key in node:
-        facets = resolve_key(key)
-        # Read the attribute rather than test its value: "" is a legal group name
-        # and a falsy one would otherwise fall through as no group at all.
-        for attribute in ("group_of_inclusion", "group_of_exclusion"):
-            if hasattr(facets.marker, attribute):
-                group = getattr(facets.marker, attribute)
-                break
-        else:
-            continue
-        names = constraint_names(facets.key)
-        if names is None or not contested.isdisjoint(names):
-            abandoned.add(group)
-    return frozenset(abandoned)
+    return frozenset(forbidden) - keys.handed_elsewhere
 
 
 def member_present(names: list[str]) -> dict[str, Any]:
@@ -597,22 +517,35 @@ def is_one_of(node: Any, known: Container[Any]) -> bool:
     Home Assistant's selectors among them, and such a value is simply not one of
     these.
     """
-    return isinstance(node, Hashable) and node in known
+    return is_hashable(node) and node in known
 
 
-def custom_field(node: Any, custom: Any) -> dict[str, Any] | None:
-    """Return what the custom hook renders for this node, or None if it defers.
+def is_hashable(node: Any) -> bool:
+    """Say whether ``node``'s class gives it a hash, without hashing it.
 
-    Shared so every codec asks the hook the same way, and asks it once.
+    The answer ``isinstance(node, Hashable)`` gives, the first ``__hash__`` up
+    the MRO deciding, but read through ``type``'s own descriptors. The ABC reads
+    ``__mro__`` through the metaclass, which may hide it or raise, and caches
+    the class in a set, which a metaclass making its classes unhashable breaks.
     """
-    if custom is None:
-        return None
+    kind = type(node)
+    if type(kind) is type:
+        # The common class. ``type`` reads the attribute itself, so no metaclass
+        # code runs, and it finds the same ``__hash__`` the walk below would.
+        # A ``__hash__`` descriptor may still refuse the read on the class; the
+        # walk then looks at the namespaces as they are, the way the ABC does.
+        try:
+            return kind.__hash__ is not None
+        except AttributeError:
+            pass
 
-    result = custom(node)
-    if result is UNSUPPORTED:
-        return None
+    for klass in MRO_OF.__get__(kind):
+        namespace = NAMESPACE_OF.__get__(klass)
+        if "__hash__" in namespace:
+            return namespace["__hash__"] is not None
 
-    return cast("dict[str, Any]", result)
+    # Every MRO ends in ``object``, which defines ``__hash__``.
+    return False  # pragma: no cover
 
 
 # What an array schema may say that a one-item or empty list can be judged
@@ -639,6 +572,16 @@ _ENSURE_LIST_READABLE = frozenset(
         "writeOnly",
     }
 )
+
+
+def wraps_items(node: Any) -> TypeGuard[EnsureList[Any]]:
+    """Whether ``node`` is an ``EnsureList`` holding an item schema.
+
+    That form validates each item, and a lone value as one, so it renders as
+    ``All(EnsureList(), [item])`` does. ``EnsureList()`` has no item schema and
+    keeps its own rendering.
+    """
+    return isinstance(node, EnsureList) and node.validator is not UNDEFINED
 
 
 def ensure_list_branches(
@@ -1009,70 +952,6 @@ def merge_dependent_required(groups: Iterable[list[str]]) -> dict[str, list[str]
     return dependent
 
 
-def demands_presence(marker: Any, *, required_default: bool) -> bool:
-    """Whether a key demands presence, given its marker and the schema's policy.
-
-    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
-    ``Required`` marker demands presence unless it carries a default: the engine
-    fills a defaulted key in when it is absent, so the mapping accepts input
-    without it, and emitting ``required`` for it would reject what the mapping
-    accepts. Under a schema-wide ``required=True`` every other key is demanded
-    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
-    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
-    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
-    which carries its own ``required`` flag and is handled by its own branch in each encoder.
-
-    Only the *presence* of a factory is consulted, never what it returns. A factory
-    may decline (return an ``Undefined``), and it may decline this time and yield a
-    value the next, so a document built from one sample of it could demand a key the
-    very next validation fills in. Declining is reported under ``strict`` instead,
-    where a false alarm costs nothing and a wrong document costs correctness.
-    """
-    if isinstance(marker, Required):
-        return isinstance(marker.default, Undefined)
-    if isinstance(marker, Optional | Remove | Forbidden | Alias):
-        return False
-    return required_default
-
-
-# The equality of the builtins that never compare equal to a ``str``, and the
-# identity equality of ``object`` that a plain ``Enum`` member keeps.
-_NAMELESS_EQUALITY = frozenset(
-    {
-        object.__eq__,
-        type(None).__eq__,
-        int.__eq__,
-        float.__eq__,
-        complex.__eq__,
-        bytes.__eq__,
-        tuple.__eq__,
-        frozenset.__eq__,
-    },
-)
-
-
-def is_shape_key(key: Any) -> bool:
-    """Whether a mapping key matches property names by shape rather than by name.
-
-    A type or a callable checks each name. So does, for an encoder, a literal
-    that is not a ``str`` but may still equal one: ``UserString("a")`` hashes and
-    compares like ``"a"``, so the engine's literal lookup finds it under that
-    name. Which names such a key equals is its own ``__eq__``'s answer, user code
-    the encoder does not run, so it is read as a key that may take any name, the
-    side that never narrows. Only a literal whose class keeps the equality of a
-    builtin that never equals a ``str`` (an ``int``, ``None``, a tuple, a plain
-    ``Enum`` member) is known to match no name at all.
-    """
-    if isinstance(key, str):
-        return False
-
-    return (
-        isinstance(key, type)
-        or callable(key)
-        or type(key).__eq__ not in _NAMELESS_EQUALITY
-    )
-
-
 def covers_every_property_name(key: Any) -> bool:
     """Whether a mapping's variable key matches every property name it can carry.
 
@@ -1098,8 +977,14 @@ def covers_every_property_name(key: Any) -> bool:
     # match far less than what it wraps, and unwrapping one to ``str`` would call
     # it universal and keep a value schema that rejects keys the mapping accepts.
     # ``DataclassSchema`` and ``TypedDictSchema`` are two such subclasses already.
-    while type(key) in (Msg, Schema):
-        key = key.validator if type(key) is Msg else key.schema
+    # A described key matches what its description matches, so it is read as that.
+    # A description can wrap its own node (``Msg(f, ...)``), so a wrapper seen
+    # twice ends the walk: the key is then the opaque callable it is.
+    seen: set[int] = set()
+    key = encoded_as(key)
+    while type(key) in (Msg, Schema) and id(key) not in seen:
+        seen.add(id(key))
+        key = encoded_as(key.validator if type(key) is Msg else key.schema)
 
     return key is Extra or key is str or key is object
 
@@ -1130,7 +1015,7 @@ def report_unpaired_values(
 
 def property_names_for(
     key_names: list[Any],
-    constraining_keys: list[Any],
+    constraining_keys: list[MappingKey],
     *,
     render: Callable[[Any], dict[str, Any]],
     every_name_reaches_them: bool,
@@ -1139,7 +1024,7 @@ def property_names_for(
     """Return the ``propertyNames`` a mapping's variable keys add up to, or None.
 
     ``key_names`` are the variable keys themselves and ``constraining_keys`` the
-    ones still standing that do not cover every name, which ``render`` turns into
+    entries of those still standing that do not cover every name, which ``render`` turns into
     key schemas in the encoder's own spelling. The raw keys answer "does this
     cover every property name": an unrepresentable callable renders ``{}``
     exactly as ``object`` does, and the two want opposite answers.
@@ -1165,7 +1050,11 @@ def property_names_for(
     if any(map(covers_every_property_name, key_names)):
         return None
 
-    key_schemas = [render(key) for key in constraining_keys]
+    key_schemas = []
+    for entry in constraining_keys:
+        # Rendered with the key's own descriptions in force, as a value's are.
+        with describing_all(entry.followed):
+            key_schemas.append(render(entry.name))
     combined = _combined_key_schema(key_schemas, widen=widen)
     if combined is not None and not every_name_reaches_them:
         # Its open-schema return is not wanted here, only the strict refusal.
@@ -1263,12 +1152,10 @@ def _matches_a_property_name(key_schema: dict[str, Any]) -> bool:
     return understood
 
 
-def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
-    name: Any,
+def forbid_listed_names(
+    entry: MappingKey,
     properties: dict[Any, Any],
-    handed_elsewhere: frozenset[str],
-    claimed_names: frozenset[str],
-    literal_names: frozenset[str],
+    keys: MappingKeys,
     *,
     nothing: Callable[[], Any],
     widen: Callable[[str], dict[str, Any]],
@@ -1284,9 +1171,9 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
     is left to that key, and a name another key may take first stays open, which
     is reported through ``widen``, the encoder's own report of a widening.
 
-    ``claimed_names`` are the canonical names an ``Alias`` claims, and
-    ``literal_names`` the names of the literal keys (``literal_key_names``),
-    wherever they are declared. Both own their name before this key is tried, so
+    The canonical names an ``Alias`` claims and the names of the literal keys,
+    wherever they are declared, are read off ``keys``, the mapping's
+    classification. Both own their name before this key is tried, so
     it is never reported as handed elsewhere. A literal's name still gets the
     rejecting schema here, a placeholder that keeps the property where it was
     declared; the literal key writes its own over it. A ``Remove`` literal is
@@ -1295,34 +1182,25 @@ def forbid_listed_names(  # noqa: PLR0913 - one key, the object, and its encoder
 
     ``nothing`` renders the schema no value satisfies, in the encoder's spelling.
     """
-    if isinstance(name, str):
-        properties[name] = nothing()
+    if entry.kind is KeyKind.NAME:
+        properties[entry.name] = nothing()
         return
 
-    for listed in literal_any_names(name) or ():
-        if listed in claimed_names or listed in properties:
+    if entry.kind is not KeyKind.NAMES:
+        return
+
+    for listed in entry.names:
+        if listed in keys.claimed_names or listed in properties:
             continue
         properties[listed] = (
             widen("a property for a name another key is tried for first")
-            if listed in handed_elsewhere and listed not in literal_names
+            if listed in keys.handed_elsewhere and listed not in keys.literal_names
             else nothing()
         )
 
 
-def literal_key_names(node: dict[Any, Any]) -> frozenset[str]:
-    """Return the names the mapping's literal keys own, whatever their marker.
-
-    The engine finds a literal key by lookup before it tries any other key, so
-    the name is that key's: ``Optional("a")``, ``Required("a")``, ``Remove("a")``
-    and ``Forbidden("a")`` alike.
-    """
-    return frozenset(
-        name for key in node if isinstance(name := resolve_key(key).key, str)
-    )
-
-
 def forbids_every_other_name(
-    node: dict[Any, Any], *, closed: bool, widen: Callable[[str], dict[str, Any]]
+    keys: MappingKeys, *, closed: bool, widen: Callable[[str], dict[str, Any]]
 ) -> bool:
     """Whether the mapping's ``Forbidden`` keys that match by shape reject every name.
 
@@ -1349,11 +1227,18 @@ def forbids_every_other_name(
     partial_keeper = False
     partial_remove = False
     kept_by_a_later_key = False
-    for key in _variable_keys_in_order(node):
-        facets = resolve_key(key)
-        marker = facets.marker
-        every_name = covers_every_property_name(facets.key)
+    # The keys that may match an undeclared name, in the order they get it.
+    for entry in keys.takers:
+        if not may_match_a_name(entry.name):
+            continue
+
+        marker = entry.marker
+        every_name = covers_every_property_name(entry.name)
         if isinstance(marker, Remove):
+            if forbids:
+                # Only a looked-up literal comes before a ``Remove``. The name it
+                # rejects never reaches the ``Remove``, which no keyword can say.
+                widen("a Forbidden key of an unknown name before a Remove key")
             partial_remove = partial_remove or not every_name
             continue
         if isinstance(marker, Forbidden):
@@ -1385,34 +1270,20 @@ def _rejects_the_rest(
     return True
 
 
-def _variable_keys_in_order(node: dict[Any, Any]) -> list[Any]:
-    """List the keys that may match an undeclared JSON name, in the order tried."""
-    tried: list[tuple[int, int, Any]] = []
-    for position, key in enumerate(node):
-        name = resolve_key(key).key
-        if not may_match_a_name(name):
-            continue
-
-        rank = matching_rank(key, catches_all=name is Extra)
-        tried.append((rank, position, key))
-
-    tried.sort(key=lambda entry: entry[:2])
-    return [key for _, _, key in tried]
-
-
 def may_match_a_name(name: Any) -> bool:
     """Whether a mapping key may match a JSON name the object does not declare.
 
     A literal key is found by lookup, and an ``Any`` of names matches only names
-    the object declares. A plain class other than ``str`` and ``object`` matches by
-    ``isinstance``, which a JSON name (always a ``str``) never passes, unless it
-    validates itself through ``__probatio_validate__``. The class's own type is
-    checked by identity, so no metaclass hook is asked.
+    the object declares, but a literal of unknown equality may be found under
+    any name (see ``unknown_literal``). A plain class other than ``str`` and
+    ``object`` matches by ``isinstance``, which a JSON name (always a ``str``)
+    never passes, unless it validates itself through ``__probatio_validate__``.
+    The class's own type is checked by identity, so no metaclass hook is asked.
     """
     if name is Extra:
         return True
     if not (isinstance(name, type) or callable(name)):
-        return False
+        return unknown_literal(name)
     if literal_any_names(name) is not None:
         return False
     if type(name) is not type or name is str or name is object:
@@ -1443,12 +1314,38 @@ def either(values: list[dict[str, Any]]) -> Any:
     return {"anyOf": values}
 
 
-def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node kind
+def may_drop_unknown_keys(extra: ExtraPolicy) -> bool:
+    """Whether the policy ``extra`` can drop a key its mapping does not declare.
+
+    ``REMOVE_EXTRA`` drops every one. A callable policy decides per key, and any
+    key it is asked about may be one it removes.
+    """
+    return callable(extra) or extra == REMOVE_EXTRA
+
+
+def policy_sees_a_name(node: dict[Any, Any]) -> bool:
+    """Whether some property name can reach the extra-key policy of mapping ``node``.
+
+    A key that catches every name, and is not a ``Remove``, takes every name the
+    schema does not declare, so the policy has nothing left to decide. That holds
+    for a ``Forbidden`` catch-all too, and with a ``Remove`` before it: a name the
+    ``Remove`` passes on goes to the catch-all, not to the policy. A ``Remove``
+    that catches every name passes on what its value schema refuses, and that
+    does reach the policy. A marker around a key is looked through: it changes
+    presence rules, not which names the key matches.
+    """
+    return not any(
+        covers_every_property_name(facets.key) and not isinstance(facets.marker, Remove)
+        for facets in (resolve_described_key(key)[0] for key in node)
+    )
+
+
+def drops_keys(node: Any, extra: ExtraPolicy) -> bool:  # noqa: PLR0911 - one per node kind
     """Whether validating with ``node`` under ``extra`` can drop keys from the value.
 
     ``All`` and ``SomeOf`` hand each part's output on to the next part. A mapping
-    compiled under ``REMOVE_EXTRA`` strips the keys it does not declare, so the
-    parts after it validate a value the document never sees. This finds such a
+    compiled under ``REMOVE_EXTRA`` strips the keys it does not declare (and one
+    under a callable policy may), so the parts after it validate a value the document never sees. This finds such a
     mapping by walking the schema the way the engine compiles it, never by
     calling a validator.
 
@@ -1460,41 +1357,40 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     A mapping with a key that catches every name, and no ``Remove`` key, has
     no key to drop, though a mapping among its values still can.
     A ``Self`` stands for a scope that may be a mapping under the policy in
-    force, so it counts when that policy drops.
+    force, so it counts when that policy drops. A described node is its
+    description (see ``description_of``).
     """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return drops_keys(description, extra)
+
     if isinstance(node, Schema):
         return drops_keys(node.schema, node.extra)
 
     if isinstance(node, dict):
-        # A key that catches every name leaves the policy nothing to drop,
-        # unless a ``Remove`` key sits beside it and drops what it matches.
-        # A marker around either key is looked through: it changes presence
-        # rules, not which names the key matches.
-        keys = [resolve_key(key) for key in node]
-        keeps_every_key = any(
-            covers_every_property_name(facets.key) for facets in keys
-        ) and not any(isinstance(facets.marker, Remove) for facets in keys)
-        if extra == REMOVE_EXTRA and not keeps_every_key:
+        # A ``Remove`` key drops what it takes whatever the policy, so beside a
+        # dropping policy it counts even when the policy itself is never asked.
+        if may_drop_unknown_keys(extra) and (
+            policy_sees_a_name(node)
+            or any(
+                isinstance(resolve_described_key(key)[0].marker, Remove) for key in node
+            )
+        ):
             return True
 
         return any(drops_keys(value, extra) for value in node.values())
 
     if isinstance(node, list | tuple | set | frozenset):
-        # A ``Remove`` element compiles as the schema it wraps.
-        return any(
-            drops_keys(
-                element.schema if isinstance(element, Remove) else element, extra
-            )
-            for element in node
-        )
+        return any(_element_drops_keys(element, extra) for element in node)
 
     if node is Self:
-        return extra == REMOVE_EXTRA
+        return may_drop_unknown_keys(extra)
 
     if isinstance(node, All | AnyValidator | Union | SomeOf):
         return any(drops_keys(branch, extra) for branch in node.validators)
 
-    if isinstance(node, Maybe):
+    if isinstance(node, Maybe) or wraps_items(node):
         return drops_keys(node.validator, extra)
 
     if isinstance(node, Msg):
@@ -1506,7 +1402,7 @@ def drops_keys(node: Any, extra: int) -> bool:  # noqa: PLR0911 - one per node k
     return False
 
 
-def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
+def first_part_dropping_keys(parts: list[Any], extra: ExtraPolicy) -> int | None:
     """Return where an ``All`` or ``SomeOf`` first hands on a value with keys dropped.
 
     That is the index of the first part that drops keys (see ``drops_keys``)
@@ -1522,11 +1418,362 @@ def first_part_dropping_keys(parts: list[Any], extra: int) -> int | None:
     return None
 
 
-def some_of_after_dropped_keys(
+def first_part_reshaping_list(parts: list[Any], *, items_head: bool) -> int | None:
+    """Return where an ``All`` first hands on a list it made or thinned out.
+
+    That is the index of the first part, with another part after it, that wraps
+    its value in a list (an ``EnsureList``, or an ``All`` holding one) or drops
+    items from it (a list schema with a ``Remove`` element), or None when there
+    is none. The parts after it validate that list, not the input: ``All(int,
+    EnsureList(), Length(min=1))`` takes ``1``, and ``All([Remove(int)],
+    Length(max=0))`` takes ``[1]``, both of which a check on the input rejects.
+
+    With ``items_head``, the first part is the ``EnsureList(item)`` the encoders
+    read as the head: its wrapping is rendered, so only dropping items counts.
+    """
+    for index, part in enumerate(parts[:-1]):
+        at_head = items_head and index == 0
+        if (not at_head and _wraps_in_list(part)) or _drops_items(part):
+            return index
+
+    return None
+
+
+def _describes_something(rendered: dict[str, Any]) -> bool:
+    """Whether a rendered part constrains the value at all.
+
+    An empty one does not, except the bounds of a ``Range`` with only an
+    infinite end, which still turn every non-number away.
+    """
+    return bool(rendered) or (isinstance(rendered, RawNumber) and rendered.compares)
+
+
+def _wrapped_validator(node: Any) -> Any:
+    """Return what a ``Msg``, ``Maybe`` or ``Schema`` wraps, or None for anything else.
+
+    A ``Msg`` only swaps the message, a ``Schema`` only wraps its validator, and a
+    ``Maybe`` hands on ``None`` as it came, so each converts when what it wraps does.
+    """
+    if isinstance(node, Msg | Maybe):
+        return node.validator
+
+    if isinstance(node, Schema):
+        return node.schema
+
+    return None
+
+
+@dataclass(frozen=True)
+class _Contents:
+    """The schemas a list or mapping part applies to what it holds.
+
+    ``schemas`` are the item schemas of a list, or the value schemas of a
+    mapping. ``single`` says each item or value meets exactly one of them, so
+    it runs through that one as through a part of its own. ``renames`` says
+    the part may hand on other keys than it took.
+    """
+
+    schemas: list[Any]
+    single: bool
+    renames: bool
+
+
+def _contents(node: Any) -> _Contents | None:
+    """Return what a list or mapping part applies to its items or values, or None.
+
+    A list with one element runs every item through it, so a converter there
+    is a converter one level down, and ``All([str], [Coerce(int)])`` is the
+    pipeline ``All(str, Coerce(int))`` per item. A list of several elements
+    tries them in turn, the way an ``Any`` does. A mapping runs each value
+    through the one value schema of the key that took its name. A key that
+    converts the name hands on another key than it took.
+    """
+    if isinstance(node, list | tuple | set | frozenset):
+        schemas = [
+            element.schema if isinstance(element, Remove) else element
+            for element in node
+        ]
+        return _Contents(schemas, single=len(schemas) == 1, renames=False)
+
+    if isinstance(node, dict):
+        # A ``Forbidden`` key refuses the name, so its value is never validated
+        # and the encoders never render it.
+        facets = [resolve_described_key(key)[0] for key in node]
+        kept = [
+            (key_facets, value)
+            for key_facets, value in zip(facets, node.values(), strict=True)
+            if not isinstance(key_facets.marker, Forbidden)
+        ]
+        return _Contents(
+            [value for _key_facets, value in kept],
+            single=True,
+            renames=any(_renames_keys(key_facets.key) for key_facets, _ in kept),
+        )
+
+    return None
+
+
+def _renames_keys(key: Any) -> bool:
+    """Whether a bare mapping key converts the name it takes into another one.
+
+    A literal name or a type converts nothing, and is never offered to the
+    custom hook here.
+    """
+    if isinstance(key, type) or not callable(key):
+        return False
+
+    return converts_first(key) or converts_later(key)
+
+
+def _converts_in_contents(node: Any) -> bool:
+    """Whether a list or mapping in ``node``, as it validates the value, converts.
+
+    It looks through what validates the same value (a wrapper, a combinator,
+    the parts of an ``All``) to the lists and mappings there, and asks whether
+    what they hold converts, first or later (see ``_contents``).
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _converts_in_contents(description)
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return _converts_in_contents(wrapped)
+
+    if isinstance(node, All | AnyValidator | Union | SomeOf):
+        return any(map(_converts_in_contents, node.validators))
+
+    contents = _contents(node)
+    if contents is None:
+        return False
+
+    return contents.renames or any(
+        converts_first(schema) or converts_later(schema) for schema in contents.schemas
+    )
+
+
+def _describes_contents(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
+    """Whether a part may say something about the items or values it holds.
+
+    A list or mapping does, and so does anything this cannot read, to be safe:
+    a ``Contains``, a ``Unique``, a custom serializer's answer. A type, a
+    literal, a bound on the size, or a plain callable (taken to hand on what it
+    got) does not. A wrapper or a combinator does when what it holds does.
+    """
+    if claimed_ahead(node):
+        return True
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _describes_contents(description)
+
+    if isinstance(node, type | str | int | float) or node is None:
+        return False
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return _describes_contents(wrapped)
+
+    if isinstance(node, All | AnyValidator | Union | SomeOf):
+        return any(map(_describes_contents, node.validators))
+
+    if is_bounds_validator(node):
+        return False
+
+    return not (callable(node) and not defined_by_probatio(type(node)))
+
+
+def converts_first(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
+    """Whether ``node`` may convert the value before anything else checks it.
+
+    That is a ``Coerce``, also inside a ``Msg``, which only swaps the message,
+    a ``Schema``, which only wraps it, or a ``Maybe``, which hands on ``None``
+    as it came. It is one first in an ``All``, which hands its own first part
+    the value, and one in any branch of an ``Any``, ``Union`` or ``SomeOf``,
+    which may be the branch that passes. A list or mapping is one when an item
+    or value schema in it is, or when a key converts the name (see
+    ``_contents``). Such a node renders, at least in part, as the form it
+    converts to. A described node is its description. Any other callable is
+    taken to hand on the value it got, as the encoders render it:
+    ``cv.string`` stays a part like ``str``.
+
+    A node the custom serializer claims converts nothing here: its answer is
+    the caller's account of it. Each node on the way is asked about once, and
+    the answer kept for its rendering (see ``claimed_ahead``).
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return converts_first(description)
+
+    if isinstance(node, Coerce):
+        return True
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_first(wrapped)
+
+    if isinstance(node, AnyValidator | Union | SomeOf):
+        return any(converts_first(branch) for branch in node.validators)
+
+    contents = _contents(node)
+    if contents is not None:
+        return contents.renames or any(map(converts_first, contents.schemas))
+
+    return (
+        isinstance(node, All)
+        and bool(node.validators)
+        and converts_first(node.validators[0])
+    )
+
+
+def converts_later(node: Any) -> bool:  # noqa: PLR0911 - one per node kind
+    """Whether what ``node`` hands on may not be what its rendering describes.
+
+    That is an ``All`` with a converter past its first step, at any depth: its
+    rendering describes what it takes, and it hands on something else. It is
+    also an ``Any``, ``Union`` or ``SomeOf`` with a converter in any branch:
+    which branch passes decides the type it hands on, so the parts after it
+    see a value of a type nobody can name. A list or mapping is one when the
+    schema each item or value runs through is, when a list of several
+    elements holds a converter at all, or when a key converts the name. A
+    ``Maybe`` is not one by itself: it hands on ``None`` or what its validator
+    does. Through a ``Msg``, a ``Maybe``, a ``Schema`` or a description, it is
+    what they wrap. Claims count as in ``converts_first``.
+    """
+    if claimed_ahead(node):
+        return False
+
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return converts_later(description)
+
+    wrapped = _wrapped_validator(node)
+    if wrapped is not None:
+        return converts_later(wrapped)
+
+    if isinstance(node, AnyValidator | Union | SomeOf):
+        return any(
+            converts_first(branch) or converts_later(branch)
+            for branch in node.validators
+        )
+
+    contents = _contents(node)
+    if contents is not None:
+        if contents.renames:
+            return True
+        if contents.single:
+            return any(map(converts_later, contents.schemas))
+        return any(
+            converts_first(schema) or converts_later(schema)
+            for schema in contents.schemas
+        )
+
+    if not isinstance(node, All) or not node.validators:
+        return False
+
+    head, *rest = node.validators
+    return converts_later(head) or any(
+        converts_first(part) or converts_later(part) for part in rest
+    )
+
+
+def first_branch_converting(node: SomeOf) -> int | None:
+    """Return where a ``SomeOf`` that needs every branch stops describing the input.
+
+    That is the end of the branches its ``allOf`` can keep, or None. Each branch
+    that passes hands its output to the next, as the parts of an ``All`` do, so
+    a converter ends what the branches describe the same way (see
+    ``pipeline_parts``): a branch that starts with one after another branch is
+    left out, and a branch that converts later is the last one kept. Under any
+    other count it returns None, and a converter renders as its target.
+
+    Call it before rendering the branches: the custom hook's answers on the way
+    are kept for that rendering (see ``claimed_ahead``).
+    """
+    count = len(node.validators)
+    if not node.min_valid == node.max_valid == count:
+        return None
+
+    for index, branch in enumerate(node.validators):
+        if index > 0 and converts_first(branch):
+            return index
+        if index + 1 < count and converts_later(branch):
+            return index + 1
+
+    return None
+
+
+def _wraps_in_list(node: Any) -> bool:
+    """Whether ``node`` hands on its value wrapped by an ``EnsureList``.
+
+    A subclass with its own ``__call__`` may hand on anything; the encoders cut
+    after it for that reason, and name it.
+    """
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _wraps_in_list(description)
+
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None
+
+    return isinstance(node, All) and any(
+        _wraps_in_list(member) for member in node.validators
+    )
+
+
+def _element_drops_keys(element: Any, extra: ExtraPolicy) -> bool:
+    """Whether a sequence element can drop keys, read as what it is described as.
+
+    A ``Remove`` element compiles as the schema it wraps, also when an element
+    is described as one. The described nodes on the way stay marked while the
+    element is walked, so a description that holds its own node finds it opaque.
+    """
+    resolved = encoded_as(element)
+    with describing_chain(element):
+        return drops_keys(
+            resolved.schema if isinstance(resolved, Remove) else resolved, extra
+        )
+
+
+def _drops_items(node: Any) -> bool:
+    """Whether ``node`` hands on a list with the items a ``Remove`` matched dropped."""
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _drops_items(description)
+
+    # An element described as a ``Remove`` drops items the same as one written
+    # in place.
+    if isinstance(node, EnsureList):
+        return overridden_base(node) is None and isinstance(
+            encoded_as(node.validator), Remove
+        )
+
+    if isinstance(node, list | tuple | set | frozenset):
+        return any(isinstance(encoded_as(element), Remove) for element in node)
+
+    return isinstance(node, All) and any(
+        _drops_items(member) for member in node.validators
+    )
+
+
+def some_of_as_a_pipeline(
     node: SomeOf,
     branches: list[dict[str, Any]],
-    extra: int,
+    extra: ExtraPolicy,
     *,
+    converted: int | None,
     widen: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Render a SomeOf whose branches see a value with keys dropped, or None.
@@ -1544,15 +1791,24 @@ def some_of_after_dropped_keys(
     one needs some branch to accept the input, which is ``anyOf``. Both are
     wider than the validator, and reported through ``widen``. A count of zero
     has no such bound and is left to the plain rendering, which opens it.
+
+    A converter ends what ``allOf`` can say the same way it ends an ``All``.
+    ``converted`` is where, from ``first_branch_converting``: the branches
+    before it render, and the rest are left out.
     """
-    cut = first_part_dropping_keys(node.validators, extra)
     count = len(branches)
+    every = node.min_valid == node.max_valid == count
+    cut = first_part_dropping_keys(node.validators, extra)
+    if converted is not None and (cut is None or converted <= cut):
+        widen("a converter after another branch of a SomeOf")
+        return {"allOf": branches[:converted]}
+
     at_least_one = node.min_valid == 1 and node.max_valid == count
     if cut is None or node.min_valid == 0 or at_least_one:
         return None
 
-    if node.min_valid == node.max_valid == count:
-        widen("the branches of a SomeOf after one that drops keys under REMOVE_EXTRA")
+    if every:
+        widen("the branches of a SomeOf after one that drops keys")
         return {"allOf": branches[: cut + 1]}
 
     widen("the count of a SomeOf with a branch after one that drops keys")
@@ -1776,8 +2032,212 @@ def _builtin_number(member: Any) -> Any:
 
 # The validators ``from_json_schema`` builds come back out of both encoders. The
 # rules below are the parts that do not depend on the encoder: what the decoded
-# keyword means, and when re-emitting it would narrow. Each encoder hands in how
-# it renders a child and how it reports a widening.
+# keyword means, and when re-emitting it would narrow. Each encoder hands in a
+# ``DecodedDialect`` that says how it renders a child, how it spells the parts
+# its dialect spells differently, and how it reports a widening. One renderer
+# per class, here, so the two encoders cannot drift apart on them again.
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedDialect:
+    """What one encoder contributes to rendering a node the decoder built."""
+
+    # Named in a widening the dialect cannot avoid ("OpenAPI 3.0").
+    name: str
+    # Whether the dialect has the JSON Schema 2019-09 array keywords: ``contains``
+    # with its counts, ``prefixItems`` and ``items: false``. OpenAPI 3.0 has none.
+    modern_keywords: bool
+    # A child the engine compiles under its own policy (the item of a
+    # ``contains``).
+    subschema: Callable[[Any], dict[str, Any]]
+    # The subject of a ``not``. Not always ``subschema``: OpenAPI admits null
+    # there, so a child that widens doing it opens the negation.
+    negated: Callable[[Any], dict[str, Any]]
+    # The contents of a type-scoped keyword, rendered as an ``All`` part.
+    scoped: Callable[[Any], dict[str, Any]]
+    # The positions of a decoded ``prefixItems``, given the node.
+    positions: Callable[[Any], list[dict[str, Any]]]
+    # What follows those positions, given the node: its ``items`` schema.
+    tail: Callable[[Any], dict[str, Any]]
+    enum: Callable[[list[Any]], dict[str, Any]]
+    const: Callable[[Any], dict[str, Any]]
+    widen: Callable[[str], dict[str, Any]]
+    imprecise: Callable[[str], None]
+
+
+type DecodedRenderer = Callable[[Any, DecodedDialect], dict[str, Any]]
+
+
+def decoded_renderer(node: Any) -> DecodedRenderer | None:
+    """Return how to render a node ``from_json_schema`` built, or None if not one.
+
+    Looked up along the class hierarchy, so a subclass renders as the decoder
+    class it extends, the way an ``isinstance`` check would have it. Every leaf
+    of a caller's schema passes through here, so the walk reads the MRO through
+    ``type``'s own descriptor and compares classes by identity: no hook of the
+    node's class or metaclass runs, and an unhashable metaclass cannot break it
+    (the same care as ``overridden_base``).
+    """
+    renderers = _decoded_renderers()
+    for klass in MRO_OF.__get__(type(node)):
+        for decoder_class, renderer in renderers:
+            if klass is decoder_class:
+                return renderer
+
+    return None
+
+
+@cache
+def _decoded_renderers() -> tuple[tuple[type, DecodedRenderer], ...]:
+    """Map each decoder class to its renderer, built on first use.
+
+    The decoder classes live in ``jsonschema._nodes``, which imports this one,
+    so importing them here at the top would be circular. By the time an encoder
+    renders anything, both modules are loaded.
+    """
+    from probatio.codecs.jsonschema._nodes import (  # noqa: PLC0415
+        _ContainsCount,
+        _JsonConst,
+        _JsonDateTime,
+        _JsonEnum,
+        _JsonMultipleOf,
+        _JsonNumberType,
+        _JsonPattern,
+        _JsonPrefixItems,
+        _JsonTime,
+        _JsonUnique,
+        _Not,
+        _WhenType,
+    )
+
+    return (
+        (_WhenType, render_type_scoped),
+        (_JsonDateTime, _render_format),
+        (_JsonTime, _render_format),
+        (_JsonNumberType, _render_number_type),
+        (_JsonMultipleOf, _render_multiple_of),
+        (_JsonPattern, _render_pattern),
+        (_JsonEnum, lambda node, dialect: dialect.enum(node.values)),
+        (_JsonConst, lambda node, dialect: dialect.const(node.value)),
+        (_JsonUnique, _render_unique),
+        (_Not, _render_not),
+        (_ContainsCount, _render_contains_count),
+        (_JsonPrefixItems, _render_prefix_items),
+    )
+
+
+def render_type_scoped(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a typeless keyword as its contents, with the type dropped.
+
+    The wrapper carries "applies only to this JSON type", which is what a JSON
+    Schema keyword already means (see ``_type_scoped``). A ``Length`` inside goes
+    in bare, as an ``All`` part does: the wrapper already names the one type it
+    applies to.
+    """
+    return _type_scoped(dialect.scoped(node.subschema), node.base)
+
+
+def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``date-time`` or ``time`` back to its format."""
+    return string_format(node.__probatio_json_format__)
+
+
+def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded JSON-strict ``integer`` or ``number`` back to its type."""
+    return {"type": "integer" if node.integer else "number"}
+
+
+def _render_multiple_of(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded fractional ``multipleOf`` on its own, which takes a number only.
+
+    As a part of an ``All`` it goes in bare instead, like a ``MultipleOf`` (see
+    ``bare_bounds``).
+    """
+    return {"type": "number", "multipleOf": node.factor}
+
+
+def _render_unique(_node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``uniqueItems``, which passes anything but an array."""
+    return {"uniqueItems": True}
+
+
+def _render_pattern(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``pattern`` as it came in, unless only Python reads it.
+
+    The decoded check already searches unanchored and reads the ECMA way, as
+    the keyword does, so the source goes back out unchanged. One holding syntax
+    only Python reads (``(?i)``) is something no consumer could compile, so it
+    is left out, which leaves a plain string.
+    """
+    if ecma_spells(node.source):
+        return {"type": "string", "pattern": node.source}
+
+    dialect.imprecise(f"the pattern of {node!r}")
+    return {"type": "string"}
+
+
+def _render_not(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``not`` around its subject (see ``_negation``)."""
+    return _negation(partial(dialect.negated, node.subschema), widen=dialect.widen)
+
+
+def _render_contains_count(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded counted ``contains``, or drop it where there is no keyword.
+
+    The decoder only builds one behind an array check, which carries the type
+    on its own, so dropping the check leaves an array of anything.
+    """
+    if not dialect.modern_keywords:
+        return dialect.widen(
+            f"a contains on {dialect.name}, which has no contains keyword"
+        )
+
+    return _contains_count(
+        node.minimum,
+        node.maximum,
+        partial(dialect.subschema, node.item),
+        widen=dialect.widen,
+    )
+
+
+def _render_prefix_items(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
+    """Render a decoded ``prefixItems`` with its tail and the length range it allows.
+
+    A closed array (no ``tail``) renders ``items: false``, so ``maxItems`` is
+    only needed below the number of positions, and ``minItems`` only above zero:
+    the document decodes to the same range. ``prefixItems`` must hold a schema,
+    so an empty prefix (only reachable with an impossible range) leaves it out.
+    An open array renders its tail as ``items``, left out when it takes
+    anything, and whatever bounds it has.
+
+    Without ``prefixItems`` only the length range survives, a closed array's
+    ``maxItems`` included, and the per-position types and the tail are reported
+    as a loss.
+    """
+    document: dict[str, Any] = {"type": "array"}
+    closed = node.tail is None
+    if dialect.modern_keywords:
+        if closed:
+            document["items"] = False
+        elif tail := dialect.tail(node):
+            document["items"] = tail
+
+        prefix = dialect.positions(node)
+        if prefix:
+            document["prefixItems"] = prefix
+    elif node.validators or not closed:
+        form = "closed prefixItems" if closed else "prefixItems and its tail"
+        dialect.widen(f"the per-position types of a {form} on {dialect.name}")
+
+    if node.shortest > 0:
+        document["minItems"] = node.shortest
+    if node.longest is not None and (
+        not closed or node.longest < len(node.validators) or not dialect.modern_keywords
+    ):
+        document["maxItems"] = node.longest
+
+    return document
+
 
 # The JSON type each Python type a decoded keyword is scoped to stands for. The
 # numeric keywords are scoped to ``(int, float)``, which JSON calls a number.
@@ -1805,7 +2265,9 @@ class TypeScoped(dict[str, Any]):
     """
 
 
-def type_scoped(rendered: dict[str, Any], scope: type | tuple[type, ...]) -> TypeScoped:
+def _type_scoped(
+    rendered: dict[str, Any], scope: type | tuple[type, ...]
+) -> TypeScoped:
     """Render the contents of a decoded type-scoped keyword for every type of value.
 
     A JSON Schema keyword like ``pattern`` or ``minimum`` constrains only values of
@@ -1905,7 +2367,12 @@ class UniqueChain:
     changed: bool = False
 
     def follow(self, node: Any) -> None:
-        """Account for a part that ran: a plain item type, a pure check, or else."""
+        """Account for a part that ran: a plain item type, a pure check, or else.
+
+        A part is judged as written. A described callable is never a plain item
+        type or a pure check, whatever its description says: the description
+        says what it hands on, not that it hands on the items it got.
+        """
         if _plain_item_sequence(node):
             self.typed = True
         elif node is not list and not isinstance(node, Length | NonEmpty):
@@ -1953,6 +2420,60 @@ def length_bounds(node: Length) -> RawLength:
         bounds["maxLength"] = node.max
 
     return bounds
+
+
+# The validators ``bare_bounds`` renders. As a part of an ``All`` each goes in
+# bare, so a sibling may still supply the type. The decoder's fractional
+# ``multipleOf`` does too (see ``is_bounds_validator``).
+BOUNDS_VALIDATORS = Length | NonEmpty | Range | Clamp | MultipleOf
+
+
+@cache
+def _decoded_multiple_of() -> type[_JsonMultipleOf]:
+    """Return the decoder's fractional ``multipleOf`` class, imported on first use.
+
+    It lives in ``jsonschema._nodes``, which imports this module (see
+    ``_decoded_renderers``).
+    """
+    from probatio.codecs.jsonschema._nodes import _JsonMultipleOf  # noqa: PLC0415
+
+    return _JsonMultipleOf
+
+
+def is_bounds_validator(node: Any) -> bool:
+    """Whether ``bare_bounds`` renders the node, as a part of an ``All`` goes in.
+
+    The ``BOUNDS_VALIDATORS``, and the fractional ``multipleOf`` the decoder
+    builds: it turns away every non-number as a ``MultipleOf`` does, so beside
+    ``type: integer`` it merges the same way instead of conflicting.
+    """
+    return isinstance(node, (BOUNDS_VALIDATORS, _decoded_multiple_of()))
+
+
+def bare_bounds(
+    node: Any, range_bounds: Callable[[Range | Clamp], dict[str, Any]]
+) -> RawLength | RawNumber | None:
+    """Render the keywords of a bounds validator with no type, or None if not one.
+
+    ``range_bounds`` renders the keywords of a ``Range`` or ``Clamp``, the one
+    part the dialects spell differently (OpenAPI 3.0 writes an exclusive bound
+    as a flag beside the inclusive one).
+    """
+    if isinstance(node, Range | Clamp):
+        return RawNumber(
+            range_bounds(node), compares=compares_numbers(node.min, node.max)
+        )
+    if isinstance(node, MultipleOf):
+        return RawNumber({"multipleOf": node.factor}, compares=True)
+    if isinstance(node, _decoded_multiple_of()):
+        return RawNumber({"multipleOf": node.factor}, compares=True)
+    if isinstance(node, Length):
+        return length_bounds(node)
+    if isinstance(node, NonEmpty):
+        # A non-empty string, list or dict, and nothing else: ``Length(min=1)``.
+        return RawLength({"minLength": 1})
+
+    return None
 
 
 def standalone(part: dict[str, Any]) -> dict[str, Any]:
@@ -2074,7 +2595,7 @@ def settle_bounds(
     return {"allOf": [merged, branches]} if merged else branches
 
 
-def negation(
+def _negation(
     render: Callable[[], dict[str, Any]],
     *,
     widen: Callable[[str], dict[str, Any]],
@@ -2097,7 +2618,7 @@ def negation(
     return {"not": negated}
 
 
-def contains_count(
+def _contains_count(
     minimum: int,
     maximum: int | None,
     render_item: Callable[[], dict[str, Any]],
@@ -2132,38 +2653,73 @@ def contains_count(
 
 
 @dataclass
-class _SelfFrame:
-    """One scope a ``Self`` can be bound to, and the definition it was given.
+class _ScopeFrame:
+    """One scope still being rendered that a reference may point into.
 
-    ``name`` stays empty until a ``Self`` below the scope asks for a reference,
-    which is how a scope nobody refers to renders inline, untouched. ``pending``
-    counts those references, each reported as a possible widening until the
-    scope is finished (see ``render_self``).
+    A scope a ``Self`` can be bound to, or the target of a decoded ``$ref``.
+    ``name`` stays empty until something refers to the scope, which is how a
+    ``Self`` scope nobody refers to renders inline, untouched; a decoded
+    reference names its definition up front. ``pending`` counts the references
+    met while the scope was still open, each reported as a possible widening
+    until it is finished (see ``_render_scope``).
     """
 
     name: str | None = None
     pending: int = 0
 
 
+# Where each codec writes the definitions it hoists, as the start of the JSON
+# pointer that refers to one.
+DEFS_POINTER = "#/$defs/"
+COMPONENTS_POINTER = "#/components/schemas/"
+
+
 @dataclass
 class _EncodingState:
-    """What one encoding call tracks about the schemas a ``Self`` refers to.
+    """What one encoding call tracks about the definitions it hoists into ``$defs``.
 
     ``root_wrappers`` are the objects around the document's schema that add no
     scope of their own (see ``root_wrappers``). ``frames`` is the stack of scopes
-    entered since, innermost last, so a ``Self`` is only the document root while
-    the stack is empty. The remaining fields serve the ``$defs`` rendering: the
-    hoisted ``definitions`` by name, what a ``Schema`` instance was given
-    (``by_schema``, keyed on identity so one instance is one definition: its name,
-    whether rendering it widened, and whether it narrowed in a way a ``not``
-    flips), and how many names were handed out.
+    a ``Self`` can be bound to, innermost last, so a ``Self`` is only the
+    document root while the stack is empty. ``open_references`` are the decoded
+    references whose target is being rendered, keyed on identity: they are no
+    scope for a ``Self``, so they stay off that stack.
+
+    The remaining fields serve the definitions rendering: the hoisted
+    ``definitions`` by name, what a finished definition was given (``hoisted``,
+    keyed on the identity of the ``Schema`` or decoded reference, so one
+    instance is one definition: its name, whether rendering it widened, and
+    whether it narrowed in a way a ``not`` flips), every name handed out, how
+    many generated names were, and how many references to a scope still open
+    are counted as widenings (``pending``).
+
+    ``pointer`` is where the definitions live in the finished document: under
+    ``$defs`` for JSON Schema, under ``components/schemas`` for OpenAPI, or
+    ``None`` when the document has no such place and nothing may be hoisted.
+    ``reserved`` are names someone else already holds there, which no
+    definition of this call takes. ``renamed`` maps a name given in their place
+    to the one it would have had, which ``natural_names`` and ``naturals`` keep
+    track of the way ``names`` and ``issued`` do (see ``_definition_name``).
+    ``root`` is the document root as a scope of its own, for a document whose
+    ``#`` is not the schema (see ``render_self``). ``finish`` is the codec's
+    last pass over a definition, run as it is hoisted (see ``_render_scope``).
     """
 
     root_wrappers: frozenset[int] = frozenset()
-    frames: list[_SelfFrame] = field(default_factory=list)
+    frames: list[_ScopeFrame] = field(default_factory=list)
+    open_references: dict[int, _ScopeFrame] = field(default_factory=dict)
     definitions: dict[str, dict[str, Any]] = field(default_factory=dict)
-    by_schema: dict[int, tuple[str, bool, bool]] = field(default_factory=dict)
+    hoisted: dict[int, tuple[str, bool, bool]] = field(default_factory=dict)
+    names: set[str] = field(default_factory=set)
     issued: int = 0
+    pending: int = 0
+    natural_names: set[str] = field(default_factory=set)
+    naturals: int = 0
+    pointer: str | None = DEFS_POINTER
+    reserved: frozenset[str] = frozenset()
+    renamed: dict[str, str] = field(default_factory=dict)
+    root: _ScopeFrame | None = None
+    finish: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 # ``None`` outside an encoding call, which reads as the document root.
@@ -2172,8 +2728,24 @@ _SELF_SCOPE: contextvars.ContextVar[_EncodingState | None] = contextvars.Context
 )
 
 # The prefix of the generated definition names: ``schema1``, ``schema2``, in the
-# order a ``Self`` first asked for one.
+# order a definition without a name of its own was first asked for.
 _DEFINITION_PREFIX = "schema"
+
+# Where a decoded reference that keeps its name comes from: one definition right
+# under one of these. Anything deeper, or elsewhere in the document, has no name
+# worth keeping.
+_NAMED_POINTER_PREFIXES = ("#/$defs/", "#/definitions/", "#/components/schemas/")
+
+# A name kept from the decoded document has to come back the same way once it is
+# written into a reference. These characters need no percent-encoding in a URI
+# fragment, so the reference is written with the name as it is and reads back
+# the same, and ``~`` and ``/`` only need the escaping a JSON pointer gives
+# them. Any other name gets a generated one.
+_KEPT_NAME = re.compile(r"[A-Za-z0-9._~/-]+")
+
+# The names OpenAPI allows as a key of ``components/schemas``. A kept name
+# outside them (one with a ``/`` or ``~``) gets a generated one there.
+_COMPONENT_NAME = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def root_wrappers(schema: Any) -> frozenset[int]:
@@ -2184,11 +2756,38 @@ def root_wrappers(schema: Any) -> frozenset[int]:
     validates the same document as the outer one, so for the document root they
     are one scope. A subclass counts, the way the encoders unwrap it: a
     ``Schema`` subclass at the top is still the document root.
+
+    A described node renders as its description in its place, so a wrapper it
+    is described as is one of these too.
     """
+    if description_of(schema) is None and not isinstance(schema, Schema | Msg):
+        # The usual root, a bare mapping, which nothing wraps.
+        return frozenset()
+
     wrappers: set[int] = set()
-    # A wrapper that holds itself would never end; the encoder reports that cycle
-    # once it recurses into it.
-    while isinstance(schema, Schema | Msg) and id(schema) not in wrappers:
+    # Walk the way rendering does: a node whose description is being rendered is
+    # taken as written when a cycle of descriptions comes back to it, so a
+    # wrapper reached that way is unwrapped, and is a root wrapper too.
+    describing: set[int] = set()
+    while True:
+        if id(schema) not in describing:
+            description = description_of(schema)
+            if description is not None:
+                describing.add(id(schema))
+                schema = description
+                continue
+
+        # A wrapper the serializer claims renders as its answer, so nothing
+        # inside it is reached, and nothing inside it is read. A wrapper that
+        # holds itself would never end; the encoder reports that cycle once it
+        # recurses into it.
+        if (
+            not isinstance(schema, Schema | Msg)
+            or id(schema) in wrappers
+            or claimed(schema)
+        ):
+            break
+
         wrappers.add(id(schema))
         schema = schema.schema if isinstance(schema, Schema) else schema.validator
 
@@ -2196,15 +2795,34 @@ def root_wrappers(schema: Any) -> frozenset[int]:
 
 
 @contextmanager
-def encoding_root(schema: Any) -> Generator[_EncodingState]:
+def encoding_root(
+    schema: Any,
+    *,
+    pointer: str | None = DEFS_POINTER,
+    reserved: Iterable[str] = (),
+    finish: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> Generator[_EncodingState]:
     """Mark ``schema`` as the document root for the ``Self`` it contains.
 
     Each call gets a state of its own, so an encoding started from inside a
     custom serializer neither sees nor disturbs the definitions of the call
     around it. The same goes for what it reports as widened: that is about its
     own document, so the count is put back when it ends.
+
+    ``pointer`` is where the hoisted definitions go, or ``None`` when the
+    document has no place for them. Anything other than ``$defs`` sits outside
+    the schema, so ``#`` is not the schema there, and the root becomes a scope
+    of its own that a ``Self`` at the top is hoisted from. ``reserved`` are the
+    names already taken in that place. ``finish`` is run over each definition
+    as it is hoisted (see ``_render_scope``).
     """
-    state = _EncodingState(root_wrappers(schema))
+    state = _EncodingState(
+        root_wrappers(schema),
+        pointer=pointer,
+        reserved=frozenset(reserved),
+        root=None if pointer in (None, DEFS_POINTER) else _ScopeFrame(),
+        finish=finish,
+    )
     token = _SELF_SCOPE.set(state)
     widened = _WIDENINGS.set(_WIDENINGS.get())
     narrowed = _POLARITY_NARROWINGS.set(_POLARITY_NARROWINGS.get())
@@ -2221,37 +2839,137 @@ def _is_root_wrapper(state: _EncodingState, node: Any) -> bool:
     return not state.frames and id(node) in state.root_wrappers
 
 
-@contextmanager
-def nested_self_scope(node: Any) -> Generator[None]:
-    """Enter a node that builds its own schema, which a ``Self`` inside refers to.
-
-    A nested ``Schema``, ``Maybe``, ``Msg`` and the positions of an
-    ``ExactSequence`` each validate their contents as a schema of their own, so
-    a ``Self`` below them is that schema, not the document root. Entering one of
-    the root's own wrappers changes nothing.
-    """
-    state = _SELF_SCOPE.get() or _EncodingState()
-    if _is_root_wrapper(state, node):
-        yield
-        return
-
-    state.frames.append(_SelfFrame())
-    try:
-        yield
-    finally:
-        state.frames.pop()
-
-
 def self_is_document_root() -> bool:
     """Whether a ``Self`` here refers to the document root, where ``$ref: "#"`` points."""
     state = _SELF_SCOPE.get()
     return state is None or not state.frames
 
 
-def _definition_name(state: _EncodingState) -> str:
-    """Hand out the next definition name."""
-    state.issued += 1
-    return f"{_DEFINITION_PREFIX}{state.issued}"
+def can_hoist() -> bool:
+    """Whether the document being rendered has a place for hoisted definitions."""
+    state = _SELF_SCOPE.get()
+    return state is None or state.pointer is not None
+
+
+def _definition_name(state: _EncodingState, wanted: str | None = None) -> str:
+    """Hand out a definition name no other definition in this document has.
+
+    ``wanted`` is taken when it is free, and otherwise gets the first numeric
+    suffix that is. Without one, the next generated name that is free. One pool
+    for both, since a decoded document may call its own definition ``schema1``.
+
+    A name in ``reserved`` belongs to someone else and is skipped the same way.
+    The name the definition would have had without them is remembered in
+    ``renamed``: when the definition turns out to be the one already there, the
+    finished document uses that one instead (see ``to_openapi``).
+    """
+    if wanted is not None and state.pointer == COMPONENTS_POINTER:
+        # A Components Object takes fewer names than ``$defs`` does.
+        wanted = wanted if _COMPONENT_NAME.fullmatch(wanted) else None
+
+    natural = _free_name(wanted, state.naturals + 1, state.natural_names)
+    state.natural_names.add(natural)
+    if wanted is None:
+        state.naturals = _generated_number(natural)
+
+    name = natural
+    if natural in state.names or natural in state.reserved:
+        name = _free_name(wanted, state.issued + 1, state.names, state.reserved)
+        state.renamed[name] = natural
+    if wanted is None:
+        state.issued = max(state.issued, _generated_number(name))
+
+    state.names.add(name)
+    return name
+
+
+def _free_name(
+    wanted: str | None,
+    first_number: int,
+    taken: set[str],
+    reserved: frozenset[str] = frozenset(),
+) -> str:
+    """Return the first name for ``wanted`` that is neither taken nor reserved.
+
+    Without ``wanted`` the name is generated, counting from ``first_number``, so
+    a document with many of them does not try every earlier number again.
+    """
+    if wanted is None:
+        number = first_number
+        while (name := f"{_DEFINITION_PREFIX}{number}") in taken or name in reserved:
+            number += 1
+        return name
+
+    name = wanted
+    suffix = 1
+    while name in taken or name in reserved:
+        suffix += 1
+        name = f"{wanted}_{suffix}"
+    return name
+
+
+def _generated_number(name: str) -> int:
+    """Return the number in a generated definition name."""
+    return int(name.removeprefix(_DEFINITION_PREFIX))
+
+
+def kept_definition_name(pointer: str) -> str | None:
+    """Return the name a decoded reference keeps for its definition, if any.
+
+    A reference to one definition under ``$defs``, ``definitions`` or
+    ``components/schemas`` keeps that definition's name, so a round trip keeps
+    the names it started with. The name is read the way the decoder resolved
+    the pointer: percent-decoded, then unescaped. Anything else, the document
+    root or a pointer into a property, has no name of its own, and neither has
+    one that would not read back the same once written into a reference (see
+    ``_KEPT_NAME``).
+    """
+    for prefix in _NAMED_POINTER_PREFIXES:
+        rest = _pointer_after(pointer, prefix)
+        if rest is None:
+            continue
+
+        if len(rest) != 1:
+            return None
+
+        return rest[0] if _KEPT_NAME.fullmatch(rest[0]) else None
+
+    return None
+
+
+def _pointer_tokens(ref: Any) -> list[str] | None:
+    """Split a local ``$ref`` into its pointer tokens, the way the decoder does.
+
+    The fragment is percent-decoded first, then split, then each token
+    unescaped (``~1`` is ``/``, ``~0`` is ``~``), so ``#/%24defs/a~1b`` is the
+    tokens ``$defs`` and ``a/b``. ``None`` for anything but a JSON pointer.
+    """
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+
+    # Decoded before the slash is looked for: ``#%2F$defs/x`` is ``#/$defs/x``.
+    fragment = unquote(ref[1:])
+    if not fragment.startswith("/"):
+        return None
+
+    return [
+        token.replace("~1", "/").replace("~0", "~") for token in fragment.split("/")[1:]
+    ]
+
+
+def _pointer_after(ref: Any, prefix: str) -> list[str] | None:
+    """Return the tokens of ``ref`` past ``prefix``, or None if it is not under it.
+
+    Both are compared as decoded tokens, so a spelling the decoder reads the
+    same way (``#/%24defs/x`` for ``#/$defs/x``) counts the same.
+    """
+    tokens = _pointer_tokens(ref)
+    wanted = _pointer_tokens(prefix.rstrip("/"))
+    if tokens is None or wanted is None or tokens[: len(wanted)] != wanted:
+        return None
+
+    rest = tokens[len(wanted) :]
+    return rest or None
 
 
 def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
@@ -2266,43 +2984,182 @@ def referenced_definition(schema: dict[str, Any]) -> dict[str, Any] | None:
     if state is None or not isinstance(ref, str):
         return None
 
-    prefix = "#/$defs/"
-    if not ref.startswith(prefix):
+    prefix = state.pointer
+    if prefix is None or not ref.startswith(prefix):
         return None
 
-    return state.definitions.get(ref[len(prefix) :])
+    name = ref[len(prefix) :].replace("~1", "/").replace("~0", "~")
+    return state.definitions.get(name)
 
 
 def definition_reference(name: str) -> dict[str, Any]:
-    """Return the reference to a hoisted definition."""
-    return {"$ref": f"#/$defs/{name}"}
+    """Return the reference to a hoisted definition, its name escaped as a pointer.
+
+    It points where the encoding under way puts its definitions.
+    """
+    state = _SELF_SCOPE.get()
+    prefix = state.pointer if state is not None and state.pointer else DEFS_POINTER
+    return {"$ref": prefix + _escaped(name)}
+
+
+def _escaped(name: str) -> str:
+    """Escape a definition name as one JSON pointer segment."""
+    return name.replace("~", "~0").replace("/", "~1")
+
+
+def _reference_name(ref: Any, prefix: str) -> str | None:
+    """Return the definition name a ``$ref`` under ``prefix`` points into, or None.
+
+    Read the way the decoder resolves it (see ``_pointer_tokens``). A pointer
+    deeper into the definition counts as one into the definition.
+    """
+    rest = _pointer_after(ref, prefix)
+    return None if rest is None else rest[0]
+
+
+# Keywords whose value is data a document carries, never a schema: a ``$ref``
+# inside one is a value someone wrote, which neither keeps a definition nor
+# may be renamed. An ``x-`` extension is data as well.
+_DATA_KEYWORDS = frozenset({"const", "enum", "default", "example", "examples"})
+
+# Keywords whose value maps names to schemas, so a property called ``enum``
+# still holds a schema.
+_SCHEMA_MAPS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
+)
+
+
+def _is_data_keyword(key: Any) -> bool:
+    """Whether a keyword's value is literal data rather than a schema."""
+    return key in _DATA_KEYWORDS or (isinstance(key, str) and key.startswith("x-"))
+
+
+def _schema_children(node: dict[str, Any]) -> Iterator[Any]:
+    """Yield what a schema object holds that may be or hold a schema.
+
+    Everything but the literal data (see ``_DATA_KEYWORDS``). A keyword nobody
+    knows is walked like a schema: a definition it refers to is better kept
+    than left dangling.
+    """
+    for key, value in node.items():
+        if _is_data_keyword(key):
+            continue
+
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            yield from value.values()
+        elif isinstance(value, list):
+            yield from value
+        else:
+            yield value
+
+
+def _refer_to_open_scope(state: _EncodingState, frame: _ScopeFrame) -> dict[str, Any]:
+    """Refer to a scope that is still being rendered, naming it if it has no name.
+
+    Whether that scope comes out exact is not known here: something later in it
+    may widen. A construct that needs exact branches, an exactly-one ``SomeOf``,
+    has to decide now, so the reference is reported as a possible widening.
+    ``_render_scope`` takes that back once the scope is finished and its real
+    answer is known.
+    """
+    note_widening()
+    frame.pending += 1
+    state.pending += 1
+    if frame.name is None:
+        frame.name = _definition_name(state)
+
+    return definition_reference(frame.name)
+
+
+def _replay_definition(state: _EncodingState, key: int) -> dict[str, Any] | None:
+    """Refer to a finished definition again, or None if ``key`` has none yet.
+
+    The definition is not rendered again, so what its rendering reported is: a
+    construct around this use has to learn that it widened, or that it narrowed
+    in a way a ``not`` flips.
+    """
+    if key not in state.hoisted:
+        return None
+
+    name, widened, narrowed = state.hoisted[key]
+    if widened:
+        note_widening()
+    if narrowed:
+        count_polarity_narrowing()
+
+    return definition_reference(name)
+
+
+def _render_scope(
+    state: _EncodingState,
+    frame: _ScopeFrame,
+    render: Callable[[], dict[str, Any]],
+    key: int | None,
+) -> dict[str, Any]:
+    """Render a scope's body, and hoist it into its definition when it has a name.
+
+    The one place a definition is finished, for a ``Self`` scope and a decoded
+    reference alike. ``key`` is what a later use finds the definition by, or
+    None when each occurrence of the scope gets a definition of its own.
+    """
+    widened_before = widenings()
+    narrowed_before = _POLARITY_NARROWINGS.get()
+    pending_before = state.pending
+    body = render()
+    if frame.name is None:
+        return body
+
+    if state.finish is not None:
+        # A pass the codec otherwise runs over the finished document can widen
+        # the body (OpenAPI 3.0 admitting null). Behind a reference nothing
+        # around it would see that, so it runs here, where it still counts.
+        body = state.finish(body)
+
+    # The references made inside the body to a scope still open were each counted
+    # as a widening. Those to this scope are settled now it is finished, so what
+    # is left once all of them are set aside is what really widened. Those to a
+    # scope around this one (a decoded reference can point back past it) stay
+    # counted until that scope finishes and settles them itself.
+    unsettled = state.pending - pending_before
+    outer = unsettled - frame.pending
+    widened = widenings() - widened_before - unsettled > 0
+    state.pending -= frame.pending
+    _WIDENINGS.set(widened_before + int(widened) + outer)
+
+    state.definitions[frame.name] = body
+    if key is not None:
+        # A definition that refers to a scope around it, still open, is only as
+        # exact as that scope, which nobody knows yet. A later use counts it as
+        # widened, the side that never makes a construct around it narrower.
+        narrowed = _POLARITY_NARROWINGS.get() != narrowed_before
+        state.hoisted[key] = (frame.name, widened or outer > 0, narrowed)
+
+    return definition_reference(frame.name)
 
 
 def render_self() -> dict[str, Any]:
     """Render a ``Self`` as a reference to the schema it is bound to.
 
-    At the document root that is ``#``. Inside a scope it is the definition that
-    scope is hoisted into, which the scope gets the first time a ``Self`` asks.
+    At the document root that is ``#``, unless the document around the schema
+    is not the schema itself (see ``encoding_root``): then the root is hoisted
+    too. Inside a scope it is the definition that scope is hoisted into, which
+    the scope gets the first time a ``Self`` asks.
 
-    The schema referred to is still being rendered, so whether it comes out exact
-    is not known here: something later in it may widen. A construct that needs
-    exact branches, an exactly-one ``SomeOf``, has to decide now, so the reference
-    is reported as a possible widening. ``hoisted_scope`` takes that back for
-    everything outside the scope once the scope is finished and its real answer
-    is known. The root is never finished while anything is rendered, so there
-    the report stands.
+    The schema referred to is still being rendered, so the reference is reported
+    as a possible widening (see ``_refer_to_open_scope``). The root is never
+    finished while anything is rendered, so there the report stands.
     """
-    note_widening()
     state = _SELF_SCOPE.get()
-    if state is None or not state.frames:
-        return {"$ref": "#"}
+    if state is not None and state.frames:
+        return _refer_to_open_scope(state, state.frames[-1])
 
-    frame = state.frames[-1]
-    frame.pending += 1
-    if frame.name is None:
-        frame.name = _definition_name(state)
+    if state is not None and state.root is not None:
+        # ``#`` is the document around the schema here, an OpenAPI document
+        # say, so the root is hoisted like any other scope.
+        return _refer_to_open_scope(state, state.root)
 
-    return definition_reference(frame.name)
+    note_widening()
+    return {"$ref": "#"}
 
 
 def hoisted_scope(
@@ -2321,42 +3178,249 @@ def hoisted_scope(
     if node is not None and _is_root_wrapper(state, node):
         return render()
 
-    if isinstance(node, Schema) and id(node) in state.by_schema:
-        name, widened, narrowed = state.by_schema[id(node)]
-        # The definition is not rendered again, so what its rendering reported
-        # is: a construct around this use has to learn that it widened, or that
-        # it narrowed in a way a ``not`` flips.
-        if widened:
-            note_widening()
-        if narrowed:
-            count_polarity_narrowing()
+    key = id(node) if isinstance(node, Schema) else None
+    if key is not None:
+        replayed = _replay_definition(state, key)
+        if replayed is not None:
+            return replayed
 
-        return definition_reference(name)
-
-    before = widenings()
-    narrowings_before = _POLARITY_NARROWINGS.get()
-    frame = _SelfFrame()
+    frame = _ScopeFrame()
     state.frames.append(frame)
     try:
-        body = render()
+        return _render_scope(state, frame, render, key)
     finally:
         state.frames.pop()
 
-    if frame.name is None:
+
+def hoisted_reference(
+    target: object, pointer: str, render: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Render a decoded ``$ref`` as a reference to its target, hoisted into ``$defs``.
+
+    Always hoisted, never inlined, recursive or not: a chain of references each
+    used twice would double with every link, and a decoded document may be
+    untrusted. ``target`` is the decoder's placeholder for the reference, and one
+    placeholder is one definition, so a later use only refers to it again. A use
+    met while the target is still being rendered is a recursion, and counts as a
+    possible widening the way a ``Self`` does. The definition keeps the name it
+    had in the decoded document where ``pointer`` gives one.
+
+    The target is no scope for a ``Self``: the decoder never builds one, and one
+    around the reference keeps its binding.
+    """
+    state = _SELF_SCOPE.get() or _EncodingState()
+    key = id(target)
+    replayed = _replay_definition(state, key)
+    if replayed is not None:
+        return replayed
+
+    frame = state.open_references.get(key)
+    if frame is not None:
+        return _refer_to_open_scope(state, frame)
+
+    frame = _ScopeFrame(name=_definition_name(state, kept_definition_name(pointer)))
+    state.open_references[key] = frame
+    try:
+        return _render_scope(state, frame, render, key)
+    finally:
+        del state.open_references[key]
+
+
+def hoisted_root(state: _EncodingState, body: dict[str, Any]) -> dict[str, Any]:
+    """Finish the document root, hoisted into a definition when a ``Self`` asked.
+
+    Only a document whose ``#`` is not the schema hoists its root (see
+    ``render_self``). It then renders as a reference to that definition, like
+    any other scope a ``Self`` refers to. Called before the encoding ends, while
+    ``state`` is still the active one.
+    """
+    if state.root is None or state.root.name is None:
         return body
 
-    # The references to this scope were counted as possible widenings while it
-    # was open. It is finished, so what is left once they are set aside is what
-    # really widened, and that is what anything around the scope gets to see.
-    widened = widenings() - before > frame.pending
-    _WIDENINGS.set(before + int(widened))
+    state.definitions[state.root.name] = body
+    return definition_reference(state.root.name)
 
-    state.definitions[frame.name] = body
-    if isinstance(node, Schema):
-        narrowed = _POLARITY_NARROWINGS.get() != narrowings_before
-        state.by_schema[id(node)] = (frame.name, widened, narrowed)
 
-    return definition_reference(frame.name)
+def renamed_references(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Return a copy of a rendered document with its references renamed.
+
+    A reference counts when it points into a renamed definition the way the
+    decoder would read it (see ``_pointer_after``): spelled with percent
+    escapes, say, or pointing deeper into the definition. The part after the
+    name is kept. The names being renamed are ones the encoder made up, so no
+    other reference can mean them.
+    """
+    if not renames:
+        return node
+
+    return _rename(node, renames, prefix)
+
+
+def _rename(node: Any, renames: dict[str, str], prefix: str) -> Any:
+    """Rewrite every ``$ref`` into a renamed definition where ``node`` holds a schema.
+
+    Literal data is copied as it is (see ``_schema_children``): an ``enum``
+    member that looks like a reference is a value, and renaming it would
+    change which values the enum takes.
+    """
+    if not isinstance(node, dict):
+        return node
+
+    result: dict[str, Any] = {}
+    for key, value in node.items():
+        if _is_data_keyword(key):
+            result[key] = value
+        elif key in _SCHEMA_MAPS and isinstance(value, dict):
+            result[key] = {
+                name: _rename(child, renames, prefix) for name, child in value.items()
+            }
+        elif isinstance(value, list):
+            result[key] = [_rename(item, renames, prefix) for item in value]
+        else:
+            result[key] = _rename(value, renames, prefix)
+
+    rest = _pointer_after(result.get("$ref"), prefix)
+    if rest is not None and rest[0] in renames:
+        # Written back escaped as the pointer needs it, then percent-encoded
+        # where the decoder would otherwise read a token differently.
+        tokens = [renames[rest[0]], *rest[1:]]
+        result["$ref"] = prefix + "/".join(
+            quote(_escaped(token), safe=_POINTER_SAFE) for token in tokens
+        )
+    return result
+
+
+# What a pointer token may hold unencoded in a ``$ref``'s fragment: everything
+# RFC 3986 allows there except ``%``, which the decoder would read as an escape.
+_POINTER_SAFE = "~!$&'()*+,;=:@-._"
+
+
+def same_up_to_references(
+    ours: Any,
+    theirs: Any,
+    prefix: str,
+    pairs: Container[tuple[str, str]],
+    names: Container[str],
+) -> bool:
+    """Whether a rendered schema says what another one says, its references aside.
+
+    Where ``ours`` refers to one of ``names``, ``theirs`` has to refer to an
+    entry ``pairs`` pairs that name with. Everything else, the literal data
+    above all, has to be equal as JSON.
+    """
+    # ``jsonschema._nodes`` imports this module, see ``_decoded_renderers``.
+    from probatio.codecs.jsonschema._nodes import _json_equal  # noqa: PLC0415
+
+    def same(mine: Any, other: Any) -> bool:
+        """Compare one level, and what it holds."""
+        if isinstance(mine, list) and isinstance(other, list):
+            return len(mine) == len(other) and all(map(same, mine, other))
+
+        if not isinstance(mine, dict) or not isinstance(other, dict):
+            return _json_equal(mine, other)
+
+        if mine.keys() != other.keys():
+            return False
+
+        return all(same_keyword(key, value, other[key]) for key, value in mine.items())
+
+    def same_keyword(key: Any, value: Any, other: Any) -> bool:
+        """Compare what one keyword holds on both sides."""
+        if _is_data_keyword(key):
+            return _json_equal(value, other)
+
+        # A reference into one of ``names``, deeper pointers included: the
+        # other side has to point the same way into the entry it is paired with.
+        mine = _pointer_after(value, prefix) if key == "$ref" else None
+        if mine is not None and mine[0] in names:
+            theirs = _pointer_after(other, prefix)
+            return (
+                theirs is not None
+                and theirs[1:] == mine[1:]
+                and (mine[0], theirs[0]) in pairs
+            )
+
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            return (
+                isinstance(other, dict)
+                and value.keys() == other.keys()
+                and all(
+                    same(child, other[child_name])
+                    for child_name, child in value.items()
+                )
+            )
+
+        return same(value, other)
+
+    return same(ours, theirs)
+
+
+def referenced_names(node: Any, prefix: str) -> set[str]:
+    """Return the definition names the ``$ref`` values in ``node`` point at.
+
+    Only references under ``prefix`` count, and a reference is not followed
+    into what it names. Only the schemas in ``node`` are walked: a ``$ref``
+    inside literal data is a value, not a reference (see ``_schema_children``).
+    """
+    names: set[str] = set()
+    seen: set[int] = set()
+    pending: list[Any] = [node]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, dict) or id(current) in seen:
+            continue
+
+        # A caller's own definitions may be any Python object, a dict that
+        # holds itself included, so each one is visited once.
+        seen.add(id(current))
+        pending.extend(_schema_children(current))
+        name = _reference_name(current.get("$ref"), prefix)
+        if name is not None:
+            names.add(name)
+
+    return names
+
+
+def reachable_definitions(
+    document: Any,
+    definitions: dict[str, Any],
+    prefix: str,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the hoisted definitions the document still refers to, directly or not.
+
+    A definition is hoisted the moment its reference is rendered. When the
+    construct around that reference is opened afterwards (a ``not`` whose
+    contents widened, say), nothing refers to the definition any more. Left in,
+    it is noise, and a document decoded and encoded again would lose it, so the
+    two would never agree.
+
+    The walk starts at the document and follows each reference under ``prefix``
+    into the definition it names. It follows them through ``existing`` too, the
+    definitions the caller already had, which are never dropped themselves.
+
+    With nothing hoisted there is nothing to drop, and the walk over the whole
+    document is skipped: that is most schemas, and the walk is what they would
+    pay for it.
+    """
+    if not definitions:
+        return definitions
+
+    existing = existing or {}
+    reached: set[str] = set()
+    pending = referenced_names(document, prefix)
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+
+        reached.add(name)
+        if name in definitions:
+            pending |= referenced_names(definitions[name], prefix)
+        elif name in existing:
+            pending |= referenced_names(existing[name], prefix)
+
+    return {name: body for name, body in definitions.items() if name in reached}
 
 
 def membership_normalizes_strings(node: In, members: list[Any]) -> bool:
@@ -3145,3 +4209,177 @@ STRING_TYPES = (
     DataURI,
     E164,
 )
+
+
+def string_format(json_format: str) -> dict[str, Any]:
+    """Render a string with a ``format``, and record it as a widening.
+
+    A ``format`` is an annotation unless the consumer asserts formats, and even
+    asserted, its reading and the validator's part ways at the edges. So the
+    rendering accepts more than its validator. On its own that is the allowed
+    direction, but an exactly-one ``oneOf`` around it has to know (see
+    ``note_widening``): ``SomeOf([Email(), str], 1, 1)`` takes ``"abc"``, which
+    both branches of a ``oneOf`` match when nobody asserts ``email``.
+    """
+    note_widening()
+    return {"type": "string", "format": json_format}
+
+
+def base64_string() -> dict[str, Any]:
+    """Render a ``Base64`` string, and record it as a widening.
+
+    ``contentEncoding`` is an annotation too, never asserted, so it widens the
+    way a ``format`` does (see ``string_format``).
+    """
+    note_widening()
+    return {"type": "string", "contentEncoding": "base64"}
+
+
+# The fixed ranges of ``Port`` and ``Percentage``, as ``render_typed`` writes them.
+_PORT_MIN = 1
+_PORT_MAX = 65535
+_PERCENT_MIN = 0
+_PERCENT_MAX = 100
+
+
+def render_typed(node: Any) -> dict[str, Any] | None:
+    """Render the network, identifier, and numeric-bound validators, or None.
+
+    Both encoders render these the same way, so they share this one.
+    """
+    for validator_type, json_format in FORMAT_BY_TYPE.items():
+        if isinstance(node, validator_type):
+            return string_format(json_format)
+
+    if isinstance(node, STRING_TYPES):
+        return {"type": "string"}
+
+    if isinstance(node, Port):
+        return {"type": "integer", "minimum": _PORT_MIN, "maximum": _PORT_MAX}
+
+    if isinstance(node, Percentage | FromPercentage):
+        return {"type": "number", "minimum": _PERCENT_MIN, "maximum": _PERCENT_MAX}
+
+    if isinstance(node, Base64):
+        return base64_string()
+
+    return None
+
+
+def tagged_format(node: Any) -> dict[str, Any] | None:
+    """Render a validator that names its string ``format``, or None if it names none.
+
+    ``Email()``, ``Url()`` and ``FqdnUrl()`` build a new closure on every call, so
+    no identity check finds them. Each tags its closure with
+    ``__probatio_json_format__`` instead, and a validator of the caller's own may
+    do the same. The bare factories carry no tag, and each encoder keeps its own
+    rendering for those.
+    """
+    json_format = getattr(node, "__probatio_json_format__", None)
+    if json_format is None:
+        return None
+
+    return string_format(json_format)
+
+
+# The date and time validators, string and ``As*`` parser alike, with the
+# ``format`` each is in ISO form. Date and Time subclass Datetime, so they come
+# first. The ``As*`` parsers are no subclasses, but read the same string.
+_TEMPORAL_FORMATS: tuple[tuple[Any, str], ...] = (
+    (Date | AsDate, "date"),
+    (Time | AsTime, "time"),
+    (Datetime | AsDatetime, "date-time"),
+)
+
+
+def temporal_format(node: Any) -> dict[str, Any] | None:
+    """Render a date or time validator as a string, or None if not one.
+
+    The ``format`` only goes on for the ISO form. A custom ``strptime`` pattern
+    (``Datetime("%Y")``) reads strings the format rejects, like ``"2024"``, so
+    a consumer that asserts the format would turn away what the schema takes.
+    The string validators mark ISO with their ``DEFAULT_FORMAT``; the ``As*``
+    parsers use ``format=None``, so comparing against ``DEFAULT_FORMAT`` (absent,
+    so ``None``) covers both.
+    """
+    for validator_types, json_format in _TEMPORAL_FORMATS:
+        if not isinstance(node, validator_types):
+            continue
+
+        if node.format != getattr(node, "DEFAULT_FORMAT", None):
+            # Any string passes the document, where the validator reads only
+            # the strings its pattern parses: a widening an exactly-one
+            # ``oneOf`` around it has to hear.
+            note_widening()
+            return {"type": "string"}
+
+        return string_format(json_format)
+
+    return None
+
+
+def default_to_schema(node: Any) -> dict[str, Any] | None:
+    """Render a ``DefaultTo``, or None if not one.
+
+    ``DefaultTo`` accepts any value and substitutes its default for a missing
+    one, so the only keyword it carries is the ``default`` annotation, and none
+    when the default has no JSON form. A callable default is called, as the
+    validator does. On its own it sits beside no ``type``, which keeps it valid
+    OpenAPI 3.0 too, where a ``default`` has to satisfy the schema it sits in.
+    """
+    if not isinstance(node, DefaultTo):
+        return None
+
+    default = json_safe(node.default())
+    return {} if default is UNREPRESENTABLE else {"default": default}
+
+
+def drop_unfit_default(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop a merged ``default`` the ``type`` beside it turns away.
+
+    ``All(str, DefaultTo(5))`` merges to ``{"type": "string", "default": 5}``.
+    OpenAPI 3.0 requires a ``default`` to satisfy the schema it sits in, and the
+    default can never apply anyway: ``str`` turns ``None`` away before
+    ``DefaultTo`` would replace it. Only the JSON type is compared, with an
+    OpenAPI 3.0 ``nullable`` admitting null, and dropping an annotation never
+    changes what the document accepts.
+    """
+    declared = schema.get("type")
+    if "default" not in schema or not isinstance(declared, str):
+        return schema
+
+    allowed = {declared, "null"} if schema.get("nullable") is True else {declared}
+    if allowed & _json_types(schema["default"]):
+        return schema
+
+    return {key: value for key, value in schema.items() if key != "default"}
+
+
+# The JSON type of each JSON-safe Python type but the numbers, which
+# ``_json_types`` reads on their own.
+_JSON_TYPE_BY_PYTHON_TYPE: tuple[tuple[type, str], ...] = (
+    (type(None), "null"),
+    (bool, "boolean"),
+    (float, "number"),
+    (str, "string"),
+    (list, "array"),
+    (dict, "object"),
+)
+
+
+def _json_types(value: Any) -> set[str]:
+    """Return the JSON types a JSON-safe value has.
+
+    An ``int`` is an ``integer`` and a ``number`` both, and a ``bool`` is a
+    ``boolean`` only, however Python compares it. A ``float`` is a ``number``
+    only, even ``5.0``: JSON Schema 2020-12 calls it an integer, but OpenAPI
+    3.0 does not, and dropping the annotation is harmless where it would fit.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return {"integer", "number"}
+
+    return {
+        json_type
+        for python_type, json_type in _JSON_TYPE_BY_PYTHON_TYPE
+        if isinstance(value, python_type)
+    }

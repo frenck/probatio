@@ -186,6 +186,10 @@ carries forward an upstream request.
 - `TypedDictSchema`, `create_typeddict_schema`: build a schema from a TypedDict and
   return the validated mapping typed as that TypedDict (nothing constructed, since
   a TypedDict is a plain dict at runtime). voluptuous has no equivalent.
+- `Schema[T]`: `Schema` is generic in what a call returns, `Any` by default, so
+  `Schema[Config](...)` types the result as a `Config` (a promise nothing checks).
+  `DataclassSchema` and `TypedDictSchema` are a `Schema` of their type. A bare
+  `Schema` works as before. voluptuous has no equivalent.
 - `Exclusive(..., required=True)`: an exclusive group must hold exactly one key
   (an empty group is an error). Carries forward [issue #115](https://github.com/alecthomas/voluptuous/issues/115).
 - `Exclusive(..., default=...)`: fill a group member when the exclusive group is
@@ -263,6 +267,12 @@ carries forward an upstream request.
   previous value (passed as the call's `context`), rejecting a change to an
   immutable field or a second write to a write-once one. voluptuous has no
   equivalent.
+- A callable `extra=`: decides per unknown key, returning `ALLOW_EXTRA`,
+  `REMOVE_EXTRA` or `PREVENT_EXTRA` for that key (or raising `Invalid`), so one
+  schema can drop a known stray key and still reject the rest. voluptuous takes
+  only the constants and raises `TypeError` for a callable at construction, so no
+  working voluptuous code is affected. A class is still read through `int()`, as
+  voluptuous reads it.
 - `ExtraKeysInvalid` with `.candidates`: an unknown key under `PREVENT_EXTRA`
   reports the closest known keys ("did you mean ...?") and carries them on the
   error, instead of a bare "extra keys not allowed". ESPHome forks voluptuous
@@ -271,6 +281,10 @@ carries forward an upstream request.
   raw value of itself, used in place of the bare `isinstance` check when that type
   is a schema. `EnumInvalid` is the error its built-in consumer (an enum class)
   raises. voluptuous has no such hook.
+- `__probatio_encode_as__`: an attribute a callable sets to a Probatio schema, which
+  `to_json_schema`, `to_openapi` and `to_field_list` render in its place, so a
+  function the encoders cannot see into still documents what it validates to.
+  Validation never reads it. voluptuous has no such hook.
 - `current_context` with `schema(data, context=...)`: an optional call argument
   that hands per-call state to validators that read `current_context()`, so one
   compiled schema validates against state known only at call time. Additive (a
@@ -335,6 +349,12 @@ Probatio does.
   `Inclusive(Any("hours", "minutes"), "d")` with `Inclusive("name", "d")` accepts
   `{"hours": 1, "name": "tea"}` and rejects either one alone. A strict improvement:
   the voluptuous readings make the group either impossible or meaningless.
+- **The value `humanize_error` shows for a group error.** An `Exclusive` or
+  `Inclusive` error sits at the group's name (`<g>`), which is not a key in the
+  data. voluptuous looks it up as one anyway: usually that finds nothing and
+  shows `Got None`, but a real key that shares the group's name has its value
+  shown instead, though it has nothing to do with the error. Probatio does not
+  look the group up, so a group error always shows `Got None`.
 - **The rendered error string, `str(error)` (ADR-015).** voluptuous renders
   `expected int for dictionary value @ data['server']['port']`. Probatio renders
   the same error as `expected int at 'server.port'`: the path is a dotted trail
@@ -423,6 +443,10 @@ Probatio does.
   input carried (the `__config_file__` and `__line__` slots of a
   `NodeDictClass`) are not copied over, in either library. A strict superset, so
   existing dict code is unaffected.
+- **An `Object` schema on a class with a single string slot
+  (`__slots__ = "name"`).** voluptuous reads the string as one slot per character
+  and fails with an `AttributeError`. Probatio reads it as the one slot it names,
+  the way Python does.
 - **A callable validator raising `ValueError("reason")`.** voluptuous reports a
   bare "not a valid value", dropping the reason. Probatio appends it: "not a valid
   value: reason". A `ValueError` with no message stays bare.
@@ -492,7 +516,8 @@ Probatio does.
   item (inside a nested mapping or list), so `[{"a": "s"}]` is rejected with
   `expected int` at `[0, 'a']` and `{"a": str}` is never tried. Probatio tries every
   candidate and accepts it. A candidate that fails at the item itself (`[int, str]`
-  against `["s"]`) moves on to the next one in both. A strict widening.
+  against `["s"]`) moves on to the next one in both. A strict widening, and what
+  [issue #142](https://github.com/alecthomas/voluptuous/issues/142) asks for.
 - **A failing `Any` (or `Union`) whose branches are lists
   (`Any([int], [{"a": int}])` against `[1, {"a": "x"}]`).** Both reject, but they
   can report a different branch. `Any` reports the branch whose first error is
@@ -547,11 +572,12 @@ Probatio does.
   close matches on `.candidates`. The stable `code` stays `extra_keys_not_allowed`,
   so code matching on it is unaffected; only the rendered string changed.
 - **Keyword parameter names.** Probatio renames a few of voluptuous's parameters
-  for clarity: `Lower`, `Upper`, `Capitalize`, `Title`, `Strip` take
-  `value` (voluptuous `v`); `Marker`/`Remove` take `schema` (voluptuous `schema_`);
-  `Msg` takes `validator` (voluptuous `schema`); `DefaultTo` takes `default`
-  (voluptuous `default_value`). Positional calls are unaffected; only keyword
-  callers using the old names need to update.
+  for clarity: `Marker`/`Remove` take `schema` (voluptuous `schema_`); `Msg` takes
+  `validator` (voluptuous `schema`); `DefaultTo` takes `default` (voluptuous
+  `default_value`). Positional calls are unaffected; only keyword callers using
+  the old names need to update. The attributes keep voluptuous's names too:
+  `Msg(...).schema` and `DefaultTo(...).default_value` read and assign as they do
+  there.
 - **A `clsoverride` that is not an `Invalid` subclass.** `IsTrue`, `IsFalse`,
   `Boolean`, `Email`, `Url`, `FqdnUrl`, `IsFile`, `IsDir`, `PathExists`, and the
   functions you decorate with `message` take a `clsoverride` keyword that sets the
@@ -580,8 +606,9 @@ Probatio does.
   after that does not change validation. With the default eager build that is at
   construction. With `BuildPolicy.LAZY` the build can wait, at the latest until
   the first validation, and a change made before it still takes effect. When
-  exactly a lazy schema builds is not something to plan around (a subclass, an
-  explicit `compile=` and a call to `.compile()` all build sooner), so build a new
+  exactly a lazy schema builds is not something to plan around (an explicit
+  `compile=` and a call to `.compile()` both build sooner, and a subclass builds
+  from the settings it was constructed with), so build a new
   schema instead, carrying over what the old one had
   (`Schema(s.schema, required=s.required, extra=ALLOW_EXTRA)`). Reassigning `required`
   has no effect in voluptuous, and in Probatio only in that same window before a
@@ -598,6 +625,19 @@ Probatio does.
   key's marker on every validation would cost the common case. This applies to
   `Optional`, `Inclusive`, `Exclusive`, and `Alias`. Give the marker its default
   before you build the schema, or compute it in a property.
+- **Changing a validator's settings after the schema is built.** voluptuous
+  reads a validator's settings each time it runs, so reassigning `Coerce.type`,
+  a `Range` or `Length` bound, `Match.pattern`, or `In.container` changes the
+  next validation. Probatio's regular engine does the same. A compiled schema
+  does not: its generated code bakes in the settings of `Coerce`, `Range`,
+  `Length`, `Match`, and `In` as they were when the code was generated, and keeps
+  using them for values it accepts. Under the default `AUTO` policy a schema
+  compiles on its own after enough calls, so this applies without asking for
+  compilation. Changing the contents of an `In`
+  container in place is still seen, since the compiled code holds the container
+  itself. Reading every setting live would cost every compiled call, for a
+  change real schemas do not make: build a new validator and a new schema
+  instead.
 - **How often a marker's `default` is read.** voluptuous reads it twice for a
   missing key, and once more for every key that is present. Probatio reads it
   once, and only when the key is missing. So a `default` property that raises

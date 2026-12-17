@@ -34,6 +34,7 @@ from probatio._engine import (
     _MappingValidator,
     _ObjectValidator,
     _SequenceValidator,
+    same_extra_policy,
     stores_its_default,
 )
 from probatio._protocols import child_schemas
@@ -65,6 +66,7 @@ from probatio.markers import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
+    from probatio._engine import ExtraPolicy
     from probatio._protocols import NeedsExtraHook, SelfValidateHook, WithExtraHook
 
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
@@ -335,7 +337,7 @@ class CompileCtx:
 
     __slots__ = ("extra", "required", "uses_self")
 
-    def __init__(self, extra: int, required: bool) -> None:  # noqa: FBT001
+    def __init__(self, extra: ExtraPolicy, required: bool) -> None:  # noqa: FBT001
         """Start a build with the schema's extra-key and required policies."""
         self.extra = extra
         self.required = required
@@ -375,7 +377,7 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # default extra. When this schema sets a different policy, rebind the
         # combinator so the policy reaches dict schemas nested inside it
         # (matching voluptuous), on a copy so the shared instance is untouched.
-        if ctx.extra != PREVENT_EXTRA:
+        if not same_extra_policy(ctx.extra, PREVENT_EXTRA):
             rebind: WithExtraHook | None = getattr(
                 schema, "__probatio_with_extra__", None
             )
@@ -498,13 +500,15 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     """
     element_checks: list[CompiledSchema] = []
     remove_flags: list[bool] = []
+    element_schemas: list[Any] = []
     for element in schema:
         if isinstance(element, Remove):
-            element_checks.append(compile_node(element.schema, ctx))
+            element_checks.append(_compile_removed_element(element.schema, ctx))
             remove_flags.append(True)
         else:
             element_checks.append(compile_node(element, ctx))
             remove_flags.append(False)
+        element_schemas.append(_snapshot_compiled(element, element_checks[-1]))
 
     # Match on the broad category (list/tuple/set/frozenset), not the schema's
     # exact type, so a schema written as a namedtuple instance still accepts a
@@ -514,7 +518,52 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     base_type = next(
         base for base in (list, tuple, set, frozenset) if issubclass(schema_type, base)
     )
-    return _SequenceValidator(base_type, element_checks, remove_flags)
+    return _SequenceValidator(
+        base_type, element_checks, remove_flags, tuple(element_schemas)
+    )
+
+
+def _compile_removed_element(schema: Any, ctx: CompileCtx) -> CompiledSchema:
+    """Compile the schema a ``Remove`` sequence element wraps.
+
+    A plain element inherits the enclosing schema's ``required`` and ``extra``,
+    but voluptuous compiles a ``Remove`` element under the defaults whatever the
+    enclosing schema says: a mapping in it never requires a key and rejects one
+    it does not declare. So it gets a build state of its own. Only ``uses_self``
+    flows back, so a ``Self`` inside still reaches the enclosing schema.
+    """
+    removed_ctx = CompileCtx(PREVENT_EXTRA, required=False)
+    compiled = compile_node(schema, removed_ctx)
+    ctx.uses_self = ctx.uses_self or removed_ctx.uses_self
+
+    return compiled
+
+
+def _snapshot_compiled(declaration: Any, compiled: CompiledSchema) -> Any:
+    """Return the snapshot of ``declaration``, which just compiled to ``compiled``.
+
+    A list compiles to a sequence validator that already holds a snapshot of its
+    elements, so this reuses that rather than copying the subtree again. Copying
+    it at every level would make deep nesting quadratic.
+    """
+    if isinstance(declaration, list) and isinstance(compiled, _SequenceValidator):
+        return list(compiled._element_schemas)  # noqa: SLF001
+    return snapshot_declaration(declaration)
+
+
+def snapshot_declaration(declaration: Any) -> Any:
+    """Return ``declaration`` with every list in it copied, for the code generator.
+
+    The engine compiles a declaration once, at build time. The code generator
+    reads it later, when it inlines, and a list the caller still holds may have
+    changed by then. Generated code would check the new list while the engine it
+    falls back to checks the old one. A copy of each list the generator walks
+    closes that gap. Nothing else is copied: a validator is the caller's object,
+    and the combinators the generator inlines keep a snapshot of their own.
+    """
+    if isinstance(declaration, list):
+        return [snapshot_declaration(element) for element in declaration]
+    return declaration
 
 
 # A class's MRO, namespace, and name, read through ``type``'s own descriptors.
@@ -825,7 +874,12 @@ def _make_candidate(  # noqa: PLR0915 - one inline branch per kind of key, see b
             else None
         ),
         alias_input_names=marker.input_names if is_alias else (),
-        value_schema=value_schema,
+        # Only a list needs the snapshot, so the common value skips the call.
+        value_schema=(
+            _snapshot_compiled(value_schema, check_value)
+            if isinstance(value_schema, list)
+            else value_schema
+        ),
     )
 
 
@@ -850,7 +904,9 @@ def _compile_self() -> CompiledSchema:
         return _deferred_self
 
     root = _COMPILING_ROOT.get()
-    if root is not None and root.schema is not Self:
+    # The declaration the root is building, not its live ``schema``: a deferred
+    # subclass may have put something else on that attribute since.
+    if root is not None and root._build_declaration()[0] is not Self:  # noqa: SLF001
         # Direct Self: bind to the enclosing schema now.
         def validate(data: Any) -> Any:
             """Validate recursively against the enclosing schema, depth-guarded."""

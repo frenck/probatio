@@ -98,9 +98,9 @@ At the pinned commit:
 
 | Dialect | pass | wrong-reject | refused | wrong-accept | crash | skipped (format-assertion) |
 | ------- | ---: | -----------: | ------: | -----------: | ----: | -------------------------: |
-| draft 7 |  711 |            4 |     257 |            0 |     0 |                        683 |
-| 2019-09 |  795 |            4 |     493 |            0 |     0 |                        751 |
-| 2020-12 |  812 |            4 |     503 |            0 |     0 |                        763 |
+| draft 7 |  787 |            4 |     241 |            0 |     0 |                        683 |
+| 2019-09 |  894 |            4 |     454 |            0 |     0 |                        751 |
+| 2020-12 |  946 |            4 |     443 |            0 |     0 |                        763 |
 
 Three of the four wrong-rejects per dialect share one cause: outside any
 combinator, the decoder reads a declared `properties` set as a closed object,
@@ -113,14 +113,17 @@ metaschema that turns validation off.
 
 The refusals by reason:
 
-| Reason                         | draft 7 | 2019-09 | 2020-12 |
-| ------------------------------ | ------: | ------: | ------: |
-| `unsupported-keyword`          |     109 |     309 |     306 |
-| `non-local-$ref`               |      63 |      75 |     104 |
-| `items-array-form`             |      55 |      58 |       0 |
-| `open-prefixItems`             |       0 |       0 |      36 |
-| `asymmetric-dependentRequired` |       0 |      17 |      17 |
-| `non-integer-count`            |      12 |      16 |      16 |
-| `multipleOf-non-integer`       |      10 |      10 |      10 |
-| `unresolvable-pointer`         |       8 |       8 |       8 |
-| `regex-not-python`             |       0 |       0 |       6 |
+| Reason                | draft 7 | 2019-09 | 2020-12 |
+| --------------------- | ------: | ------: | ------: |
+| `unsupported-keyword` |     119 |     319 |     326 |
+| `non-local-$ref`      |      61 |      71 |      98 |
+| `items-array-form`    |      55 |      58 |       0 |
+| `regex-not-python`    |       4 |       4 |      17 |
+| `duplicate-anchor`    |       0 |       2 |       2 |
+| `missing-anchor`      |       2 |       0 |       0 |
+
+The two anchor reasons are deliberate. `duplicate-anchor` is one name declared
+twice, once in an embedded resource under a nested `$id`: the decoder reads the
+document as one resource, so it refuses rather than pick one. `missing-anchor`
+is the draft 7 spelling of an anchor, `$id: "#foo"`, which the decoder does not
+read as one.

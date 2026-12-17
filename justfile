@@ -37,11 +37,13 @@ test-lazy-auto:
 test-packages:
     uv run --no-sync pytest packages/pytest-probatio/tests -o addopts=""
 
-# Regenerate tests/codecs/codec_expectations.json after an intended codec change.
-# Keeps every narrowing reason already named; a new narrower cell gets a null
-# reason, which the completeness test refuses until someone names it.
+# Regenerate tests/codecs/codec_expectations.json after an intended codec change,
+# and the codec coverage reference page generated from it. Keeps every narrowing
+# reason already named; a new narrower cell gets a null reason, which the
+# completeness test refuses until someone names it.
 codec-matrix:
     uv run --no-sync python -m tests.codecs.codec_matrix --update
+    uv run --no-sync python -m tests.codecs.codec_page --update
 
 # Lint and format-check Python (read-only; use `just fmt` to fix).
 lint:
@@ -53,10 +55,11 @@ fmt:
     uv run --no-sync ruff check --fix .
     uv run --no-sync ruff format .
 
-# Type-check with both mypy and ty.
+# Type-check with both mypy and ty. tests/test_typing.py holds `assert_type`
+# regressions, so it is checked along with the package.
 typecheck:
-    uv run --no-sync mypy src/probatio
-    uv run --no-sync ty check src/probatio
+    uv run --no-sync mypy src/probatio tests/test_typing.py
+    uv run --no-sync ty check src/probatio tests/test_typing.py
     uv run --no-sync mypy packages/pytest-probatio/src
 
 # Spell-check the codebase (codespell; config in pyproject.toml).

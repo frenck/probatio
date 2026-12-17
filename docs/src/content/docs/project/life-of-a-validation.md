@@ -49,6 +49,9 @@ and `required=False`) and calls `compile_node` on the dict:
   `compile_node` sees that `All` has `validators` and asks `_schema_uses_self`
   whether a `Self` hides inside. It does not.
 - The candidate keeps the raw `All` as `value_schema`, for the code generator.
+  A list value would be kept as a copy taken now, and `All` keeps its own copy
+  of its branches, so a caller changing either later cannot make the generated
+  code check something the engine does not.
 
 The candidates go into a `_MappingValidator` (`_engine.py`). Its constructor
 indexes the literal keys for lookup and works out what it needs to track. This
@@ -111,9 +114,9 @@ That was call 49. On call 50 the counter reaches the threshold before it
 validates. It calls `Schema._compile_from`, which hands the engine to
 `compile_mapping` in `_codegen.py`:
 
-- `_is_generatable` checks the shape: literal `str` keys only, no groups,
-  aliases, `Remove` or `Forbidden`, and nothing that reaches a recursive `$ref`.
-  This one passes.
+- `_is_generatable` checks the shape: string literal keys only (a `StrEnum`
+  member counts), no aliases, no `Forbidden`, no `Exclusive` group with a default,
+  and nothing that reaches a recursive `$ref`. This one passes.
 - `_emit_field` writes the lines for `"port"`. The key is optional, so it reads
   with `data.get`. The value is an `All`, so `_inline_value` dispatches through
   the `_emitters` table to `_inline_all`, which inlines `Coerce(int)` with
@@ -150,8 +153,13 @@ This is what it prints:
 ```python
 def _validate(data):
     if type(data) is not dict:
-        return _interpreted(data)
-    out = dict(data)
+        _cls = type(data)
+        if id(_cls) not in _plain_ids and not _is_plain_dict_subclass(_cls):
+            return _interpreted(data)
+        out = _cls()
+        _dict_update(out, data)
+    else:
+        out = dict(data)
     try:
         _v = data.get("port", _MISSING)
         if _v is _MISSING:
@@ -174,14 +182,25 @@ def _validate(data):
         if not _issuperset(data.keys()):
             raise _Bail
     except _Bail:
-        return _interpreted(data)
-    return out
+        pass
+    else:
+        return out
+    return _interpreted(data)
 ```
 
 Read it as a success path and nothing more. Anything it is not sure about raises
-`_Bail`, and the handler hands the whole input to `_interpreted`: the same
-`_MappingValidator` that ran calls 1 to 49. A dict subclass or a non-dict skips
-the attempt and goes there directly. The generated code never builds an error.
+`_Bail`, and the whole input goes to `_interpreted`: the same `_MappingValidator`
+that ran calls 1 to 49. That call sits after the `try`, not in the handler, so an
+error it raises does not carry `_Bail` as its context. The generated code never
+builds an error.
+
+The block before the `try` picks the input type. A plain dict, nearly every call,
+passes the one identity test. A dict subclass that overrides none of the dict
+methods either side calls (a YAML loader's mapping class, say) is served too:
+`out` becomes an empty instance of that class, built before validation the way
+the engine builds it, so the result keeps the input's type. A subclass that does
+override one (its constructor counts), a non-dict `Mapping`, and a non-mapping
+all skip the attempt and go to `_interpreted` directly.
 
 That includes valid input it does not handle. `Coerce(int)` takes a float, but
 the inlined version only knows `int` and `str`, so a float bails and the engine

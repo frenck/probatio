@@ -35,12 +35,22 @@ calls it as an opaque validator, so through a chain of separately compiled schem
 each level bails and re-validates the subtree below it, a failure cost that doubles
 with every level.
 
+Keys are string literals: an exact ``str``, or a ``str`` subclass that keeps the
+``str`` hash and equality, such as a ``StrEnum`` member. Such a member is bound into
+the namespace by name, since its ``repr`` is not source. A literal ``Remove`` key
+validates its value and is dropped; a value it rejects bails, because the extra-key
+policy decides what happens to it. ``Exclusive`` and ``Inclusive`` groups are
+counted after the keys, and a group that does not hold bails.
+
 Anything it does not handle makes ``compile_mapping`` or ``compile_sequence``
-return ``None``, and the schema stays interpreted: a key that is not an exact
-``str`` (a type, a callable, an ``int``, a ``StrEnum`` member), ``Exclusive`` and
-``Inclusive`` groups, aliases, ``Remove``/``Forbidden``, complex keys, ``Self``
-recursion or a value that can reach a recursive ``$ref``, an ``ALLOW_EXTRA``
-dataclass, and a sequence whose schema is not a single element that inlines.
+return ``None``, and the schema stays interpreted: a key that is not a string
+literal (a type, a callable, an ``int``, a ``str`` subclass with its own equality
+or hash), an ``Exclusive`` group with a default, a ``Remove`` that is also
+required, defaulted, or grouped, or that matches by type, two candidates for one
+key, aliases, ``Forbidden``, complex keys, ``Self`` recursion or a value that can
+reach a recursive ``$ref``, an ``ALLOW_EXTRA`` dataclass, a dataclass with a
+``StrEnum`` key, a ``Remove``, or a group (those compile in a plain mapping only),
+and a sequence whose schema is not a single element that inlines.
 """
 
 from __future__ import annotations
@@ -54,7 +64,7 @@ from enum import Enum
 from functools import lru_cache
 from math import isfinite
 from types import CodeType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from probatio import _compile
 from probatio._engine import (
@@ -69,9 +79,9 @@ from probatio.error import Invalid
 from probatio.markers import Undefined
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
-    from probatio._engine import _Candidate
+    from probatio._engine import _Candidate, _SequenceValidator
 
     _Emitter = Callable[[Any, dict[str, Any], str], "list[str] | None"]
 
@@ -82,6 +92,110 @@ _MISSING = object()
 
 class _Bail(Exception):  # noqa: N818 - a control-flow signal, not an error
     """Raised inside the fast path to fall back to the interpreted validator."""
+
+
+# Every dict method the engine (``items`` on the input, ``__setitem__`` on the
+# result) or the generated mapping code (the rest) calls on the input or the result,
+# plus what runs around those calls: attribute lookup, and the constructor that
+# builds the result. A subclass that overrides none of them behaves exactly like a
+# dict to both, so the generated code can serve it. Keeping dict's own constructor
+# also means the result starts empty and building it has no side effects, so building
+# it again when the engine takes over is invisible.
+_OBSERVED_DICT_METHODS = (
+    "__contains__",
+    "__getattribute__",
+    "__init__",
+    "__new__",
+    "__delitem__",
+    "__getitem__",
+    "__iter__",
+    "__len__",
+    "__setitem__",
+    "get",
+    "items",
+    "keys",
+    "update",
+    "values",
+)
+
+# The ids of the classes ``_is_plain_dict_subclass`` has judged, each with a weak
+# reference to its class, and the ids of those it found plain. Keyed by ``id`` so
+# neither holds a reference to the class: the weak reference drops the entries when
+# the class goes, before its id can be handed to a new one. A plain dict keyed by
+# the class would keep every class it ever saw alive, dynamically created ones
+# included, and a ``WeakKeyDictionary`` builds a weak reference on every lookup.
+# A set of ids is the cheapest membership test the generated code can make inline.
+_JUDGED_CLASSES: dict[int, weakref.ref[type]] = {}
+_PLAIN_DICT_SUBCLASS_IDS: set[int] = set()
+
+
+# A class's MRO and namespace, read through ``type``'s own descriptors: a metaclass
+# can intercept ``cls.__mro__`` or ``vars(cls)``, but not these.
+_CLASS_MRO = type.__dict__["__mro__"]
+_CLASS_NAMESPACE = type.__dict__["__dict__"]
+
+
+def _defined_by(cls: type, name: str) -> type | None:
+    """Return the class in ``cls``'s MRO whose own namespace provides ``name``.
+
+    This is the class attribute lookup finds the name on, without running that
+    lookup: a descriptor or a metaclass hook stays a plain namespace entry here.
+    """
+    mro: tuple[type, ...] = _CLASS_MRO.__get__(cls)
+    for base in mro:
+        namespace: Mapping[str, object] = _CLASS_NAMESPACE.__get__(base)
+        if name in namespace:
+            return base
+    return None
+
+
+def _is_plain_dict_subclass(cls: type) -> bool:
+    """Report whether ``cls`` is a dict subclass the generated mapping code can serve.
+
+    That is one where every dict method either side observes still resolves to
+    ``dict`` (or ``object``, for the ones dict inherits), whether an override sits
+    ahead of ``dict`` in the MRO or in a mixin after it, and a descriptor (a
+    ``staticmethod``, say) counts as the override it is. It also has no
+    ``__missing__`` (which would turn a missing key into a value), no ``__del__``
+    (which would see the instance thrown away when the engine takes over), and a
+    metaclass whose ``__call__`` is ``type``'s own. Every class is compared by
+    identity, so a class claiming to equal ``dict`` gains nothing. Anything else, an
+    ``OrderedDict``, a ``defaultdict``, a ``Counter``, is left to the engine.
+
+    The verdict is per class and cached. A dict method assigned onto the class after
+    its first validation, or onto a single instance, is not seen; checking for that
+    would cost every call, for code that redefines what a dict is behind its back.
+    """
+    key = id(cls)
+    if key in _PLAIN_DICT_SUBCLASS_IDS:
+        return True
+    if key in _JUDGED_CLASSES:
+        return False
+
+    verdict = (
+        any(base is dict for base in _CLASS_MRO.__get__(cls))
+        and _defined_by(cls, "__missing__") is None
+        and _defined_by(cls, "__del__") is None
+        and _defined_by(type(cls), "__call__") is type
+        and all(
+            (owner := _defined_by(cls, name)) is dict or owner is object
+            for name in _OBSERVED_DICT_METHODS
+        )
+    )
+
+    # The callback binds what it needs up front: it may run at interpreter exit,
+    # after the module globals are gone.
+    forget_judged = _JUDGED_CLASSES.pop
+    forget_plain = _PLAIN_DICT_SUBCLASS_IDS.discard
+
+    def forget(_ref: weakref.ref[type]) -> None:
+        forget_judged(key, None)
+        forget_plain(key)
+
+    _JUDGED_CLASSES[key] = weakref.ref(cls, forget)
+    if verdict:
+        _PLAIN_DICT_SUBCLASS_IDS.add(key)
+    return verdict
 
 
 # Every compiled source gets a filename of its own, so a traceback tells generated
@@ -220,28 +334,95 @@ def _reaches_recursive_ref(values: list[Any]) -> bool:
     return False
 
 
-def _is_generatable(validator: _MappingValidator) -> bool:
-    """Report whether ``validator`` is the simple mapping shape the generator handles."""
-    if validator._has_groups or validator._alias_lookup or validator._validators:  # noqa: SLF001
-        return False
-    if validator._extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):  # noqa: SLF001
-        return False
-    return all(
-        candidate.is_literal
-        and not candidate.forbidden
-        and not candidate.remove
-        and candidate.complex_keys is None
-        and candidate.exclusive_group is None
-        and candidate.inclusive_group is None
-        and not candidate.alias_input_names
-        # An exact ``str``, not a subclass: a ``StrEnum`` member is a ``str`` whose
-        # ``repr`` (``<Svc.TURN_ON: 'turn_on'>``) is not valid source to emit, so it
-        # stays interpreted (the engine handles it).
-        and type(candidate.key_schema) is str
-        for candidate in validator._candidates  # noqa: SLF001
-    ) and not _reaches_recursive_ref(
-        [candidate.value_schema for candidate in validator._candidates]  # noqa: SLF001
+def _is_string_key(key: Any) -> bool:
+    """Report whether ``key`` matches input keys exactly the way a plain ``str`` does.
+
+    An exact ``str`` does, of course. So does a ``str`` subclass that keeps the
+    ``str`` hash and equality, which covers a ``StrEnum`` member: the engine finds
+    it with a dict lookup, so ``"turn_on"`` in the input finds ``Svc.TURN_ON`` in
+    the schema, and the generated lookups do the same. A subclass that brings its
+    own ``__eq__`` or ``__hash__`` could match differently from one lookup to the
+    next, so it stays interpreted.
+    """
+    if type(key) is str:
+        return True
+
+    # ``Any``, because the class attributes are compared as plain objects here.
+    key_type: Any = type(key)
+    return (
+        isinstance(key, str)
+        and key_type.__eq__ is str.__eq__
+        and key_type.__hash__ is str.__hash__
     )
+
+
+def _is_generatable(validator: _MappingValidator, *, constructing: bool) -> bool:
+    """Report whether ``validator`` is the simple mapping shape the generator handles.
+
+    ``constructing`` is the fused dataclass path. It splats every key into the
+    constructor as a keyword, so it takes only plain ``str`` keys, and leaves
+    ``Remove`` and groups to the interpreted engine.
+    """
+    if validator._alias_lookup or validator._validators:  # noqa: SLF001
+        return False
+    # A callable policy decides per key at run time, which only the interpreted
+    # engine asks; it is ruled out by type, so its ``__eq__`` is never consulted.
+    extra = validator._extra  # noqa: SLF001
+    if callable(extra) or extra not in (PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA):
+        return False
+
+    candidates = validator._candidates  # noqa: SLF001
+    if not all(
+        _is_generatable_candidate(candidate, constructing=constructing)
+        for candidate in candidates
+    ):
+        return False
+
+    # Every key is a string by now, so this cannot meet an unhashable one.
+    # ``Remove`` hashes by identity, so ``{Remove("a"): int, "a": str}`` holds two
+    # candidates for one key. The engine settles that by its own rules; a generated
+    # block per candidate would not, so it stays interpreted.
+    keys = {candidate.key_schema for candidate in candidates}
+    if len(keys) != len(candidates):
+        return False
+
+    return not _reaches_recursive_ref(
+        [candidate.value_schema for candidate in candidates]
+    )
+
+
+def _is_generatable_candidate(candidate: _Candidate, *, constructing: bool) -> bool:
+    """Report whether the generator handles one key of a mapping."""
+    if (
+        not candidate.is_literal
+        or candidate.forbidden
+        or candidate.complex_keys is not None
+        or candidate.alias_input_names
+        or not _is_string_key(candidate.key_schema)
+    ):
+        return False
+
+    grouped = (
+        candidate.exclusive_group is not None or candidate.inclusive_group is not None
+    )
+    if constructing:
+        # The key becomes a keyword argument, spelled from the key itself.
+        return type(candidate.key_schema) is str and not (candidate.remove or grouped)
+
+    if candidate.remove:
+        # A literal ``Remove`` validates its value and drops the key. One that is
+        # also required, defaulted, or grouped is a composition the generator does
+        # not model.
+        return (
+            not candidate.required and candidate.default_marker is None and not grouped
+        )
+
+    if candidate.exclusive_group is not None:
+        # An Exclusive default fills the group when it is empty, in a pass of its
+        # own after every other default. Not modeled: a group with a default stays
+        # interpreted, and so does a key in two groups at once.
+        return candidate.default_marker is None and candidate.inclusive_group is None
+    return True
 
 
 def _inline_coerce(
@@ -273,7 +454,12 @@ def _inline_coerce(
             "        if type(_v) is float:",
             "            pass",
             "        elif type(_v) is int:",
-            "            _v = float(_v)",
+            # An int past float's range raises OverflowError, which the
+            # interpreted ``Coerce`` reports as invalid: let it.
+            "            try:",
+            "                _v = float(_v)",
+            "            except OverflowError:",
+            "                raise _Bail",
             "        elif type(_v) is str:",
             "            try:",
             "                _v = float(_v)",
@@ -411,19 +597,19 @@ def _emit_membership(name: str) -> list[str]:
 
     A value not in ``name`` bails to the interpreted engine, which reports the real
     "not a valid option" error. ``name`` is either the live ``In`` container or the
-    frozenset of an all-literal ``Any``. An unhashable value (a list, a dict) raises
-    ``TypeError`` from ``in`` against a set, and a value whose comparison overflows (a
-    ``decimal.InvalidOperation``, an ``ArithmeticError``) raises that; the interpreted
-    ``In`` catches both and reports a miss, so the inline form catches both too and
-    bails rather than letting either crash or leak.
+    frozenset of an all-literal ``Any``. ``in`` can raise for a value it cannot test:
+    ``TypeError`` for an unhashable value against a set, an ``ArithmeticError`` for a
+    comparison that overflows, or whatever a value's own ``__eq__`` raises. The
+    interpreted ``In`` turns any of those into an ``Invalid``, so the inline form bails
+    on all of them and lets the engine report it, rather than leaking the exception.
     """
-    # The inner ``raise _Bail`` is not caught by the ``except`` (``_Bail`` is
-    # neither error); testing inline avoids a ``_hit`` store-and-load per check.
+    # ``_Bail`` is an ``Exception`` too, so the inner one is caught and raised again
+    # as itself; testing inline avoids a ``_hit`` store-and-load per check.
     return [
         "        try:",
         f"            if _v not in {name}:",
         "                raise _Bail",
-        "        except (TypeError, ArithmeticError):",
+        "        except Exception:",
         "            raise _Bail",
     ]
 
@@ -446,12 +632,19 @@ def _inline_in(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | 
 
 
 def _inline_type(schema: type, namespace: dict[str, Any], tag: str) -> list[str] | None:
-    """Inline an isinstance check for a plain (non-Enum) type; ``_v`` is unchanged.
+    """Inline an isinstance check for a plain type; ``_v`` is unchanged.
 
     ``float`` is the exception: it honors the numeric tower (ADR-017), so an ``int``
     is coerced to ``float`` rather than rejected. A ``float`` subclass or a ``bool``
     bails to the interpreted ``_FloatCheck``, which decides them, so compiled and
     interpreted agree.
+
+    A type that validates itself is not inlined, the same two cases ``_compile_type``
+    puts ahead of the bare check: an ``Enum`` (value-or-member coercion) and a type
+    with a ``__probatio_validate__`` hook (ADR-007). The hook runs on every value,
+    an existing instance included, and may return a different one, so an
+    ``isinstance`` test that waves an instance through would skip it. Both stay a
+    call to the compiled closure, which runs the real validation.
     """
     if schema is float:
         return [
@@ -465,7 +658,9 @@ def _inline_type(schema: type, namespace: dict[str, Any], tag: str) -> list[str]
             "        else:",
             "            raise _Bail",
         ]
-    if issubclass(schema, Enum):
+    if issubclass(schema, Enum) or callable(
+        getattr(schema, "__probatio_validate__", None)
+    ):
         return None
     namespace[f"_ty{tag}"] = schema
     return [f"        if not isinstance(_v, _ty{tag}):", "            raise _Bail"]
@@ -482,7 +677,8 @@ def _inline_all(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] |
     """
     chained: list[str] = []
     numeric = False
-    for position, sub in enumerate(schema.validators):
+    # The branches as ``All`` compiled them, not its live ``validators``.
+    for position, sub in enumerate(schema._branch_schemas):  # noqa: SLF001
         sub_tag = f"{tag}_{position}"
         # Ask the same gate ``_inline_validator`` uses, so a subclass that overrides
         # ``__call__`` neither takes the range shortcut nor steers ``numeric``.
@@ -533,7 +729,8 @@ def _inline_any(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] |
             "            raise _Bail",
         ]
 
-    branches = schema.validators
+    # The branches as ``Any`` compiled them, not its live ``validators``.
+    branches = schema._branch_schemas  # noqa: SLF001
     if all(
         branch is None or isinstance(branch, (str, bytes, int)) for branch in branches
     ):
@@ -565,8 +762,10 @@ def _emitters() -> dict[type, _Emitter]:
         from probatio.validators.combinators import Any as AnyValidator  # noqa: PLC0415
         from probatio.validators.comparison import In, Length, Range  # noqa: PLC0415
         from probatio.validators.strings import Match  # noqa: PLC0415
+        from probatio.validators.structural import Maybe  # noqa: PLC0415
 
         _EMITTERS = {
+            Maybe: _inline_maybe,
             Coerce: _inline_coerce,
             Range: _inline_range,
             In: _inline_in,
@@ -604,6 +803,47 @@ def _emitter_for(schema: Any) -> _Emitter | None:
     return None
 
 
+def _inline_twin(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline a call to a nested schema's generated twin, or ``None``.
+
+    A schema that can be generated on the side says so with ``_generated_twin``
+    (a nested dataclass schema does): it returns one function that validates and
+    builds the value, and passes a bail up to the function calling it, like a
+    nested mapping does. Calling the twin here, instead of the schema, keeps
+    generated code calling generated code all the way down while the schema itself
+    stays interpreted. That split is what bounds a failure: only the outermost
+    function reruns its interpreted engine, which calls the nested *schema*, so the
+    rerun never re-enters generated code and a failure costs one interpreted run,
+    however deep it sits. The hook is read from the type, so an object that
+    answers any attribute lookup (a mock) is not mistaken for one.
+    """
+    make_twin = getattr(type(schema), "_generated_twin", None)
+    twin = None if make_twin is None else make_twin(schema)
+    if twin is None:
+        return None
+    namespace[f"_g{tag}"] = twin
+    namespace["_Invalid"] = Invalid
+    return [
+        "        try:",
+        f"            _v = _g{tag}(_v)",
+        "        except _Invalid:",
+        "            raise _Bail",
+    ]
+
+
+def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline ``Maybe(X)`` where ``X`` has a generated twin; ``None`` passes through.
+
+    This is the shape an optional nested dataclass field (``Inner | None``) builds.
+    A failure inside bails, so the interpreted ``Maybe`` reports it, its ``msg``
+    included. Any other ``Maybe`` stays a call to the validator.
+    """
+    inner = _inline_twin(schema.validator, namespace, tag)
+    if inner is None:
+        return None
+    return ["        if _v is not None:", *["    " + line for line in inner]]
+
+
 def _inline_validator(
     schema: Any, namespace: dict[str, Any], tag: str
 ) -> list[str] | None:
@@ -613,7 +853,7 @@ def _inline_validator(
 
 
 def _inline_sequence(
-    schema: list[Any], namespace: dict[str, Any], tag: str
+    schema: Sequence[Any], namespace: dict[str, Any], tag: str
 ) -> list[str] | None:
     """Inline a single-element list schema (``[str]``, ``[All(Coerce(int), ...)]``).
 
@@ -657,6 +897,9 @@ def _inline_value(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
         return _inline_type(schema, namespace, tag)
     if isinstance(schema, list):
         return _inline_sequence(schema, namespace, tag)
+    twin = _inline_twin(schema, namespace, tag)
+    if twin is not None:
+        return twin
     return _inline_validator(schema, namespace, tag)
 
 
@@ -678,48 +921,113 @@ def _maybe_compile_nested(check_value: Any) -> Any:
     return generated if generated is not None else check_value
 
 
-def _emit_field(
+def _key_source(index: int, key: str, namespace: dict[str, Any]) -> str:
+    """Return the source that spells ``key`` in generated code.
+
+    An exact ``str`` is emitted as its ``repr``, a constant. Any other string key (a
+    ``StrEnum`` member) has a ``repr`` that is not source, so the key itself is bound
+    into the namespace and the generated code names it. A key stored on a miss (a
+    default) is then the schema's own member, as the engine stores it, and a key the
+    input supplies keeps the input's object, because writing to a dict key that is
+    already there leaves the key alone.
+    """
+    if type(key) is str:
+        return repr(key)
+
+    name = f"_key{index}"
+    namespace[name] = key
+    return name
+
+
+def _emit_store(
+    index: int, candidate: _Candidate, namespace: dict[str, Any], target: str | None
+) -> list[str]:
+    """Emit the lines validating ``_v`` for one key and storing it into ``target``.
+
+    With ``target`` as ``None`` the value is validated and nothing is stored, which
+    is what a ``Remove`` key needs before it is dropped.
+    """
+    value_type = candidate.value_type
+    if value_type is not None:
+        namespace[f"_t{index}"] = value_type
+        if target is None:
+            return [
+                f"        if not isinstance(_v, _t{index}):",
+                "            raise _Bail",
+            ]
+        return [
+            f"        if isinstance(_v, _t{index}):",
+            f"            {target} = _v",
+            "        else:",
+            "            raise _Bail",
+        ]
+
+    inline = _inline_value(candidate.value_schema, namespace, str(index))
+    if inline is not None:
+        return inline if target is None else [*inline, f"        {target} = _v"]
+
+    namespace[f"_c{index}"] = _maybe_compile_nested(candidate.check_value)
+    call = f"_c{index}(_v)" if target is None else f"{target} = _c{index}(_v)"
+    return [
+        "        try:",
+        f"            {call}",
+        "        except _Invalid:",
+        "            raise _Bail",
+    ]
+
+
+def _emit_remove(
     index: int,
     candidate: _Candidate,
     namespace: dict[str, Any],
+    key: str,
+    *,
+    seeded: bool,
+) -> list[str]:
+    """Emit the fast-path lines for a literal ``Remove`` key.
+
+    The engine validates a ``Remove`` value and drops the key when it passes. One
+    that fails is not consumed: it falls to the extra-key policy, which keeps it,
+    drops it, or reports it. That is three outcomes to reproduce for a value that
+    is wrong anyway, so a failing value bails and the engine settles it. An absent
+    key needs nothing. ``seeded`` says ``out`` was copied from the input, so the
+    key is in it and has to go.
+    """
+    body = _emit_store(index, candidate, namespace, None)
+    if seeded:
+        body.append(f"        del out[{key}]")
+
+    # A value nothing checks (``Length()``, an empty ``All``) under
+    # ``REMOVE_EXTRA``, where ``out`` never held the key: nothing to do.
+    if not body:
+        return []
+
+    return [
+        f"    _v = data.get({key}, _MISSING)",
+        "    if _v is not _MISSING:",
+        *body,
+    ]
+
+
+def _emit_field(  # noqa: PLR0913
+    index: int,
+    candidate: _Candidate,
+    namespace: dict[str, Any],
+    key: str,
     target: str,
     *,
     constructing: bool,
 ) -> list[str]:
     """Emit the fast-path lines for one literal key, storing into ``target``.
 
-    ``target`` is the left-hand side the validated value is assigned to: ``out[k]``
-    for a plain mapping, or a local ``_a{i}`` when the result is splatted straight
-    into a dataclass constructor (so no intermediate dict is built). When
+    ``key`` is the source spelling of the key (see ``_key_source``). ``target`` is
+    the left-hand side the validated value is assigned to: ``out[k]`` for a plain
+    mapping, or a local ``_a{i}`` when the result is splatted straight into a
+    dataclass constructor (so no intermediate dict is built). When
     ``constructing``, every local must end up assigned, so a key left without a
     value bails instead of being skipped.
     """
-    krepr = repr(candidate.key_schema)
-    value_type = candidate.value_type
-    inline = (
-        None
-        if value_type is not None
-        else _inline_value(candidate.value_schema, namespace, str(index))
-    )
-
-    if value_type is not None:
-        namespace[f"_t{index}"] = value_type
-        store = [
-            f"        if isinstance(_v, _t{index}):",
-            f"            {target} = _v",
-            "        else:",
-            "            raise _Bail",
-        ]
-    elif inline is not None:
-        store = [*inline, f"        {target} = _v"]
-    else:
-        namespace[f"_c{index}"] = _maybe_compile_nested(candidate.check_value)
-        store = [
-            "        try:",
-            f"            {target} = _c{index}(_v)",
-            "        except _Invalid:",
-            "            raise _Bail",
-        ]
+    store = _emit_store(index, candidate, namespace, target)
 
     # A missing key that ends up with no value: a required one is the failure
     # path, and so is a field the dataclass constructor needs a value for. An
@@ -763,7 +1071,7 @@ def _emit_field(
         # failure path (it bails to the interpreted engine) or a default.
         return [
             "    try:",
-            f"        _v = data[{krepr}]",
+            f"        _v = data[{key}]",
             "    except KeyError:",
             *absent,
             "    else:",
@@ -771,7 +1079,7 @@ def _emit_field(
         ]
 
     return [
-        f"    _v = data.get({krepr}, _MISSING)",
+        f"    _v = data.get({key}, _MISSING)",
         "    if _v is _MISSING:",
         *absent,
         "    else:",
@@ -779,10 +1087,8 @@ def _emit_field(
     ]
 
 
-def _emit_seed(
-    extra: int, allowed: frozenset[Any], namespace: dict[str, Any]
-) -> list[str]:
-    """Emit the lines creating ``out``, seeded so its key order is the input's.
+def _emit_seed(extra: int, kept: frozenset[Any], namespace: dict[str, Any]) -> str:
+    """Emit the expression seeding ``out``, so its key order is the input's.
 
     The engine writes keys in the order the *input* has them and appends a defaulted
     key after all of those, while the generated field lines run in schema declaration
@@ -797,16 +1103,18 @@ def _emit_seed(
         # the input's values are not worth copying: a seeded key is by construction a
         # schema key that is present, so the field lines below always overwrite it (or
         # bail, and then this dict is thrown away). Placeholders reserve the slot for
-        # a third of what carrying the real value over costs.
-        namespace["_allowed"] = allowed
-        return ["    out = {_k: None for _k in data if _k in _allowed}"]
+        # a third of what carrying the real value over costs. ``kept`` leaves out
+        # the ``Remove`` keys, which are dropped as well.
+        namespace["_allowed"] = kept
+        return "{_k: None for _k in data if _k in _allowed}"
 
     # ALLOW_EXTRA keeps an unknown key with its input value, which is exactly what
     # the seed leaves behind untouched. PREVENT_EXTRA bails on one (below), so there
-    # every seeded key is a schema key that the field lines overwrite.
+    # every seeded key is a schema key that the field lines overwrite, or a
+    # ``Remove`` key that its own lines delete again.
     # The seed reads them up front, where the engine reads each as it walks the input.
     # Only a validator that rewrites its own input can tell, which is undefined here.
-    return ["    out = dict(data)"]
+    return "dict(data)"
 
 
 def _emit_extra(
@@ -824,6 +1132,34 @@ def _emit_extra(
         namespace["_issuperset"] = allowed.issuperset
         return ["    if not _issuperset(data.keys()):", "        raise _Bail"]
     return []
+
+
+def _emit_groups(validator: _MappingValidator, keys: list[str]) -> list[str]:
+    """Emit a bail for every ``Exclusive`` and ``Inclusive`` group that does not hold.
+
+    The engine checks the groups after every key, counting the members the input
+    holds. A group that does not hold is an error, so it bails, and the engine
+    reports it in its own place among the other errors. A group that holds needs
+    nothing more: the generator takes no group with a default (``_is_generatable``),
+    so the only thing an empty group can do is fail a ``required`` group.
+    """
+    candidates = validator._candidates  # noqa: SLF001
+    lines: list[str] = []
+
+    for _, members in validator._exclusive_groups:  # noqa: SLF001
+        present = " + ".join(f"({keys[index]} in data)" for index in members)
+        # At most one member, or exactly one when the group is required.
+        if any(candidates[index].exclusive_required for index in members):
+            lines += [f"    if {present} != 1:", "        raise _Bail"]
+        else:
+            lines += [f"    if {present} > 1:", "        raise _Bail"]
+
+    for _, members in validator._inclusive_groups:  # noqa: SLF001
+        # All members or none.
+        present = " + ".join(f"({keys[index]} in data)" for index in members)
+        lines += [f"    if 0 < {present} < {len(members)}:", "        raise _Bail"]
+
+    return lines
 
 
 def compile_mapping(
@@ -846,18 +1182,27 @@ def compile_mapping(
     keys the constructor would reject) is not generated.
 
     ``nested`` marks a mapping generated as a value inside another generated mapping,
-    which is the only caller of the result. On a bail, or on data that is not an
-    exact dict, it raises ``_Bail`` instead of running its own interpreted validator. When the data is invalid, the enclosing function
-    bails as well and re-validates this subtree anyway, so an interpreted run here
-    would be thrown away, once per level of nesting: a failure cost that grows with
-    the square of the depth. The price is paid by a value the generated code only
-    defers on (a float for ``Coerce(int)``, say): the engine accepts it, but the
-    whole tree now takes the interpreted run, not just this mapping, which also
-    calls the validators of the enclosing mappings a second time.
+    or a dataclass twin, which is the only caller of the result. On a bail, or on
+    data it leaves to the engine (anything but a dict or a plain dict subclass), it
+    raises ``_Bail`` instead of running its own interpreted validator. A twin is the
+    exception for data that is not a dict: that is usually an instance of the
+    dataclass, which ``fallback`` passes straight through, so it still goes there
+    rather than taking the whole tree off the generated path. When the data is
+    invalid, the enclosing function bails as well and re-validates this subtree
+    anyway, so an interpreted run here would be thrown away, once per level of
+    nesting: a failure cost that grows with the square of the depth. The price is paid by a value the
+    generated code only defers on (a float for ``Coerce(int)``, say): the engine
+    accepts it, but the whole tree now takes the interpreted run, not just this
+    mapping, which also calls the validators of the enclosing mappings a second
+    time.
     """
-    if not _is_generatable(validator):
+    constructing = construct is not None
+    if not _is_generatable(validator, constructing=constructing):
         return None
-    if construct is not None and validator._extra == ALLOW_EXTRA:  # noqa: SLF001
+
+    # One of the three constants: ``_is_generatable`` turned a callable away.
+    extra = cast("int", validator._extra)  # noqa: SLF001
+    if constructing and extra == ALLOW_EXTRA:
         return None
 
     candidates = validator._candidates  # noqa: SLF001
@@ -869,45 +1214,92 @@ def compile_mapping(
         "_interpreted": validator if fallback is None else fallback,
         "_Type": construct,
     }
+    keys = [
+        _key_source(index, candidate.key_schema, namespace)
+        for index, candidate in enumerate(candidates)
+    ]
     allowed = frozenset(candidate.key_schema for candidate in candidates)
-    if construct is None:
-        # Only an exact dict, the case nearly every call is, takes the generated
-        # path, for one identity test. A dict subclass defers to the engine, which
-        # rebuilds the result as that subclass through its ``__setitem__``, and so
-        # does a foreign Mapping or a wrong type (the engine accepts the Mapping
-        # superset and raises the right type error). Neither is something the seeded
-        # copy below reproduces, and neither is a hot path worth generating for.
-        # A nested mapping leaves that to the enclosing function too, like any bail.
+    kept = frozenset(
+        candidate.key_schema for candidate in candidates if not candidate.remove
+    )
+    if not constructing:
+        # An exact dict, the case nearly every call is, passes with one identity
+        # test and gets the seed as a plain dict. A dict subclass (a YAML loader
+        # hands one out for every mapping) takes the generated path too, if it
+        # overrides nothing either side observes: ``out`` is then that subclass,
+        # built empty before validation the way the engine builds it, and filled
+        # through the same inherited dict methods. Anything else defers to the
+        # engine: a subclass that overrides one (its constructor included), a
+        # foreign Mapping or a wrong type (the engine accepts the Mapping superset
+        # and raises the right type error). A nested mapping leaves that to the
+        # enclosing function, like any bail.
+        defer = "raise _Bail" if nested else "return _interpreted(data)"
+        namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
+        namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
+        namespace["_dict_update"] = dict.update
+        seed = _emit_seed(extra, kept, namespace)
+        # The subclass inherits ``dict.update``, which fills it the way the seed
+        # fills a dict. The ``dict(data)`` seed is a copy of the input, which the
+        # update makes itself, so there the input goes in directly.
+        subclass_seed = "data" if seed == "dict(data)" else seed
+        # The set answers for a class judged plain before, without a call.
+        unjudged = "id(_cls) not in _plain_ids"
         prologue = [
             "    if type(data) is not dict:",
-            "        raise _Bail" if nested else "        return _interpreted(data)",
-            *_emit_seed(validator._extra, allowed, namespace),  # noqa: SLF001
+            "        _cls = type(data)",
+            f"        if {unjudged} and not _is_plain_dict_subclass(_cls):",
+            f"            {defer}",
+            "        out = _cls()",
+            f"        _dict_update(out, {subclass_seed})",
+            "    else:",
+            f"        out = {seed}",
         ]
     else:
-        # The fused constructor path builds no out dict; just guard the type.
+        # The fused constructor path builds no out dict. It reads the fields by key,
+        # where the engine reads ``items()``, so it takes an exact dict, and a dict
+        # subclass only if it overrides nothing either side observes, the same gate
+        # as above. Anything else goes to the fused engine: a foreign type, a dict
+        # subclass that overrides one, and an existing instance of the dataclass
+        # (one that is also a dict included), which the engine passes through as is.
+        namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
+        namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
         prologue = [
-            "    if type(data) is not dict and not isinstance(data, dict):",
-            "        return _interpreted(data)",
+            "    if type(data) is not dict:",
+            "        _cls = type(data)",
+            "        if (",
+            "            not isinstance(data, dict)",
+            "            or isinstance(data, _Type)",
+            "            or (id(_cls) not in _plain_ids",
+            "                and not _is_plain_dict_subclass(_cls))",
+            "        ):",
+            "            return _interpreted(data)",
         ]
 
     # The field and extra-key lines are emitted at the function-body indent; they go
     # inside the ``try`` here, so they are shifted one level deeper.
     body: list[str] = []
     kwargs: list[str] = []
-    for index, candidate in enumerate(candidates):
-        if construct is None:
-            target = f"out[{candidate.key_schema!r}]"
+    for index, (candidate, key) in enumerate(zip(candidates, keys, strict=True)):
+        if candidate.remove:
+            field_lines = _emit_remove(
+                index,
+                candidate,
+                namespace,
+                key,
+                seeded=extra != REMOVE_EXTRA,
+            )
         else:
-            target = f"_a{index}"
-            kwargs.append(f"{candidate.key_schema}=_a{index}")
-        field_lines = _emit_field(
-            index, candidate, namespace, target, constructing=construct is not None
-        )
+            if constructing:
+                target = f"_a{index}"
+                kwargs.append(f"{candidate.key_schema}=_a{index}")
+            else:
+                target = f"out[{key}]"
+            field_lines = _emit_field(
+                index, candidate, namespace, key, target, constructing=constructing
+            )
         body += ["    " + line for line in field_lines]
-    body += [
-        "    " + line
-        for line in _emit_extra(validator._extra, allowed, namespace)  # noqa: SLF001
-    ]
+    body += ["    " + line for line in _emit_groups(validator, keys)]
+    body += ["    " + line for line in _emit_extra(extra, allowed, namespace)]
 
     if not body:
         # A zero-field mapping with REMOVE_EXTRA emits nothing into the ``try``
@@ -923,28 +1315,46 @@ def compile_mapping(
         # reports the identical error instead of leaking the raw exception. Any other
         # exception (a genuine constructor ``TypeError``) propagates in both paths.
         tail = [
-            f"    try:\n        return _Type({', '.join(kwargs)})",
-            "    except (ValueError, _Invalid):",
-            "        return _interpreted(data)",
+            "        try:",
+            f"            return _Type({', '.join(kwargs)})",
+            "        except (ValueError, _Invalid):",
+            "            pass",
         ]
     else:
-        tail = ["    return out"]
+        tail = ["        return out"]
     lines = [
         "def _validate(data):",
         *prologue,
         "    try:",
         *body,
         "    except _Bail:",
-        "        raise" if nested else "        return _interpreted(data)",
+        "        raise" if nested else "        pass",
+        "    else:",
         *tail,
+        *_fallback_lines(nested=nested, constructing=constructing),
     ]
 
     return define_function("\n".join(lines), namespace, "_validate")
 
 
-def compile_sequence(
-    schema: Any, fallback: Callable[[Any], Any]
-) -> Callable[[Any], Any] | None:
+def _fallback_lines(*, nested: bool, constructing: bool) -> list[str]:
+    """Return the lines a generated mapping runs once its fast path has given up.
+
+    They run after the ``try``, never inside an ``except``: an error the
+    interpreted engine raises there would carry the internal ``_Bail``, or the
+    constructor's exception, as its ``__context__``. That shows in every traceback,
+    and keeps the input alive for as long as the error is. A nested function leaves
+    the fallback to its caller. A nested mapping never gets here (its ``try``
+    returns or raises), but a twin whose constructor refused the values does, and
+    bails like any other failure.
+    """
+    if not nested:
+        return ["    return _interpreted(data)"]
+
+    return ["    raise _Bail"] if constructing else []
+
+
+def compile_sequence(validator: _SequenceValidator) -> Callable[[Any], Any] | None:
     """Generate a fast success-path validator for a single-element list schema.
 
     A top-level ``Schema([element])`` is a sequence of one element schema, validated
@@ -952,13 +1362,20 @@ def compile_sequence(
     This unrolls it into a generated loop with the element inlined, the same
     ``_inline_sequence`` a list-valued mapping field already uses, so each item costs
     straight-line code rather than a stack of calls. Returns ``None`` (the schema
-    stays interpreted) unless ``schema`` is a single-element list whose element
-    inlines; ``fallback`` is the interpreted validator, used on any bail and for a
-    non-list input (a tuple, a list subclass), which it rebuilds as its own type.
+    stays interpreted) unless ``validator`` was built from a single-element list
+    whose element inlines. ``validator`` is also the fallback, used on any bail and
+    for a non-list input (a tuple, a list subclass), which it rebuilds as its own
+    type.
+
+    The element is read from the declaration ``validator`` was built from, not from
+    the schema's ``schema`` attribute: a caller may have mutated or replaced that
+    since, and the engine this falls back to never saw the change.
     """
-    namespace: dict[str, Any] = {"_Bail": _Bail, "_interpreted": fallback}
+    namespace: dict[str, Any] = {"_Bail": _Bail, "_interpreted": validator}
     inline = (
-        _inline_sequence(schema, namespace, "0") if isinstance(schema, list) else None
+        _inline_sequence(validator._element_schemas, namespace, "0")  # noqa: SLF001
+        if validator._base_type is list  # noqa: SLF001
+        else None
     )
     if inline is None:
         return None
@@ -971,7 +1388,10 @@ def compile_sequence(
         "    try:",
         *inline,
         "    except _Bail:",
-        "        return _interpreted(data)",
-        "    return _v",
+        "        pass",
+        "    else:",
+        "        return _v",
+        # After the ``try``, so its errors do not carry ``_Bail`` as context.
+        "    return _interpreted(data)",
     ]
     return define_function("\n".join(lines), namespace, "_validate")

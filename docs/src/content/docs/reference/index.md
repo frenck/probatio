@@ -197,8 +197,10 @@ mean ...?`) and records them on the error's `candidates`.
   rebuilding the same type. `cls` pins the class.
 - `Maybe(validator, msg=None)`: allow `None`, otherwise validate against
   `validator`.
-- `EnsureList()`: wrap a scalar in a list; a list passes through, `None` becomes
-  `[]`.
+- `EnsureList(validator=UNDEFINED)`: wrap a scalar in a list; a list passes
+  through, `None` becomes `[]`. Given an item schema, it validates each item of a
+  list and a lone value as one item, with no list index in the lone value's error
+  path. Only a `list` counts as a list of items.
 - `NonEmpty(msg=None)`: require a sized value (string, list, mapping) to not be
   empty.
 - `Sorted(msg=None)`: require a sequence to be in ascending order.
@@ -474,12 +476,13 @@ Importable straight from `probatio` (it lives in `probatio.error`, not
 
 Probatio converts schemas to and from JSON Schema and OpenAPI, for the
 constructs that map cleanly (see the [JSON Schema
-guide](/guides/json-schema/) for the supported keywords, and [Field
-lists](/guides/field-lists/) for the `to_field_list` shape):
+guide](/guides/json-schema/) for the supported keywords, [Field
+lists](/guides/field-lists/) for the `to_field_list` shape, and [Codec
+coverage](/reference/codec-coverage/) for how each building block renders):
 
-- `to_json_schema(schema)` / `from_json_schema(dict)`
-- `to_openapi(schema, *, custom_serializer=None, openapi_version="3.0")` / `from_openapi(dict)`
-- `to_field_list(schema, *, custom_serializer=None)`: render a schema as a plain field list (no inverse; the format is one-way). A `custom_serializer` is a callable that returns a node, or `UNSUPPORTED` to defer to the built-in handling.
+- `to_json_schema(schema, *, strict=False, custom_serializer=None)` / `from_json_schema(dict)`
+- `to_openapi(schema, *, custom_serializer=None, openapi_version="3.0", strict=False)` / `from_openapi(dict)`
+- `to_field_list(schema, *, custom_serializer=None)`: render a schema as a plain field list (no inverse; the format is one-way). A `custom_serializer` is a callable that returns a dict to render a node, or `UNSUPPORTED` to defer to the built-in handling.
 - `UNSUPPORTED`: the sentinel a `custom_serializer` returns to defer.
 
 `from_json_schema` treats its input as untrusted: it refuses a catastrophically
@@ -492,12 +495,12 @@ Probatio builds a schema from a dataclass or a `TypedDict`, driven by its field
 annotations (see the [dataclasses guide](/guides/dataclasses/) and the [TypedDicts
 guide](/guides/typeddict/)):
 
-- `DataclassSchema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping and constructs an instance of `dataclass_type`.
-- `create_dataclass_schema(dataclass_type, additional_constraints=None, *, required=False, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.
+- `DataclassSchema(dataclass_type, additional_constraints=None, *, required=False, extra=None)`: a `Schema` that validates a mapping and constructs an instance of `dataclass_type` (a generic one may come with its arguments, like `Box[int]`). `extra=None` is `PREVENT_EXTRA`, except where a nested `TypedDict` declares its own extra keys (PEP 728).
+- `create_dataclass_schema(dataclass_type, additional_constraints=None, *, required=False, extra=None)`: the functional form, returning the same `Schema`.
 - `SchemaMixin`: a dataclass base that adds a cached, validating `from_dict` classmethod. Pass the extra-key policy as a class argument (`class Config(SchemaMixin, extra=REMOVE_EXTRA)`); the `DataclassSchema` is built on the first `from_dict`.
 - `is_dataclass(obj)`: the standard-library check, re-exported.
-- `TypedDictSchema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: a `Schema` that validates a mapping against a `TypedDict` and returns it typed as that `TypedDict` (nothing is constructed).
-- `create_typeddict_schema(typeddict_type, additional_constraints=None, *, extra=PREVENT_EXTRA)`: the functional form, returning the same `Schema`.
+- `TypedDictSchema(typeddict_type, additional_constraints=None, *, extra=None)`: a `Schema` that validates a mapping against a `TypedDict` (from `typing` or `typing_extensions`, generic ones with their arguments) and returns it typed as that `TypedDict` (nothing is constructed). `extra=None` follows the class's PEP 728 `closed`/`extra_items`, and is `PREVENT_EXTRA` when it declares neither; a policy you pass wins over the class.
+- `create_typeddict_schema(typeddict_type, additional_constraints=None, *, extra=None)`: the functional form, returning the same `Schema`.
 - `Key(secret=False, alias=None, accept_canonical=True, forbidden=False, remove=False, inclusive=None, exclusive=None, required=None, description=None, msg=None)`: configure the marker a builder generates for an `Annotated` field, so a dataclass or `TypedDict` field carries the marker behavior (secret, alias, forbidden, remove, group membership, and the rest) without a hand-written dict schema. See the [dataclasses guide](/guides/dataclasses/).
 
 A field without a default is `Required`, one with a `default`/`default_factory`
@@ -510,6 +513,11 @@ a per-field validator with `All`.
 A type can carry its own validator, so it validates by more than `isinstance`:
 
 - `__probatio_validate__`: a classmethod a type can define to validate (and coerce) a value itself. Whenever that type is compiled as a bare schema, Probatio calls `Type.__probatio_validate__(value)` instead of an `isinstance` check and uses the return value. Works anywhere a type is used, including a hand-written `Schema(Type)`. See the [custom validators guide](/guides/custom-validators/).
+
+A callable (a function, a validator instance, or a class) can also tell the
+encoders what it validates to:
+
+- `__probatio_encode_as__`: an attribute holding a Probatio schema. `to_json_schema`, `to_openapi` and `to_field_list` render that schema in the callable's place, as if it were written there; a `custom_serializer` still runs first. Validation never reads it. See [describing a callable](/guides/json-schema/#describing-a-callable).
 
 ## Compile policy
 

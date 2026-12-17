@@ -231,7 +231,9 @@ class HexColor(_SafeValidator):
 class Match(_SafeValidator):
     """Require a string to match a regular expression."""
 
-    def __init__(self, pattern: typing.Any, msg: str | None = None) -> None:
+    def __init__(
+        self, pattern: re.Pattern[typing.Any] | str | bytes, msg: str | None = None
+    ) -> None:
         """Compile ``pattern`` (read its source as ``.pattern.pattern``).
 
         A ``str`` or ``bytes`` pattern is compiled now, so an invalid regular
@@ -277,29 +279,31 @@ class Match(_SafeValidator):
         return value
 
 
-def Lower(value: typing.Any) -> str:
+# The case and whitespace helpers name their parameter ``v``, as voluptuous does,
+# so a keyword call like ``Upper(v="x")`` ports over unchanged.
+def Lower(v: str) -> str:
     """Lower-case the value (coercing to a string first)."""
-    return str(value).lower()
+    return str(v).lower()
 
 
-def Upper(value: typing.Any) -> str:
+def Upper(v: str) -> str:
     """Upper-case the value (coercing to a string first)."""
-    return str(value).upper()
+    return str(v).upper()
 
 
-def Capitalize(value: typing.Any) -> str:
+def Capitalize(v: str) -> str:
     """Capitalize the value (coercing to a string first)."""
-    return str(value).capitalize()
+    return str(v).capitalize()
 
 
-def Title(value: typing.Any) -> str:
+def Title(v: str) -> str:
     """Title-case the value (coercing to a string first)."""
-    return str(value).title()
+    return str(v).title()
 
 
-def Strip(value: typing.Any) -> str:
+def Strip(v: str) -> str:
     """Strip surrounding whitespace (coercing to a string first)."""
-    return str(value).strip()
+    return str(v).strip()
 
 
 _EMAIL_LOCAL_CHARS = frozenset(
@@ -523,7 +527,7 @@ class Replace(_SafeValidator):
 
     def __init__(
         self,
-        pattern: typing.Any,
+        pattern: re.Pattern[str] | str,
         substitution: str,
         msg: str | None = None,
     ) -> None:

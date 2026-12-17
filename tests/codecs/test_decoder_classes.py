@@ -17,7 +17,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-import probatio.codecs.jsonschema as decoder_module
+import probatio.codecs.jsonschema._nodes as decoder_module
 from probatio import (
     All,
     EnsureList,
@@ -28,13 +28,15 @@ from probatio import (
     from_json_schema,
     from_openapi,
 )
-from probatio.codecs.jsonschema import (
+from probatio.codecs._shared import decoded_renderer
+from probatio.codecs.jsonschema import to_json_schema
+from probatio.codecs.jsonschema._encode import _JSON_SCHEMA_DIALECT
+from probatio.codecs.jsonschema._nodes import (
     _ContainsCount,
     _DeferredRef,
     _JsonConst,
     _Not,
     _WhenType,
-    to_json_schema,
 )
 from probatio.codecs.openapi import to_openapi
 
@@ -151,13 +153,57 @@ _CASES: dict[str, Case] = {
         decoder_module._JsonPrefixItems,
         {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
         {"type": "array", "maxItems": 1, "items": {}},
+        {"type": "array", "items": False, "prefixItems": [{"type": "integer"}]},
+        lossy_30=True,
+    ),
+    "prefixItems with a tail": Case(
         {
             "type": "array",
             "prefixItems": [{"type": "integer"}],
-            "items": False,
-            "maxItems": 1,
+            "items": {"type": "string"},
+            "maxItems": 3,
+        },
+        decoder_module._JsonPrefixItems,
+        {
+            "type": "array",
+            "items": {"type": "string"},
+            "prefixItems": [{"type": "integer"}],
+            "maxItems": 3,
+        },
+        {"type": "array", "maxItems": 3, "items": {}},
+        {
+            "type": "array",
+            "items": {"type": "string"},
+            "prefixItems": [{"type": "integer"}],
+            "maxItems": 3,
         },
         lossy_30=True,
+        probes=[[1, "a", "b"], [1, "a", 2], ["a"], [1, "a", "b", "c"]],
+    ),
+    "prefixItems with an open tail": Case(
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        decoder_module._JsonPrefixItems,
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        {"type": "array", "items": {}},
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        lossy_30=True,
+        probes=[[1, "a", None], ["a", 1]],
+    ),
+    "fractional multipleOf": Case(
+        {"type": "number", "multipleOf": 0.5},
+        decoder_module._JsonMultipleOf,
+        {"type": "number", "multipleOf": 0.5},
+        {"type": "number", "multipleOf": 0.5},
+        {"type": "number", "multipleOf": 0.5},
+        probes=[0.5, 1.5, 0.25, -2.5],
+    ),
+    "typeless fractional multipleOf": Case(
+        {"multipleOf": 0.25},
+        decoder_module._JsonMultipleOf,
+        {"multipleOf": 0.25},
+        {"multipleOf": 0.25},
+        {"multipleOf": 0.25},
+        probes=[0.75, 0.3],
     ),
     "typeless minLength": Case(
         {"minLength": 2},
@@ -230,8 +276,9 @@ _CASES: dict[str, Case] = {
 # A decoder class no case covers, and why. Keep this short: a new decoder class
 # belongs in ``_CASES``.
 _NOT_COVERED = {
-    # A recursive ``$ref`` renders open in every encoder until references are
-    # re-emitted as ``$ref`` (plan item 6.2).
+    # A ``$ref`` is no keyword of its own: ``to_json_schema`` writes it back as a
+    # reference to a definition under ``$defs`` (see ``hoisted_reference``), and
+    # ``to_openapi`` still renders it open, so no shared renderer has it.
     _DeferredRef,
 }
 
@@ -293,6 +340,34 @@ def test_every_decoder_class_has_a_case() -> None:
     covered = {case.covers for case in _CASES.values()}
 
     assert _decoder_classes() - _NOT_COVERED == covered
+
+
+def test_every_decoder_class_renders_through_one_shared_renderer() -> None:
+    """Both encoders find each decoder class in the one table ``_shared`` keeps."""
+    for decoder_class in _decoder_classes() - _NOT_COVERED:
+        assert decoded_renderer(object.__new__(decoder_class)) is not None
+
+    assert decoded_renderer(_DeferredRef("#")) is None
+
+
+def test_the_multiple_of_renderer_says_what_the_bounds_path_does() -> None:
+    """Rendered on its own, a fractional multipleOf reads as the encoders write it."""
+    node = decoder_module._JsonMultipleOf(0.5)
+    renderer = decoded_renderer(node)
+
+    assert renderer is not None
+    assert renderer(node, _JSON_SCHEMA_DIALECT) == to_json_schema(Schema(node))
+    assert renderer(node, _JSON_SCHEMA_DIALECT) == to_openapi(Schema(node))
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
+def test_a_decoded_pattern_renders_alike_in_every_encoder(version: str) -> None:
+    """The pattern check rejects a non-string, so every encoder keeps the type."""
+    schema = Schema(decoder_module._JsonPattern("a"))
+    expected = {"type": "string", "pattern": "a"}
+
+    assert to_json_schema(schema) == expected
+    assert to_openapi(schema, openapi_version=version) == expected
 
 
 @pytest.mark.parametrize("name", _CASES)
@@ -644,3 +719,43 @@ def test_scoped_keywords_that_disagree_twice_keep_every_branch(*, typed: bool) -
         except Invalid:
             accepted = False
         assert validator.is_valid(value) == accepted, value
+
+
+class _Guarded(type):
+    """A metaclass that refuses to show a class's MRO."""
+
+    def __getattribute__(cls, name: str) -> object:
+        """Raise for the MRO, which a naive class lookup would read."""
+        if name == "__mro__":
+            message = "not for you"
+            raise RuntimeError(message)
+
+        return super().__getattribute__(name)
+
+
+class _Unhashable(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _GuardedCallable(metaclass=_Guarded):
+    """A plain callable whose metaclass hides the MRO."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+class _UnhashableCallable(metaclass=_Unhashable):
+    """A plain callable whose class cannot be a dictionary key."""
+
+    def __call__(self, value: object) -> object:
+        """Hand the value back."""
+        return value
+
+
+@pytest.mark.parametrize("callable_class", [_GuardedCallable, _UnhashableCallable])
+def test_the_renderer_lookup_runs_no_metaclass_hook(callable_class: type) -> None:
+    """A caller's callable is looked up without its metaclass's hooks or hash."""
+    assert decoded_renderer(callable_class()) is None

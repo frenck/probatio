@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+import typing
 from typing import Any
 
 import pytest
 
 from probatio import (
     ALLOW_EXTRA,
+    PREVENT_EXTRA,
+    REMOVE_EXTRA,
     All,
     Coerce,
     Invalid,
@@ -194,6 +199,157 @@ def test_repr_mirrors_voluptuous_with_extra_and_required() -> None:
         "<Schema({'a': <class 'int'>}, extra=ALLOW_EXTRA, required=False) object at 0x"
     )
     assert rendered.endswith(">")
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        (int, TypeError),
+        (None, TypeError),
+        ("x", ValueError),
+    ],
+    ids=["class", "None", "not a number"],
+)
+def test_an_extra_no_policy_is_made_of_fails_where_it_is_written(
+    extra: Any, error: type[Exception]
+) -> None:
+    """``extra`` goes through ``int()`` at construction, raising what voluptuous raises."""
+    with pytest.raises(error):
+        Schema({"a": int}, extra=extra)
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [(int, TypeError), ("x", ValueError)],
+    ids=["class", "not a number"],
+)
+def test_extend_reads_extra_like_the_constructor(
+    extra: Any, error: type[Exception]
+) -> None:
+    """``extend`` refuses what the constructor refuses; its ``None`` means inherit."""
+    with pytest.raises(error):
+        Schema({"a": int}).extend({"b": int}, extra=extra)
+    assert Schema({"a": int}, extra=ALLOW_EXTRA).extend({}, extra=None).extra == 1
+
+
+def test_extend_compares_a_schema_extension_by_the_policy_extra_names() -> None:
+    """An ``ALLOW_EXTRA`` extension merges into a result built with ``extra="1"``."""
+    extension = Schema({"b": int}, extra=ALLOW_EXTRA)
+
+    extended = Schema({"a": int}).extend(extension, extra="1")
+
+    assert extended({"a": 1, "b": 2, "c": 3}) == {"a": 1, "b": 2, "c": 3}
+
+
+@pytest.mark.parametrize(
+    ("extra", "policy"),
+    [
+        (True, ALLOW_EXTRA),
+        (False, PREVENT_EXTRA),
+        ("1", ALLOW_EXTRA),
+        (2.7, REMOVE_EXTRA),
+        (5, 5),
+        (-1, -1),
+    ],
+)
+def test_extra_is_read_as_the_int_it_converts_to(extra: Any, policy: int) -> None:
+    """``True`` and ``"1"`` mean ``ALLOW_EXTRA``, and the schema keeps the int."""
+    schema = Schema({"a": int}, extra=extra)
+
+    assert schema.extra == policy
+    assert type(schema.extra) is int
+    assert Schema({"a": int}).extend({}, extra=extra).extra == policy
+
+
+@pytest.mark.parametrize("extra", [5, -1, "7"])
+def test_an_extra_naming_no_policy_rejects_unknown_keys(extra: Any) -> None:
+    """An int outside the three policies rejects an unknown key, like voluptuous."""
+    schema = Schema({"a": int}, extra=extra)
+
+    assert schema({"a": 1}) == {"a": 1}
+    with pytest.raises(MultipleInvalid):
+        schema({"a": 1, "b": 2})
+
+
+def test_an_extra_string_allows_unknown_keys_in_a_nested_mapping() -> None:
+    """``extra="1"`` reaches a nested mapping as the ``ALLOW_EXTRA`` it means."""
+    schema = Schema({"a": AnyOf({"x": int})}, extra="1")
+
+    assert schema({"a": {"x": 1, "y": 2}}) == {"a": {"x": 1, "y": 2}}
+
+
+def test_a_schema_can_be_parameterized_at_runtime() -> None:
+    """``Schema[int]`` subscripts at runtime and builds a plain ``Schema``."""
+    schema = Schema[int](int)
+
+    assert type(schema) is Schema
+    assert schema(5) == 5
+    with pytest.raises(MultipleInvalid):
+        schema("five")
+
+
+def test_a_generic_subclass_keeps_its_own_subscription() -> None:
+    """A Schema subclass with type parameters still counts and substitutes them."""
+
+    class Pair[First, Second](Schema[First]):
+        """Declare two parameters, only one of them the result."""
+
+    with pytest.raises(TypeError, match="Too many arguments"):
+        Pair[int, str, bytes]  # type: ignore[misc]
+
+    assert typing.get_args(Pair[int, str]) == (int, str)
+    assert Pair[int, typing.TypeVar("T")][str] == Pair[int, str]
+
+
+def test_a_parameterized_schema_reprs_and_compares_like_a_plain_one() -> None:
+    """The type argument leaves repr, str, and equality as they were."""
+    promised = Schema[int](int)
+    plain = Schema(int)
+
+    assert repr(promised).split(" object at ")[0] == repr(plain).split(" object at ")[0]
+    assert str(promised) == str(plain)
+    assert promised == plain
+
+
+def test_a_parameterized_schema_copies_and_pickles() -> None:
+    """copy, deepcopy, and a pickle round trip keep a parameterized schema working."""
+    schema = Schema[int](int)
+
+    for clone in (
+        copy.copy(schema),
+        copy.deepcopy(schema),
+        pickle.loads(pickle.dumps(schema)),  # noqa: S301 - our own bytes
+    ):
+        assert clone == schema
+        assert clone(5) == 5
+
+
+def test_a_parameterized_mapping_schema_validates_on_both_engines() -> None:
+    """A parameterized mapping schema validates interpreted, compiled, and nested."""
+    interpreted = Schema[dict[str, int]]({"port": int}, compile=False)
+    compiled = Schema[dict[str, int]]({"port": int}, compile=True)
+    outer = Schema({"server": interpreted})
+
+    assert interpreted({"port": 80}) == {"port": 80}
+    assert compiled({"port": 80}) == {"port": 80}
+    assert outer({"server": {"port": 80}}) == {"server": {"port": 80}}
+    with pytest.raises(MultipleInvalid):
+        compiled({"port": "eighty"})
+
+
+def test_a_subclass_of_a_parameterized_schema_validates() -> None:
+    """A class deriving from ``Schema[int]`` is a working Schema subclass."""
+
+    class ConfigSchema(Schema[dict[str, Any]]):
+        """Promise a dict, through the class rather than the instance."""
+
+    schema = ConfigSchema({"port": int})
+    extended = schema.extend({"host": str})
+
+    assert isinstance(schema, Schema)
+    assert schema({"port": 80}) == {"port": 80}
+    assert type(extended) is ConfigSchema
+    assert extended({"port": 80, "host": "a"}) == {"port": 80, "host": "a"}
 
 
 def test_composed_schema_matches_the_inline_form() -> None:

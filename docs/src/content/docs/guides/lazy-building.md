@@ -74,15 +74,15 @@ schema({"resource": "sensor.sun"})  # compiles now, then validates
 
 ## What defers, and what does not
 
-Only a plain top-level `Schema` defers. Anything whose compiled form is needed at
-construction builds eagerly, even under `LAZY`, so laziness never leaves a
-half-built schema anywhere it would be read:
+A top-level `Schema` defers, and so does a `Schema` subclass. Anything whose
+compiled form is needed at construction builds eagerly, even under `LAZY`, so
+laziness never leaves a half-built schema anywhere it would be read:
 
 - A **combinator branch** (`Any(...)`, `All(...)`) compiles its branches when the
   combinator is built.
-- A **`DataclassSchema` or `TypedDictSchema`** builds at construction, since it
-  wires field validation (and, for a dataclass, instance construction) together
-  then.
+- A **`DataclassSchema`** builds at construction, since it wires field validation
+  and instance construction together then. A `TypedDictSchema` defers like any
+  other schema.
 - A nested schema reused as a value builds when its parent is first validated.
 - An explicit `compile=` request, or `Schema.compile()`, builds now.
 
@@ -109,10 +109,16 @@ A schema reads its `extra` and `required` settings when it builds. Under `EAGER`
 that is construction, so reassigning `schema.extra` afterwards changes nothing.
 Under `LAZY` a plain top-level `Schema` waits for its first validation to build,
 and a reassignment made before it still takes effect; one made after it does
-not. A `Schema` subclass and the branches inside a combinator build at
-construction even under `LAZY`, so for them a reassignment never takes effect. That window is not
-something to plan around (an explicit `compile=` and `.compile()` close it
-early), so build a new schema with the settings you want instead. voluptuous
+not. A `Schema` subclass waits too, but builds from the `schema`, `required` and
+`extra` it held when `Schema.__init__` returned, so a reassignment never takes
+effect, just as under `EAGER`. That matters for a subclass that compiles a
+prepared declaration and then puts the declared form back on `schema` for
+introspection. What it keeps is the declaration itself, not a copy: editing that
+mapping in place before the first validation still shows, as it does for a plain
+`Schema`, where under `EAGER` it would not. The branches inside a combinator build at construction even
+under `LAZY`, so for them a reassignment never takes effect either. That window
+is not something to plan around (an explicit `compile=` and `.compile()` close
+it early), so build a new schema with the settings you want instead. voluptuous
 reads `extra` on every validation, so this is a documented
 [deviation](/reference/compatibility-matrix/#intentional-deviations) either way.
 

@@ -23,6 +23,7 @@ an ``AUTO`` schema: unbuilt, counting, and compiled. Run it with
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -205,3 +206,21 @@ def _pin_lazy_auto_lane(request: pytest.FixtureRequest) -> Iterator[None]:
     finally:
         set_build_policy(build_policy)
         probatio.schema._AUTO_COMPILE_THRESHOLD = threshold
+
+
+# Python's default limit on turning an integer into decimal text. Tests that
+# render an integer past it (``10**5000``) expect the hex fallback, which only
+# runs while the limit holds; ``PYTHONINTMAXSTRDIGITS`` or ``-X
+# int_max_str_digits`` would otherwise change what they see.
+_INT_MAX_STR_DIGITS = 4300
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _pin_int_max_str_digits() -> Iterator[None]:
+    """Run the suite under Python's default integer digit limit."""
+    original = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(_INT_MAX_STR_DIGITS)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(original)

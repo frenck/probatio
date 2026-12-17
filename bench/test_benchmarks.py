@@ -25,10 +25,11 @@ Instead:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 import probatio
-from probatio._codegen import compile_mapping
+from probatio._codegen import _is_plain_dict_subclass, compile_mapping
 
 
 def _is_compiled(schema: probatio.Schema) -> bool:
@@ -179,6 +180,101 @@ def test_validate_in_miss(benchmark: Any) -> None:
     assert benchmark(run) is True
 
 
+class _LightAttr(StrEnum):
+    """Service field names as a ``StrEnum``, the way Home Assistant now spells them."""
+
+    BRIGHTNESS = "brightness"
+    BRIGHTNESS_PCT = "brightness_pct"
+    BRIGHTNESS_STEP = "brightness_step"
+    COLOR_TEMP_KELVIN = "color_temp_kelvin"
+    RGB_COLOR = "rgb_color"
+    TRANSITION = "transition"
+    FLASH = "flash"
+    EFFECT = "effect"
+
+
+def _entity_service_schema(**kwargs: Any) -> probatio.Schema:
+    """An entity service schema shaped like Home Assistant's ``light.turn_on``.
+
+    Every entity service schema carries ``Remove("metadata")``, its field names are
+    ``StrEnum`` members, and the brightness and color fields are each an
+    ``Exclusive`` group.
+    """
+    return probatio.Schema(
+        {
+            probatio.Optional("entity_id"): [str],
+            probatio.Optional("device_id"): [str],
+            probatio.Optional("area_id"): [str],
+            probatio.Remove("metadata"): dict,
+            probatio.Exclusive(_LightAttr.BRIGHTNESS, "brightness"): probatio.All(
+                probatio.Coerce(int), probatio.Range(min=0, max=255)
+            ),
+            probatio.Exclusive(_LightAttr.BRIGHTNESS_PCT, "brightness"): probatio.All(
+                probatio.Coerce(float), probatio.Range(min=0, max=100)
+            ),
+            probatio.Exclusive(_LightAttr.BRIGHTNESS_STEP, "brightness"): probatio.All(
+                probatio.Coerce(int), probatio.Range(min=-255, max=255)
+            ),
+            probatio.Exclusive(_LightAttr.COLOR_TEMP_KELVIN, "color"): probatio.All(
+                probatio.Coerce(int), probatio.Range(min=1)
+            ),
+            probatio.Exclusive(_LightAttr.RGB_COLOR, "color"): [
+                probatio.All(probatio.Coerce(int), probatio.Range(min=0, max=255))
+            ],
+            probatio.Optional(_LightAttr.TRANSITION): probatio.All(
+                probatio.Coerce(float), probatio.Range(min=0, max=6553)
+            ),
+            probatio.Optional(_LightAttr.FLASH): probatio.In(["short", "long"]),
+            probatio.Optional(_LightAttr.EFFECT): str,
+        },
+        **kwargs,
+    )
+
+
+def _entity_service_auto_schema() -> probatio.Schema:
+    """The entity service schema, built and warmed under ``AUTO``, as Core runs it."""
+    previous = probatio.get_compile_policy()
+    probatio.set_compile_policy(probatio.CompilePolicy.AUTO)
+    try:
+        schema = _entity_service_schema()
+        for _ in range(200):  # past the AUTO threshold, so the engine is steady
+            schema(ENTITY_SERVICE_PAYLOAD)
+    finally:
+        probatio.set_compile_policy(previous)
+    return schema
+
+
+ENTITY_SERVICE_PAYLOAD = {
+    "entity_id": ["light.kitchen", "light.hallway"],
+    "metadata": {"source": "automation"},
+    "brightness_pct": 50,
+    "color_temp_kelvin": 3000,
+    "transition": 2,
+}
+ENTITY_SERVICE_RESULT = {
+    "entity_id": ["light.kitchen", "light.hallway"],
+    "brightness_pct": 50.0,
+    "color_temp_kelvin": 3000,
+    "transition": 2.0,
+}
+ENTITY_SERVICE = _entity_service_schema(compile=False)
+ENTITY_SERVICE_AUTO = _entity_service_auto_schema()
+
+
+def test_validate_entity_service(benchmark: Any) -> None:
+    """Validate a ``light.turn_on`` style service call (interpreted)."""
+    result = benchmark(ENTITY_SERVICE, ENTITY_SERVICE_PAYLOAD)
+    # Assert the metadata was dropped and the values coerced, so the benchmark
+    # cannot look faster by skipping either.
+    assert result == ENTITY_SERVICE_RESULT
+
+
+def test_validate_entity_service_auto(benchmark: Any) -> None:
+    """Validate the same service call under ``AUTO``, past the compile threshold."""
+    result = benchmark(ENTITY_SERVICE_AUTO, ENTITY_SERVICE_PAYLOAD)
+    assert result == ENTITY_SERVICE_RESULT
+
+
 def test_validate_exclusive_group(benchmark: Any) -> None:
     """Validate a mapping carrying an exclusive group (the group post-pass)."""
     schema = probatio.Schema(
@@ -286,6 +382,26 @@ def test_validate_nested(benchmark: Any) -> None:
 def test_validate_nested_compiled(benchmark: Any) -> None:
     """Validate the nested mapping through the generated top-level validator."""
     result = benchmark(NESTED_COMPILED, NESTED_PAYLOAD)
+    assert result["data"]["brightness"] == 200
+
+
+class _YamlMapping(dict[Any, Any]):
+    """A dict subclass that overrides nothing, the way a YAML loader hands one out."""
+
+
+# The nested payload as a YAML loader returns it: every mapping, the nested one
+# included, is a plain dict subclass. The generated code serves those too, and the
+# result keeps the subclass, so this tracks that path against the plain-dict one.
+NESTED_YAML_PAYLOAD = _YamlMapping(
+    entity_id="light.kitchen",
+    data=_YamlMapping(brightness="200", rgb=[255, 0, 0]),
+)
+
+
+def test_validate_nested_dict_subclass_compiled(benchmark: Any) -> None:
+    """Validate the nested mapping, given as dict subclasses, through generated code."""
+    result = benchmark(NESTED_COMPILED, NESTED_YAML_PAYLOAD)
+    assert type(result["data"]) is _YamlMapping
     assert result["data"]["brightness"] == 200
 
 
@@ -416,13 +532,63 @@ def test_validate_dataclass_compiled(benchmark: Any) -> None:
     assert result.port == 443
 
 
+@dataclass
+class _Reading:
+    """A unit/value pair, the nested leaf of a dataclass tree."""
+
+    unit: str
+    value: float
+
+
+@dataclass
+class _Device:
+    """A dataclass holding nested dataclasses: the shape an API response has.
+
+    Compiling the outer dataclass compiles the nested schemas with it, so this is
+    where a regression in that recursion shows up; the flat ``_Service`` above
+    cannot see one.
+    """
+
+    name: str
+    power: _Reading
+    voltage: _Reading
+    current: _Reading | None = None
+
+
+DEVICE = probatio.DataclassSchema(_Device, compile=False)
+DEVICE_COMPILED = probatio.DataclassSchema(_Device).compile()
+DEVICE_PAYLOAD = {
+    "name": "inverter",
+    "power": {"unit": "W", "value": 300.0},
+    "voltage": {"unit": "V", "value": 230.1},
+    "current": {"unit": "A", "value": 1.3},
+}
+
+
+def test_validate_dataclass_tree(benchmark: Any) -> None:
+    """Validate and construct a dataclass with nested dataclasses (interpreted)."""
+    result = benchmark(DEVICE, DEVICE_PAYLOAD)
+    assert result.power.value == 300.0
+
+
+def test_validate_dataclass_tree_compiled(benchmark: Any) -> None:
+    """Validate and construct a dataclass tree, every level through generated code."""
+    result = benchmark(DEVICE_COMPILED, DEVICE_PAYLOAD)
+    assert result.power.value == 300.0
+
+
 def test_compiled_benchmarks_use_the_generated_validator() -> None:
     """Guard: every ``*_compiled`` benchmark really measures generated code."""
     assert _is_compiled(CONFIG_COMPILED)
     assert _is_compiled(LEAF_HEAVY_COMPILED)
     assert _is_compiled(NESTED_COMPILED)
     assert _is_compiled(SERVICE_COMPILED)
+    assert _is_compiled(DEVICE_COMPILED)
     assert _is_compiled(LIST_COMPILED)
+    assert _is_compiled(ENTITY_SERVICE_AUTO)
+    # The subclass benchmark only measures generated code if its payload type
+    # qualifies; one that does not would quietly measure the engine instead.
+    assert _is_plain_dict_subclass(_YamlMapping)
 
 
 def _combinator_schema() -> dict[Any, Any]:
