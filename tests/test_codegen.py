@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, make_dataclass
 from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, TypedDict
 from typing import Any as TypingAny
 
 import pytest
@@ -1516,6 +1516,101 @@ def test_failing_deep_dataclass_chain_reruns_the_leaf_once(depth: int) -> None:
         schema(data)
 
     assert calls == 2
+
+
+class _RaisingEquality:
+    """A value whose comparison raises, which ``In`` reports as a miss."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        """Refuse every comparison."""
+        message = "cannot compare"
+        raise ValueError(message)
+
+
+class _ItemsDisagree(dict):  # type: ignore[type-arg]
+    """A dict whose ``items()`` disagrees with its lookups, as the engine reads it."""
+
+    def items(self) -> list[tuple[object, object]]:  # type: ignore[override]
+        """Report every key with the value 2, whatever is stored under it."""
+        return [(key, 2) for key in self]
+
+
+@dataclass
+class _Choice:
+    """A dataclass with a literal field."""
+
+    pick: Literal["ok"]
+
+
+@dataclass
+class _Amount:
+    """A dataclass with one int field."""
+
+    amount: int
+
+
+@dataclass(eq=False)
+class _AmountDict(dict):  # type: ignore[type-arg]
+    """A dataclass that is also a dict, so an instance passes a dict check."""
+
+    amount: int
+
+
+@dataclass
+class _HoldsChoice:
+    """Holds a nested ``_Choice``."""
+
+    inner: _Choice
+
+
+@dataclass
+class _HoldsAmount:
+    """Holds a nested ``_Amount``."""
+
+    inner: _Amount
+
+
+@dataclass
+class _HoldsAmountDict:
+    """Holds a nested ``_AmountDict``."""
+
+    inner: _AmountDict
+
+
+def _amount_dict_instance() -> _AmountDict:
+    """Build an ``_AmountDict`` whose field and dict entry disagree."""
+    instance = _AmountDict(amount=2)
+    instance["amount"] = 1
+    return instance
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "value"),
+    [
+        pytest.param(
+            _HoldsChoice, _Choice, {"pick": _RaisingEquality()}, id="raising_eq"
+        ),
+        pytest.param(
+            _HoldsAmount, _Amount, _ItemsDisagree(amount=1), id="items_differ"
+        ),
+        pytest.param(
+            _HoldsAmountDict, _AmountDict, _amount_dict_instance(), id="dict_instance"
+        ),
+    ],
+)
+@pytest.mark.parametrize("position", ["outer", "nested"])
+def test_compiled_dataclass_defers_what_its_generated_code_cannot_read(
+    outer: type, inner: type, value: object, position: str
+) -> None:
+    """A compiled dataclass, outer or nested, matches the engine on odd inputs."""
+    cls, data = (outer, {"inner": value}) if position == "nested" else (inner, value)
+    interpreted = DataclassSchema(cls, compile=False)
+    compiled = DataclassSchema(cls, compile=True).compile()
+    assert _is_compiled(compiled)
+
+    assert _outcome(compiled, data) == _outcome(interpreted, data)
 
 
 class _Label:
@@ -3051,6 +3146,31 @@ def test_generated_dataclass_ignores_a_swapped_inner_schema() -> None:
     for data in ({"x": 1}, {"x": "s"}):
         assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
     assert compiled({"x": 1}) == _DeclaredPoint(x=1)
+
+
+@dataclass
+class _HoldsDeclaredPoint:
+    """Holds a nested ``_DeclaredPoint``, so it is reached through a twin."""
+
+    point: _DeclaredPoint
+
+
+def test_generated_twin_ignores_a_swapped_inner_schema() -> None:
+    """A nested dataclass's twin generates from the mapping it built, too."""
+    interpreted = DataclassSchema(_HoldsDeclaredPoint, compile=False)
+    compiled = DataclassSchema(_HoldsDeclaredPoint, compile=True)
+    for schema in (interpreted, compiled):
+        nested = _field_schema(schema, "point")
+        nested.schema.validators[0] = Schema({"x": str})
+        nested.schema.validators[1] = DataclassSchema(_OtherPoint).schema.validators[1]
+
+    compiled.compile()
+
+    assert _is_compiled(compiled)
+    assert _field_schema(compiled, "point")._generated_twin() is not None
+    for data in ({"point": {"x": 1}}, {"point": {"x": "s"}}):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+    assert compiled({"point": {"x": 1}}) == _HoldsDeclaredPoint(_DeclaredPoint(x=1))
 
 
 def test_generated_dataclass_ignores_a_subclass_reassigning_its_declaration() -> None:

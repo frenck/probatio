@@ -1992,6 +1992,16 @@ def _install_fused_interpreted(schema: _FusedDataclassSchema[TypingAny]) -> None
     # in place before the fused engine replaces the interpreted one.
     schema._ensure_built()  # noqa: SLF001
     inner, constructor = schema.schema.validators
+
+    # What code generation compiles from, taken from the build, as the fused
+    # engine is. ``schema`` is a public attribute a caller (or a subclass) may
+    # change later, and the interpreted engine never sees that change, so neither
+    # may the generated code: not the schema's own, and not its twin.
+    schema._generation_source = (  # noqa: SLF001
+        inner._compiled,  # noqa: SLF001
+        constructor.dataclass_type,
+    )
+
     if inner._uses_self:  # noqa: SLF001
         return
     fused = _fuse_validate_and_construct(inner._compiled, constructor)  # noqa: SLF001
@@ -2283,6 +2293,10 @@ class _FusedDataclassSchema[ResultT](Schema[ResultT]):
     # for a ``Self``-using dataclass, which keeps the combinator tower.
     _fused_engine: CompiledSchema
 
+    # Set by ``_install_fused_interpreted`` too: the inner mapping validator and
+    # the dataclass type the engine was built from, which code generation uses.
+    _generation_source: tuple[TypingAny, type]
+
     def _generate(self, fallback: CompiledSchema) -> CompiledSchema | None:
         """Generate the fused validate-and-construct function, or ``None``.
 
@@ -2295,15 +2309,14 @@ class _FusedDataclassSchema[ResultT](Schema[ResultT]):
         generated (``compile_mapping`` returns ``None``), since the constructor
         would reject the unknown keys the mapping keeps.
         """
-        inner, constructor = self.schema.validators
-        mapping = inner._compiled  # noqa: SLF001
+        mapping, dataclass_type = self._generation_source
         if not isinstance(
             mapping, _MappingValidator
         ):  # pragma: no cover - the inner schema is always a mapping
             return None
         return compile_mapping(
             mapping,
-            construct=constructor.dataclass_type,
+            construct=dataclass_type,
             fallback=fallback,
             nested=True,
         )
@@ -2366,15 +2379,6 @@ class DataclassSchema[DataclassT](_FusedDataclassSchema[DataclassT]):
         # ``create_dataclass_schema`` has already compiled every field above, so
         # deferring the thin ``All`` around them would save next to nothing.
         _install_fused_interpreted(self)
-
-        # What code generation compiles from, taken from the build, as the fused
-        # engine was. ``schema`` is a public attribute a caller (or a subclass) may
-        # change later, and the interpreted engine never sees that change.
-        inner, constructor = self.schema.validators
-        self._generation_source: tuple[TypingAny, type] = (
-            inner._compiled,  # noqa: SLF001
-            constructor.dataclass_type,
-        )
 
     def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
         """Refuse to extend: a ``DataclassSchema`` is built from a type, not a mapping.

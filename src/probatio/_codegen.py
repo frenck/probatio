@@ -597,19 +597,19 @@ def _emit_membership(name: str) -> list[str]:
 
     A value not in ``name`` bails to the interpreted engine, which reports the real
     "not a valid option" error. ``name`` is either the live ``In`` container or the
-    frozenset of an all-literal ``Any``. An unhashable value (a list, a dict) raises
-    ``TypeError`` from ``in`` against a set, and a value whose comparison overflows (a
-    ``decimal.InvalidOperation``, an ``ArithmeticError``) raises that; the interpreted
-    ``In`` catches both and reports a miss, so the inline form catches both too and
-    bails rather than letting either crash or leak.
+    frozenset of an all-literal ``Any``. ``in`` can raise for a value it cannot test:
+    ``TypeError`` for an unhashable value against a set, an ``ArithmeticError`` for a
+    comparison that overflows, or whatever a value's own ``__eq__`` raises. The
+    interpreted ``In`` turns any of those into an ``Invalid``, so the inline form bails
+    on all of them and lets the engine report it, rather than leaking the exception.
     """
-    # The inner ``raise _Bail`` is not caught by the ``except`` (``_Bail`` is
-    # neither error); testing inline avoids a ``_hit`` store-and-load per check.
+    # ``_Bail`` is an ``Exception`` too, so the inner one is caught and raised again
+    # as itself; testing inline avoids a ``_hit`` store-and-load per check.
     return [
         "        try:",
         f"            if _v not in {name}:",
         "                raise _Bail",
-        "        except (TypeError, ArithmeticError):",
+        "        except Exception:",
         "            raise _Bail",
     ]
 
@@ -1255,10 +1255,24 @@ def compile_mapping(
             f"        out = {seed}",
         ]
     else:
-        # The fused constructor path builds no out dict; just guard the type.
+        # The fused constructor path builds no out dict. It reads the fields by key,
+        # where the engine reads ``items()``, so it takes an exact dict, and a dict
+        # subclass only if it overrides nothing either side observes, the same gate
+        # as above. Anything else goes to the fused engine: a foreign type, a dict
+        # subclass that overrides one, and an existing instance of the dataclass
+        # (one that is also a dict included), which the engine passes through as is.
+        namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
+        namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
         prologue = [
-            "    if type(data) is not dict and not isinstance(data, dict):",
-            "        return _interpreted(data)",
+            "    if type(data) is not dict:",
+            "        _cls = type(data)",
+            "        if (",
+            "            not isinstance(data, dict)",
+            "            or isinstance(data, _Type)",
+            "            or (id(_cls) not in _plain_ids",
+            "                and not _is_plain_dict_subclass(_cls))",
+            "        ):",
+            "            return _interpreted(data)",
         ]
 
     # The field and extra-key lines are emitted at the function-body indent; they go
