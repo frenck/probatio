@@ -1281,9 +1281,9 @@ def test_compiled_dataclass_calls_the_twins_of_its_nested_dataclasses(
     bound = compiled._compiled.__globals__
     assert {"_g0", "_g1", "_g2s", "_c3", "_c4", "_c5"} <= set(bound)
     direct = _field_schema(compiled, "direct")
-    assert direct.__probatio_twin__() is bound["_g0"]
+    assert direct._generated_twin() is bound["_g0"]
     assert direct._compiled is direct._fused_engine
-    assert _OWN_UNIT.__probatio_twin__() is None
+    assert _OWN_UNIT._generated_twin() is None
     assert not _is_compiled(_OWN_UNIT)
 
     assert _outcome(interpreted, data) == _outcome(compiled, data)
@@ -1328,7 +1328,7 @@ def test_top_level_list_of_dataclasses_calls_the_twin() -> None:
     interpreted = Schema([create_dataclass_schema(_Unit)], compile=False)
     compiled = Schema([element], compile=True).compile()
     assert _is_compiled(compiled)
-    assert compiled._compiled.__globals__["_g0s"] is element.__probatio_twin__()
+    assert compiled._compiled.__globals__["_g0s"] is element._generated_twin()
 
     for data in ([_UNIT, _UNIT], [_UNIT, {"unit": "W", "value": "x"}], []):
         assert _outcome(interpreted, data) == _outcome(compiled, data)
@@ -1359,7 +1359,7 @@ def test_nested_dataclass_the_generator_cannot_handle_stays_a_schema_call() -> N
     assert "_g0" not in bound
     inner = _field_schema(compiled, "inner")
     assert inner.__dict__["_twin"] is None
-    assert inner.__probatio_twin__() is None
+    assert inner._generated_twin() is None
 
     for data in ({"inner": {"Unit": "W"}}, {"inner": {"Unit": 1}}):
         assert _outcome(interpreted, data) == _outcome(compiled, data)
@@ -1387,7 +1387,7 @@ def test_self_using_nested_dataclass_has_no_twin() -> None:
 
     node = _field_schema(compiled, "node")
     assert "_fused_engine" not in node.__dict__
-    assert node.__probatio_twin__() is None
+    assert node._generated_twin() is None
 
     good = {"node": {"name": "a", "child": {"name": "b", "child": None}}}
     bad = {"node": {"name": "a", "child": {"name": 1, "child": None}}}
@@ -1487,6 +1487,35 @@ def test_failing_deep_acyclic_tree_does_not_cost_exponential_time() -> None:
     assert time.perf_counter() - start < 1.0
     assert outcome[0] == "err"
     assert outcome == _outcome(interpreted, data)
+
+
+@pytest.mark.parametrize("depth", [2, 8, 32])
+def test_failing_deep_dataclass_chain_reruns_the_leaf_once(depth: int) -> None:
+    """A failing leaf under nested twins runs once generated and once interpreted."""
+    # Counting calls instead of timing keeps this exact on a loaded CI runner. A
+    # twin that reran its own interpreted engine on a failure would run the leaf
+    # validator once per level above it, a failure cost quadratic in the depth.
+    calls = 0
+
+    def count(value: object) -> object:
+        nonlocal calls
+        calls += 1
+        return value
+
+    cls = make_dataclass("Level0", [("value", Annotated[int, count])])
+    for index in range(1, depth):
+        cls = make_dataclass(f"Level{index}", [("child", cls)])
+    data: dict[str, object] = {"value": "bottom"}
+    for _ in range(1, depth):
+        data = {"child": data}
+
+    schema = DataclassSchema(cls, compile=True).compile()
+    assert _is_compiled(schema)
+
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        schema(data)
+
+    assert calls == 2
 
 
 class _Label:

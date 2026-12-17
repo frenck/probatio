@@ -67,10 +67,18 @@ schema = Schema({Required("name"): str, Optional("age"): int}).compile()
 
 `DataclassSchema` and `TypedDictSchema` take the same flag, and they are the
 clearest win: compiling fuses field validation and object construction into one
-function with no intermediate dict. A nested dataclass field compiles along with
-the dataclass that holds it, so a tree of dataclasses (an API response, say)
-generates all the way down, and the flag covers the whole tree: `compile=False`
-on the outer dataclass keeps every nested one interpreted too.
+function with no intermediate dict.
+
+A nested dataclass compiles along with the dataclass that holds it when the field
+is the dataclass itself (`Inner`), an optional one (`Inner | None`), or a list of
+them (`list[Inner]`). A tree of dataclasses built from those (an API response,
+say) runs generated from top to bottom. A nested dataclass reached any other way
+stays interpreted: a union member (`Inner | Other`), a dict value
+(`dict[str, Inner]`), a tuple element, an optional list (`list[Inner] | None`),
+or a reference back to a dataclass that holds it (a recursive dataclass). The
+flag of the outer dataclass decides for its nested dataclasses: `compile=False`
+keeps them interpreted too. A nested TypedDict is its own schema and follows the
+process policy instead.
 
 ```python
 from dataclasses import dataclass

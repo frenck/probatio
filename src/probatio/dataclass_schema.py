@@ -2263,19 +2263,20 @@ class _FusedDataclassSchema[ResultT](Schema[ResultT]):
     place; it never arms and never swaps that engine for generated code.
 
     Generated code reaches it another way. A compiling schema that holds one asks
-    for its *twin* (``__probatio_twin__``): one generated function that validates
-    the mapping and constructs the instance, bailing to the fused engine. The
-    generated outer calls the twin directly, and the twin calls the twins of the
-    dataclasses nested under it, so a tree runs generated all the way down.
+    for its *twin* (``_generated_twin``): one generated function that validates
+    the mapping and constructs the instance. The generated outer calls the twin
+    directly, and the twin calls the twins of the dataclasses nested under it, so
+    a tree runs generated down to where the generator stops.
 
-    Keeping the two apart is what bounds a failing validation. A generated
-    validator that hits a failure reruns its interpreted engine to report it, and
-    that engine calls the nested schemas, not their twins, so the rerun is
-    interpreted from there down. If compiling swapped a nested schema's own engine
-    instead, the rerun would enter generated code again at every level, each level
-    would double the work, and rejecting a value deep in a tree would cost time
-    exponential in the tree's depth. Nested plain mappings are generated the same
-    way, for the same reason (``_maybe_compile_nested``).
+    Keeping the two apart is what bounds a failing validation. A twin does not
+    report its own failures: it bails, and the bail travels up to the outermost
+    generated function, which reruns its interpreted engine once. That engine
+    calls the nested schemas, not their twins, so the rerun is interpreted all the
+    way down and a failure costs one interpreted run however deep it sits. If a
+    twin reran its own engine instead, every level would repeat the work of the
+    levels below it (quadratic in the depth), and if compiling swapped a nested
+    schema's own engine, every level would double it (exponential). Nested plain
+    mappings are generated the same way (``_maybe_compile_nested``).
     """
 
     # Set by ``_install_fused_interpreted``: the interpreted fused engine. Absent
@@ -2288,8 +2289,9 @@ class _FusedDataclassSchema[ResultT](Schema[ResultT]):
         The schema is ``All(inner_mapping, _Constructor)``. The inner mapping is
         compiled with each validated field splatted straight into the dataclass,
         so neither the generic mapping loop nor the constructor's
-        dict-comprehension runs. Any failure bails to ``fallback``, which
-        validates and constructs the same way. An ``ALLOW_EXTRA`` dataclass is not
+        dict-comprehension runs. Any failure is passed up to the generated caller
+        as a bail; only data that is not a dict (usually an instance, which it
+        passes through) goes to ``fallback``. An ``ALLOW_EXTRA`` dataclass is not
         generated (``compile_mapping`` returns ``None``), since the constructor
         would reject the unknown keys the mapping keeps.
         """
@@ -2300,16 +2302,20 @@ class _FusedDataclassSchema[ResultT](Schema[ResultT]):
         ):  # pragma: no cover - the inner schema is always a mapping
             return None
         return compile_mapping(
-            mapping, construct=constructor.dataclass_type, fallback=fallback
+            mapping,
+            construct=constructor.dataclass_type,
+            fallback=fallback,
+            nested=True,
         )
 
-    def __probatio_twin__(self) -> CompiledSchema | None:
+    def _generated_twin(self) -> CompiledSchema | None:
         """Return the generated twin, generating it on first request, or ``None``.
 
         The code generator asks for this when a schema it is compiling holds this
         one as a field's value, and calls the twin in place of the schema. ``None``
         (a shape the generator does not handle, or a ``Self``-using dataclass with
-        no fused engine to bail to) is remembered too, so it is decided once.
+        no fused engine to hand an instance to) is remembered too, so it is decided
+        once.
         """
         twin: CompiledSchema | None = self.__dict__.get("_twin", _UNSET)
         if twin is _UNSET:
@@ -2461,7 +2467,7 @@ class DataclassSchema[DataclassT](_FusedDataclassSchema[DataclassT]):
         generated_before.add(generated)
         return generated
 
-    def __probatio_twin__(self) -> None:
+    def _generated_twin(self) -> None:
         """Offer no twin: a ``DataclassSchema`` compiles itself, by its own flag.
 
         One a caller placed inside another schema (in an ``Annotated``, say) keeps

@@ -806,17 +806,18 @@ def _emitter_for(schema: Any) -> _Emitter | None:
 def _inline_twin(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
     """Inline a call to a nested schema's generated twin, or ``None``.
 
-    A schema that can be generated on the side says so with ``__probatio_twin__``
+    A schema that can be generated on the side says so with ``_generated_twin``
     (a nested dataclass schema does): it returns one function that validates and
-    builds the value, bailing to the schema's own interpreted engine. Calling the
-    twin here, instead of the schema, keeps generated code calling generated code
-    all the way down while the schema itself stays interpreted. That split is what
-    bounds a failure: this function's own bail-out reruns the interpreted engine,
-    which calls the nested *schema*, so the rerun never re-enters generated code.
-    The protocol is read from the type, so an object that answers any attribute
-    lookup (a mock) is not mistaken for one.
+    builds the value, and passes a bail up to the function calling it, like a
+    nested mapping does. Calling the twin here, instead of the schema, keeps
+    generated code calling generated code all the way down while the schema itself
+    stays interpreted. That split is what bounds a failure: only the outermost
+    function reruns its interpreted engine, which calls the nested *schema*, so the
+    rerun never re-enters generated code and a failure costs one interpreted run,
+    however deep it sits. The hook is read from the type, so an object that
+    answers any attribute lookup (a mock) is not mistaken for one.
     """
-    make_twin = getattr(type(schema), "__probatio_twin__", None)
+    make_twin = getattr(type(schema), "_generated_twin", None)
     twin = None if make_twin is None else make_twin(schema)
     if twin is None:
         return None
@@ -1181,12 +1182,15 @@ def compile_mapping(
     keys the constructor would reject) is not generated.
 
     ``nested`` marks a mapping generated as a value inside another generated mapping,
-    which is the only caller of the result. On a bail, or on data it leaves to the
-    engine (anything but a dict or a plain dict subclass), it raises ``_Bail``
-    instead of running its own interpreted validator. When the data is invalid, the
-    enclosing function bails as well and re-validates this subtree anyway, so an
-    interpreted run here would be thrown away, once per level of nesting: a failure
-    cost that grows with the square of the depth. The price is paid by a value the
+    or a dataclass twin, which is the only caller of the result. On a bail, or on
+    data it leaves to the engine (anything but a dict or a plain dict subclass), it
+    raises ``_Bail`` instead of running its own interpreted validator. A twin is the
+    exception for data that is not a dict: that is usually an instance of the
+    dataclass, which ``fallback`` passes straight through, so it still goes there
+    rather than taking the whole tree off the generated path. When the data is
+    invalid, the enclosing function bails as well and re-validates this subtree
+    anyway, so an interpreted run here would be thrown away, once per level of
+    nesting: a failure cost that grows with the square of the depth. The price is paid by a value the
     generated code only defers on (a float for ``Coerce(int)``, say): the engine
     accepts it, but the whole tree now takes the interpreted run, not just this
     mapping, which also calls the validators of the enclosing mappings a second
@@ -1304,12 +1308,6 @@ def compile_mapping(
         ]
     else:
         tail = ["        return out"]
-    # The fallback runs after the ``try``, never inside an ``except``: an error
-    # the interpreted engine raises there would carry the internal ``_Bail``, or
-    # the constructor's exception, as its ``__context__``. That shows in every
-    # traceback, and keeps the input alive for as long as the error is. A nested
-    # mapping is never constructed, and leaves the fallback to its caller.
-    fallback_lines = [] if nested else ["    return _interpreted(data)"]
     lines = [
         "def _validate(data):",
         *prologue,
@@ -1319,10 +1317,27 @@ def compile_mapping(
         "        raise" if nested else "        pass",
         "    else:",
         *tail,
-        *fallback_lines,
+        *_fallback_lines(nested=nested, constructing=constructing),
     ]
 
     return define_function("\n".join(lines), namespace, "_validate")
+
+
+def _fallback_lines(*, nested: bool, constructing: bool) -> list[str]:
+    """Return the lines a generated mapping runs once its fast path has given up.
+
+    They run after the ``try``, never inside an ``except``: an error the
+    interpreted engine raises there would carry the internal ``_Bail``, or the
+    constructor's exception, as its ``__context__``. That shows in every traceback,
+    and keeps the input alive for as long as the error is. A nested function leaves
+    the fallback to its caller. A nested mapping never gets here (its ``try``
+    returns or raises), but a twin whose constructor refused the values does, and
+    bails like any other failure.
+    """
+    if not nested:
+        return ["    return _interpreted(data)"]
+
+    return ["    raise _Bail"] if constructing else []
 
 
 def compile_sequence(validator: _SequenceValidator) -> Callable[[Any], Any] | None:
