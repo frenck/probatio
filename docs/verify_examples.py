@@ -46,6 +46,13 @@ import types
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from probatio import (
+    get_build_policy,
+    get_compile_policy,
+    set_build_policy,
+    set_compile_policy,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs" / "src" / "content" / "docs"
 
@@ -482,6 +489,12 @@ def main() -> int:
     # shared working directory, mirroring a reader copying blocks top to bottom.
     for path, blocks in iter_pages():
         rel = path.relative_to(ROOT)
+        # A page may set a process-wide policy (the compiled schemas guide ends on
+        # ``CompilePolicy.OFF``); restore both after it, so every page starts from
+        # the defaults a reader's fresh interpreter would have.
+        compile_policy = get_compile_policy()
+        build_policy = get_build_policy()
+
         # Run the page's blocks inside a real module registered in ``sys.modules``,
         # not a bare dict, so ``get_type_hints`` can resolve a forward reference
         # (a self-referential dataclass like ``children: list[Tree]``) against the
@@ -516,6 +529,8 @@ def main() -> int:
                     os.chdir(cwd)
         finally:
             sys.modules.pop(module.__name__, None)
+            set_compile_policy(compile_policy)
+            set_build_policy(build_policy)
 
     print(f"ran {ran} python blocks")
     if failures:

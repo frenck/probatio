@@ -74,8 +74,8 @@ section has the details and the one sharp edge (it aliases process-wide).
 
 ## Known differences
 
-Every intentional deviation is a deliberate improvement, not a regression, and
-the [compatibility page](/getting-started/compatibility/#intentional-deviations)
+Most intentional deviations are deliberate improvements over a sharp edge, and
+the [compatibility matrix](/reference/compatibility-matrix/#intentional-deviations)
 owns the complete list. The ones that bite in practice:
 
 - **The rendered error string differs (ADR-015).** voluptuous renders
@@ -91,15 +91,21 @@ owns the complete list. The ones that bite in practice:
 - **Set schemas transform their elements.** A set schema like `{Coerce(int)}`
   runs the element schema on each item, so a `Coerce` actually coerces, where
   voluptuous returns the set untransformed.
+- **voluptuous's compile internals are not called.** A `Schema` subclass that
+  overrides `_compile` or one of the `_compile_*` methods, or a validator with
+  `__voluptuous_compile__`, validates as if the override were not there. Probatio
+  warns with a `UserWarning` that names the class and the method; move that
+  logic into a callable validator, or into `__probatio_validate__` on a type.
 
 Anything else that differs and is not on the
-[deviations list](/getting-started/compatibility/#intentional-deviations) is a
+[deviations list](/reference/compatibility-matrix/#intentional-deviations) is a
 bug; [open an issue](https://github.com/frenck/probatio/issues).
 
 ## Where to next
 
 - [Compatibility](/getting-started/compatibility/): the shim in full, the
-  complete list of intentional deviations, and how the drop-in claim is tested.
+  deviations most code notices, and how the drop-in claim is tested. The
+  [compatibility matrix](/reference/compatibility-matrix/) has the complete list.
 - [Error handling](/guides/error-handling/): paths, multiple errors at once, and
   human-readable messages.
 - [Dict schemas and markers](/guides/dict-schemas-and-markers/): required and

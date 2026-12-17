@@ -1,11 +1,13 @@
 """The schema compile walk: turn a declarative schema into a validating callable.
 
 This is the construction hot path, split out of ``schema.py`` as free functions so
-it can be accelerated as its own unit (mypyc, ADR-010) without ``Schema`` itself,
-which must stay a plain Python class because user code and the dataclass/TypedDict
-builders subclass it. ``Schema.__init__`` threads its ``extra``/``required`` into a
-small :class:`CompileCtx` and calls :func:`compile_node`; the ``Self`` recursion and
-the leaf-validator factories live here too, since the walk produces them.
+it can be optimized as its own unit without touching ``Schema`` itself, which must
+stay a plain Python class because user code and the dataclass/TypedDict builders
+subclass it. (A mypyc build of the package was explored and never adopted:
+probatio stays pure Python, ADR-005.) ``Schema.__init__`` threads its
+``extra``/``required`` into a small :class:`CompileCtx` and calls
+:func:`compile_node`; the ``Self`` recursion and the leaf-validator factories live
+here too, since the walk produces them.
 
 ``Schema`` is referenced only for one ``isinstance`` check (a nested ``Schema`` reused
 as a value); it is registered by ``schema.py`` at import through
@@ -15,19 +17,27 @@ an import cycle.
 
 from __future__ import annotations
 
+import os
 import sys
+import warnings
+import weakref
 from contextvars import ContextVar
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from probatio._engine import (
     PREVENT_EXTRA,
     CompiledSchema,
+    DefaultMarker,
     _Candidate,
     _MappingValidator,
     _ObjectValidator,
     _SequenceValidator,
+    same_extra_policy,
+    stores_its_default,
 )
+from probatio._protocols import child_schemas
 from probatio.error import (
     EnumInvalid,
     Invalid,
@@ -37,7 +47,6 @@ from probatio.error import (
     ValueInvalid,
 )
 from probatio.markers import (
-    UNDEFINED,
     Alias,
     Exclusive,
     Extra,
@@ -48,17 +57,23 @@ from probatio.markers import (
     Optional,
     Remove,
     Required,
+    Secret,
     Self,
+    Undefined,
     resolve_key,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
+    from probatio._engine import ExtraPolicy
+    from probatio._protocols import NeedsExtraHook, SelfValidateHook, WithExtraHook
+
 # The ``Schema`` class, registered by ``schema.py`` at import time (before any
 # compile runs). Held as a plain reference so this module needs no import of
-# ``schema``, breaking what would otherwise be an import cycle. Only ``compile_node``
-# reads it, to recognize a nested ``Schema`` reused as a mapping value.
+# ``schema``, breaking what would otherwise be an import cycle. ``compile_node`` reads
+# it to recognize a nested ``Schema`` reused as a mapping value, and the code
+# generator to follow one when it looks for a recursive ``$ref``.
 _SCHEMA_CLS: Any = None
 
 
@@ -154,8 +169,9 @@ def _schema_uses_self(node: Any) -> bool:
 
     Only such schemas record an active root when validated (the contextvar is not
     free), so every non-recursive schema skips that cost. The walk descends into
-    mappings, sequences, and the raw children of combinators and wrappers; it does
-    not enter a nested ``Schema``, which resolves its own ``Self``.
+    mappings, sequences, and the raw children of combinators and wrappers (see
+    ``child_schemas``); it does not enter a nested ``Schema``, which resolves its
+    own ``Self``.
     """
     if node is Self:
         return True
@@ -165,13 +181,7 @@ def _schema_uses_self(node: Any) -> bool:
         )
     if isinstance(node, list | tuple | set | frozenset):
         return any(_schema_uses_self(element) for element in node)
-    # A validator that wraps other schemas (a combinator, a sequence shaper,
-    # ``Maybe``/``Msg``) exposes them through ``__probatio_child_schemas__``, so the
-    # walk reaches them without guessing which attribute each stored them under.
-    child_schemas = getattr(node, "__probatio_child_schemas__", None)
-    if child_schemas is not None:
-        return any(_schema_uses_self(child) for child in child_schemas())
-    return False
+    return any(_schema_uses_self(child) for child in child_schemas(node))
 
 
 def _match_any_key(key: Any) -> Any:
@@ -197,6 +207,9 @@ class _TypeCheck:
     def __call__(self, data: Any) -> Any:
         """Require the value to be an instance of the expected type."""
         if not isinstance(data, self.checked_type):
+            # Built inline, not through ``_engine._type_error``: a miss here is also
+            # how a mixed ``Any`` moves on to its next branch on a valid input, and
+            # the extra call measured about 5% on that path.
             raise TypeInvalid(
                 context={"expected": self._expected},
                 translation_key="expected_type",
@@ -324,14 +337,14 @@ class CompileCtx:
 
     __slots__ = ("extra", "required", "uses_self")
 
-    def __init__(self, extra: int, required: bool) -> None:  # noqa: FBT001
+    def __init__(self, extra: ExtraPolicy, required: bool) -> None:  # noqa: FBT001
         """Start a build with the schema's extra-key and required policies."""
         self.extra = extra
         self.required = required
         self.uses_self = False
 
 
-def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911
+def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR0911, PLR0912
     """Dispatch a schema node to the right compiler for its kind."""
     if schema is Self:
         ctx.uses_self = True
@@ -340,10 +353,18 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         return _compile_type(schema)
     # Object subclasses dict, so it has to be matched before the dict branch.
     if isinstance(schema, Object):
+        if type(schema) is not Object:
+            _warn_voluptuous_hook(type(schema))
         return _compile_object(schema, ctx)
     if isinstance(schema, dict):
+        # A plain dict, list, tuple or set carries no hook, so only a subclass
+        # of one is asked: the common node pays nothing for the check.
+        if type(schema) is not dict:
+            _warn_voluptuous_hook(type(schema))
         return _compile_dict(schema, ctx)
     if isinstance(schema, list | tuple | set | frozenset):
+        if _is_sequence_subclass(type(schema)):
+            _warn_voluptuous_hook(type(schema))
         return _compile_sequence(schema, ctx)
     if (
         _SCHEMA_CLS is not None
@@ -356,12 +377,16 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # default extra. When this schema sets a different policy, rebind the
         # combinator so the policy reaches dict schemas nested inside it
         # (matching voluptuous), on a copy so the shared instance is untouched.
-        if ctx.extra != PREVENT_EXTRA:
-            rebind = getattr(schema, "__probatio_with_extra__", None)
+        if not same_extra_policy(ctx.extra, PREVENT_EXTRA):
+            rebind: WithExtraHook | None = getattr(
+                schema, "__probatio_with_extra__", None
+            )
             # Rebinding only matters when a branch holds a nested mapping (the
             # policy changes how a dict compiles); a combinator of types and
             # lists compiles identically, so skip the copy and recompile.
-            needs = getattr(schema, "__probatio_needs_extra__", None)
+            needs: NeedsExtraHook | None = getattr(
+                schema, "__probatio_needs_extra__", None
+            )
             if rebind is not None and (needs is None or needs()):
                 schema = rebind(ctx.extra)
 
@@ -369,11 +394,17 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         # the compile walk never descends into them; detect a ``Self`` nested in
         # one on the branch node itself. Only a node that holds child schemas
         # (``validators``/``validator``) can carry a nested ``Self``, so a plain
-        # leaf validator skips the walk entirely.
+        # leaf validator skips the walk entirely. The test sniffs those two
+        # attributes rather than asking ``child_schemas``: a third-party node
+        # with the hook but neither attribute is never walked, and a property
+        # behind either attribute runs here. Asking the hook instead would
+        # change both.
         if not ctx.uses_self and (
             hasattr(schema, "validators") or hasattr(schema, "validator")
         ):
             ctx.uses_self = _schema_uses_self(schema)
+
+        _warn_voluptuous_hook(type(schema))
 
         # probatio's own validators always raise Invalid (never leak a
         # ValueError), so they can be called directly. Arbitrary callables go
@@ -383,22 +414,79 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
             if getattr(schema, "__probatio_safe__", False)
             else _compile_callable(schema)
         )
+
+    _warn_voluptuous_hook(type(schema))
     return _compile_literal(schema)
+
+
+# The order in which the keys that match rather than name are tried against a
+# data key no literal key took. It is voluptuous's order, with one exception: an
+# ``Extra`` goes last, also inside a marker like ``Optional``. voluptuous means
+# that too, but ranks ``Extra`` with the callables, because it is one. A
+# ``Remove`` goes first whatever it holds: when its value does not match it
+# passes the key on, so it takes nothing from the keys after it.
+_REMOVE_KEY, _MARKER_KEY, _CALLABLE_KEY, _TYPE_KEY, _EXTRA_KEY = range(5)
+
+
+def matching_rank(key: Any, *, catches_all: bool) -> int:
+    """Where a matching key stands in the order the engine tries them.
+
+    ``key`` is the key as written in the schema, and ``catches_all`` says whether
+    it resolves to ``Extra``. Lower is tried earlier. The encoders read the same
+    rank, so that a document never assumes an order the engine does not follow.
+    """
+    if isinstance(key, Remove):
+        return _REMOVE_KEY
+    if catches_all:
+        return _EXTRA_KEY
+    if isinstance(key, Marker):
+        return _MARKER_KEY
+    if isinstance(key, type):
+        return _TYPE_KEY
+    return _CALLABLE_KEY
+
+
+def _candidates(schema: dict[Any, Any], ctx: CompileCtx) -> list[_Candidate]:
+    """Compile a mapping's items, with the matching keys in the order they are tried.
+
+    A literal key is found by lookup, so where it sits does not matter for
+    matching. It does matter for the order defaults are applied and missing keys
+    are reported in, so every literal key keeps its place: the matching keys are
+    reordered among the positions they already hold. Keys of one rank stay in the
+    order they were written.
+    """
+    candidates = [
+        _make_candidate(key, value_schema, ctx) for key, value_schema in schema.items()
+    ]
+
+    positions = [
+        position
+        for position, candidate in enumerate(candidates)
+        if not candidate.is_literal
+    ]
+    if len(positions) > 1:
+        keys = list(schema)
+        ranked = sorted(
+            positions,
+            key=lambda position: matching_rank(
+                keys[position], catches_all=candidates[position].key_schema is Extra
+            ),
+        )
+        reordered = [candidates[position] for position in ranked]
+        for position, candidate in zip(positions, reordered, strict=True):
+            candidates[position] = candidate
+
+    return candidates
 
 
 def _compile_dict(schema: dict[Any, Any], ctx: CompileCtx) -> CompiledSchema:
     """Compile a mapping schema into a candidate-matching validator."""
-    candidates = [_make_candidate(k, v, ctx) for k, v in schema.items()]
-    # An Extra catch-all is tried after every named key, regardless of where
-    # it sits in the schema dict (matching voluptuous).
-    candidates.sort(key=lambda candidate: candidate.key_schema is Extra)
-    return _MappingValidator(candidates, ctx.extra)
+    return _MappingValidator(_candidates(schema, ctx), ctx.extra)
 
 
 def _compile_object(schema: Object, ctx: CompileCtx) -> CompiledSchema:
     """Compile an Object schema: validate attributes, then rebuild the object."""
-    candidates = [_make_candidate(k, v, ctx) for k, v in schema.items()]
-    candidates.sort(key=lambda candidate: candidate.key_schema is Extra)
+    candidates = _candidates(schema, ctx)
     mapping = _MappingValidator(candidates, ctx.extra, invalid_msg="object value")
     return _ObjectValidator(mapping, schema.cls)
 
@@ -412,13 +500,15 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     """
     element_checks: list[CompiledSchema] = []
     remove_flags: list[bool] = []
+    element_schemas: list[Any] = []
     for element in schema:
         if isinstance(element, Remove):
-            element_checks.append(compile_node(element.schema, ctx))
+            element_checks.append(_compile_removed_element(element.schema, ctx))
             remove_flags.append(True)
         else:
             element_checks.append(compile_node(element, ctx))
             remove_flags.append(False)
+        element_schemas.append(_snapshot_compiled(element, element_checks[-1]))
 
     # Match on the broad category (list/tuple/set/frozenset), not the schema's
     # exact type, so a schema written as a namedtuple instance still accepts a
@@ -428,10 +518,224 @@ def _compile_sequence(schema: Collection[Any], ctx: CompileCtx) -> CompiledSchem
     base_type = next(
         base for base in (list, tuple, set, frozenset) if issubclass(schema_type, base)
     )
-    return _SequenceValidator(base_type, element_checks, remove_flags)
+    return _SequenceValidator(
+        base_type, element_checks, remove_flags, tuple(element_schemas)
+    )
 
 
-def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
+def _compile_removed_element(schema: Any, ctx: CompileCtx) -> CompiledSchema:
+    """Compile the schema a ``Remove`` sequence element wraps.
+
+    A plain element inherits the enclosing schema's ``required`` and ``extra``,
+    but voluptuous compiles a ``Remove`` element under the defaults whatever the
+    enclosing schema says: a mapping in it never requires a key and rejects one
+    it does not declare. So it gets a build state of its own. Only ``uses_self``
+    flows back, so a ``Self`` inside still reaches the enclosing schema.
+    """
+    removed_ctx = CompileCtx(PREVENT_EXTRA, required=False)
+    compiled = compile_node(schema, removed_ctx)
+    ctx.uses_self = ctx.uses_self or removed_ctx.uses_self
+
+    return compiled
+
+
+def _snapshot_compiled(declaration: Any, compiled: CompiledSchema) -> Any:
+    """Return the snapshot of ``declaration``, which just compiled to ``compiled``.
+
+    A list compiles to a sequence validator that already holds a snapshot of its
+    elements, so this reuses that rather than copying the subtree again. Copying
+    it at every level would make deep nesting quadratic.
+    """
+    if isinstance(declaration, list) and isinstance(compiled, _SequenceValidator):
+        return list(compiled._element_schemas)  # noqa: SLF001
+    return snapshot_declaration(declaration)
+
+
+def snapshot_declaration(declaration: Any) -> Any:
+    """Return ``declaration`` with every list in it copied, for the code generator.
+
+    The engine compiles a declaration once, at build time. The code generator
+    reads it later, when it inlines, and a list the caller still holds may have
+    changed by then. Generated code would check the new list while the engine it
+    falls back to checks the old one. A copy of each list the generator walks
+    closes that gap. Nothing else is copied: a validator is the caller's object,
+    and the combinators the generator inlines keep a snapshot of their own.
+    """
+    if isinstance(declaration, list):
+        return [snapshot_declaration(element) for element in declaration]
+    return declaration
+
+
+# A class's MRO, namespace, and name, read through ``type``'s own descriptors.
+# ``cls.__mro__`` and ``vars(cls)`` go through the metaclass, which may be a
+# caller's code; these read the same slots without asking it.
+MRO_OF = type.__dict__["__mro__"]
+NAMESPACE_OF = type.__dict__["__dict__"]
+QUALNAME_OF = type.__dict__["__qualname__"]
+
+# Not found on any class in the MRO (``None`` is a value a class may hold).
+_ABSENT = object()
+
+# The package's own directory, for ``warnings.warn(skip_file_prefixes=...)``. A
+# warning about the caller's code is raised from deep inside a build (a nested
+# schema, a combinator branch), at a depth no fixed ``stacklevel`` matches, so it
+# skips every Probatio frame instead and lands on the caller's line. The trailing
+# separator keeps a sibling like ``probatio_extras`` from matching.
+PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
+
+# The start of every warning about a voluptuous compile hook Probatio never calls,
+# so a ``filterwarnings`` message pattern can match them all.
+VOLUPTUOUS_HOOK_WARNING = "Probatio never calls the voluptuous compile hook"
+
+# Classes already warned about for ``__voluptuous_compile__``, so the warning fires
+# once per class, not once per schema that uses it. Weak, so having been warned
+# about does not keep a class alive.
+_WARNED_VOLUPTUOUS_HOOK: weakref.WeakSet[type] = weakref.WeakSet()
+
+
+def _is_sequence_subclass(cls: type) -> bool:
+    """Whether a sequence schema's class is a subclass, not a built-in one.
+
+    Compared by identity: a subclass may have a metaclass that forbids hashing,
+    so its class cannot be looked up in a set.
+    """
+    return (
+        cls is not list and cls is not tuple and cls is not set and cls is not frozenset
+    )
+
+
+def _warn_voluptuous_hook(cls: type) -> None:
+    """Warn, once per class, when ``cls`` has voluptuous's ``__voluptuous_compile__``.
+
+    voluptuous calls the hook on a schema node while compiling, so the node decides
+    how it validates. Probatio's compiler does not, and the node validates as if
+    the hook were not there; the warning says so instead of staying silent.
+
+    It runs for every node of every build, so the common case (no hook) has to be
+    cheap: ``hasattr`` on the class is one cached type lookup, where walking the
+    class dictionaries costs ten times as much. Like the ``__probatio_validate__``
+    and ``__probatio_safe__`` reads in the same walk, it can run the class's own
+    code: a metaclass ``__getattr__``, or a descriptor named after the hook. This
+    is a diagnostic, so whatever that code raises must not fail a build that
+    would have worked without it: such a class is taken to have no hook.
+    """
+    try:
+        hooked = hasattr(cls, "__voluptuous_compile__")
+    except Exception:  # noqa: BLE001 - the class's own code, see above
+        return
+
+    if not hooked:
+        return
+
+    # A class with a custom metaclass may be unhashable, or equal to another
+    # class, so it stays out of the set. It then warns per build, which the
+    # warnings module itself narrows to once per place.
+    remember = type(cls) is type
+    if remember and cls in _WARNED_VOLUPTUOUS_HOOK:
+        return
+
+    name = QUALNAME_OF.__get__(cls)
+    message = (
+        f"{VOLUPTUOUS_HOOK_WARNING} {name}.__voluptuous_compile__, so a schema "
+        f"that uses {name} validates as if the hook were not there; write a "
+        "callable validator, or define __probatio_validate__ on a type, instead"
+    )
+    warnings.warn(message, UserWarning, skip_file_prefixes=(PACKAGE_DIR,))
+
+    # Remembered only once the warning went out: with warnings turned into
+    # errors the line above raises, and a second build has to raise again.
+    if remember:
+        _WARNED_VOLUPTUOUS_HOOK.add(cls)
+
+
+def _class_attribute(cls: type, name: str) -> Any:
+    """Return ``name`` as the first class in ``cls``'s MRO defines it, or ``_ABSENT``.
+
+    Only class dictionaries are read, so no descriptor, ``__getattr__``, or
+    metaclass hook runs.
+    """
+    for klass in MRO_OF.__get__(cls):
+        namespace = NAMESPACE_OF.__get__(klass)
+        if name in namespace:
+            return namespace[name]
+    return _ABSENT
+
+
+def reads_default_live(marker: DefaultMarker, *, required: bool) -> bool:
+    """Whether the engines read ``marker.default`` each time its key is missing.
+
+    The default is read at validation time, not copied at build, so a default
+    reassigned later or computed by a property applies (voluptuous semantics).
+    Reading it costs every validation that finds the key missing, so it is only
+    done for a marker that has a default, or can come to have one:
+
+    - a required key (``Required``, or an ``Alias`` with ``required=True``): it is
+      checked on every validation anyway, and a default decides whether a
+      missing one is an error;
+    - a marker whose class defines ``default`` as a data descriptor, such as a
+      property computing it from runtime context, or a ``__slots__`` entry;
+    - a marker that has a default now, stored on the instance or on its class.
+
+    That leaves one case unread: an optional marker built with no default that is
+    assigned one afterwards. This is a documented deviation from voluptuous.
+
+    A property is recognized from the class dictionaries, without calling it, so
+    a default that is computed is never computed at build time.
+    """
+    if required:
+        return True
+
+    marker_type = type(marker)
+    if stores_its_default(marker):
+        # Probatio's own markers keep ``default`` on the instance only, so the
+        # class walk below would find nothing; skipping it keeps the build cheap.
+        # A plain read, not ``marker.__dict__``: asking an instance for its
+        # dictionary makes Python build one, at a cost in memory per marker.
+        return not isinstance(marker.default, Undefined)
+
+    on_class = _class_attribute(marker_type, "default")
+    if on_class is not _ABSENT:
+        descriptor_type = type(on_class)
+        if (
+            _class_attribute(descriptor_type, "__set__") is not _ABSENT
+            or _class_attribute(descriptor_type, "__delete__") is not _ABSENT
+        ):
+            # A data descriptor wins over the instance dictionary, and may compute
+            # a different default on every read.
+            return True
+
+    # Anything else resolves to a stored value, on the instance or on the class,
+    # which a plain read returns as it stands.
+    return not isinstance(marker.default, Undefined)
+
+
+# Markers that mean more than "present or not". A class deriving from one of them
+# (``Inclusive`` and ``Exclusive`` are ``Optional``) takes the general path, which
+# knows what each one adds.
+_COMPOSED_MARKERS = (Inclusive, Exclusive, Alias, Remove, Forbidden, Secret)
+
+# What ``_make_candidate`` files a key under when it is not a marker at all.
+_BARE_KEY = object()
+
+
+def _subclass_presence(key: Marker) -> type[Marker] | None:
+    """Return ``Required`` or ``Optional`` for a subclass that is just that, else None.
+
+    Home Assistant and ESPHome subclass both to carry metadata the engine never
+    reads. Such a marker around a bare key resolves to the same facets as its
+    base, so it can skip the same work. A subclass that also derives from a marker
+    with more meaning, or wraps another marker, cannot.
+    """
+    if not isinstance(key, (Required, Optional)) or isinstance(key, _COMPOSED_MARKERS):
+        return None
+    if isinstance(key.schema, Marker):
+        return None
+    return Required if isinstance(key, Required) else Optional
+
+
+def _make_candidate(  # noqa: PLR0915 - one inline branch per kind of key, see below
+    key: Any, value_schema: Any, ctx: CompileCtx
+) -> _Candidate:
     """Turn one ``schema`` item into a compiled candidate."""
     if key is Extra:
         # A catch-all: it matches any key (its check_key returns the key
@@ -442,44 +746,51 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
             check_key=_match_any_key,
             check_value=compile_node(value_schema, ctx),
             required=False,
-            default=UNDEFINED,
+            default_marker=None,
             remove=False,
             is_literal=False,
         )
 
     # Classify the key's markers into facets: the presence marker that governs
     # it, the bare key underneath, whether it is ``Secret`` (redact its value on
-    # failure), the message, the default, and whether it is required. ``Required``
-    # and ``Optional`` dominate real schemas, so they are matched by exact type
-    # and skip both the isinstance ladder and the chain resolver. A bare key is
-    # next. Everything else (the other markers, a lone ``Secret``, or markers
+    # failure), the message, the marker whose default fills it in (read when the
+    # key is missing, never here), and whether it is required. ``Required``
+    # and ``Optional`` dominate real schemas, so they, and a subclass that only
+    # adds metadata, skip both the isinstance ladder and the chain resolver. The
+    # exact types are asked inline, since a call per key is a measurable share of
+    # a build. Everything else (the other markers, a lone ``Secret``, or markers
     # nested to compose facets like ``Optional(Secret("password"))``) takes the
     # general path: resolve the chain, then classify with the full ladder.
     # ``marker`` is typed ``Any`` so the facet-specific attributes
     # (``group_of_exclusion``, ``input_names``) read cleanly under their guards.
     marker: Any
+    presence: object  # Required, Optional, _BARE_KEY, or None for the general path
     is_alias = is_remove = is_forbidden = is_exclusive = is_inclusive = False
     key_type = type(key)
-    if (key_type is Required or key_type is Optional) and not isinstance(
-        key.schema,
-        Marker,
-    ):
-        marker = key
-        key_schema = key.schema
-        secret = False
-        msg = key.msg
-        is_required = key_type is Required
-        is_optional = not is_required
-        default = key.default
-        required = is_required or (ctx.required and not is_optional)
-    elif not isinstance(key, Marker):
+    if key_type is Required or key_type is Optional:
+        presence = None if isinstance(key.schema, Marker) else key_type
+    elif isinstance(key, Marker):
+        presence = _subclass_presence(key)
+    else:
+        presence = _BARE_KEY
+
+    if presence is _BARE_KEY:
         marker = None
         key_schema = key
         secret = False
         msg = None
-        is_required = is_optional = False
-        default = UNDEFINED
+        is_required = False
+        default_marker = None
         required = ctx.required
+    elif presence is not None:
+        marker = key
+        key_schema = key.schema
+        secret = False
+        msg = key.msg
+        # An ``Optional`` is never required, even in a ``required=True`` schema.
+        is_required = presence is Required
+        default_marker = key
+        required = is_required
     else:
         facets = resolve_key(key)
         marker = facets.marker
@@ -497,13 +808,11 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         is_inclusive = isinstance(marker, Inclusive)
         if marker is None:
             # A key wrapped only in ``Secret`` carries no presence semantics.
-            default = UNDEFINED
+            default_marker = None
             required = ctx.required
         else:
-            default = (
-                marker.default
-                if (is_required or is_optional or is_alias)
-                else UNDEFINED
+            default_marker = (
+                marker if (is_required or is_optional or is_alias) else None
             )
             # An Alias carries its own required flag and is self-contained, so a
             # schema-wide ``required`` does not force it (like Optional).
@@ -516,14 +825,25 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
                 )
             )
 
+    if default_marker is not None and not reads_default_live(
+        default_marker, required=required
+    ):
+        # No default now and no way to get one at validation time: the key is
+        # never filled in, so the engines need not look at it when it is missing.
+        default_marker = None
+
     # A ``Secret`` around a type or callable key is rejected inside
     # ``resolve_key`` (the general path above), so it never reaches here.
     if type(key_schema) is str:
         # The overwhelmingly common key shape: a plain string is a literal (not
         # a type, not callable), so skip the classification and the ``compile_node``
         # dispatch ladder it would walk to reach the same equality check.
+        #
+        # A literal key is found by a dict lookup in the engine, which never
+        # calls its key check. A closure per key would be built, and kept for
+        # the life of the schema, to do nothing, so they all share one stand-in.
         is_literal = True
-        check_key = _compile_literal(key_schema)
+        check_key: CompiledSchema = _literal_key_is_looked_up
     else:
         is_literal = not (isinstance(key_schema, type) or callable(key_schema))
         check_key = compile_node(key_schema, ctx)
@@ -534,7 +854,7 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
         check_key=check_key,
         check_value=check_value,
         required=required,
-        default=default,
+        default_marker=default_marker,
         remove=is_remove,
         forbidden=is_forbidden,
         is_literal=is_literal,
@@ -554,7 +874,12 @@ def _make_candidate(key: Any, value_schema: Any, ctx: CompileCtx) -> _Candidate:
             else None
         ),
         alias_input_names=marker.input_names if is_alias else (),
-        value_schema=value_schema,
+        # Only a list needs the snapshot, so the common value skips the call.
+        value_schema=(
+            _snapshot_compiled(value_schema, check_value)
+            if isinstance(value_schema, list)
+            else value_schema
+        ),
     )
 
 
@@ -579,7 +904,9 @@ def _compile_self() -> CompiledSchema:
         return _deferred_self
 
     root = _COMPILING_ROOT.get()
-    if root is not None and root.schema is not Self:
+    # The declaration the root is building, not its live ``schema``: a deferred
+    # subclass may have put something else on that attribute since.
+    if root is not None and root._build_declaration()[0] is not Self:  # noqa: SLF001
         # Direct Self: bind to the enclosing schema now.
         def validate(data: Any) -> Any:
             """Validate recursively against the enclosing schema, depth-guarded."""
@@ -621,7 +948,9 @@ def _compile_type(schema: type) -> CompiledSchema:
         and (cached := _BUILTIN_TYPE_CHECKS.get(schema)) is not None
     ):
         return cached
-    protocol = getattr(schema, "__probatio_validate__", None)
+
+    _warn_voluptuous_hook(schema)
+    protocol: SelfValidateHook | None = getattr(schema, "__probatio_validate__", None)
     if callable(protocol):
         return _compile_callable(protocol)
     if issubclass(schema, Enum):
@@ -636,24 +965,50 @@ def _compile_callable(schema: Callable[[Any], Any]) -> CompiledSchema:
         """Run the callable, turning a ValueError into an Invalid.
 
         A standard-library or user callable raises ``ValueError`` with a
-        reason ("invalid isoformat string", say). voluptuous discards that
-        reason and reports a bare "not a valid value"; probatio keeps it, so
-        the message tells you why. The detail is appended only when the
-        exception carries one (carry-forward of voluptuous issue #417).
+        reason ("invalid isoformat string", say); ``invalid_from_value_error``
+        keeps that reason in the message.
         """
         try:
             return schema(data)
         except Invalid:
             raise
         except ValueError as exc:
-            if detail := str(exc):
-                raise ValueInvalid(
-                    translation_key="not_a_valid_value_detail",
-                    placeholders={"detail": detail},
-                ) from exc
-            raise ValueInvalid(translation_key="not_a_valid_value") from exc
+            raise invalid_from_value_error(exc) from exc
 
     return validate
+
+
+def invalid_from_value_error(exc: ValueError) -> ValueInvalid:
+    """Build the ``ValueInvalid`` a ``ValueError`` from user code turns into.
+
+    voluptuous discards the exception's reason and reports a bare "not a valid
+    value"; probatio keeps it, so the message tells you why. The detail is
+    appended only when the exception carries one (carry-forward of voluptuous
+    issue #417). Shared by the callable guard and the fused dataclass engine, which
+    must report a constructor's ``ValueError`` exactly as the guard does.
+    """
+    if detail := str(exc):
+        return ValueInvalid(
+            translation_key="not_a_valid_value_detail",
+            placeholders={"detail": detail},
+        )
+
+    return ValueInvalid(translation_key="not_a_valid_value")
+
+
+def _literal_key_is_looked_up(data: Any) -> Any:
+    """Stand in for the key check of a literal string key, which nothing calls.
+
+    The mapping engine matches a literal key through its lookup table and only
+    runs a key check for the keys that match by type or by callable. Should that
+    ever change, this says so at once, where a silent pass would let every key
+    through.
+    """
+    message = (
+        "the key check of a literal mapping key was called; literal keys are "
+        f"matched by lookup, not checked (got {data!r})"
+    )
+    raise RuntimeError(message)
 
 
 def _compile_literal(schema: Any) -> CompiledSchema:
@@ -703,9 +1058,7 @@ def _compile_nested_schema(schema: Any) -> CompiledSchema | None:
     schema._ensure_built()  # noqa: SLF001
     if _COMPILING_FOR_COMBINATOR.get() or schema._uses_self:  # noqa: SLF001
         return None
-    # An armed schema parks its engine in ``_interpreted`` (``_compiled`` is the
-    # bootstrap); an unarmed one holds it in ``_compiled``.
-    engine = schema.__dict__.get("_interpreted", schema._compiled)  # noqa: SLF001
+    engine = schema._interpreted_validator()  # noqa: SLF001
     if not isinstance(engine, (_MappingValidator, _SequenceValidator)):
         return None
 

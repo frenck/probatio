@@ -173,7 +173,7 @@
     'Boolean': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'BooleanInvalid': dict({
@@ -212,7 +212,7 @@
     'Capitalize': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Check': dict({
@@ -305,7 +305,7 @@
         'dataclass_type POSITIONAL_OR_KEYWORD required',
         'additional_constraints POSITIONAL_OR_KEYWORD None',
         'required KEYWORD_ONLY False',
-        'extra KEYWORD_ONLY 0',
+        'extra KEYWORD_ONLY None',
         'compile KEYWORD_ONLY None',
       ]),
     }),
@@ -425,6 +425,7 @@
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'EmailInvalid': dict({
@@ -456,6 +457,7 @@
     'EnsureList': dict({
       'kind': 'class',
       'signature': list([
+        'validator POSITIONAL_OR_KEYWORD <Undefined>',
       ]),
     }),
     'EnumInvalid': dict({
@@ -632,6 +634,7 @@
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'FromEpoch': dict({
@@ -821,30 +824,35 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsDir': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFalse': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFifo': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsFile': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsRegex': dict({
@@ -857,18 +865,21 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsSymlink': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'IsTrue': dict({
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'JSONString': dict({
@@ -983,7 +994,7 @@
     'Lower': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'MacAddress': dict({
@@ -1225,6 +1236,7 @@
       'kind': 'class',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'PathInvalid': dict({
@@ -1565,7 +1577,7 @@
     'Strip': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Switch': dict({
@@ -1649,7 +1661,7 @@
     'Title': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'TooManyValid': dict({
@@ -1703,7 +1715,7 @@
       'signature': list([
         'typeddict_type POSITIONAL_OR_KEYWORD required',
         'additional_constraints POSITIONAL_OR_KEYWORD None',
-        'extra KEYWORD_ONLY 0',
+        'extra KEYWORD_ONLY None',
         'compile KEYWORD_ONLY None',
       ]),
     }),
@@ -1758,13 +1770,14 @@
     'Upper': dict({
       'kind': 'function',
       'signature': list([
-        'value POSITIONAL_OR_KEYWORD required',
+        'v POSITIONAL_OR_KEYWORD required',
       ]),
     }),
     'Url': dict({
       'kind': 'function',
       'signature': list([
         'msg POSITIONAL_OR_KEYWORD None',
+        'clsoverride POSITIONAL_OR_KEYWORD None',
       ]),
     }),
     'UrlInvalid': dict({
@@ -1832,7 +1845,7 @@
         'dataclass_type POSITIONAL_OR_KEYWORD required',
         'additional_constraints POSITIONAL_OR_KEYWORD None',
         'required KEYWORD_ONLY False',
-        'extra KEYWORD_ONLY 0',
+        'extra KEYWORD_ONLY None',
         '_self_refs KEYWORD_ONLY None',
       ]),
     }),
@@ -1841,7 +1854,7 @@
       'signature': list([
         'typeddict_type POSITIONAL_OR_KEYWORD required',
         'additional_constraints POSITIONAL_OR_KEYWORD None',
-        'extra KEYWORD_ONLY 0',
+        'extra KEYWORD_ONLY None',
         '_self_refs KEYWORD_ONLY None',
       ]),
     }),
@@ -1872,6 +1885,7 @@
       'kind': 'function',
       'signature': list([
         'schema POSITIONAL_OR_KEYWORD required',
+        'components KEYWORD_ONLY None',
       ]),
     }),
     'get_build_policy': dict({
@@ -1945,6 +1959,7 @@
       'kind': 'function',
       'signature': list([
         'schema POSITIONAL_OR_KEYWORD required',
+        'components KEYWORD_ONLY None',
         'custom_serializer KEYWORD_ONLY None',
         "openapi_version KEYWORD_ONLY '3.0'",
         'strict KEYWORD_ONLY False',

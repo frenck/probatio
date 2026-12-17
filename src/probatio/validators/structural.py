@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import typing
+
+# Imported at runtime, not under TYPE_CHECKING: ``ExactSequence`` and ``Unordered``
+# are public, so ``get_type_hints`` on their constructors must resolve it.
+from collections.abc import Iterable  # noqa: TC003
 from typing import TYPE_CHECKING
 
+from probatio._engine import PREVENT_EXTRA
 from probatio.error import (
     ExactSequenceInvalid,
     Invalid,
@@ -13,11 +19,15 @@ from probatio.error import (
     TypeInvalid,
     ValueInvalid,
 )
-from probatio.schema import Schema
+from probatio.markers import UNDEFINED, Remove
+from probatio.schema import Schema, Schemable
 from probatio.validators._base import _SafeValidator
+from probatio.validators.combinators import _branch_holds_mapping
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterator
+
+    from probatio._engine import ExtraPolicy
 
 
 class Sorted(_SafeValidator):
@@ -55,7 +65,7 @@ class Sorted(_SafeValidator):
 class ExactSequence(_SafeValidator):
     """Validate a fixed-length sequence, each position by its own schema."""
 
-    def __init__(self, validators: typing.Any, msg: str | None = None) -> None:
+    def __init__(self, validators: Iterable[Schemable], msg: str | None = None) -> None:
         """Compile one schema per position and remember the count."""
         self.validators = list(validators)
         self.msg = msg
@@ -80,32 +90,40 @@ class ExactSequence(_SafeValidator):
 
         result = []
         errors: list[Invalid] = []
-        for index, (schema, item) in enumerate(zip(self._schemas, value, strict=True)):
-            try:
-                result.append(schema(item))
-            except MultipleInvalid as exc:
-                # A compiled Schema always reports through MultipleInvalid, so a
-                # bare Invalid never reaches here.
-                for error in exc.errors:
-                    error.prepend([index])
-                    errors.append(error)
-
-        if errors:
-            raise MultipleInvalid(errors)
-
-        # Rebuild the sequence as its own type. A namedtuple takes its fields
-        # positionally (``Point(*result)``), not as a single iterable, so detect it
-        # the way the sequence engine does rather than leak a TypeError. A list or
-        # tuple subclass whose constructor is not ``(iterable)`` (a custom
-        # ``__init__``/``__new__``) cannot be rebuilt that way, so fall back to the
-        # plain base type rather than leak the TypeError its constructor raises.
-        out_type = type(value)
         try:
-            if issubclass(out_type, tuple) and hasattr(out_type, "_fields"):
-                return out_type(*result)
-            return out_type(result)
-        except TypeError:
-            return list(result) if issubclass(out_type, list) else tuple(result)
+            for index, (schema, item) in enumerate(
+                zip(self._schemas, value, strict=True)
+            ):
+                try:
+                    result.append(schema(item))
+                except MultipleInvalid as exc:
+                    # A compiled Schema always reports through MultipleInvalid, so a
+                    # bare Invalid never reaches here.
+                    # ``prepend`` reaches every wrapped error, and no loop variable is
+                    # left pointing at the last one when this frame is done.
+                    exc.prepend([index])
+                    errors.extend(exc.errors)
+
+            if errors:
+                # A copy, so emptying the list below leaves ``args`` intact.
+                raise MultipleInvalid(list(errors))
+
+            # Rebuild the sequence as its own type. A namedtuple takes its fields
+            # positionally (``Point(*result)``), not as a single iterable, so detect it
+            # the way the sequence engine does rather than leak a TypeError. A list or
+            # tuple subclass whose constructor is not ``(iterable)`` (a custom
+            # ``__init__``/``__new__``) cannot be rebuilt that way, so fall back to the
+            # plain base type rather than leak the TypeError its constructor raises.
+            out_type = type(value)
+            try:
+                if issubclass(out_type, tuple) and hasattr(out_type, "_fields"):
+                    return out_type(*result)
+                return out_type(result)
+            except TypeError:
+                return list(result) if issubclass(out_type, list) else tuple(result)
+        finally:
+            # On every way out; see ``Invalid``.
+            errors.clear()
 
 
 class Unique(_SafeValidator):
@@ -114,6 +132,10 @@ class Unique(_SafeValidator):
     def __init__(self, msg: str | None = None) -> None:
         """Store an optional custom message."""
         self.msg = msg
+
+    def __repr__(self) -> str:
+        """Render as ``Unique()``, leaving out the message as voluptuous does."""
+        return "Unique()"
 
     @typing.overload
     def __call__[T: Collection[typing.Any]](self, value: T) -> T: ...
@@ -166,7 +188,7 @@ class Unique(_SafeValidator):
                     duplicates.add(item)
                 else:
                     seen.add(item)
-            raise Invalid(
+            raise ValueInvalid(
                 self.msg,
                 translation_key="contains_duplicate_items",
                 placeholders={"items": list(duplicates)},
@@ -186,6 +208,10 @@ class Set(_SafeValidator):
     def __init__(self, msg: str | None = None) -> None:
         """Store an optional custom message."""
         self.msg = msg
+
+    def __repr__(self) -> str:
+        """Render as ``Set()``, leaving out the message as voluptuous does."""
+        return "Set()"
 
     @typing.overload
     def __call__[T](self, value: Iterable[T]) -> set[T]: ...
@@ -216,7 +242,7 @@ class Unordered(_SafeValidator):
 
     def __init__(
         self,
-        validators: typing.Any,
+        validators: Iterable[Schemable],
         msg: str | None = None,
         **kwargs: typing.Any,
     ) -> None:
@@ -224,6 +250,10 @@ class Unordered(_SafeValidator):
         self.validators = list(validators)
         self.msg = msg
         self._schemas = [Schema(validator, **kwargs) for validator in self.validators]
+
+    def __repr__(self) -> str:
+        """Render as a constructor call without the message, matching voluptuous."""
+        return f"Unordered({self.validators!r})"
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
         """Return the raw element schemas this wraps, for ``Self`` detection."""
@@ -285,28 +315,156 @@ class Unordered(_SafeValidator):
         return False
 
 
-class EnsureList(_SafeValidator):
+class _AsGiven:
+    """Type marker for an ``EnsureList()`` with no item schema.
+
+    Only type checkers read it: such an ``EnsureList`` hands each item back as it
+    came in, so its call keeps the caller's element type rather than promising
+    the type of a schema it does not have.
+    """
+
+
+# The item type an ``EnsureList`` promises. A bare ``EnsureList`` annotation means
+# ``EnsureList[Any]``, as it did before the class took a type parameter. The
+# default needs PEP 696, which ``typing.TypeVar`` only takes from Python 3.13, so
+# checkers read the ``typing_extensions`` spelling, as ``Schema`` does.
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _DefaultedTypeVar
+
+    ItemT_co = _DefaultedTypeVar("ItemT_co", covariant=True, default=typing.Any)
+else:
+    ItemT_co = typing.TypeVar("ItemT_co", covariant=True)
+
+
+# PEP 695 syntax takes no type parameter default before Python 3.13.
+class EnsureList(_SafeValidator, typing.Generic[ItemT_co]):  # noqa: UP046
     """Wrap a value in a list so a scalar and a list are handled the same.
 
-    A list passes through unchanged, ``None`` becomes an empty list, and anything
-    else is wrapped in a single-item list. It never fails; it normalizes the
-    common "one value or a list of them" config shape.
+    It normalizes the common "one value or a list of them" config shape. ``None``
+    becomes an empty list, and only a ``list`` counts as a list of items: a
+    ``tuple`` or a ``set`` is one value like any other.
+
+    Without an item schema it never fails: a list passes through unchanged and
+    anything else is wrapped in a single-item list.
+
+    With one, ``EnsureList(item)`` validates as well. A list validates like
+    ``Schema([item])``, so an error carries the index of the failing item. A lone
+    value validates like ``Schema(item)`` and comes back wrapped. Its error has no
+    index, since the value was never in a list: the path points at the value as
+    written. ``All(EnsureList(), [item])`` accepts the same values, but reports
+    that error at ``[0]``, an index that does not exist in the input.
+
+    A ``Self`` inside the item schema refers to the item schema, as it does in a
+    ``Maybe``. A bare ``Self`` as the item has nothing to refer to and is a
+    ``SchemaError``.
+
+    A ``Remove`` item drops what it matches, as it does in a list schema:
+    ``EnsureList(Remove(int))`` turns ``[1, 2]`` and ``1`` into ``[]``.
     """
 
     @typing.overload
-    def __call__(self, value: None) -> list[typing.Any]: ...
+    def __init__(self: EnsureList[_AsGiven]) -> None: ...
 
     @typing.overload
-    def __call__[T](self, value: list[T]) -> list[T]: ...
+    def __init__(
+        self,
+        validator: type[ItemT_co] | Callable[[typing.Any], ItemT_co],
+    ) -> None: ...
 
     @typing.overload
-    def __call__[T](self, value: list[T] | T) -> list[T]: ...
+    def __init__(self: EnsureList[typing.Any], validator: Schemable) -> None: ...
+
+    def __init__(self, validator: Schemable = UNDEFINED) -> None:
+        """Compile the item schema, when there is one."""
+        self.validator = validator
+        self._item_schema: Schema | None = None
+        self._list_schema: Schema | None = None
+        self._removes = isinstance(validator, Remove)
+        if validator is not UNDEFINED:
+            self._build_schemas(extra=PREVENT_EXTRA)
+
+    def _build_schemas(self, *, extra: ExtraPolicy) -> None:
+        """Compile the item schema, and the list schema built around it.
+
+        The list schema wraps the compiled item schema rather than the raw one,
+        so both forms agree on what a ``Self`` inside refers to. A ``Remove`` is
+        a marker only a list schema reads, so its schema is the item, and the
+        list gets the marker back around it. A list schema compiles a ``Remove``
+        element under the default policy whatever encloses it, so its item
+        ignores ``extra`` here as well.
+        """
+        if isinstance(self.validator, Remove):
+            item_schema = Schema(self.validator.schema)
+            self._list_schema = Schema([Remove(item_schema)])
+        else:
+            item_schema = Schema(self.validator, extra=extra)
+            self._list_schema = Schema([item_schema])
+        self._item_schema = item_schema
+
+    def __repr__(self) -> str:
+        """Render as a constructor call when it holds an item schema."""
+        if self.validator is UNDEFINED:
+            return super().__repr__()
+
+        return f"EnsureList({self.validator!r})"
+
+    def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
+        """Return the item schema, if any, for ``Self`` detection."""
+        if self.validator is UNDEFINED:
+            return ()
+
+        return (self.validator,)
+
+    def __probatio_needs_extra__(self) -> bool:
+        """Whether an enclosing schema's extra policy could reach a nested mapping."""
+        if self.validator is UNDEFINED:
+            return False
+
+        # A ``Remove`` item keeps the default policy, so nothing reaches it.
+        if isinstance(self.validator, Remove):
+            return False
+
+        return _branch_holds_mapping(self.validator)
+
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> EnsureList[ItemT_co]:
+        """Return a copy whose item schema is compiled under ``extra``.
+
+        ``All(EnsureList(), [schema])`` hands the enclosing schema's extra policy
+        on to a mapping in the item, so this form does the same, on a copy. The
+        shared instance keeps the strict default.
+        """
+        clone = copy.copy(self)
+        clone._build_schemas(extra=extra)  # noqa: SLF001
+
+        return clone
+
+    @typing.overload
+    def __call__(self: EnsureList[_AsGiven], value: None) -> list[typing.Any]: ...
+
+    @typing.overload
+    def __call__[T](self: EnsureList[_AsGiven], value: list[T]) -> list[T]: ...
+
+    @typing.overload
+    def __call__[T](self: EnsureList[_AsGiven], value: list[T] | T) -> list[T]: ...
+
+    @typing.overload
+    def __call__(self, value: typing.Any) -> list[ItemT_co]: ...
 
     def __call__(self, value: typing.Any) -> list[typing.Any]:
-        """Return the value as a list."""
+        """Return the value as a list, its items validated when there is a schema."""
         if value is None:
             return []
-        return value if isinstance(value, list) else [value]
+
+        # Both are set together; asking for both narrows them for type checkers.
+        if self._item_schema is None or self._list_schema is None:
+            return value if isinstance(value, list) else [value]
+
+        if isinstance(value, list):
+            validated: list[typing.Any] = self._list_schema(value)
+            return validated
+
+        item = self._item_schema(value)
+        return [] if self._removes else [item]
 
 
 class Maybe[T](_SafeValidator):
@@ -350,6 +508,22 @@ class Maybe[T](_SafeValidator):
         """Return the single wrapped schema, for ``Self`` detection."""
         return (self.validator,)
 
+    def __probatio_needs_extra__(self) -> bool:
+        """Whether an enclosing schema's extra policy could reach a nested mapping."""
+        return _branch_holds_mapping(self.validator)
+
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> Maybe[T]:
+        """Return a copy whose wrapped schema is compiled under ``extra``.
+
+        voluptuous writes ``Maybe`` as an ``Any``, which hands the enclosing
+        schema's extra policy on to a mapping inside it. This does the same, on a
+        copy, so the shared instance keeps the strict default.
+        """
+        clone = copy.copy(self)
+        clone._schema = Schema(self.validator, extra=extra)  # noqa: SLF001
+
+        return clone
+
     def __call__(self, value: typing.Any) -> T | None:
         """Return None unchanged, else the validated value."""
         if value is None:
@@ -359,7 +533,12 @@ class Maybe[T](_SafeValidator):
             validated: T = self._schema(value)
         except Invalid as exc:
             if self.msg is not None:
-                raise Invalid(self.msg) from exc
+                # The text is the caller's; the key stays the wrapped schema's.
+                raise Invalid(
+                    self.msg,
+                    translation_key=exc.translation_key,
+                    placeholders=dict(exc.placeholders),
+                ) from exc
             raise
 
         return validated
@@ -399,7 +578,22 @@ class Msg[T](_SafeValidator):
         self.validator = validator
         self.msg = msg
         self.cls = cls
-        self._schema = Schema(validator)
+        # Named ``schema`` as in voluptuous, where code reads it and may replace
+        # it. Validation calls whatever it holds, so a replacement takes effect.
+        self.schema: typing.Any = Schema(validator)
+
+    @property
+    def _schema(self) -> typing.Any:
+        """Return the wrapped schema as given, which voluptuous keeps here."""
+        return self.validator
+
+    def __repr__(self) -> str:
+        """Render as a constructor call, matching voluptuous.
+
+        voluptuous formats each part with ``str``, so the message is unquoted and
+        a wrapped ``Schema`` shows as its contents.
+        """
+        return f"Msg({self.validator}, {self.msg}, cls={self.cls})"
 
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
         """Return the single wrapped schema, for ``Self`` detection."""
@@ -408,7 +602,7 @@ class Msg[T](_SafeValidator):
     def __call__(self, value: typing.Any) -> T:
         """Validate, re-raising any failure with the replacement message."""
         try:
-            validated: T = self._schema(value)
+            validated: T = self.schema(value)
         except Invalid as exc:
             error_cls = self.cls or Invalid
             raise error_cls(self.msg) from exc

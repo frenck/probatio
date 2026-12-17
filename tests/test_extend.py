@@ -165,6 +165,26 @@ def test_extend_accepts_a_schema_with_matching_extra() -> None:
     assert extended({"a": 1, "b": 2, "c": 3}) == {"a": 1, "b": 2, "c": 3}
 
 
+def test_extend_builds_one_schema_for_nested_mappings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested merge moves dictionary entries; only the result is a schema."""
+    base = Schema({"outer": {"inner": {"a": int}, "b": str}})
+    built: list[object] = []
+    original = Schema.__init__
+
+    def counting_init(self: Schema, *args: object, **kwargs: object) -> None:
+        """Record each schema built, then build it as usual."""
+        built.append(args[0] if args else None)
+        original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Schema, "__init__", counting_init)
+    extended = base.extend({"outer": {"inner": {"c": float}}})
+
+    assert len(built) == 1
+    assert extended.schema == {"outer": {"inner": {"a": int, "c": float}, "b": str}}
+
+
 def test_extend_merges_nested_mappings_recursively() -> None:
     """Extending a nested key keeps the base's other nested keys (deep merge)."""
     base = Schema({"a": {"b": int, "c": float}})

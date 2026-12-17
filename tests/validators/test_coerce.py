@@ -258,6 +258,21 @@ def test_boolean_message_can_be_overridden() -> None:
     assert str(caught.value.errors[0]) == "not a flag"
 
 
+def test_boolean_error_class_can_be_overridden() -> None:
+    """clsoverride swaps the error class and keeps the default message and key."""
+
+    class FlagInvalid(Invalid):
+        """A custom error for the test."""
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Boolean(clsoverride=FlagInvalid))("maybe")
+
+    error = caught.value.errors[0]
+    assert type(error) is FlagInvalid
+    assert error.error_message == "expected a boolean"
+    assert error.translation_key == "expected_boolean"
+
+
 def test_coerce_decimal_fails_cleanly_on_junk() -> None:
     """Coerce(Decimal) maps decimal.InvalidOperation to CoerceInvalid, not a leak."""
     with pytest.raises(MultipleInvalid) as caught:

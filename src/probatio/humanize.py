@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from probatio._messages import safe_repr
 from probatio.error import Error, Invalid, MultipleInvalid
+from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -26,8 +28,17 @@ _REDACTED = "<redacted>"
 
 
 def _nested_getitem(data: Any, path: list[Any]) -> Any:
-    """Follow ``path`` into ``data``, returning None if it cannot be reached."""
+    """Follow ``path`` into ``data``, returning None if it cannot be reached.
+
+    A group segment (an ``Exclusive`` or ``Inclusive`` group name) names no key
+    in the data, so it reaches nothing: looking it up would find the value of a
+    real key that happens to share the group's name. Nor is the mapping holding
+    the group shown in its place, because that prints every sibling's value,
+    a ``Secret`` one included.
+    """
     for item in path:
+        if isinstance(item, VirtualPathComponent):
+            return None
         try:
             data = data[item]
         except (KeyError, IndexError, TypeError):
@@ -60,10 +71,11 @@ def humanize_error(
 
     if validation_error.secret:
         # This error is under a ``Secret`` key, so the offending value is a
-        # credential. Reading and rendering it would leak it, so redact instead.
+        # credential. The error itself was scrubbed when it was marked; the value
+        # is read from ``data`` here, so it is left unread and redacted instead.
         offending = _REDACTED
     else:
-        offending = repr(_nested_getitem(data, validation_error.path))
+        offending = safe_repr(_nested_getitem(data, validation_error.path))
         if len(offending) > max_sub_error_length:
             offending = offending[: max_sub_error_length - 3] + "..."
 

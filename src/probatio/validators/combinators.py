@@ -15,6 +15,7 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from probatio._compile import snapshot_declaration
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -23,12 +24,18 @@ from probatio.error import (
     NotEnoughValid,
     SchemaError,
     TooManyValid,
+    settle_hints,
 )
-from probatio.schema import PREVENT_EXTRA, Schema, compile_schema
+from probatio.markers import Remove
+from probatio.schema import PREVENT_EXTRA, Schema, Schemable, compile_schema
 from probatio.validators._base import _SafeValidator
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from probatio._engine import ExtraPolicy
+    from probatio._protocols import NeedsExtraHook
+    from probatio.schema import CompiledSchema
 
 # A schema, described by what it produces. A bare type used as a schema asserts
 # the value is one (``str``), and a callable one returns the validated value, so
@@ -61,20 +68,32 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
     """Whether a node holds a dict schema the rebind's extra policy would reach.
 
     The rebind recompiles a branch under the new policy, which reaches a mapping
-    directly, through a sequence, or through a nested combinator (combinators
-    re-thread the policy too). It does not reach into a nested ``Schema`` or a
-    wrapper like ``Maybe`` (they compile their own contents under their own
-    policy), so those are leaves here.
+    directly, through a sequence, or through a validator that hands the policy on
+    itself (a nested combinator, a ``Maybe``) and says so. It does not reach into
+    a nested ``Schema`` or a wrapper like ``Msg`` (they compile their own contents
+    under their own policy), so those are leaves here. That is why it asks each
+    validator (``NeedsExtraHook`` in ``probatio._protocols``) instead of walking
+    ``child_schemas``, which would reach into ``Msg``, ``ExactSequence``, and
+    ``Unordered`` as well.
     """
     if isinstance(node, dict):
         return True
     if isinstance(node, list | tuple | set | frozenset):
-        return any(_branch_holds_mapping(element) for element in node)
+        # A ``Remove`` element compiles under the default policy whatever
+        # encloses it, so the rebind never reaches inside one.
+        return any(
+            _branch_holds_mapping(element)
+            for element in node
+            if not isinstance(element, Remove)
+        )
 
-    children = getattr(node, "validators", None)
-    if isinstance(children, list):
-        return any(_branch_holds_mapping(child) for child in children)
-    return False
+    # A validator class used as a schema is a type check, not a validator that
+    # holds branches; its hook is unbound and there is nothing behind it.
+    if isinstance(node, type):
+        return False
+
+    needs_extra: NeedsExtraHook | None = getattr(node, "__probatio_needs_extra__", None)
+    return needs_extra is not None and needs_extra()
 
 
 class _Combinator(_SafeValidator):
@@ -88,16 +107,47 @@ class _Combinator(_SafeValidator):
     shared combinator instance.
     """
 
-    _extra: int
+    _extra: ExtraPolicy
+    _branch_objects: tuple[typing.Any, ...]
+    _branch_schemas: tuple[typing.Any, ...]
+    required: bool
     validators: list[typing.Any]
 
     def _compile_branches(self) -> None:  # pragma: no cover - each combinator overrides
         """Recompile ``self.validators`` into ``self._compiled`` under ``self._extra``."""
         raise NotImplementedError
 
+    def _compile_validators(self) -> list[CompiledSchema]:
+        """Compile each raw validator under this combinator's required and extra policy.
+
+        The one place the policy pair is threaded into the branches, so a rebind
+        through ``__probatio_with_extra__`` reaches every combinator the same way.
+
+        The branches are read once, at construction, and kept twice.
+        ``_branch_objects`` holds them as given, so a rebind hands a discriminant
+        the very objects it was written against. ``_branch_schemas`` holds them
+        with their lists copied, and that is what compiles, here and on every
+        rebind, and what the code generator inlines. ``validators`` is public and a
+        caller may change it (or a list in it) later; neither the engine nor the
+        generated code may see that.
+        """
+        if "_branch_schemas" not in self.__dict__:
+            self._branch_objects = tuple(self.validators)
+            self._branch_schemas = tuple(
+                snapshot_declaration(validator) for validator in self.validators
+            )
+
+        return [
+            compile_schema(branch, required=self.required, extra=self._extra)
+            for branch in self._branch_schemas
+        ]
+
     def __probatio_child_schemas__(self) -> tuple[typing.Any, ...]:
-        """Return the raw child schemas this combinator wraps, for ``Self`` detection."""
-        return tuple(self.validators)
+        """Return the raw child schemas this combinator wraps, for ``Self`` detection.
+
+        The branches as compiled, like everything else that reasons about them.
+        """
+        return self._branch_schemas
 
     def __probatio_needs_extra__(self) -> bool:
         """Whether a non-strict extra could reach a nested mapping in the branches.
@@ -106,9 +156,9 @@ class _Combinator(_SafeValidator):
         whose branches hold no mapping (``Any(str, [str])``) compiles identically
         under any policy and need not be rebound, skipping the copy and recompile.
         """
-        return any(_branch_holds_mapping(branch) for branch in self.validators)
+        return any(_branch_holds_mapping(branch) for branch in self._branch_schemas)
 
-    def __probatio_with_extra__(self, extra: int) -> _Combinator:
+    def __probatio_with_extra__(self, extra: ExtraPolicy) -> _Combinator:
         """Return a copy of this combinator recompiled under ``extra``.
 
         The enclosing ``Schema`` only rebinds when its policy differs from the
@@ -117,6 +167,12 @@ class _Combinator(_SafeValidator):
         """
         clone = copy.copy(self)
         clone._extra = extra  # noqa: SLF001
+        # The branches this combinator was built with, not its live ``validators``:
+        # a caller may have changed that list since, and the strict policy (which
+        # never rebinds) would not see the change either. The clone inherits the
+        # snapshot it compiles from; ``validators`` gets the original objects back,
+        # so a ``Union`` discriminant still finds its branches by identity.
+        clone.validators = list(self._branch_objects)
         clone._compile_branches()  # noqa: SLF001
 
         return clone
@@ -174,26 +230,43 @@ def _run_any(
     """
     best: Invalid | None = None
     best_depth = -1
-    for compiled in candidates:
-        try:
-            return compiled(value)
-        except Invalid as exc:
-            depth = len(exc.path)
-            if depth > best_depth:
-                best, best_depth = exc, depth
+    try:
+        for compiled in candidates:
+            try:
+                return compiled(value)
+            except Invalid as exc:
+                depth = len(exc.path)
+                if depth > best_depth:
+                    best, best_depth = exc, depth
 
-    if msg is not None:
-        raise AnyInvalid(msg)
+        raise _any_failure(msg, miss_label, best)
+    finally:
+        # A rejected branch's error is held on every way out; see ``Invalid``.
+        del best
+
+
+def _any_failure(
+    msg: str | None, miss_label: str | None, best: Invalid | None
+) -> Invalid:
+    """Build the error an ``Any`` raises when no branch accepts the value.
+
+    When every branch is labelable it is one descriptive ``AnyInvalid("expected a
+    or b")`` (issue #412), which deliberately diverges from voluptuous's terser
+    message. Failing that, the error from the branch that reached the deepest path
+    (``best``) is surfaced, the way voluptuous does. A custom ``msg`` replaces the
+    text of whichever it would have been, and keeps its translation key.
+    """
     if miss_label is not None:
-        raise AnyInvalid(
-            translation_key="expected_type",
-            placeholders={"expected": miss_label},
-        )
-    if best is None:
-        raise AnyInvalid(translation_key="no_valid_value")
-    if isinstance(best, MultipleInvalid):
-        raise best
-    raise MultipleInvalid([best])
+        key: str | None = "expected_type"
+        placeholders: dict[str, typing.Any] | None = {"expected": miss_label}
+    elif best is None:
+        key, placeholders = "no_valid_value", None
+    elif msg is None:
+        return best if isinstance(best, MultipleInvalid) else MultipleInvalid([best])
+    else:
+        key, placeholders = best.translation_key, dict(best.placeholders)
+
+    return AnyInvalid(msg, translation_key=key, placeholders=placeholders)
 
 
 def _combinator_repr(combinator: typing.Any) -> str:
@@ -278,10 +351,7 @@ class All[T](_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         # The two-validator form (``All(Coerce(int), Range(...))``) dominates real
         # schemas, so ``__call__`` unrolls it; precompute the pair here, the single
         # place ``self._compiled`` is (re)built. Typed so the unrolled path carries
@@ -306,13 +376,17 @@ class All[T](_Combinator):
                 return pair[1](pair[0](value))
             for compiled in self._compiled:
                 value = compiled(value)
-        except MultipleInvalid as exc:
-            if self.msg is not None:
-                raise AllInvalid(self.msg) from exc
-            raise
         except Invalid as exc:
             if self.msg is not None:
-                raise AllInvalid(self.msg) from exc
+                # The text is the caller's; the key stays the one the failing
+                # step would have shown, so a translation still fits.
+                raise AllInvalid(
+                    self.msg,
+                    translation_key=exc.translation_key,
+                    placeholders=dict(exc.placeholders),
+                ) from exc
+            if isinstance(exc, MultipleInvalid):
+                raise
             raise MultipleInvalid([exc]) from exc
 
         # Only the three-or-more chain reaches here (the unrolled pair returned
@@ -355,8 +429,8 @@ def _type_tuple(
 
 def _float_superset(
     validators: list[typing.Any], compiled: list[typing.Any]
-) -> tuple[tuple[type, ...], bool] | None:
-    """Return ``(accept_types, allow_none)`` for an ``Any`` of types plus a float tower.
+) -> tuple[tuple[type, ...], bool, dict[type, bool]] | None:
+    """Return ``(accept_types, allow_none, exact)`` for types plus a float tower.
 
     Only for a branch set that is otherwise all bare types or ``None`` but for the
     float tower (ADR-017), which coerces an ``int`` and so has no ``checked_type`` to
@@ -365,15 +439,18 @@ def _float_superset(
     weaker but cheap signal ``__call__`` needs: the *superset* of types any branch
     could accept, ``float`` and ``int`` standing in for the tower. A value outside it
     cannot match any branch, so a miss is rejected with one ``isinstance``; a value
-    inside it defers to the ordered, coercing ``_run_any``. ``None`` if a branch is
-    neither a type, ``None``, nor the float tower, or if no float tower is present.
+    inside it defers to the ordered, coercing ``_run_any``. ``exact`` is the shortcut
+    for the values that are worth it, see ``_exact_outcomes``. ``None`` if a branch
+    is neither a type, ``None``, nor the float tower, or if no float tower is present.
     """
     types: list[type] = []
+    ordered: list[type | None] = []
     allow_none = False
     has_float_tower = False
     for raw, branch in zip(validators, compiled, strict=True):
         if raw is None:
             allow_none = True
+            ordered.append(None)
             continue
         if getattr(branch, "is_float_tower", False):
             has_float_tower = True
@@ -381,15 +458,74 @@ def _float_superset(
             # the tower itself, so let it into the ordered path to be rejected there.
             types.append(float)
             types.append(int)
+            ordered.append(float)
             continue
         checked_type = getattr(branch, "checked_type", None)
         if checked_type is None:
             return None
         types.append(checked_type)
+        ordered.append(checked_type)
 
     if not has_float_tower:
         return None
-    return tuple(types), allow_none
+    return tuple(types), allow_none, _exact_outcomes(ordered)
+
+
+# The value types ``_exact_outcomes`` settles ahead of time. An instance of exactly
+# one of these runs no code of its own when it is type-checked or converted.
+_EXACT_BUILTINS = (
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    bytearray,
+    list,
+    tuple,
+    dict,
+    set,
+    frozenset,
+    type(None),
+)
+
+
+def _exact_outcomes(ordered: list[type | None]) -> dict[type, bool]:
+    """Map an exact builtin value type to what the first accepting branch does.
+
+    ``ordered`` holds the branches of a types-plus-float-tower ``Any`` in their
+    original order: a type, ``None``, or a bare ``float`` standing for the tower (a
+    type branch is never the bare ``float``, which always compiles to the tower).
+    For a value that is exactly a builtin, which branch accepts it is known when the
+    ``Any`` is built, so a hit needs no branch to run and none to raise: the result
+    maps its type to ``True`` when the tower accepts it and coerces it to ``float``
+    (an ``int``), and to ``False`` when a branch returns it unchanged.
+
+    A type is left out when no branch accepts it, and when a branch that comes
+    first is a class with its own metaclass: whether that one accepts is decided by
+    its ``__instancecheck__``, which is code to run on every call. A subclass of a
+    builtin is never in the result, since checking or converting it can run its own
+    code. All of those take the generic path.
+    """
+    outcomes: dict[type, bool] = {}
+    for exact in _EXACT_BUILTINS:
+        for branch in ordered:
+            if branch is float:
+                # The tower: a float as is, an int coerced, a bool never.
+                if exact is float or exact is int:
+                    outcomes[exact] = exact is int
+                    break
+            elif branch is None:
+                if exact is type(None):
+                    outcomes[exact] = False
+                    break
+            elif type(branch) is not type:
+                break
+            elif branch in exact.__mro__:
+                outcomes[exact] = False
+                break
+
+    return outcomes
 
 
 def _run_typed_any(
@@ -409,20 +545,11 @@ def _run_typed_any(
     """
     if (allow_none and value is None) or isinstance(value, types):
         return value
-    if msg is not None:
-        raise AnyInvalid(msg)
-    if miss_label is not None:
-        raise AnyInvalid(
-            translation_key="expected_type",
-            placeholders={"expected": miss_label},
-        )
-    # The typed path always labels (every branch is a type), so this fallback
-    # is unreachable; it keeps the type checker honest without a cast.
-    raise AnyInvalid(translation_key="no_valid_value")  # pragma: no cover
+    raise _any_failure(msg, miss_label, None)
 
 
 def _run_float_superset_any(
-    superset: tuple[tuple[type, ...], bool],
+    superset: tuple[tuple[type, ...], bool, dict[type, bool]],
     candidates: list[typing.Any],
     value: typing.Any,
     msg: str | None,
@@ -435,20 +562,31 @@ def _run_float_superset_any(
     float branch may coerce, so it defers to the ordered ``_run_any`` which decides
     correctly. The tower keeps its fast rejection without giving up branch order or
     coercion on a hit.
+
+    Before either, a value that is exactly a builtin is settled from ``exact``, the
+    outcomes precomputed by ``_exact_outcomes``. That is the common hit, and it would
+    otherwise pay for the ``Invalid`` every earlier branch raises to reject it.
     """
-    accept_types, allow_none = superset
+    accept_types, allow_none, exact = superset
+
+    # A class with a plain metaclass hashes by identity; any other may define its
+    # own ``__hash__``, and the lookup must not run it.
+    value_type = type(value)
+    if type(value_type) is type:
+        coerce = exact.get(value_type)
+        if coerce is False:
+            return value
+        if coerce:
+            try:
+                return float(value)
+            except OverflowError:
+                # Too large for a float: the tower rejects it, and what the other
+                # branches make of it is for the generic path to decide.
+                pass
+
     if (allow_none and value is None) or isinstance(value, accept_types):
         return _run_any(candidates, value, msg, miss_label)
-    if msg is not None:
-        raise AnyInvalid(msg)
-    if miss_label is not None:
-        raise AnyInvalid(
-            translation_key="expected_type",
-            placeholders={"expected": miss_label},
-        )
-    # A float tower always labels (float and every other branch is a type), so this
-    # fallback is unreachable; kept to satisfy the type checker without a cast.
-    raise AnyInvalid(translation_key="no_valid_value")  # pragma: no cover
+    raise _any_failure(msg, miss_label, None)
 
 
 class Any(_Combinator):
@@ -480,10 +618,7 @@ class Any(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each branch under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         self._types = _type_tuple(self.validators, self._compiled)
         # When a float tower blocks the single-isinstance path, keep a cheap miss
         # rejection via the accept superset (ADR-017). Only computed when needed.
@@ -545,10 +680,7 @@ class Union(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each branch under the current extra policy, indexing by id."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
         # Map each raw validator to its compiled form by identity, so a
         # discriminant's chosen subset resolves in one lookup per choice instead
         # of scanning every validator for each choice.
@@ -737,7 +869,7 @@ class SomeOf(_Combinator):
 
     def __init__(
         self,
-        validators: typing.Any,
+        validators: list[Schemable],
         min_valid: int | None = None,
         max_valid: int | None = None,
         msg: str | None = None,
@@ -754,7 +886,9 @@ class SomeOf(_Combinator):
             raise ValueError(message)
         self.validators = list(validators)
         self.min_valid = min_valid or 0
-        self.max_valid = max_valid if max_valid is not None else len(self.validators)
+        # A falsy ``max_valid`` (0 included) means no upper bound, as in voluptuous:
+        # ``SomeOf(..., max_valid=0)`` caps at the number of validators.
+        self.max_valid = max_valid or len(self.validators)
         self.msg = msg
         self.required = required
         self._extra = PREVENT_EXTRA
@@ -762,10 +896,18 @@ class SomeOf(_Combinator):
 
     def _compile_branches(self) -> None:
         """Compile each validator under the current extra policy."""
-        self._compiled = [
-            compile_schema(validator, required=self.required, extra=self._extra)
-            for validator in self.validators
-        ]
+        self._compiled = self._compile_validators()
+
+    def __repr__(self) -> str:
+        """Render as a constructor call, in voluptuous's keyword order.
+
+        The bounds shown are the resolved ones, so an omitted ``max_valid`` reads
+        as the validator count, as it does in voluptuous.
+        """
+        return (
+            f"SomeOf(min_valid={self.min_valid!r}, validators={self.validators!r}, "
+            f"max_valid={self.max_valid!r}, msg={self.msg!r})"
+        )
 
     def __call__(self, value: typing.Any) -> typing.Any:
         """Run every validator, returning the value if the pass count is in range.
@@ -775,28 +917,46 @@ class SomeOf(_Combinator):
         is the last branch's result, not necessarily the value that went in.
         """
         errors: list[Invalid] = []
-        for compiled in self._compiled:
-            try:
-                value = compiled(value)
-            except Invalid as exc:
-                errors.append(exc)
+        try:
+            for compiled in self._compiled:
+                try:
+                    value = compiled(value)
+                except Invalid as exc:
+                    errors.append(exc)
 
-        passed = len(self._compiled) - len(errors)
-        if self.min_valid <= passed <= self.max_valid:
-            return value
+            passed = len(self._compiled) - len(errors)
+            if self.min_valid <= passed <= self.max_valid:
+                return value
 
-        message = self.msg or ", ".join(str(error) for error in errors)
-        if passed > self.max_valid:
-            # Joining branch errors matches voluptuous, but when every branch
-            # passed there are no errors and the message would be empty ("");
-            # say what actually went wrong: too many alternatives matched.
-            if not message:
+            if self.msg:
+                message = self.msg
+            else:
+                # The message joins the branch messages now, for every failing
+                # value, so it leaves the "did you mean" hints out: a list of
+                # values that all miss would pay for a match each.
+                settle_hints(errors)
+                message = ", ".join(str(error) for error in errors)
+
+            # The text joins the branch errors, as voluptuous does; the key names
+            # the count that went wrong, so a translation can say that instead.
+            if passed > self.max_valid:
+                # When every branch passed there is nothing to join and the text
+                # would be empty (""), so the key's own sentence says it instead.
                 raise TooManyValid(
+                    message or None,
                     translation_key="too_many_valid",
                     placeholders={"passed": passed, "max": self.max_valid},
                 )
-            raise TooManyValid(message)
-        raise NotEnoughValid(message)
+            # Kept as voluptuous has it, even empty: a ``min_valid`` above the
+            # number of branches fails with every branch passed and nothing joined.
+            raise NotEnoughValid(
+                message,
+                translation_key="not_enough_valid",
+                placeholders={"passed": passed, "min": self.min_valid},
+            )
+        finally:
+            # On every way out; see ``Invalid``.
+            errors.clear()
 
 
 And = All

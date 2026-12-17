@@ -116,6 +116,7 @@ CATALOG: dict[str, str] = {
     "not_a_valid_option": "not a valid option",
     "not_a_valid_value": "not a valid value",
     "not_a_valid_value_detail": "not a valid value: {detail}",
+    "not_enough_valid": "value matched {passed} alternatives, expected at least {min}",
     "path_does_not_exist": "path does not exist",
     "precision_must_equal": "precision must be equal to {precision}",
     "range_max": "value must be at most {max}",
@@ -160,10 +161,95 @@ CATALOG: dict[str, str] = {
 _MAX_LISTED_VALUES = 40
 
 
+# How deep ``safe_repr`` rebuilds nested containers before it gives up on one.
+# Each level costs a Python call frame (and a ``repr`` of what is below it), so
+# an input nested thousands deep would otherwise hit the recursion limit.
+_MAX_REBUILT_DEPTH = 50
+
+
+def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa: PLR0911 - one return per value shape
+    """Return ``repr(value)``, writing an integer too long for it in hex.
+
+    Python refuses to turn an integer of more than 4300 decimal digits into
+    text by default (``sys.set_int_max_str_digits``, a guard against quadratic
+    conversion), so ``repr`` raises on one, and on any container holding one.
+    Such an integer can arrive as input, and rendering an error about it must
+    not raise, so it is written in hex, which has no limit. A container is
+    rebuilt around its items only when its own ``repr`` refused; ``_inside``
+    holds the containers being rebuilt, so one holding itself reads ``...``.
+    The same rebuild covers a container holding an object whose own
+    ``__repr__`` raises. Anything else that refuses renders as its type's name,
+    and so does a value nested too deep for ``repr`` or past
+    ``_MAX_REBUILT_DEPTH``.
+    """
+    try:
+        return repr(value)
+    except RecursionError:
+        # Nested too deep for ``repr`` itself; rebuilding would go deeper still.
+        return f"<{type(value).__name__}>"
+    except Exception:  # noqa: BLE001, S110 - a caller's __repr__ may raise anything
+        pass
+
+    if isinstance(value, int):
+        return int.__format__(int.__int__(value), "#x")
+    if id(value) in _inside:
+        return "..."
+    if len(_inside) >= _MAX_REBUILT_DEPTH:
+        return f"<{type(value).__name__}>"
+
+    # The items are read through the base type's own methods, so a subclass
+    # that overrides ``__iter__`` or ``items`` to raise cannot escape.
+    inside = _inside | {id(value)}
+    if isinstance(value, list):
+        items = [safe_repr(item, inside) for item in list.__iter__(value)]
+        return "[" + ", ".join(items) + "]"
+    if isinstance(value, tuple):
+        items = [safe_repr(item, inside) for item in tuple.__iter__(value)]
+        return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
+    if isinstance(value, dict):
+        pairs = (
+            f"{safe_repr(key, inside)}: {safe_repr(item, inside)}"
+            for key, item in dict.items(value)
+        )
+        return "{" + ", ".join(pairs) + "}"
+    return f"<{type(value).__name__}>"
+
+
+def safe_str(value: Any) -> str:
+    """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - a caller's __str__ may raise anything
+        return safe_repr(value)
+
+
+class _Rendered:
+    """A placeholder that renders through ``safe_str`` and ``safe_repr``.
+
+    Used only when a template refused to format, so the common render pays
+    nothing for it. Covers both ``{name}`` and ``{name!r}``, the two forms the
+    catalog uses.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        """Wrap the placeholder value."""
+        self.value = value
+
+    def __format__(self, spec: str) -> str:
+        """Format the value's safe text with the template's spec."""
+        return format(safe_str(self.value), spec)
+
+    def __repr__(self) -> str:
+        """Render the value's safe repr."""
+        return safe_repr(self.value)
+
+
 def _display(value: Any) -> Any:
     """Cap a long list placeholder for rendering; short values pass unchanged."""
     if isinstance(value, list) and len(value) > _MAX_LISTED_VALUES:
-        shown = ", ".join(repr(item) for item in value[:_MAX_LISTED_VALUES])
+        shown = ", ".join(safe_repr(item) for item in value[:_MAX_LISTED_VALUES])
         return f"[{shown}, ...] ({len(value) - _MAX_LISTED_VALUES} more not shown)"
     return value
 
@@ -176,7 +262,14 @@ def plain_strings(values: Iterable[Any]) -> list[Any]:
     ``__str__``: a ``(str, Enum)`` member's ``str()`` is its name
     (``"Field.A"``), which would tell the reader to type the wrong thing.
     """
-    return [str.__str__(value) if isinstance(value, str) else value for value in values]
+    # A plain ``str`` is by far the common member and needs no copy; asking its
+    # exact type first keeps it off the slower ``str.__str__`` call.
+    return [
+        value
+        if type(value) is str or not isinstance(value, str)
+        else str.__str__(value)
+        for value in values
+    ]
 
 
 def render(key: str, placeholders: dict[str, Any] | None) -> str:
@@ -184,6 +277,13 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     template = CATALOG[key]
     if not placeholders:
         return template
-    return template.format(
-        **{name: _display(value) for name, value in placeholders.items()},
-    )
+
+    shown = {name: _display(value) for name, value in placeholders.items()}
+    try:
+        return template.format(**shown)
+    except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything
+        # A placeholder holds an integer too long to print (see ``safe_repr``),
+        # or an object whose own ``__str__`` or ``__repr__`` refuses.
+        return template.format(
+            **{name: _Rendered(value) for name, value in shown.items()},
+        )

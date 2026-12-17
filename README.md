@@ -94,11 +94,14 @@ except Invalid as err:
 It is a config-loading library, so the real question is whether you would feed it
 untrusted input. The evidence, not the adjectives:
 
-- **voluptuous 0.16.0 test suite:** runs against Probatio, with every divergence
-  a deliberate, documented deviation. voluptuous's own authors' notion of the
-  contract, checked.
-- **Home Assistant `config_validation`:** the full suite passes, with voluptuous
-  swapped out for Probatio.
+- **voluptuous 0.16.0 test suite:** runs against Probatio in CI. 115 of its 167
+  tests pass. The other 52 are strict expected failures, each with its reason:
+  51 are documented deviations (25 of them the rendered error string), and one
+  tests a voluptuous internal. voluptuous's own authors' notion of the contract,
+  checked.
+- **Home Assistant `config_validation`:** Home Assistant Core has validated
+  with Probatio since 2026.9, and its `config_validation` suite passes against it,
+  apart from 4 cases Core itself marks as expected failures.
 - **100% line and branch coverage**, type-checked under both mypy and ty, in CI.
 - **Fuzzed on every untrusted-input surface.** The first fuzzing pass found
   hundreds of exception leaks on hostile input. All fixed; none since.

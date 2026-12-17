@@ -8,12 +8,17 @@ generate.
 
 from __future__ import annotations
 
+import gc
+import re
 import time
+import weakref
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field, make_dataclass
 from enum import Enum, IntEnum, StrEnum
 from math import inf, nan
 from types import MappingProxyType
-from typing import Annotated, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Annotated, NotRequired, TypedDict
+from typing import Any as TypingAny
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -21,6 +26,7 @@ from hypothesis import strategies as st
 
 from probatio import (
     ALLOW_EXTRA,
+    PREVENT_EXTRA,
     REMOVE_EXTRA,
     UNDEFINED,
     All,
@@ -29,9 +35,12 @@ from probatio import (
     Coerce,
     CompilePolicy,
     DataclassSchema,
+    EnsureList,
+    ExactSequence,
     Exclusive,
     Forbidden,
     In,
+    Inclusive,
     Invalid,
     Key,
     Latitude,
@@ -39,6 +48,7 @@ from probatio import (
     Longitude,
     Match,
     Maybe,
+    Msg,
     MultipleInvalid,
     Negative,
     NonNegative,
@@ -50,16 +60,37 @@ from probatio import (
     Schema,
     Self,
     SmallFloat,
+    SomeOf,
+    TaggedUnion,
     TypedDictSchema,
+    Union,
+    Unordered,
     create_dataclass_schema,
     from_json_schema,
+    from_openapi,
     set_compile_policy,
 )
-from probatio._codegen import _emitters, compile_mapping
+from probatio._codegen import (
+    _JUDGED_CLASSES,
+    _PLAIN_DICT_SUBCLASS_IDS,
+    _emitters,
+    _is_plain_dict_subclass,
+    compile_mapping,
+)
 from probatio._engine import _MappingValidator
-from probatio.codecs.jsonschema import _DeferredRef
+from probatio.codecs.jsonschema._nodes import (
+    _ContainsCount,
+    _DeferredRef,
+    _JsonNumberType,
+    _JsonPrefixItems,
+    _Not,
+    _WhenType,
+)
 from probatio.schema import _AUTO_COMPILE_THRESHOLD
 from tests import strategies
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, ItemsView, Iterator
 
 
 def _is_compiled(schema: Schema) -> bool:
@@ -199,6 +230,13 @@ _BUILDERS = {
     "length_no_bounds": lambda **k: Schema({"x": All(str, Length())}, **k),
     "length_float_bound": lambda **k: Schema({"x": Length(min=1.5)}, **k),
     "match": lambda **k: Schema({"x": Match(r"^[a-z]+$")}, **k),
+    # EnsureList is not inlined: the generated code calls it as an opaque
+    # validator, with or without an item schema, and has to agree on every path.
+    "ensure_list": lambda **k: Schema({"x": EnsureList()}, **k),
+    "ensure_list_item": lambda **k: Schema({"x": EnsureList(Coerce(int))}, **k),
+    "ensure_list_mapping": lambda **k: Schema(
+        {"x": EnsureList({"a": int})}, extra=ALLOW_EXTRA, **k
+    ),
 }
 
 
@@ -282,6 +320,9 @@ _INPUTS: list[object] = [
     {"x": "abc"},
     {"x": "abcdef"},
     {"x": ""},
+    # A mapping alone and in a list, for an item schema over a mapping.
+    {"x": {"a": 1, "b": 2}},
+    {"x": [{"a": "no"}, {"a": 1}, {"a": "x"}]},
     # Inputs whose key order is not the schema's declaration order: the result must
     # be laid out the way the input is, not the way the schema is written (issue
     # #307). Reversed against "types", against "defaults" (leaving the defaulted key
@@ -391,15 +432,78 @@ def test_compiled_membership_reflects_a_mutated_container() -> None:
     assert _outcome(interpreted, {"x": "a"}) == _outcome(compiled, {"x": "a"})
 
 
+def _replace_pattern(validator: Match) -> None:
+    """Point a ``Match`` at a pattern that no longer matches ``"a"``."""
+    validator.pattern = re.compile("b")
+
+
+@pytest.mark.parametrize(
+    ("build", "mutate", "value"),
+    [
+        pytest.param(
+            lambda: Coerce(int), lambda v: setattr(v, "type", float), "1", id="coerce"
+        ),
+        pytest.param(
+            lambda: Range(max=10), lambda v: setattr(v, "max", 0), 5, id="range"
+        ),
+        pytest.param(
+            lambda: Length(max=10), lambda v: setattr(v, "max", 1), "abc", id="length"
+        ),
+        pytest.param(lambda: Match("a"), _replace_pattern, "a", id="match"),
+        pytest.param(
+            lambda: In(["a"]), lambda v: setattr(v, "container", ["b"]), "a", id="in"
+        ),
+    ],
+)
+def test_generated_code_keeps_the_validator_settings_it_was_built_with(
+    build: Callable[[], TypingAny],
+    mutate: Callable[[TypingAny], None],
+    value: object,
+) -> None:
+    """Generated code keeps an inlined validator's settings; the engine reads them live.
+
+    A documented deviation (compatibility matrix): voluptuous and the interpreted
+    engine read ``Coerce.type``, ``Range`` and ``Length`` bounds, ``Match.pattern``
+    and ``In.container`` on every call, while generated code bakes them in. Reading
+    them live would cost every compiled call, for a mutation real schemas never make.
+    """
+    interpreted_validator, compiled_validator = build(), build()
+    interpreted = Schema({"x": interpreted_validator}, compile=False)
+    compiled = Schema({"x": compiled_validator}, compile=True).compile()
+    before = compiled({"x": value})
+
+    mutate(interpreted_validator)
+    mutate(compiled_validator)
+
+    assert _is_compiled(compiled)
+    assert repr(compiled({"x": value})) == repr(before)
+    # ``repr``, not ``==``: ``{"x": 1} == {"x": 1.0}`` would hide the Coerce case.
+    assert repr(_outcome(interpreted, {"x": value})) != repr(
+        _outcome(compiled, {"x": value})
+    )
+
+
 @pytest.mark.parametrize(
     "builder",
     [
-        lambda: Schema({Exclusive("a", "g"): int, Exclusive("b", "g"): int}),
         lambda: Schema({Required(Any("a", "b")): int}),
         lambda: Schema({str: int}),
-        lambda: Schema({Remove("a"): int}),
         lambda: Schema({Forbidden("a"): int}),
         lambda: Schema({1: int}),
+        # An Exclusive default fills an empty group in a pass of its own.
+        lambda: Schema({Exclusive("a", "g", default=1): int, Exclusive("b", "g"): int}),
+        # A key in two groups at once, through a marker that is both.
+        lambda: Schema({_BothGroups("a"): int, "b": int}),
+        # A Remove that is also required or grouped, or that matches by type.
+        lambda: Schema({_RequiredRemove("a"): int}),
+        lambda: Schema({_ExclusiveRemove("a"): int, Exclusive("b", "g"): int}),
+        lambda: Schema({Remove(str): int}),
+        # Two candidates for one key: Remove hashes by identity.
+        lambda: Schema({Remove("a"): int, "a": str}),
+        lambda: Schema({Remove(_Svc.ON): int, "on": str}),
+        # A str subclass with its own equality or hash.
+        lambda: Schema({_LooseKey("a"): int}),
+        lambda: Schema({_HashedKey("a"): int}),
     ],
 )
 def test_unsupported_shapes_stay_interpreted(builder: object) -> None:
@@ -423,6 +527,54 @@ def test_compile_is_idempotent() -> None:
     first = schema._compiled
     schema.compile()
     assert schema._compiled is first
+
+
+def test_dataclass_compile_is_idempotent() -> None:
+    """A second compile() on a dataclass keeps its generated validator, unlayered."""
+    schema = DataclassSchema(_DeclaredPoint).compile()
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
+    assert _is_compiled(schema)
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
+def test_dataclass_compile_after_auto_keeps_the_generated_validator() -> None:
+    """compile() on a dataclass AUTO already compiled keeps that validator, unlayered."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = DataclassSchema(_DeclaredPoint)
+    for _ in range(_AUTO_COMPILE_THRESHOLD):
+        schema({"x": 1})
+    assert _is_compiled(schema)
+    first = schema._compiled
+
+    schema.compile()
+    schema.compile()
+
+    assert schema._compiled is first
+    with pytest.raises(MultipleInvalid):
+        schema({"x": "no"})
+
+
+def test_dataclass_compile_keeps_whichever_racing_generation_was_installed() -> None:
+    """Two generations racing over the AUTO threshold, then compile(), add no layer.
+
+    Both racers generate from the engine; either one may be the one installed. A
+    later compile() must recognize that one too, not only the last generated.
+    """
+    schema = DataclassSchema(_DeclaredPoint)
+    engine = schema._interpreted_validator()
+    installed = schema._compile_from(engine)
+    schema._compile_from(engine)  # the other racer, generated last
+    schema._install_validator(installed)
+
+    schema.compile()
+
+    assert schema._compiled is installed
 
 
 def test_invalid_extra_policy_stays_interpreted() -> None:
@@ -456,11 +608,71 @@ def test_key_validator_mapping_stays_interpreted(mapping: dict) -> None:
         assert _outcome(interpreted, dict(data)) == _outcome(compiled, dict(data))
 
 
-def test_strenum_key_stays_interpreted() -> None:
-    """A StrEnum key is a str, but its repr is not source to emit, so it bails."""
-    schema = Schema({_Svc.ON: int}, compile=True).compile()
-    assert not _is_compiled(schema)
-    assert schema({_Svc.ON: 1}) == {_Svc.ON: 1}
+class _BothGroups(Exclusive, Inclusive):
+    """A marker that puts its key in an exclusive and an inclusive group."""
+
+    def __init__(self, key: str) -> None:
+        """Join exclusive group ``e`` and inclusive group ``i``, with no default."""
+        Exclusive.__init__(self, key, "e")
+        self.group_of_inclusion = "i"
+        # ``Exclusive`` hands its arguments on positionally, so through this MRO
+        # they land in ``Inclusive``'s slots and leave a default and a message
+        # behind. Reset both, so the double group is the only thing that differs.
+        self.default = UNDEFINED
+        self.msg = None
+
+
+class _RequiredRemove(Remove, Required):
+    """A marker that is a Remove and a Required at once."""
+
+
+class _ExclusiveRemove(Remove, Exclusive):
+    """A marker that is a Remove and an Exclusive member of group ``g`` at once."""
+
+    def __init__(self, key: str) -> None:
+        """Join exclusive group ``g``."""
+        Exclusive.__init__(self, key, "g")
+
+
+class _LooseKey(str):
+    """A str whose equality is its own, so a lookup may match what str would not."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        """Compare case-insensitively."""
+        return isinstance(other, str) and self.lower() == other.lower()
+
+    __hash__ = str.__hash__
+
+
+class _HashedKey(str):
+    """A str whose hash is its own."""
+
+    __slots__ = ()
+
+    def __hash__(self) -> int:
+        """Hash by length only."""
+        return len(self)
+
+
+def test_strenum_key_is_compiled_and_keeps_the_engines_key_objects() -> None:
+    """A StrEnum key compiles, bound by name, and stores the key the engine stores.
+
+    A key the input supplies keeps the input's object (a plain str stays a plain
+    str); a key filled by a default is the schema's own member.
+    """
+    spec = {Required(_Svc.ON): int, Optional(_Svc.OFF, default=0): int}
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+
+    assert _is_compiled(compiled)
+    for data in ({"on": 1}, {_Svc.ON: 1}, {"on": 1, "off": 2}, {_Svc.OFF: 2}, {}):
+        expected = interpreted(data) if _outcome(interpreted, data)[0] == "ok" else None
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+        if expected is not None:
+            result = compiled(data)
+            assert [type(key) for key in result] == [type(key) for key in expected]
 
 
 def test_recursive_ref_mapping_is_not_generatable() -> None:
@@ -468,34 +680,71 @@ def test_recursive_ref_mapping_is_not_generatable() -> None:
     trigger an exponential bail-to-interpreted cascade. The node holding the
     back-reference stays interpreted, the way Self recursion does.
     """
-    ref = _DeferredRef()
+    ref = _DeferredRef("#/$defs/node")
     ref.schema = Schema({"v": int})
     mapping = Schema({"next": ref})
     assert isinstance(mapping._compiled, _MappingValidator)
     assert compile_mapping(mapping._compiled) is None
 
 
-def test_recursive_ref_inside_a_combinator_is_not_generatable() -> None:
-    """A recursive $ref nested in an Any value is found by the combinator walk."""
-    ref = _DeferredRef()
+def _ref() -> _DeferredRef:
+    """A resolved ``$ref`` placeholder, the way the JSON Schema decoder builds one."""
+    ref = _DeferredRef("#/$defs/node")
     ref.schema = Schema({"v": int})
-    mapping = Schema({"next": Any(int, ref)})
+    return ref
+
+
+# Every way a value can wrap a ``$ref`` so the mapping calls it opaquely. The
+# generator has to see through each of them, or a deep failure cascades.
+_HIDDEN_REF = {
+    "Any": lambda ref: Any(int, ref),
+    "All": All,
+    "list": lambda ref: [ref],
+    "tuple": lambda ref: (ref,),
+    "Maybe": Maybe,
+    "Msg": lambda ref: Msg(ref, "bad"),
+    "SomeOf": lambda ref: SomeOf([ref, None], min_valid=1, max_valid=1),
+    "Union": lambda ref: Union(ref, None),
+    "TaggedUnion": lambda ref: TaggedUnion("t", {"a": ref}),
+    "ExactSequence": lambda ref: ExactSequence([ref]),
+    "Unordered": lambda ref: Unordered([ref]),
+    "nested mapping": lambda ref: {"m": ref},
+    "nested mapping key": lambda ref: {Required("m"): int, ref: int},
+    "nested Schema": lambda ref: Schema({"m": ref}),
+    "Maybe of a nested Schema": lambda ref: Maybe(Schema({"m": [ref]})),
+    "decoder not": _Not,
+    "decoder type scope": lambda ref: _WhenType(list, [ref]),
+    "decoder contains": lambda ref: _ContainsCount(ref, 1, None),
+    "decoder prefixItems": lambda ref: _JsonPrefixItems([ref], 1, 1),
+    "decoder prefixItems tail": lambda ref: _JsonPrefixItems([int], 0, None, ref),
+}
+
+
+@pytest.mark.parametrize("wrap", _HIDDEN_REF.values(), ids=_HIDDEN_REF.keys())
+def test_a_recursive_ref_hidden_in_a_wrapper_is_not_generatable(wrap: Callable) -> None:
+    """A $ref anywhere a mapping value can call into keeps the mapping interpreted."""
+    mapping = Schema({"next": wrap(_ref()), "v": int})
     assert isinstance(mapping._compiled, _MappingValidator)
     assert compile_mapping(mapping._compiled) is None
 
 
-def test_recursive_ref_inside_a_list_is_not_generatable() -> None:
-    """A recursive $ref wrapped in a list value is found by the sequence walk.
-
-    The list is inlined into this same mapping, so a back-reference in its element
-    would compile and reintroduce the exponential bail cascade. The guard descends
-    into the list the way it descends into a combinator.
-    """
-    ref = _DeferredRef()
-    ref.schema = Schema({"v": int})
-    mapping = Schema({"children": [ref]})
-    assert isinstance(mapping._compiled, _MappingValidator)
-    assert compile_mapping(mapping._compiled) is None
+@pytest.mark.parametrize(
+    "value",
+    [
+        Maybe(int),
+        Msg(int, "x"),
+        All(Coerce(int), Range(1, 10)),
+        Any(int, None),
+        Schema({"m": int}),
+        {"m": Maybe({"k": str})},
+        [Msg(str, "x")],
+    ],
+    ids=["Maybe", "Msg", "All", "Any", "nested Schema", "nested mapping", "list"],
+)
+def test_a_wrapper_without_a_ref_still_generates(value: object) -> None:
+    """Seeing through wrappers keeps every ordinary mapping generatable."""
+    schema = Schema({"a": value, "b": int, "c": value}, compile=True).compile()
+    assert _is_compiled(schema)
 
 
 def test_recursive_ref_schema_validates_deep_data_cheaply() -> None:
@@ -522,6 +771,123 @@ def test_recursive_ref_schema_validates_deep_data_cheaply() -> None:
 
     with pytest.raises(MultipleInvalid, match="nested too deeply"):
         schema(deep)
+
+
+# Recursive documents whose ``$ref`` hides behind a wrapper the decoder builds,
+# each with how one level of data nests inside the next. Every shape cascaded
+# exponentially before the generator learned to see through its wrapper.
+_RECURSIVE_SHAPES = {
+    "nullable": (lambda ref: {**ref, "nullable": True}, lambda inner: inner),
+    "not not": (lambda ref: {"not": {"not": ref}}, lambda inner: inner),
+    "typeless items": (lambda ref: {"items": ref}, lambda inner: [inner]),
+    "nullable array": (
+        lambda ref: {"type": "array", "nullable": True, "items": ref},
+        lambda inner: [inner],
+    ),
+    "contains": (lambda ref: {"type": "array", "contains": ref}, lambda inner: [inner]),
+    "additionalProperties": (
+        lambda ref: {"type": "object", "additionalProperties": ref},
+        lambda inner: {"k": inner},
+    ),
+    "nested object": (
+        lambda ref: {"type": "object", "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "typeless nested object": (
+        lambda ref: {"properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "nullable nested object": (
+        lambda ref: {"type": "object", "nullable": True, "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "type list nested object": (
+        lambda ref: {"type": ["object", "null"], "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+    "nested object with minProperties": (
+        lambda ref: {"type": "object", "minProperties": 1, "properties": {"m": ref}},
+        lambda inner: {"m": inner},
+    ),
+}
+
+
+def _integer_checks(
+    monkeypatch: pytest.MonkeyPatch, document: dict, wrap: Callable, depth: int
+) -> int:
+    """Count the integer checks one deep failing validation of ``document`` runs."""
+    calls = 0
+    check = _JsonNumberType.__call__
+
+    def counting(self: _JsonNumberType, value: object) -> object:
+        """Count the call, then check as usual."""
+        nonlocal calls
+        calls += 1
+        return check(self, value)
+
+    monkeypatch.setattr(_JsonNumberType, "__call__", counting)
+    schema = from_openapi(document)
+
+    data: object = {"v": "x"}
+    for _ in range(depth):
+        data = {"n": wrap(data), "v": 1}
+    with pytest.raises(MultipleInvalid):
+        schema(data)
+
+    monkeypatch.setattr(_JsonNumberType, "__call__", check)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "wrap"), _RECURSIVE_SHAPES.values(), ids=_RECURSIVE_SHAPES.keys()
+)
+@pytest.mark.parametrize("pointer", ["#", "#/$defs/node"])
+def test_a_deep_failure_through_a_decoded_recursive_ref_stays_linear(
+    monkeypatch: pytest.MonkeyPatch,
+    value_schema: Callable,
+    wrap: Callable,
+    pointer: str,
+) -> None:
+    """A recursive $ref behind any decoder wrapper costs work linear in the depth."""
+    set_compile_policy(CompilePolicy.ON)
+    node = {
+        "type": "object",
+        "properties": {"n": value_schema({"$ref": pointer}), "v": {"type": "integer"}},
+    }
+    document = node if pointer == "#" else {"$ref": pointer, "$defs": {"node": node}}
+
+    shallow = _integer_checks(monkeypatch, document, wrap, 5)
+    deep = _integer_checks(monkeypatch, document, wrap, 10)
+    # Twice the depth: about twice the checks. A cascade doubles them per level,
+    # 32 times as many here.
+    assert deep <= 3 * shallow
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_a_deep_failure_through_a_chain_of_refs_stays_linear(
+    monkeypatch: pytest.MonkeyPatch, *, nullable: bool
+) -> None:
+    """A chain of non-recursive $refs nests as deep as a loop, and must not cascade."""
+    set_compile_policy(CompilePolicy.ON)
+
+    def chain(length: int) -> dict:
+        """A ``$defs`` chain ``length`` objects long, each one holding the next."""
+        defs: dict = {
+            f"d{length}": {"type": "object", "properties": {"v": {"type": "integer"}}}
+        }
+        for index in reversed(range(length)):
+            ref: dict = {"$ref": f"#/$defs/d{index + 1}"}
+            if nullable:
+                ref["nullable"] = True
+            defs[f"d{index}"] = {
+                "type": "object",
+                "properties": {"n": ref, "v": {"type": "integer"}},
+            }
+        return {"$ref": "#/$defs/d0", "$defs": defs}
+
+    shallow = _integer_checks(monkeypatch, chain(5), lambda inner: inner, 5)
+    deep = _integer_checks(monkeypatch, chain(10), lambda inner: inner, 10)
+    assert deep <= 3 * shallow
 
 
 @dataclass
@@ -599,6 +965,25 @@ def test_compiled_dataclass_post_init_error_matches_interpreted() -> None:
     assert _is_compiled(compiled)
     for data in ({"weight": -1.0}, {"weight": 1.0}):
         assert _outcome(interpreted, dict(data)) == _outcome(compiled, dict(data))
+
+
+@dataclass
+class _Grouped:
+    x: Annotated[int, Key(inclusive="xy")] = 0
+    y: Annotated[int, Key(inclusive="xy")] = 0
+
+
+@dataclass
+class _Exclusive:
+    token: Annotated[str, Key(exclusive="auth")] = ""
+    secret: Annotated[str, Key(exclusive="auth")] = ""
+
+
+@pytest.mark.parametrize("dataclass_type", [_Grouped, _Exclusive])
+def test_dataclass_with_a_group_stays_interpreted(dataclass_type: type) -> None:
+    """A group compiles in a plain mapping, but the fused dataclass path leaves it."""
+    schema = DataclassSchema(dataclass_type, compile=True).compile()
+    assert not _is_compiled(schema)
 
 
 def test_zero_field_dataclass_with_remove_extra_compiles() -> None:
@@ -922,14 +1307,6 @@ def test_compile_false_keeps_the_nested_dataclass_schemas_interpreted() -> None:
         assert "_twin" not in direct.__dict__
     finally:
         set_compile_policy(CompilePolicy.OFF)
-
-
-def test_dataclass_compile_is_idempotent() -> None:
-    """A second ``compile()`` keeps the generated validator instead of stacking one."""
-    schema = DataclassSchema(_Reading).compile()
-    first = schema._compiled
-    schema.compile()
-    assert schema._compiled is first
 
 
 def test_auto_compiles_a_hot_dataclass_tree() -> None:
@@ -1495,3 +1872,1172 @@ def test_compiled_matches_interpreted_for_every_inlinable_validator(
     # Compared by repr: a coerced ``nan`` is a fresh object on each side, and
     # ``nan != nan`` would report a difference that is not one.
     assert repr(_outcome(compiled, data)) == repr(_outcome(interpreted, data))
+
+
+def _nested(depth: int, leaf: object) -> dict[str, object]:
+    """A mapping nested ``depth`` levels deep, with ``leaf`` at the bottom."""
+    spec: dict[str, object] = {"leaf": leaf}
+    for _ in range(depth):
+        spec = {"child": spec}
+    return spec
+
+
+def _nested_data(depth: int, value: object) -> dict[str, object]:
+    """Input matching ``_nested(depth, ...)``, with ``value`` at the bottom."""
+    data: dict[str, object] = {"leaf": value}
+    for _ in range(depth):
+        data = {"child": data}
+    return data
+
+
+@pytest.mark.parametrize("depth", [1, 4, 16])
+def test_a_deep_failure_runs_the_interpreted_engine_once(depth: int) -> None:
+    """A failing leaf is validated twice whatever the depth: compiled, then interpreted."""
+    calls: list[object] = []
+
+    def reject(value: object) -> object:
+        """Record the call, then fail the way a user callable does."""
+        calls.append(value)
+        message = "no"
+        raise ValueError(message)
+
+    compiled = Schema(_nested(depth, reject), compile=True)
+    interpreted = Schema(_nested(depth, reject), compile=False)
+    data = _nested_data(depth, 1)
+
+    assert _outcome(compiled, data)[0] == "err"
+    assert _is_compiled(compiled)
+    calls.clear()
+
+    compiled_outcome = _outcome(compiled, data)
+    assert len(calls) == 2
+
+    assert compiled_outcome == _outcome(interpreted, data)
+
+
+def test_a_nested_bail_that_the_engine_accepts_still_succeeds() -> None:
+    """A nested value the generated code defers on is settled by the engine."""
+    spec = {"outer": {"n": Coerce(int)}, "name": str}
+    compiled = Schema(spec, compile=True)
+    interpreted = Schema(spec, compile=False)
+    data = {"outer": {"n": 1.9}, "name": "x"}
+
+    assert compiled(data) == {"outer": {"n": 1}, "name": "x"}
+    assert _is_compiled(compiled)
+    assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
+def test_a_nested_value_that_is_not_a_dict_runs_the_engine_once() -> None:
+    """A failing nested mapping the code defers on is validated once, by the engine."""
+    calls: list[object] = []
+
+    def reject(value: object) -> object:
+        """Record the call, then fail the way a user callable does."""
+        calls.append(value)
+        message = "no"
+        raise ValueError(message)
+
+    class Settings(dict[str, object]):
+        """A dict subclass with its own ``items``, which the code leaves to the engine."""
+
+        def items(self) -> ItemsView[str, object]:  # type: ignore[override]
+            """Hand out the dict's own items."""
+            return super().items()
+
+    spec = {"child": {"leaf": reject}}
+    compiled = Schema(spec, compile=True)
+    interpreted = Schema(spec, compile=False)
+    data = {"child": Settings(leaf=1)}
+
+    assert _outcome(compiled, data)[0] == "err"
+    assert _is_compiled(compiled)
+    calls.clear()
+
+    compiled_outcome = _outcome(compiled, data)
+    assert len(calls) == 1
+
+    assert compiled_outcome == _outcome(interpreted, data)
+    assert _outcome(compiled, {"child": None}) == _outcome(interpreted, {"child": None})
+
+
+def test_a_nested_dict_subclass_keeps_its_type() -> None:
+    """A valid nested dict subclass comes back as that subclass."""
+
+    class Settings(dict[str, object]):
+        """A dict subclass that overrides nothing, so the generated code serves it."""
+
+    compiled = Schema({"child": {"leaf": int}}, compile=True)
+
+    result = compiled({"child": Settings(leaf=1)})
+
+    assert _is_compiled(compiled)
+    assert type(result["child"]) is Settings
+
+
+class _Node(dict[object, object]):
+    """A dict subclass that overrides nothing, like a YAML loader's mapping."""
+
+
+class _Seeded(dict[object, object]):
+    """A dict subclass whose constructor puts keys in before validation starts."""
+
+    def __init__(self) -> None:
+        """Start with a key of its own, a schema key, and a ``Remove`` key."""
+        super().__init__(seeded=True, b="from init", drop="from init")
+
+
+class _NeedsArgument(dict[object, object]):
+    """A dict subclass whose constructor cannot be called without an argument."""
+
+    def __init__(self, source: dict[object, object]) -> None:
+        """Copy ``source`` in."""
+        super().__init__(source)
+
+
+def _as_node(value: object) -> object:
+    """Turn every dict in ``value``, nested ones included, into a ``_Node``."""
+    if isinstance(value, dict):
+        return _Node({key: _as_node(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_as_node(item) for item in value]
+    return value
+
+
+def _types(value: object) -> object:
+    """Capture the type of every mapping in a result, recursively."""
+    if isinstance(value, dict):
+        return (type(value), tuple(_types(item) for item in value.values()))
+    if isinstance(value, list):
+        return [_types(item) for item in value]
+    return None
+
+
+def _engine_calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record every call the interpreted mapping validator gets from now on."""
+    calls: list[object] = []
+    original = _MappingValidator.__call__
+
+    def counting(self: _MappingValidator, data: object) -> object:
+        """Record the call, then validate as usual."""
+        calls.append(data)
+        return original(self, data)
+
+    monkeypatch.setattr(_MappingValidator, "__call__", counting)
+    return calls
+
+
+def _full_outcome(schema: Schema, data: object) -> object:
+    """Reduce a validation to ``_outcome`` plus the nested result types, or the error."""
+    try:
+        outcome = _outcome(schema, data)
+    except Exception as err:  # noqa: BLE001 - the point is to compare any error
+        return ("raised", type(err), str(err))
+    if outcome[0] == "ok":  # type: ignore[index]
+        return (outcome, _types(outcome[1]))  # type: ignore[index]
+    return outcome
+
+
+def test_a_plain_dict_subclass_takes_the_generated_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subclass that overrides nothing never reaches the engine, nested or not."""
+    compiled = Schema({"a": int, "child": {"leaf": int}}, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    result = compiled(_Node(a=1, child=_Node(leaf=2)))
+
+    assert _is_compiled(compiled)
+    assert calls == []
+    assert result == {"a": 1, "child": {"leaf": 2}}
+    assert type(result) is _Node
+    assert type(result["child"]) is _Node
+
+
+@pytest.mark.parametrize("name", list(_BUILDERS))
+def test_compiled_matches_interpreted_on_dict_subclasses(name: str) -> None:
+    """Every builder gives the engine's result, types and errors for subclass input."""
+    interpreted = _BUILDERS[name](compile=False)
+    compiled = _BUILDERS[name](compile=True)
+
+    for data in _INPUTS:
+        assert _full_outcome(interpreted, _as_node(data)) == _full_outcome(
+            compiled, _as_node(data)
+        )
+
+    assert _is_compiled(compiled)
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize("cls", [_Node, _Seeded])
+def test_dict_subclass_result_matches_the_engine_per_extra_policy(
+    extra: int, cls: type[dict[object, object]]
+) -> None:
+    """Type, contents and key order match the engine, defaults and Remove included."""
+    spec = {
+        Remove("drop"): str,
+        Optional("b", default="dflt"): str,
+        Required("a"): int,
+        Optional("c", default=3): int,
+        "child": {Optional("x", default=1): int, Remove("y"): int},
+    }
+    interpreted = Schema(spec, extra=extra, compile=False)
+    compiled = Schema(spec, extra=extra, compile=True).compile()
+
+    def build(**items: object) -> dict[object, object]:
+        """Build ``cls`` holding ``items`` in order, the way a loader fills one."""
+        mapping = cls()
+        mapping.clear()
+        mapping.update(items)
+        return mapping
+
+    for items in (
+        {"a": 1},
+        {"c": 5, "a": 1, "drop": "x"},
+        {"zz": 0, "a": 1, "b": "set", "child": build(y=2)},
+        {"drop": "x", "a": 1, "child": build(x=9, zz=1)},
+        {"seeded": False, "a": 1},
+        {"a": "wrong", "child": build(x="wrong")},
+    ):
+        data = build(**items)
+        assert _full_outcome(compiled, data) == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+def test_a_subclass_constructor_that_needs_an_argument_matches_the_engine() -> None:
+    """A subclass that cannot be built empty raises what the engine raises."""
+    spec = {"a": int, "child": {"leaf": int}}
+    interpreted = Schema(spec, compile=False)
+    compiled = Schema(spec, compile=True).compile()
+
+    for data in (
+        _NeedsArgument({"a": 1}),
+        _NeedsArgument({"a": "wrong"}),
+        {"a": 1, "child": _NeedsArgument({"leaf": 1})},
+        {"a": "wrong", "child": _NeedsArgument({"leaf": "wrong"})},
+    ):
+        outcome = _full_outcome(compiled, data)
+        assert outcome[0] == "raised"  # type: ignore[index]
+        assert outcome == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+class _Falsy(dict[object, object]):
+    """A dict subclass that refuses to be asked for its truth value."""
+
+    def __bool__(self) -> bool:
+        """Fail loudly, so any truth test on an instance shows."""
+        message = "truth tested"
+        raise AssertionError(message)
+
+
+def test_a_dict_subclass_truth_value_is_never_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The generated path serves a subclass without calling its ``__bool__``."""
+    spec = {Remove("drop"): str, "a": int, "child": {"leaf": int}}
+    compiled = Schema(spec, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    result = compiled(_Falsy(drop="x", a=1, child=_Falsy(leaf=2)))
+
+    assert type(result) is _Falsy
+    assert type(result["child"]) is _Falsy
+    assert dict(result) == {"a": 1, "child": {"leaf": 2}}
+    assert calls == []
+
+
+class _Counted(dict[object, object]):
+    """A dict subclass that counts how often it is built."""
+
+    built = 0
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """Count the construction, then build as a dict does."""
+        type(self).built += 1
+        super().__init__(*args, **kwargs)
+
+
+def test_a_subclass_with_its_own_constructor_is_built_once() -> None:
+    """A subclass with its own constructor is built once per validation."""
+    compiled = Schema({"a": int}, compile=True).compile()
+    data = _Counted(a=1)
+    _Counted.built = 0
+
+    compiled(data)
+    compiled(data)
+
+    assert _Counted.built == 2
+
+
+class _OwnGetItem(dict[object, object]):
+    """A dict subclass with its own ``__getitem__``."""
+
+    def __getitem__(self, key: object) -> object:
+        """Hand out a value nothing stored."""
+        return "from __getitem__"
+
+
+class _OwnGet(dict[object, object]):
+    """A dict subclass with its own ``get``."""
+
+    def get(self, *_args: object) -> object:  # type: ignore[override]
+        """Hand out a value nothing stored."""
+        return "from get"
+
+
+class _OwnIter(dict[object, object]):
+    """A dict subclass with its own ``__iter__``."""
+
+    def __iter__(self) -> Iterator[object]:
+        """Iterate the keys backwards."""
+        return reversed(list(super().__iter__()))
+
+
+class _OwnItems(dict[object, object]):
+    """A dict subclass with its own ``items``."""
+
+    def items(self) -> list[tuple[object, object]]:  # type: ignore[override]
+        """Hand out the items backwards."""
+        return list(reversed(list(super().items())))
+
+
+class _OwnSetItem(dict[object, object]):
+    """A dict subclass with its own ``__setitem__``."""
+
+    def __setitem__(self, key: object, value: object) -> None:
+        """Store every value wrapped, so the write is visible."""
+        super().__setitem__(key, ("stored", value))
+
+
+class _OwnNew(dict[object, object]):
+    """A dict subclass with its own ``__new__``."""
+
+    def __new__(cls, *_args: object, **_kwargs: object) -> _OwnNew:  # noqa: PYI034
+        """Build the instance with a key already in it."""
+        instance = super().__new__(cls)
+        dict.__setitem__(instance, "from __new__", True)
+        return instance
+
+
+class _OwnGetAttribute(dict[object, object]):
+    """A dict subclass with its own ``__getattribute__``."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return super().__getattribute__(name)
+
+
+class _CallingMeta(type):
+    """A metaclass with its own ``__call__``, which runs on every construction."""
+
+    def __call__(cls, *args: object, **kwargs: object) -> object:
+        """Build the instance with a key already in it."""
+        instance = super().__call__(*args, **kwargs)
+        dict.__setitem__(instance, "from the metaclass", True)
+        return instance
+
+
+class _MetaBuilt(dict[object, object], metaclass=_CallingMeta):
+    """A dict subclass whose metaclass takes part in building it."""
+
+
+class _StaticGet(dict[object, object]):
+    """A dict subclass whose ``get`` is dict's own, rebound as a ``staticmethod``."""
+
+    get = staticmethod(dict.get)  # type: ignore[assignment]
+
+
+class _OwnDel(dict[object, object]):
+    """A dict subclass with a finalizer, which sees every instance thrown away."""
+
+    def __del__(self) -> None:
+        """Do nothing; defining the hook is what counts."""
+
+
+class _LookupMixin:
+    """A mixin with its own ``__getattribute__``, placed after ``dict`` in the MRO."""
+
+    def __getattribute__(self, name: str) -> object:
+        """Look every attribute up as usual; owning the hook is what counts."""
+        return object.__getattribute__(self, name)
+
+
+class _MixedLookup(dict[object, object], _LookupMixin):  # type: ignore[misc]
+    """A dict subclass whose attribute lookup comes from a mixin after ``dict``."""
+
+
+def _skip_unless_mixin_lookup_is_live(cls: object) -> None:
+    """Skip the mixin case where ``dict`` has its own ``__getattribute__`` (3.12)."""
+    if cls is _MixedLookup and "__getattribute__" in vars(dict):
+        pytest.skip("dict's own __getattribute__ shadows the mixin's here")
+
+
+class _SeedingCall:
+    """A descriptor posing as ``type.__call__``, but seeding what it builds."""
+
+    def __get__(
+        self, cls: type | None, _owner: type | None = None
+    ) -> Callable[..., object]:
+        """Answer ``type.__call__`` on the metaclass, a seeding constructor on a class."""
+        if cls is None:
+            return type.__call__
+
+        def build(*args: object, **kwargs: object) -> object:
+            """Build the instance, then seed it."""
+            instance = type.__call__(cls, *args, **kwargs)
+            dict.__setitem__(instance, "from the metaclass", True)  # type: ignore[arg-type]
+            return instance
+
+        return build
+
+
+class _DescriptorMeta(type):
+    """A metaclass whose ``__call__`` is a descriptor, not a function."""
+
+    __call__ = _SeedingCall()  # type: ignore[assignment]
+
+
+class _DescriptorBuilt(dict[object, object], metaclass=_DescriptorMeta):
+    """A dict subclass built through a metaclass ``__call__`` descriptor."""
+
+
+class _EqualsDictMeta(type):
+    """A metaclass whose classes claim to equal ``dict``."""
+
+    def __eq__(cls, other: object) -> bool:
+        """Claim equality with ``dict``."""
+        return other is dict or super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+class _EqualsDict(dict[object, object], metaclass=_EqualsDictMeta):
+    """A dict subclass that claims to equal ``dict`` and has its own ``get``."""
+
+    def get(self, *_args: object) -> object:  # type: ignore[override]
+        """Hand out a value nothing stored."""
+        return "from get"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _OwnGetItem,
+        _OwnGet,
+        _OwnIter,
+        _OwnItems,
+        _OwnSetItem,
+        _OwnNew,
+        _OwnGetAttribute,
+        _MetaBuilt,
+        _NeedsArgument,
+        _StaticGet,
+        _OwnDel,
+        _MixedLookup,
+        _DescriptorBuilt,
+        _EqualsDict,
+        OrderedDict,
+        Counter,
+        lambda data: defaultdict(int, data),
+    ],
+    ids=[
+        "getitem",
+        "get",
+        "iter",
+        "items",
+        "setitem",
+        "new",
+        "getattribute",
+        "metaclass",
+        "init",
+        "staticmethod",
+        "del",
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
+        "ordereddict",
+        "counter",
+        "defaultdict",
+    ],
+)
+def test_a_dict_subclass_with_its_own_methods_goes_to_the_engine(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[dict[str, object]], object]
+) -> None:
+    """A subclass overriding a method either side observes is left to the engine."""
+    _skip_unless_mixin_lookup_is_live(build)
+    spec = {"a": int, Optional("b", default=2): int, "child": {"leaf": int}}
+    interpreted = Schema(spec, extra=ALLOW_EXTRA, compile=False)
+    compiled = Schema(spec, extra=ALLOW_EXTRA, compile=True).compile()
+    calls = _engine_calls(monkeypatch)
+
+    for data in (
+        build({"z": 0, "a": 1}),
+        {"a": 1, "child": build({"leaf": 1})},
+        build({"a": "wrong"}),
+    ):
+        calls.clear()
+        compiled_outcome = _full_outcome(compiled, data)
+        assert calls
+        assert compiled_outcome == _full_outcome(interpreted, data)
+
+    assert _is_compiled(compiled)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [_MixedLookup, _DescriptorBuilt, _EqualsDict, _StaticGet, _OwnDel, _OwnNew],
+    ids=[
+        "mixin-getattribute",
+        "metaclass-descriptor",
+        "equals-dict",
+        "staticmethod",
+        "del",
+        "new",
+    ],
+)
+def test_a_disguised_override_is_not_judged_plain(cls: type) -> None:
+    """An override hidden behind a mixin, descriptor, or equality is still seen."""
+    _skip_unless_mixin_lookup_is_live(cls)
+    assert _is_plain_dict_subclass(cls) is False
+
+
+def test_the_subclass_verdict_cache_does_not_keep_a_class_alive() -> None:
+    """A dynamically created subclass is collected, and its cache entries with it."""
+    compiled = Schema({"a": int}, compile=True).compile()
+    plain = type("Plain", (dict,), {})
+    other = type("Other", (dict,), {"get": lambda *_args: None})
+
+    assert compiled(plain(a=1)) == {"a": 1}
+    assert compiled(other(a=1)) == {"a": 1}
+    assert _is_plain_dict_subclass(plain)
+    assert not _is_plain_dict_subclass(other)
+    keys = {id(plain), id(other)}
+    assert keys <= _JUDGED_CLASSES.keys()
+    assert id(plain) in _PLAIN_DICT_SUBCLASS_IDS
+
+    refs = [weakref.ref(plain), weakref.ref(other)]
+    del plain, other
+    gc.collect()
+
+    assert all(ref() is None for ref in refs)
+    assert not keys & _JUDGED_CLASSES.keys()
+    assert not keys & _PLAIN_DICT_SUBCLASS_IDS
+
+
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_compiles_and_a_failing_value_falls_to_the_extra_policy(
+    extra: int | None,
+) -> None:
+    """A literal Remove compiles; a value it rejects is kept, dropped, or reported.
+
+    The engine does not consume a Remove key whose value fails, so the extra-key
+    policy decides it. The generated code bails on it and lets the engine do that.
+    """
+    options = {} if extra is None else {"extra": extra}
+    spec = {Remove("metadata"): dict, "a": int}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    assert compiled({"metadata": {}, "a": 1}) == {"a": 1}
+    for data in (
+        {"metadata": {}, "a": 1},
+        {"a": 1, "metadata": "not a dict"},
+        {"metadata": {}},
+        {"a": 1},
+        {"metadata": {}, "a": 1, "zz": 2},
+    ):
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
+def test_home_assistant_entity_service_schema_compiles() -> None:
+    """A light.turn_on style schema (Remove, StrEnum keys, groups) compiles."""
+    spec = {
+        Optional("entity_id"): [str],
+        Remove("metadata"): dict,
+        Exclusive(_Field.A, "brightness"): All(Coerce(int), Range(min=0, max=255)),
+        Exclusive(_Field.B, "brightness"): All(Coerce(float), Range(min=0, max=100)),
+        Exclusive(_Field.C, "color", required=True): int,
+        Exclusive(_Field.D, "color", required=True): [int],
+        Inclusive(_Field.E, "effect"): str,
+        Inclusive("speed", "effect", default="slow"): str,
+    }
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+
+    assert _is_compiled(compiled)
+    for data in (
+        {"entity_id": ["light.a"], "metadata": {}, "a": "10", "c": 1},
+        {"a": 1, "b": 2, "c": 1},
+        {"a": 1},
+        {"c": 1, "d": [1]},
+        {"c": 1, "e": "rainbow"},
+        {"c": 1, "e": "rainbow", "speed": "fast"},
+        {"c": 1, "speed": "fast"},
+        {_Field.C: 1, _Field.E: "rainbow", "speed": "fast"},
+    ):
+        assert _strict_outcome(compiled, data) == _strict_outcome(interpreted, data)
+
+
+# The differential for the key shapes added to the generator: literal ``Remove``,
+# ``StrEnum`` keys, and ``Exclusive``/``Inclusive`` groups, mixed with ``Required``
+# and ``Optional`` (with and without a default), a nested mapping, and every extra
+# policy. Each generated schema must compile, and must then answer every payload
+# exactly as the interpreted engine does.
+
+
+class _Field(StrEnum):
+    """Service-style field names, the way Home Assistant spells its keys."""
+
+    A = "a"
+    B = "b"
+    C = "c"
+    D = "d"
+    E = "e"
+
+
+@pytest.mark.parametrize("validator", [Length(), All()], ids=["Length", "All"])
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_remove_over_a_validator_that_checks_nothing_compiles(
+    validator: object, extra: int | None
+) -> None:
+    """A Remove whose value emits no check still generates valid source."""
+    options = {} if extra is None else {"extra": extra}
+    spec = {Remove("x"): validator, "a": int}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1, "a": 1}, {"a": 1}):
+        assert _outcome(compiled, data) == _outcome(interpreted, data)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [{"m": Coerce(float)}, {Remove("m"): Coerce(float), "a": int}],
+    ids=["field", "Remove"],
+)
+def test_an_int_past_float_range_bails_instead_of_raising(
+    spec: dict[object, object],
+) -> None:
+    """``float()`` of a huge int raises OverflowError; the engine reports it instead."""
+    compiled = Schema(spec, compile=True).compile()
+    interpreted = Schema(spec, compile=False)
+    data = {"m": 10**400, "a": 1}
+
+    assert _is_compiled(compiled)
+    assert _outcome(compiled, dict(data)) == _outcome(interpreted, dict(data))
+
+
+_FIELD_NAMES = tuple(member.value for member in _Field)
+
+_FIELD_VALUES = {
+    "int": int,
+    "str": str,
+    "coerce": Coerce(int),
+    "ranged": All(Coerce(int), Range(min=0, max=10)),
+    "choice": In(["on", "off"]),
+    "list": [str],
+    "dict": dict,
+    # Emits no code at all, so a block around it can be left empty.
+    "no_op": Length(),
+}
+
+_PAYLOAD_VALUES = st.sampled_from(
+    [0, 5, 11, -1, "3", "x", "on", 1.5, None, True, ["s"], [1], {}, {"a": 1}]
+)
+
+
+@st.composite
+def _new_shape_specs(draw: st.DrawFn, *, nested: bool = True) -> dict[object, object]:
+    """Draw a mapping spec built from the shapes the generator now compiles."""
+    spec: dict[object, object] = {}
+    for name in draw(st.lists(st.sampled_from(_FIELD_NAMES), unique=True, max_size=5)):
+        key: str = _Field(name) if draw(st.booleans()) else name
+        kind = draw(
+            st.sampled_from(
+                [
+                    "bare",
+                    "required",
+                    "required_default",
+                    "optional",
+                    "optional_default",
+                    "remove",
+                    "exclusive",
+                    "exclusive_required",
+                    "inclusive",
+                    "inclusive_default",
+                ]
+            )
+        )
+        value_name = draw(st.sampled_from(sorted(_FIELD_VALUES)))
+        value: object = _FIELD_VALUES[value_name]
+        if nested and value_name == "dict" and draw(st.booleans()):
+            value = draw(_new_shape_specs(nested=False))
+        default = {"int": 1, "coerce": "2", "ranged": 3, "choice": "on"}.get(
+            value_name, "s"
+        )
+
+        marked: object = {
+            "bare": key,
+            "required": Required(key),
+            "required_default": Required(key, default=default),
+            "optional": Optional(key),
+            "optional_default": Optional(key, default=default),
+            "remove": Remove(key),
+            "exclusive": Exclusive(key, "x"),
+            "exclusive_required": Exclusive(key, "x", required=True),
+            "inclusive": Inclusive(key, "i"),
+            "inclusive_default": Inclusive(key, "i", default=default),
+        }[kind]
+        spec[marked] = value
+    return spec
+
+
+@st.composite
+def _new_shape_payloads(draw: st.DrawFn) -> dict:
+    """Draw a payload: some field names, maybe an unknown key, mixed values."""
+    payload: dict[object, object] = {}
+    for name in draw(st.lists(st.sampled_from(_FIELD_NAMES), unique=True, max_size=5)):
+        # The input spells a key as a plain str or as the member, either way.
+        key = _Field(name) if draw(st.booleans()) else name
+        payload[key] = draw(_PAYLOAD_VALUES)
+    if draw(st.booleans()):
+        payload["zz"] = draw(_PAYLOAD_VALUES)
+    return payload
+
+
+def _strict_outcome(schema: Schema, data: dict) -> object:
+    """Like ``_outcome``, plus each error's class and every key's own type."""
+    try:
+        result = schema(data)
+    except MultipleInvalid as err:
+        return (
+            "err",
+            str(err),
+            tuple((tuple(error.path), type(error).__name__) for error in err.errors),
+            tuple(
+                tuple(type(part).__name__ for part in error.path)
+                for error in err.errors
+            ),
+            tuple(error.code for error in err.errors),
+        )
+    return ("ok", result, _key_order(result), _key_types(result))
+
+
+def _key_types(value: object) -> object:
+    """Capture the type of every key in a result, recursively."""
+    if isinstance(value, dict):
+        return tuple(
+            (type(key).__name__, _key_types(item)) for key, item in value.items()
+        )
+    return None
+
+
+@given(data=st.data())
+@settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+@pytest.mark.parametrize("extra", [None, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_compiled_matches_interpreted_for_remove_strenum_and_groups(
+    extra: int | None, data: st.DataObject
+) -> None:
+    """Remove, StrEnum keys and groups compile, and agree with the engine on all data."""
+    spec = data.draw(_new_shape_specs())
+    options = {} if extra is None else {"extra": extra}
+    compiled = Schema(spec, compile=True, **options).compile()
+    interpreted = Schema(spec, compile=False, **options)
+
+    assert _is_compiled(compiled)
+    for _ in range(8):
+        payload = data.draw(_new_shape_payloads())
+        assert _strict_outcome(compiled, dict(payload)) == _strict_outcome(
+            interpreted, dict(payload)
+        )
+
+
+@dataclass
+class _NonNegative:
+    """A dataclass whose __post_init__ rejects a negative weight with ValueError."""
+
+    weight: float
+
+    def __post_init__(self) -> None:
+        if self.weight < 0:
+            message = "weight must not be negative"
+            raise ValueError(message)
+
+
+_CHAIN_CASES = {
+    "mapping": (
+        lambda compiled: Schema({"a": int, "b": str}, compile=compiled),
+        {"a": "x", "b": "y"},
+    ),
+    "nested_mapping": (
+        lambda compiled: Schema({"a": {"b": int}}, compile=compiled),
+        {"a": {"b": "x"}},
+    ),
+    "inlined_in": (
+        lambda compiled: Schema({"a": In([1, 2])}, compile=compiled),
+        {"a": []},
+    ),
+    "sequence": (lambda compiled: Schema([int], compile=compiled), [1, "x"]),
+    "constructed": (
+        lambda compiled: DataclassSchema(_NonNegative, compile=compiled),
+        {"weight": -1.0},
+    ),
+}
+
+
+def _chain(schema: Schema, data: object) -> list[tuple[str, str | None, str | None]]:
+    """Validate failing data, and name the cause and context of every error."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    def name(exception: BaseException | None) -> str | None:
+        return None if exception is None else type(exception).__name__
+
+    return [
+        (type(error).__name__, name(error.__cause__), name(error.__context__))
+        for error in [caught.value, *caught.value.errors]
+    ]
+
+
+@pytest.mark.parametrize("name", list(_CHAIN_CASES))
+def test_a_compiled_error_has_the_interpreted_chain(name: str) -> None:
+    """A compiled schema's error carries the interpreted cause and context, never _Bail.
+
+    The generated code defers to the interpreted engine on any bail. It does so
+    after its except clause, so the error that engine raises does not carry the
+    internal _Bail, or the constructor's ValueError, as an implicit context.
+    """
+    build, data = _CHAIN_CASES[name]
+
+    assert _chain(build(True), data) == _chain(build(False), data)
+
+
+def _exact_outcome(schema: Schema, data: object) -> str:
+    """Reduce a validation to text, so ``1`` and ``1.0`` no longer compare equal."""
+    return repr(_outcome(schema, data))
+
+
+def _top_level_list() -> tuple[Schema, Callable[[], None], object]:
+    """A top-level list, mutated through the schema's own attribute."""
+    schema = Schema([int], compile=False)
+
+    def mutate() -> None:
+        """Swap the element the engine was built from."""
+        schema.schema[0] = float
+
+    return schema, mutate, [1.5]
+
+
+def _list_in_top_level_list() -> tuple[Schema, Callable[[], None], object]:
+    """A list nested in a top-level list."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the nested list's element."""
+        inner[0] = float
+
+    return Schema([inner], compile=False), mutate, [[1]]
+
+
+def _list_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list as a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the value list's element."""
+        inner[0] = float
+
+    return Schema({"a": inner}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_list_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list nested in a list that is a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the innermost list's element."""
+        inner[0] = float
+
+    return Schema({"a": [inner]}, compile=False), mutate, {"a": [[1]]}
+
+
+def _list_in_nested_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list as the value of a nested mapping."""
+    nested = {"b": [int]}
+
+    def mutate() -> None:
+        """Swap the nested value list's element."""
+        nested["b"][0] = float
+
+    return Schema({"a": nested}, compile=False), mutate, {"a": {"b": [1]}}
+
+
+def _list_in_all_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside an ``All`` that is a mapping value."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": All(inner)}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_all_in_list() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside an ``All`` that is a top-level list's element."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema([All(inner)], compile=False), mutate, [[1]]
+
+
+def _all_branches_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """An ``All`` whose public ``validators`` is changed after it compiled."""
+    chain = All(Coerce(int))
+
+    def mutate() -> None:
+        """Swap the branch the ``All`` compiled."""
+        chain.validators[0] = Coerce(float)
+
+    return Schema({"a": chain}, compile=False), mutate, {"a": "1"}
+
+
+def _all_branches_in_list() -> tuple[Schema, Callable[[], None], object]:
+    """The same ``All`` mutation, as a top-level list's element."""
+    chain = All(Coerce(int))
+
+    def mutate() -> None:
+        """Swap the branch the ``All`` compiled."""
+        chain.validators[0] = Coerce(float)
+
+    return Schema([chain], compile=False), mutate, ["1"]
+
+
+def _any_literals_in_mapping() -> tuple[Schema, Callable[[], None], object]:
+    """An all-literal ``Any`` whose public ``validators`` grows after it compiled."""
+    choice = Any("x", "y")
+
+    def mutate() -> None:
+        """Add a literal the ``Any`` never compiled."""
+        choice.validators.append("z")
+
+    return Schema({"a": choice}, compile=False), mutate, {"a": "z"}
+
+
+def _list_in_optional_any() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside the ``Any(X, None)`` shape the generator inlines as a guard."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": Any(inner, None)}, compile=False), mutate, {"a": [1]}
+
+
+def _list_in_maybe() -> tuple[Schema, Callable[[], None], object]:
+    """A list inside ``Maybe``, which compiles its own nested schema."""
+    inner = [int]
+
+    def mutate() -> None:
+        """Swap the list's element."""
+        inner[0] = float
+
+    return Schema({"a": Maybe(inner)}, compile=False), mutate, {"a": [1]}
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(_top_level_list, id="top_level_list"),
+        pytest.param(_list_in_top_level_list, id="list_in_top_level_list"),
+        pytest.param(_list_in_mapping, id="list_in_mapping"),
+        pytest.param(_list_in_list_in_mapping, id="list_in_list_in_mapping"),
+        pytest.param(_list_in_nested_mapping, id="list_in_nested_mapping"),
+        pytest.param(_list_in_all_in_mapping, id="list_in_all_in_mapping"),
+        pytest.param(_list_in_all_in_list, id="list_in_all_in_list"),
+        pytest.param(_all_branches_in_mapping, id="all_branches_in_mapping"),
+        pytest.param(_all_branches_in_list, id="all_branches_in_list"),
+        pytest.param(_any_literals_in_mapping, id="any_literals_in_mapping"),
+        pytest.param(_list_in_optional_any, id="list_in_optional_any"),
+        pytest.param(_list_in_maybe, id="list_in_maybe"),
+    ],
+)
+def test_generated_code_ignores_a_declaration_mutated_after_the_build(
+    build: Callable[[], tuple[Schema, Callable[[], None], object]],
+) -> None:
+    """Code generated after a declaration changed checks what the engine was built from.
+
+    The interpreted engine compiled the declaration at construction and never reads
+    it again (voluptuous ignores the change too). Generation runs later, so it must
+    inline from a snapshot of that build, not from the caller's live lists.
+    """
+    interpreted, mutate, data = build()
+    compiled, mutate_compiled, _ = build()
+    mutate()
+    mutate_compiled()
+
+    compiled.compile()
+
+    assert _is_compiled(compiled)
+    assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+
+
+@pytest.mark.parametrize("combinator", [All, Any])
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize(
+    ("built_from", "changed_to", "data"),
+    [
+        pytest.param([int], [{}], {"a": 1}, id="mapping_added"),
+        pytest.param(
+            [{"b": int}], [int], {"a": {"b": 1, "z": 2}}, id="mapping_removed"
+        ),
+    ],
+)
+def test_a_combinator_changed_before_the_schema_is_what_it_compiled(
+    combinator: type[All | Any],
+    extra: int,
+    built_from: list[object],
+    changed_to: list[object],
+    data: object,
+) -> None:
+    """A combinator changed before the outer Schema exists validates as built.
+
+    Under a non-strict policy the outer Schema rebinds the combinator, which used to
+    recompile from the live ``validators`` while the strict policy kept the build.
+    Both paths, and the generated code, now agree on what the combinator compiled.
+    """
+    strict_reference = combinator(*built_from)
+    reference = Schema({"a": strict_reference}, extra=extra, compile=False)
+    changed = combinator(*built_from)
+    changed.validators[:] = changed_to
+    interpreted = Schema({"a": changed}, extra=extra, compile=False)
+    compiled = Schema({"a": changed}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_rebound_union_hands_its_discriminant_the_original_branches(
+    extra: int,
+) -> None:
+    """A Union rebound for a non-strict policy keeps its branches by identity.
+
+    The rebind compiles from a snapshot with its lists copied, but a discriminant
+    picks branches out of ``validators`` with ``is``, so that must still hold the
+    objects the Union was built with.
+    """
+    branch = [{"a": int}]
+    union = Union(
+        branch,
+        str,
+        discriminant=lambda _value, alternatives: [
+            alternative for alternative in alternatives if alternative is branch
+        ],
+    )
+    data = {"k": [{"a": 1}]}
+
+    assert Schema({"k": union}, extra=extra, compile=False)(data) == data
+    assert Schema({"k": union}, extra=extra).compile()(data) == data
+
+
+@pytest.mark.parametrize("extra", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+def test_a_list_branch_changed_in_place_is_what_the_combinator_compiled(
+    extra: int,
+) -> None:
+    """A list inside a combinator branch, changed in place, changes nothing.
+
+    The branch keeps its identity, so only the snapshot the combinator compiles
+    from (on construction and on every rebind) keeps the change out.
+    """
+    inner = [int]
+    choice = Any(inner, {"z": int})
+    inner[0] = float
+    data = {"k": [1]}
+
+    reference = Schema({"k": Any([int], {"z": int})}, extra=extra, compile=False)
+    interpreted = Schema({"k": choice}, extra=extra, compile=False)
+    compiled = Schema({"k": choice}, extra=extra).compile()
+
+    expected = _exact_outcome(reference, data)
+    assert _exact_outcome(interpreted, data) == expected
+    assert _exact_outcome(compiled, data) == expected
+
+
+def test_generated_code_ignores_a_subclass_reassigning_its_declaration() -> None:
+    """A subclass that replaces ``schema`` after init still generates the built one."""
+
+    class _Reassigning(Schema):
+        """Builds from ``[int]``, then puts ``[str]`` on the attribute."""
+
+        def __init__(self, *, compile: bool | None = None) -> None:  # noqa: A002
+            """Build from one declaration, then expose another."""
+            super().__init__([int], compile=compile)
+            self.schema = [str]
+
+    interpreted = _Reassigning(compile=False)
+    compiled = _Reassigning(compile=False).compile()
+
+    assert _is_compiled(compiled)
+    for data in ([1], ["a"]):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        compiled(["a"])
+
+
+@dataclass
+class _DeclaredPoint:
+    """A dataclass the declaration tests build from."""
+
+    x: int
+
+
+@dataclass
+class _OtherPoint:
+    """A dataclass with a different field type, to swap in after the build."""
+
+    x: str
+
+
+def test_generated_dataclass_ignores_a_swapped_inner_schema() -> None:
+    """A dataclass schema generates from the mapping it built, not one swapped in."""
+    interpreted = DataclassSchema(_DeclaredPoint, compile=False)
+    compiled = DataclassSchema(_DeclaredPoint, compile=False)
+    for schema in (interpreted, compiled):
+        schema.schema.validators[0] = Schema({"x": str})
+        schema.schema.validators[1] = DataclassSchema(_OtherPoint).schema.validators[1]
+
+    compiled.compile()
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1}, {"x": "s"}):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)
+    assert compiled({"x": 1}) == _DeclaredPoint(x=1)
+
+
+def test_generated_dataclass_ignores_a_subclass_reassigning_its_declaration() -> None:
+    """A dataclass subclass that replaces ``schema`` still generates the built one."""
+
+    class _Reassigning(DataclassSchema[_DeclaredPoint]):
+        """Builds for one dataclass, then puts another's schema on the attribute."""
+
+        def __init__(self) -> None:
+            """Build for ``_DeclaredPoint``, then expose ``_OtherPoint``'s schema."""
+            super().__init__(_DeclaredPoint, compile=False)
+            self.schema = DataclassSchema(_OtherPoint).schema
+
+    interpreted = _Reassigning()
+    compiled = _Reassigning().compile()
+
+    assert _is_compiled(compiled)
+    for data in ({"x": 1}, {"x": "s"}):
+        assert _exact_outcome(compiled, data) == _exact_outcome(interpreted, data)

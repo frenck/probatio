@@ -88,28 +88,189 @@ schema({"name": "ada", "tags": ["x"], "home": {"street": "Main", "number": 5}})
 
 The full set of mappings:
 
-| Annotation                 | Schema                                    |
-| -------------------------- | ----------------------------------------- |
-| `int`, `str`, a plain type | the type (an `isinstance` check)          |
-| `float`                    | the numeric tower (`int` in, `float` out) |
-| `list[T]`                  | `[T]` (element type validated)            |
-| `set[T]`, `frozenset[T]`   | `{T}` / `frozenset([T])`                  |
-| `dict[K, V]`               | `{K: V}` (key and value validated)        |
-| `tuple[X, Y]`              | `ExactSequence([X, Y])` (positional)      |
-| `tuple[X, ...]`            | a homogeneous sequence of `X`             |
-| `X \| None`                | `Maybe(X)`                                |
-| `X \| Y`                   | `Any(X, Y)`                               |
-| `Literal["a", "b"]`        | `In(["a", "b"])`                          |
-| a nested dataclass         | its own generated schema                  |
-| `Any`                      | accepts any value                         |
+| Annotation                    | Schema                                    |
+| ----------------------------- | ----------------------------------------- |
+| `int`, `str`, a plain type    | the type (an `isinstance` check)          |
+| `float`                       | the numeric tower (`int` in, `float` out) |
+| `list[T]`                     | `[T]` (element type validated)            |
+| `set[T]`, `frozenset[T]`      | `{T}` / `frozenset([T])`                  |
+| `dict[K, V]`                  | `{K: V}` (key and value validated)        |
+| `tuple[X, Y]`                 | `ExactSequence([X, Y])` (positional)      |
+| `tuple[X, ...]`               | a homogeneous sequence of `X`             |
+| `Sequence[T]`                 | like `tuple[T, ...]`: a list or a tuple   |
+| `MutableSequence[T]`          | `[T]`, like `list[T]`                     |
+| `Set[T]`                      | `{T}`, like `set[T]`                      |
+| `Mapping[K, V]`               | `{K: V}`, like `dict[K, V]`               |
+| `X \| None`                   | `Maybe(X)`                                |
+| `X \| Y`                      | `Any(X, Y)`                               |
+| `Literal["a", "b"]`           | `In(["a", "b"])`                          |
+| a nested dataclass            | its own generated schema                  |
+| a generic `Box[int]`          | its schema, with `T` filled in            |
+| `type Alias = X`              | whatever `X` maps to                      |
+| a `TypeVar`                   | its bound, or any of its constraints      |
+| `Final[X]`, `ReadOnly[X]`     | whatever `X` maps to                      |
+| `LiteralString`               | `str`                                     |
+| `Any`, an unbounded `TypeVar` | accepts any value                         |
 
 A tuple field accepts a list or a tuple, since a sequence arrives as a list from
-JSON, and keeps whichever you gave it.
+JSON, and keeps whichever you gave it. So does a `Sequence[T]` field. A `str`,
+`bytes`, or `bytearray` is a `Sequence` too, but treating one as a sequence of
+characters is almost never what a field means, so it is rejected; a bare
+`Sequence` is a `Sequence[Any]`, under the same rule. A `MutableSequence[T]` takes
+only a list, the one of the two you can change in place.
 
 A `float` field is the one plain type that is not a bare `isinstance`. It honors
 the PEP 484 numeric tower: an `int` is a valid `float` value, so `5` is accepted
 and normalized to `5.0`, while `bool`, a string, and `None` are still rejected. See
 [ADR-017](https://github.com/frenck/probatio/blob/main/adr/017-numeric-tower-for-float.md).
+
+### Aliases, TypeVars, and qualifiers
+
+A PEP 695 type alias validates as the type it names, wherever it sits: a field,
+an element of a `list`, a member of a union. A generic alias gets its arguments
+filled in, so `Pair[int]` for `type Pair[T] = tuple[T, T]` validates as
+`tuple[int, int]`. A recursive alias works too, with the same depth guard as a
+[recursive dataclass](#recursive-dataclasses), which makes the classic JSON alias
+a one-liner:
+
+```python
+from dataclasses import dataclass
+
+from probatio import DataclassSchema
+
+type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
+
+
+@dataclass
+class Document:
+    body: Json
+
+
+DataclassSchema(Document)({"body": {"tags": ["a", 1, None]}})
+# Document(body={'tags': ['a', 1, None]})
+```
+
+A `TypeVar` validates as what it may stand for: its bound, or any one of its
+constraints. A `TypeVar` with neither accepts any value, because any value is a
+valid `T` then. `Final[X]` and `ReadOnly[X]` say how a field may be used, not what
+it holds, so they validate as `X`. A `Final` field with a default is still a
+constructor field, and gets validated like any other.
+
+An alias carries its `Annotated` metadata along, `Key` included: a field typed
+`Port`, for `type Port = Annotated[int, Key(alias="p")]`, reads its value from
+`"p"`. An outer `Annotated[Port, ...]` adds its metadata after the alias's own,
+and, as anywhere, a field takes at most one `Key`. The result is the same as
+writing the whole annotation inline, through any mix of aliases, `Annotated`,
+`Final`, `ReadOnly`, and `NotRequired`. There are two depth limits: one generic
+alias nested inside itself more than eight deep (`Identity[Identity[...]]`), or a
+chain of more than 64 aliases, is refused. A bare generic alias takes its
+parameter defaults (Python 3.13 and later), so `type Values[T = int] = list[T]`
+used as `Values` is a `list[int]`. A `Literal` can list an alias of another `Literal` as a member, directly or
+through more aliases: `Literal[Primary, "green"]`, for
+`type Primary = Literal["red", "blue"]`, accepts all three values. An alias that
+only wraps itself (`type W = Annotated[W, f]`) has no type under it and is
+refused.
+
+### Generic dataclasses and TypedDicts
+
+A generic dataclass used with its arguments validates its fields with the
+arguments filled in. `Box[int]` builds a `Box` from a dict, exactly like `Box`
+does, and checks `item` as an `int`. An existing `Box` instance passes through,
+as it would for a bare `Box`. A generic TypedDict works the same way.
+
+```python
+from dataclasses import dataclass
+
+from probatio import DataclassSchema
+
+
+@dataclass
+class Box[T]:
+    item: T
+
+
+@dataclass
+class Shelf:
+    boxes: list[Box[int]]
+
+
+DataclassSchema(Shelf)({"boxes": [{"item": 1}, {"item": 2}]})
+# Shelf(boxes=[Box(item=1), Box(item=2)])
+```
+
+<!-- verify: raises MultipleInvalid -->
+
+```python
+DataclassSchema(Shelf)({"boxes": [{"item": "x"}]})
+# MultipleInvalid: expected int at 'boxes[0].item'
+```
+
+The arguments reach everywhere the parameter is used: `list[T]` in a
+`Box[str]` field is a `list[str]`, and an argument may itself be generic, like
+`Box[list[Box[int]]]`. A subclass of a generic dataclass binds it too: `class
+IntBox(Box[int])` checks `item` as an `int`. A quoted argument, like
+`Box["int"]`, is resolved in the module the class statement sits in (for a direct
+`DataclassSchema(Box["int"])`, the module of `Box`). A TypedDict cannot do the
+same: one inheriting from a parameterized generic TypedDict (`class
+Child(Page[int])`) is refused with a `SchemaError`, see
+[TypedDicts](/guides/typeddict/). A recursive generic dataclass, like a
+`Node[T]` with `children: list[Node[T]]`, refers back to itself the way a
+recursive dataclass does. One whose recursion keeps wrapping its own argument
+(`Node[list[T]]` inside `Node[T]`) never meets itself again, and is refused like
+the matching alias. `DataclassSchema(Box[int])` and `TypedDictSchema(Page[int])`
+work at the top level too.
+
+A bare `Box` leaves `T` unbound, so its bound applies, or any value when it has
+none. When `T` has a default (Python 3.13 and later), a bare `Box` takes it, the
+way a bare generic alias does.
+
+### Annotations that are refused
+
+Some annotations would validate nothing useful: the schema could check the
+container type at best, and quietly drop everything the annotation says about
+what is inside. Rather than accept bad data, building the schema raises
+`SchemaError`, naming the field, the annotation, and what to write instead.
+
+- `Iterable[T]`, `Iterator[T]`, `Collection[T]`, `Generator[...]`, `deque[T]`, and
+  the other element-typed iterables: only the container type could be checked.
+  Write `list[T]`.
+- `defaultdict[K, V]`, `OrderedDict[K, V]`, `Counter[K]`, `ChainMap[K, V]`: the
+  same, for mappings. Write `dict[K, V]`.
+- `type[X]`: a class is not checked against `X`. Write `type`, with a validator
+  in `Annotated[type, validator]` if you need one.
+- A `NamedTuple` class: an `isinstance` check would pass any instance, whatever
+  its fields hold. Use a dataclass, or a `tuple[...]` of the field types.
+- `typing.Self`: there is no class to resolve it against. Name the class.
+- `Never`, a bare `Final`, a `ParamSpec`: none of them describes a value. A bare
+  `Final` wants its type spelled out, like `Final[int]`.
+- A validator or a value used as the annotation (`x: Range(min=0)`): an
+  annotation must be a type. Write `Annotated[int, Range(min=0)]`.
+
+<!-- verify: raises SchemaError -->
+
+```python
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from probatio import DataclassSchema
+
+
+@dataclass
+class Batch:
+    ids: Iterable[int]
+
+
+DataclassSchema(Batch)
+# SchemaError: field 'ids' of 'Batch': collections.abc.Iterable[int] cannot be
+# validated: only the container type would be checked, not what it holds.
+# Annotate it as list[int] instead.
+```
+
+The bare forms are fine: an unparameterized `Iterable` or `deque` says nothing
+about its elements, so it validates as an `isinstance` check, as it always has.
+Other generic classes, like a `Callable[[int], int]` or a generic class of your
+own that is neither a dataclass nor a TypedDict, validate as the class too, since
+their arguments describe nothing a schema can check on the value.
 
 ## Layering extra rules
 
@@ -231,9 +392,9 @@ schema({"name": "a", "password": "secret123", "user-name": "frenck"})
 # Account(name='a', password='secret123', user_name='frenck', is_admin=False)
 ```
 
-`Key(secret=True)` redacts the field's value in validation errors. It shows up
-when an error renders the offending value: the message stays useful, the secret
-does not leak.
+`Key(secret=True)` redacts the field's value in validation errors. The error keeps
+its path and `code` (here `length`), but the message turns generic, because a
+validator's message can quote the value, and `humanize_error` shows `<redacted>`.
 
 ```python
 from probatio import MultipleInvalid
@@ -244,7 +405,7 @@ try:
     schema(data)
 except MultipleInvalid as err:
     print(humanize_error(data, err))
-# length of value must be at least 8 at 'password'. Got <redacted>
+# not a valid value at 'password'. Got <redacted>
 ```
 
 `Key(alias=[...])` accepts the field under alternate input names (a bare string
@@ -421,7 +582,10 @@ DataclassSchema(Doc, extra=REMOVE_EXTRA)({"meta": {"id": 1, "typo": 2}})
 
 The default (`PREVENT_EXTRA`) is unchanged: an unknown key, at any level, is
 rejected. `Key(extra=...)` on a plain (leaf) field has nothing to apply to and is
-ignored.
+ignored. A nested TypedDict that declares its own extra keys (PEP 728 `closed` or
+`extra_items`, see [TypedDicts](/guides/typeddict/#extra-keys-closed-and-extra_items))
+keeps its declaration under the default; an `extra` you pass, or a
+`Key(extra=...)`, wins over it.
 
 ## Coercing a field's type
 

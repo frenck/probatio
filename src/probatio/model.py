@@ -11,15 +11,21 @@ keeps using ``TypedDictSchema`` directly.
 
 from __future__ import annotations
 
+# At runtime, not under ``TYPE_CHECKING``: ``__init_subclass__`` names it in its
+# ``extra`` annotation, which ``get_type_hints`` resolves.
+from collections.abc import Callable  # noqa: TC003 - see above
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+# ``ExtraPolicy`` rides in a class annotation below, so it is imported at runtime
+# for the same reason as ``Schema``.
+from probatio._engine import ExtraPolicy, extra_policy
 from probatio.dataclass_schema import DataclassSchema
 
 # ``Schema`` is imported at runtime, not under ``TYPE_CHECKING``: the
 # ``_probatio_schema`` annotation below rides in the class, so ``get_type_hints``
 # on a subclass (which the dataclass builder calls) must resolve it without a
 # ``NameError``.
-from probatio.schema import PREVENT_EXTRA, Schema
+from probatio.schema import Schema  # noqa: TC001 - see above
 
 if TYPE_CHECKING:
     from typing import Self
@@ -44,10 +50,13 @@ class SchemaMixin:
     does not touch the fields.
     """
 
-    _probatio_extra: ClassVar[int] = PREVENT_EXTRA
+    # None until a class passes ``extra``: the schema's own default then applies.
+    _probatio_extra: ClassVar[ExtraPolicy | None] = None
     _probatio_schema: ClassVar[Schema | None] = None
 
-    def __init_subclass__(cls, *, extra: int | None = None, **kwargs: Any) -> None:
+    def __init_subclass__(
+        cls, *, extra: int | Callable[[Any], int] | None = None, **kwargs: Any
+    ) -> None:
         """Record the subclass's extra-key policy, or inherit the parent's.
 
         ``extra`` defaults to ``None`` (not passed), which leaves ``_probatio_extra``
@@ -56,7 +65,9 @@ class SchemaMixin:
         """
         super().__init_subclass__(**kwargs)
         if extra is not None:
-            cls._probatio_extra = extra
+            # Read now, so a value no policy can be made of fails where it is
+            # written, as it would passed to a ``Schema``.
+            cls._probatio_extra = extra_policy(extra)
 
     @classmethod
     def from_dict(cls, data: Any) -> Self:

@@ -15,8 +15,9 @@ field name as the key. Plain dict schemas keep using the markers directly.
 from __future__ import annotations
 
 # Imported at runtime, not under TYPE_CHECKING: ``Key`` is public, so
-# ``get_type_hints(Key)`` must resolve without a NameError on ``Sequence``.
-from collections.abc import Sequence  # noqa: TC003
+# ``get_type_hints(Key)`` must resolve without a NameError on ``Sequence``
+# or ``Callable``.
+from collections.abc import Callable, Sequence  # noqa: TC003
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,7 +36,8 @@ class Key:
 
     ``extra`` pins the extra-key policy for this field's own subtree, overriding
     the one the enclosing schema propagates. Set it (to ``PREVENT_EXTRA``,
-    ``ALLOW_EXTRA``, or ``REMOVE_EXTRA``) on a field whose type is a nested
+    ``ALLOW_EXTRA``, ``REMOVE_EXTRA``, or a callable that decides per unknown key,
+    as ``Schema`` takes) on a field whose type is a nested
     dataclass, TypedDict, or a container of them, to keep that subtree strict while
     the rest of the schema is loose, or the reverse. On a leaf field (a plain type)
     it has nothing to apply to and is ignored.
@@ -55,4 +57,4 @@ class Key:
     required: bool | None = None
     description: Any = None
     msg: str | None = None
-    extra: int | None = None
+    extra: int | Callable[[Any], int] | None = None

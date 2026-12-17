@@ -32,8 +32,23 @@
 # ---
 # name: test_to_json_schema_snapshot[length]
   dict({
-    'maxLength': 20,
-    'minLength': 1,
+    'anyOf': list([
+      dict({
+        'maxLength': 20,
+        'minLength': 1,
+        'type': 'string',
+      }),
+      dict({
+        'maxItems': 20,
+        'minItems': 1,
+        'type': 'array',
+      }),
+      dict({
+        'maxProperties': 20,
+        'minProperties': 1,
+        'type': 'object',
+      }),
+    ]),
   })
 # ---
 # name: test_to_json_schema_snapshot[literal]
@@ -166,17 +181,20 @@
   dict({
     'exclusiveMaximum': 10,
     'exclusiveMinimum': 0,
+    'type': 'number',
   })
 # ---
 # name: test_to_json_schema_snapshot[range_inclusive]
   dict({
     'maximum': 10,
     'minimum': 0,
+    'type': 'number',
   })
 # ---
 # name: test_to_json_schema_snapshot[range_one_sided]
   dict({
     'maximum': 5,
+    'type': 'number',
   })
 # ---
 # name: test_to_json_schema_snapshot[sequence_multi]

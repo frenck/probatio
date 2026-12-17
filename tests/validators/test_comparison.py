@@ -264,6 +264,43 @@ def test_in_has_no_suggestions_for_non_string_members() -> None:
     assert caught.value.errors[0].candidates == []
 
 
+def test_in_suggests_from_the_string_members_of_a_mixed_container() -> None:
+    """A container mixing strings and other values still hints from its strings."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(In([1, None, "auto", 2.5]))("atuo")
+    assert caught.value.errors[0].candidates == ["auto"]
+
+
+def test_in_without_string_members_leaves_the_hint_cap_alone() -> None:
+    """Misses on containers without strings do not use up the hints of later keys."""
+    schema = Schema(
+        {
+            **{f"number_{index:02d}": In([1, 2]) for index in range(30)},
+            "mode": In(["auto", "manual"]),
+        }
+    )
+    payload = {f"number_{index:02d}": "x" for index in range(30)}
+    payload["mode"] = "atuo"
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(payload)
+
+    mode_error = next(error for error in caught.value.errors if error.path == ["mode"])
+    assert mode_error.candidates == ["auto"]
+
+
+def test_in_reads_its_container_on_every_miss() -> None:
+    """A member added after the build shows in the message and the hint."""
+    modes = ["manual"]
+    validator = In(modes)
+    modes.append("auto")
+
+    with pytest.raises(InInvalid) as caught:
+        validator("atuo")
+    assert caught.value.placeholders["values"] == ["auto", "manual"]
+    assert caught.value.candidates == ["auto"]
+
+
 def test_in_custom_message_wins_but_keeps_candidates() -> None:
     """A custom message replaces the text, yet the candidates are still recorded."""
     with pytest.raises(MultipleInvalid) as caught:

@@ -12,6 +12,14 @@ and, if anything, stronger: Probatio is pure Python with no required runtime
 dependencies and now no optional ones either. Read the extras references below as
 historical.
 
+**Amendment (2026-12-02)**: The first `Consequences` bullet quotes ADR-004: a
+native core, "not regenerated Python source", is the path to revisit. ADR-004 was
+since revised by [ADR-011](011-opt-in-compiled-schema.md), and Probatio now does
+generate Python source for a schema that proves hot. That keeps this decision
+intact: generated source is still pure Python, with nothing to build at install
+time. A native core is still not adopted; a mypyc build was explored and set aside
+(ADR-011, option 3).
+
 **Context**: Probatio is a drop-in for voluptuous (see ADR-001), and voluptuous
 is pure Python with no required runtime dependencies. A validation library sits
 low in the dependency tree: Home Assistant and many other projects pull it in

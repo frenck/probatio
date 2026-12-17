@@ -20,6 +20,7 @@ from probatio import (
     MultipleInvalid,
     PathExists,
     Schema,
+    SchemaError,
 )
 from probatio.error import (
     BlockDeviceInvalid,
@@ -27,6 +28,7 @@ from probatio.error import (
     FalseInvalid,
     FifoInvalid,
     FileInvalid,
+    Invalid,
     PathInvalid,
     SocketInvalid,
     SymlinkInvalid,
@@ -190,3 +192,112 @@ def test_filesystem_checks_reject_a_nul_byte_path() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         Schema(IsFile())("bad\x00path")
     assert isinstance(caught.value.errors[0], FileInvalid)
+
+
+class _CustomInvalid(Invalid):
+    """An error class to pass as ``clsoverride``."""
+
+
+def _clsoverride_cases(tmp_path: Path) -> dict[str, tuple[type, object, str, str]]:
+    """Per predicate: the class, a value it rejects, and that error's message and key."""
+    target = tmp_path / "file.txt"
+    target.write_text("x")
+    return {
+        "IsTrue": (IsTrue, 0, "value was not true", "value_was_not_true"),
+        "IsFalse": (IsFalse, 1, "value was not false", "value_was_not_false"),
+        "IsFile": (IsFile, str(tmp_path), "not a file", "not_a_file"),
+        "IsDir": (IsDir, str(target), "not a directory", "not_a_directory"),
+        "PathExists": (
+            PathExists,
+            str(tmp_path / "missing"),
+            "path does not exist",
+            "path_does_not_exist",
+        ),
+    }
+
+
+_CLSOVERRIDE_NAMES = ["IsTrue", "IsFalse", "IsFile", "IsDir", "PathExists"]
+
+
+def _raised(validator: object, value: object) -> Invalid:
+    """Call ``validator`` on ``value`` and return the ``Invalid`` it raises."""
+    with pytest.raises(Invalid) as caught:
+        validator(value)  # type: ignore[operator]
+    return caught.value
+
+
+@pytest.mark.parametrize("compile_schema", [False, True])
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_swaps_the_error_class(
+    tmp_path: Path, name: str, *, compile_schema: bool
+) -> None:
+    """clsoverride raises its class with the default message and key, in either engine."""
+    validator, bad, text, key = _clsoverride_cases(tmp_path)[name]
+    schema = Schema(
+        {"k": validator(clsoverride=_CustomInvalid)}, compile=compile_schema
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"k": bad})
+
+    # The compiled engine calls a safe validator directly, without the guard the
+    # interpreted engine wraps around it, so it must be the generated code here.
+    assert (getattr(schema._compiled, "__name__", "") == "_validate") is compile_schema
+
+    error = caught.value.errors[0]
+    assert type(error) is _CustomInvalid
+    assert error.path == ["k"]
+    assert error.error_message == text
+    assert error.translation_key == key
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_with_a_message_positionally(tmp_path: Path, name: str) -> None:
+    """The voluptuous positional form ``X(msg, clsoverride)`` sets both."""
+    validator, bad, _, _ = _clsoverride_cases(tmp_path)[name]
+
+    with pytest.raises(_CustomInvalid, match=r"^custom$"):
+        validator("custom", _CustomInvalid)(bad)
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_none_keeps_the_default_class(tmp_path: Path, name: str) -> None:
+    """An explicit ``clsoverride=None`` is the same as leaving it out."""
+    validator, bad, _, _ = _clsoverride_cases(tmp_path)[name]
+    default = type(_raised(validator(), bad))
+
+    assert type(_raised(validator(msg=None, clsoverride=None), bad)) is default
+
+
+@pytest.mark.parametrize("name", _CLSOVERRIDE_NAMES)
+def test_clsoverride_must_be_an_invalid_subclass(tmp_path: Path, name: str) -> None:
+    """A class that is not an Invalid subclass is refused when the schema is built."""
+    validator = _clsoverride_cases(tmp_path)[name][0]
+
+    with pytest.raises(SchemaError, match="clsoverride must be a subclass of Invalid"):
+        validator(clsoverride=ValueError)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("validator", [IsFile, IsDir, PathExists])
+def test_clsoverride_leaves_the_empty_value_error_alone(validator: type) -> None:
+    """Like a custom message, the override does not reach the empty-value error."""
+    error = _raised(validator("custom", _CustomInvalid), "")
+
+    assert type(error) is validator.error
+    assert error.translation_key == validator.empty_key
+
+
+def test_is_true_clsoverride_covers_an_unboolable_value() -> None:
+    """A value whose ``__bool__`` raises is reported with the override too."""
+
+    class Unboolable:
+        def __bool__(self) -> bool:
+            message = "no truth for you"
+            raise RuntimeError(message)
+
+    assert type(_raised(IsTrue(clsoverride=_CustomInvalid), Unboolable())) is (
+        _CustomInvalid
+    )
+    assert type(_raised(IsFalse(clsoverride=_CustomInvalid), Unboolable())) is (
+        _CustomInvalid
+    )

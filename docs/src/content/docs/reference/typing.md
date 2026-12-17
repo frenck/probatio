@@ -33,7 +33,7 @@ depends on what that data says at runtime, including normalization like `Coerce`
 and default values. A static checker cannot read a schema value and work out the
 shape it produces.
 
-So `Schema.__call__` returns `Any`. The checker will not infer that
+So calling a `Schema` returns `Any`. The checker will not infer that
 `schema({"name": "app"})` gave you a dict with a `name` key of type `str`. It
 gives you back something untyped, and from there you are on your own.
 
@@ -147,6 +147,70 @@ you want an object, the TypedDict when you want typed dict-shaped data without
 changing how that data is used. Both are checked: the checker knows the keys, and
 flags an unknown one.
 
+## Promising a result with `Schema[T]`
+
+`Schema` is generic in what a call returns, and the type argument defaults to
+`Any`. A bare `Schema(...)` is a `Schema[Any]`, so nothing above changes. When you
+know what a schema produces, you can say so, either on the call or on the
+annotation:
+
+```python
+from typing import TypedDict
+from probatio import Required, Schema
+
+
+class Config(TypedDict):
+    name: str
+    port: int
+
+
+schema = Schema[Config]({Required("name"): str, Required("port"): int})
+config = schema({"name": "app", "port": 8080})  # typed as Config
+config["port"]  # 8080
+
+annotated: Schema[Config] = Schema({Required("name"): str, Required("port"): int})
+```
+
+That is a promise you make, not one Probatio checks. Nothing compares the schema
+definition with `Config`, so `Schema[Config]({"name": int})` type-checks fine and
+then hands back something that is not a `Config`. Treat it like `typing.cast`:
+useful at a boundary you have verified by reading it, wrong the moment the two
+drift apart. When you want the type derived instead of promised, use
+`DataclassSchema` or `TypedDictSchema`.
+
+Where it earns its keep is in code that takes a schema as an argument. The
+derived schemas are a `Schema` of their type: a `TypedDictSchema[Config]` is a
+`Schema[Config]`, and a `DataclassSchema[User]` is a `Schema[User]`. So one
+parameter type accepts a derived schema and a promised one alike:
+
+```python
+from typing import TypedDict
+from probatio import Required, Schema, TypedDictSchema
+
+
+class Config(TypedDict):
+    name: str
+    port: int
+
+
+def port_of(schema: Schema[Config], raw: object) -> int:
+    """Validate with any schema that produces a Config."""
+    return schema(raw)["port"]
+
+
+derived = TypedDictSchema(Config)
+promised = Schema[Config]({Required("name"): str, Required("port"): int})
+
+port_of(derived, {"name": "app", "port": 8080})  # 8080
+port_of(promised, {"name": "app", "port": 8443})  # 8443
+```
+
+`Schema` is covariant in its result: a `Schema[bool]` is accepted where a
+`Schema[int]` is asked for, the same way a `bool` is accepted for an `int`.
+`extend`, `compile`, and `infer` keep the class and the type argument they were
+called on. `extend` changes the shape but keeps the promise, so on a promised
+schema, restate the promise for the result yourself, with `typing.cast`.
+
 ## `Schemable`
 
 `Schemable` is the type alias for "anything you can use as a schema". It is
@@ -190,6 +254,43 @@ schema = Schema(All(Coerce(int), Range(min=0)))  # all checked at the call site
 schema("42")  # 42
 ```
 
+## Validators keep their types
+
+Most validators called on their own are typed, not `Any`. Three patterns carry
+the type through:
+
+- A validator that inspects its input and hands it back unchanged is generic in
+  the caller's type: its `__call__` is `[T](value: T) -> T`. So
+  `Length(min=1)(names)` with a `list[str]` comes back as a `list[str]`, and
+  `Range(min=0)(5)` as an `int`. A test in the suite reads every built-in
+  validator's `__call__` and fails if a pass-through ever promises `Any` instead.
+- A validator that produces a value is generic in what it produces. `Coerce(int)`
+  is a `Coerce[int]` and returns an `int`. `Maybe(Coerce(int))` is a `Maybe[int]`
+  and returns `int | None`. `Msg` and `Literal` are generic the same way.
+- `All` is generic in what its chain ends with, for chains of one, two, or three
+  validators: `All(Coerce(int), Range(min=1))` is an `All[int]`. A longer chain
+  is an `All[Any]`. The result type is what is tracked; the checker does not
+  reject a step whose input does not fit the previous step's output.
+
+```python
+from probatio import All, Coerce, Length, Maybe, Range
+
+names: list[str] = ["a", "b"]
+
+Length(min=1)(names)  # typed as list[str]
+Coerce(int)("8080")  # typed as int
+Maybe(Coerce(int))(None)  # typed as int | None
+All(Coerce(int), Range(min=1))("3")  # typed as int
+```
+
+The `@probatio` decorator keeps the signature of the function it wraps, so a
+decorated function is checked at its call sites like the undecorated one.
+
+The type stops at `Schema`. `Schema(Coerce(int))` still returns `Any` when you
+call it, because `Schema` accepts any schemable value and infers nothing from it.
+Call the validator directly, use `DataclassSchema` or `TypedDictSchema`, or
+promise the result with `Schema[int]`, when you want the type.
+
 ## What you get, and what you do not
 
 What static typing gives you here:
@@ -198,12 +299,18 @@ What static typing gives you here:
   type checker see it.
 - Calls into Probatio (building schemas, calling validators, catching errors)
   are checked against real signatures.
-- Probatio's own code is checked under strict mypy and under ty in CI.
+- A validator called directly returns a typed value: pass-through validators
+  return what went in, `Coerce`, `Maybe`, `Msg`, `Literal`, and short `All`
+  chains are generic in what they produce. A few still return `Any`, like `Any`
+  itself and `ExactSequence`.
+- Probatio's own code is checked under strict mypy and under ty in CI. The
+  `pytest-probatio` plugin package is checked under mypy too.
 
 What it does not give you:
 
 - A statically typed result. `schema(data)` returns `Any`; the checker does not
-  know the shape of what comes back.
+  know the shape of what comes back, unless you promise one with `Schema[T]`,
+  which nothing checks.
 - Compile-time verification of a schema's structure against your data's type.
   That check happens at runtime, when you call the schema.
 - A typed model object for free, with two exceptions: `DataclassSchema` is generic

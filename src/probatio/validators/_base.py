@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
+
+from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio._messages import render
+from probatio.error import Invalid, SchemaError
 
 
 class _SafeValidator:
@@ -57,3 +61,91 @@ class _SafeValidator:
         # wrapped function's ``__module__`` and would pass for probatio's own.
         if not owner.__module__.startswith("probatio."):
             cls.__probatio_safe__ = False
+
+
+class _ErrorFactory(Protocol):
+    """Builds the error a validator raises, from its message and translation key."""
+
+    def __call__(self, message: str | None, *, translation_key: str | None) -> Invalid:
+        """Return the error for ``message``, or for the keyed default without one."""
+        ...
+
+
+def _error_factory(
+    clsoverride: type[Invalid] | None, default: type[Invalid]
+) -> _ErrorFactory:
+    """Return what a validator calls to build its error: the override, else its default.
+
+    voluptuous raises whatever class it is handed, so a plain ``Exception``
+    subclass escapes the schema untouched and a ``ValueError`` turns into a
+    generic "not a valid value". Neither is what the caller meant, and the
+    second would break the safe-validator contract here, so anything that is
+    not an ``Invalid`` subclass is rejected when the schema is built.
+
+    An override that leaves construction to Probatio's error classes is called
+    like them, so its message still renders from the catalog. One that brings
+    its own ``__init__`` or ``__new__`` is called the way voluptuous calls it,
+    with the message text as its only argument, and is given the translation
+    key afterwards. Whatever that constructor raises is the caller's to see,
+    so nothing here catches it.
+    """
+    if clsoverride is None:
+        return default
+
+    if not (isinstance(clsoverride, type) and issubclass(clsoverride, Invalid)):
+        problem = "clsoverride must be a subclass of Invalid"
+        raise SchemaError(problem)
+
+    if _constructed_by_probatio(clsoverride):
+        return clsoverride
+
+    def build(message: str | None, *, translation_key: str | None) -> Invalid:
+        """Build the override from the message text alone, like voluptuous."""
+        if message is None and translation_key is not None:
+            message = render(translation_key, None)
+
+        error = clsoverride(message)
+        if translation_key is not None and error.translation_key is None:
+            # The constructor took the text only, so the key rides along here,
+            # for a consumer that renders the message in its own language.
+            error._translation_key = translation_key  # noqa: SLF001
+
+        return error
+
+    return build
+
+
+def _constructed_by_probatio(cls: type) -> bool:
+    """Whether ``cls`` leaves its construction to Probatio or to Python.
+
+    Construction is ``__init__``, ``__new__`` and the metaclass's ``__call__``.
+
+    Each is looked up the way Python finds it, by reading the class
+    dictionaries along the MRO through ``type``'s own descriptors, so no hook
+    of the class or of its metaclass runs. The first class that defines the
+    method decides: one of Probatio's takes the keywords Probatio passes, and
+    so does a built-in such as ``BaseException`` or ``type``. Any other class
+    is the caller's.
+    """
+    # A metaclass with its own ``__call__`` decides how the class is called too.
+    lookups = ((cls, "__init__"), (cls, "__new__"), (type(cls), "__call__"))
+    for owner, name in lookups:
+        # ``object`` and ``type`` define these, so some class along the MRO does.
+        module = next(
+            NAMESPACE_OF.__get__(klass).get("__module__")
+            for klass in MRO_OF.__get__(owner)
+            if name in NAMESPACE_OF.__get__(klass)
+        )
+
+        # A class statement always stores its module name as a string. A
+        # built-in class stores none, or a descriptor (``type`` does), so
+        # anything that is not a string marks one of Python's own. An exact
+        # ``str``: a subclass could answer the comparison itself.
+        ours = not isinstance(module, str) or (
+            type(module) is str
+            and (module == "probatio" or module.startswith("probatio."))
+        )
+        if not ours:
+            return False
+
+    return True

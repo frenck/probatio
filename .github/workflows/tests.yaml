@@ -30,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - name: 🏗 Set up uv and Python ${{ matrix.python }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
@@ -73,7 +73,7 @@ jobs:
         with:
           persist-credentials: false
       - name: 🏗 Set up uv and Python ${{ matrix.python }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
@@ -94,6 +94,146 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  lazy-auto:
+    name: Lazy build, auto compile ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python ${{ matrix.python }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # Run the behavioral suite the way a large application runs probatio:
+      # schemas build on first use and compile once they prove hot. The call
+      # threshold is lowered so every schema validated twice crosses it. No
+      # coverage here, like the compiled lane. The conftest skips the property,
+      # fuzz, and compile-specific tests, and the ones marked eager_interpreted.
+      - name: 🚀 Run the lazy build, auto compile lane
+        run: >
+          uv run --no-sync pytest --lazy-auto -o addopts=""
+          -p no:cacheprovider --junitxml=junit-lazy-auto.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  free-threaded:
+    name: Free-threaded 3.14t
+    runs-on: ubuntu-latest
+    env:
+      # Keep the GIL off even if a dependency's extension module does not declare
+      # free-threading support: the interpreter would otherwise turn it back on
+      # quietly, and this job would test the regular build by another name.
+      PYTHON_GIL: "0"
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python 3.14t
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14t"
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # The suite's threaded tests (lazy build, the AUTO compile bootstrap,
+      # shared defaults, concurrent hint reads) run truly in parallel here. No
+      # coverage: the regular jobs measure that.
+      - name: 🚀 Run pytest
+        run: >
+          uv run --no-sync pytest tests -o addopts="" -p no:cacheprovider
+          --junitxml=junit-free-threaded.xml -o junit_family=legacy
+      - name: 🚀 Run the compiled parity lane
+        run: >
+          uv run --no-sync pytest --compiled -o addopts=""
+          -p no:cacheprovider --junitxml=junit-free-threaded-compiled.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  upstream:
+    name: Upstream voluptuous suite ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python ${{ matrix.python }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # voluptuous's own test suite, run against probatio through the shim. The
+      # upstream file is fetched at a pinned commit and checksum. The documented
+      # deviations are strict xfails, so a new break and an unexpected pass both
+      # fail the job.
+      - name: ⤵️ Fetch the upstream voluptuous suite
+        run: uv run --no-sync python compat/voluptuous/fetch_upstream.py
+      - name: 🚀 Run the upstream voluptuous suite
+        run: >
+          uv run --no-sync pytest compat/voluptuous/tests.py -o addopts=""
+          -p no:cacheprovider --junitxml=junit-upstream.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  json-schema-suite:
+    name: JSON Schema test suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🏗 Set up uv and Python 3.14
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: 🏗 Install dependencies
+        run: uv sync --locked --all-packages --group test
+      # from_json_schema against the official JSON-Schema-Test-Suite, checked
+      # out at a pinned commit. The verdicts are pinned in expectations.json, so
+      # a decoder change that moves a single test fails the job.
+      - name: ⤵️ Fetch the JSON Schema test suite
+        run: uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+      - name: 🚀 Run the JSON Schema test suite
+        run: >
+          uv run --no-sync pytest compat/json-schema-suite/test_json_schema_suite.py
+          -o addopts="" -p no:cacheprovider --junitxml=junit-json-schema-suite.xml
+          -o junit_family=legacy
+      - name: 🧪 Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1.2.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
@@ -107,7 +247,7 @@ jobs:
       - name: ⬇️ Download coverage data
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       - name: 🏗 Set up uv and Python
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.13"

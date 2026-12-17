@@ -13,23 +13,43 @@ and even copying and mutating them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from probatio.error import SchemaError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from enum import Enum
 
+    # Aliased: ``Self`` in this module is the recursive-schema marker.
+    from typing import Self as TypingSelf
 
-class Undefined:
-    """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
+    # Type checkers narrow ``value is not UNDEFINED`` only for an enum member, not
+    # for an instance of a plain class, so they see a one-member enum. At runtime
+    # it stays the plain class voluptuous has: a real enum would be picked up by
+    # every place that treats an enum class as a set of values, and
+    # ``Schema(Undefined)`` would start accepting the string ``"undefined"``.
+    class Undefined(Enum):
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
 
-    def __repr__(self) -> str:
-        """Render clearly so it is recognizable in debug output."""
-        return "<undefined>"
+        UNDEFINED = "undefined"
 
+        def __new__(cls, *_args: Any) -> TypingSelf:
+            """Let a bare ``Undefined()`` check, as the runtime class allows it."""
+            ...
 
-UNDEFINED = Undefined()
+    UNDEFINED: Final = Undefined.UNDEFINED
+
+else:
+
+    class Undefined:
+        """Type of the ``UNDEFINED`` sentinel, meaning 'no default was given'."""
+
+        def __repr__(self) -> str:
+            """Render clearly so it is recognizable in debug output."""
+            return "<undefined>"
+
+    UNDEFINED = Undefined()
 
 
 class VirtualPathComponent(str):
@@ -66,6 +86,18 @@ class _Self:
         """Render as ``Self``."""
         return "Self"
 
+    def __copy__(self) -> _Self:
+        """Return the singleton: the engine recognises it by identity."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _Self:
+        """Return the singleton: the engine recognises it by identity."""
+        return self
+
+    def __reduce__(self) -> str:
+        """Pickle by global name, so loading returns the singleton."""
+        return "Self"
+
 
 # Used inside a schema to mean "validate against the whole enclosing schema",
 # which is how recursive structures (a tree, a nested condition) are expressed.
@@ -87,6 +119,18 @@ class _Extra:
 
     def __repr__(self) -> str:
         """Render as ``Extra``."""
+        return "Extra"
+
+    def __copy__(self) -> _Extra:
+        """Return the singleton: the engine recognises it by identity."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _Extra:
+        """Return the singleton: the engine recognises it by identity."""
+        return self
+
+    def __reduce__(self) -> str:
+        """Pickle by global name, so loading returns the singleton."""
         return "Extra"
 
 
@@ -337,10 +381,14 @@ class Secret(Marker):
     """A key whose value is kept out of validation error output.
 
     Wrap a key in ``Secret`` to redact its value when validation fails: the error
-    still reports the path and the reason, but shows ``<redacted>`` instead of the
-    offending value (in ``Invalid`` rendering and ``humanize_error``). The value
-    itself passes through validation unchanged; ``Secret`` marks the key, it does
-    not transform the value.
+    still reports the path and its ``code``, but its message is the generic ``not a
+    valid value`` and its ``placeholders``, ``context``, and chained exceptions are
+    dropped, because any of them can quote the value; ``humanize_error`` shows
+    ``<redacted>`` in place of it. A missing required key keeps its message
+    (including this marker's ``msg``), since that never quotes a value, but is
+    still flagged ``secret``. The value itself passes
+    through validation unchanged; ``Secret`` marks the key, it does not transform
+    the value.
 
     It composes with the presence markers by nesting, so
     ``Optional(Secret("password"))`` (equivalently ``Secret(Optional("password"))``)

@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import copy
+import pickle
+
+import pytest
 
 from probatio import (
     UNDEFINED,
+    Exclusive,
     Extra,
+    Inclusive,
+    Invalid,
+    MultipleInvalid,
     Optional,
     Remove,
     Required,
+    Schema,
+    Secret,
+    Self,
 )
 from probatio.markers import Undefined, default_factory
 
@@ -121,6 +131,15 @@ def test_default_factory_handles_each_case() -> None:
     assert default_factory(5)() == 5
 
 
+def test_undefined_stays_a_plain_class_at_runtime() -> None:
+    """Undefined validates by type, as in voluptuous, not as an enum of values."""
+    schema = Schema(Undefined)
+
+    assert schema(UNDEFINED) is UNDEFINED
+    with pytest.raises(MultipleInvalid):
+        schema("undefined")
+
+
 def test_undefined_has_a_readable_repr() -> None:
     """The undefined sentinel renders clearly for debugging."""
     assert isinstance(UNDEFINED, Undefined)
@@ -176,3 +195,110 @@ def test_resolve_key_rejects_two_presence_markers() -> None:
 
     # A bare Secret carries no presence marker of its own.
     assert resolve_key(Secret("name")).marker is None
+
+
+@pytest.mark.parametrize("sentinel", [Self, Extra], ids=["Self", "Extra"])
+def test_sentinels_keep_their_identity_through_copy_and_pickle(
+    sentinel: object,
+) -> None:
+    """Copy, deepcopy and a pickle round trip all return the singleton."""
+    assert copy.copy(sentinel) is sentinel
+    assert copy.deepcopy(sentinel) is sentinel
+    assert pickle.loads(pickle.dumps(sentinel)) is sentinel  # noqa: S301
+
+
+def test_a_deep_copied_recursive_schema_still_validates() -> None:
+    """A deep copy of a ``Self`` schema definition still recurses."""
+    schema = Schema(copy.deepcopy({"children": [Self]}))
+
+    assert schema({"children": [{"children": []}]}) == {"children": [{"children": []}]}
+    with pytest.raises(MultipleInvalid, match="children"):
+        schema({"children": [{"children": "no"}]})
+
+
+def test_a_deep_copied_extra_schema_still_means_extra_keys() -> None:
+    """A deep copy of ``{Extra: object}`` still accepts any key."""
+    schema = Schema(copy.deepcopy({Extra: object}))
+
+    assert schema({"anything": 1}) == {"anything": 1}
+
+
+class _TaggedRequired(Required):
+    """A ``Required`` carrying extra metadata, the way applications subclass it."""
+
+    def __init__(self, key: str, msg: str | None = None, *, tag: str = "") -> None:
+        """Store the tag beside the usual marker state."""
+        super().__init__(key, msg=msg)
+        self.tag = tag
+
+
+class _TaggedOptional(Optional):
+    """An ``Optional`` carrying extra metadata, the way applications subclass it."""
+
+    def __init__(self, key: str, default: object = UNDEFINED, *, tag: str = "") -> None:
+        """Store the tag beside the usual marker state."""
+        super().__init__(key, default=default)
+        self.tag = tag
+
+
+class _TaggedInclusive(Inclusive):
+    """An ``Inclusive`` subclass; it must keep its group."""
+
+
+class _TaggedExclusive(Exclusive):
+    """An ``Exclusive`` subclass; it must keep its group."""
+
+
+def _outcome(schema: Schema, data: dict[str, object]) -> object:
+    """Return the validated value, or the error text, for comparing two schemas."""
+    try:
+        return schema(data)
+    except Invalid as error:
+        return str(error)
+
+
+@pytest.mark.parametrize("schema_required", [False, True])
+@pytest.mark.parametrize(
+    "data",
+    [{}, {"name": "x"}, {"name": 1}, {"name": "x", "port": "80"}, {"port": 80}],
+)
+def test_presence_subclasses_validate_like_their_base(
+    schema_required: bool,  # noqa: FBT001
+    data: dict[str, object],
+) -> None:
+    """A Required or Optional subclass gives exactly what its base gives."""
+    base = Schema(
+        {Required("name", msg="name please"): str, Optional("port", default=8): int},
+        required=schema_required,
+    )
+    subclassed = Schema(
+        {
+            _TaggedRequired("name", msg="name please", tag="t"): str,
+            _TaggedOptional("port", default=8, tag="t"): int,
+        },
+        required=schema_required,
+    )
+    assert _outcome(subclassed, data) == _outcome(base, data)
+
+
+def test_subclassed_group_markers_keep_their_groups() -> None:
+    """Subclasses of Inclusive and Exclusive still enforce their groups."""
+    inclusive = Schema(
+        {_TaggedInclusive("lat", "spot"): float, _TaggedInclusive("lon", "spot"): float}
+    )
+    with pytest.raises(MultipleInvalid, match="inclusion"):
+        inclusive({"lat": 1.0})
+
+    exclusive = Schema(
+        {_TaggedExclusive("ip", "host"): str, _TaggedExclusive("name", "host"): str}
+    )
+    with pytest.raises(MultipleInvalid, match="exclusion"):
+        exclusive({"ip": "a", "name": "b"})
+
+
+def test_presence_subclass_around_a_secret_still_redacts() -> None:
+    """A subclass wrapping another marker resolves the whole chain."""
+    schema = Schema({_TaggedOptional(Secret("password")): int})  # type: ignore[arg-type]
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2"})
+    assert caught.value.errors[0].secret

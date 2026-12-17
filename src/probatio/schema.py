@@ -13,8 +13,18 @@ value and returns the validated (and possibly normalized) result, or raises
 from __future__ import annotations
 
 import threading
+import warnings
+
+# Imported at runtime, not under TYPE_CHECKING: ``Schema.__init__`` is public, so
+# ``typing.get_type_hints`` must resolve its ``extra`` annotation.
+from collections.abc import Callable  # noqa: TC003
 from contextvars import ContextVar
-from typing import Any
+from types import FunctionType, GenericAlias
+from typing import TYPE_CHECKING, Any, TypeVar
+
+# Aliased: ``Self`` in this module is the recursive-schema marker. Imported at
+# runtime so ``typing.get_type_hints`` can resolve the methods that return it.
+from typing import Self as TypingSelf
 
 from probatio import _compile as _compile_module
 from probatio._build_policy import BuildPolicy, get_build_policy
@@ -23,6 +33,10 @@ from probatio._compile import (
     _ACTIVE_ROOT,
     _COMPILING_FOR_COMBINATOR,
     _COMPILING_ROOT,
+    NAMESPACE_OF,
+    PACKAGE_DIR,
+    QUALNAME_OF,
+    VOLUPTUOUS_HOOK_WARNING,
     CompileCtx,
     compile_node,
 )
@@ -34,6 +48,8 @@ from probatio._engine import (
     CompiledSchema,
     _MappingValidator,
     _SequenceValidator,
+    extra_policy,
+    same_extra_policy,
 )
 from probatio.error import (
     Invalid,
@@ -45,7 +61,118 @@ from probatio.markers import (
     Marker,
     Optional,
     Required,
+    Self,
 )
+
+# What a schema's call is promised to return: ``Schema[Config]`` says "this returns a
+# ``Config``", and a bare ``Schema`` means ``Schema[Any]``. Covariant, because a
+# schema promising a ``bool`` keeps a promise of an ``int``.
+#
+# Type checkers see ``class Schema(Generic[ResultT_co])`` with an ``Any`` default.
+# The default needs PEP 696, which ``typing.TypeVar`` only takes from Python 3.13,
+# and Probatio supports 3.12 with no runtime dependencies, so checkers read the
+# ``typing_extensions`` spelling (they ship its stubs, nothing is imported).
+#
+# The runtime does not get ``Generic`` at all. Its ``__init_subclass__`` would run
+# on every Schema subclass and read the new class through its metaclass, which may
+# be the caller's code, and ``Generic`` would join every Schema's MRO. Instead the
+# stand-in below makes the base plain ``object``, and ``Schema.__class_getitem__``
+# subscribes the way ``list[int]`` does. ``Schema[Config](...)`` and
+# ``class ConfigSchema(Schema[Config])`` work, and a plain Schema is built and
+# subclassed exactly as before.
+if TYPE_CHECKING:
+    from typing import Generic as _GenericToCheckers
+
+    from typing_extensions import TypeVar as _DefaultedTypeVar
+
+    from probatio._engine import ExtraPolicy
+
+    ResultT_co = _DefaultedTypeVar("ResultT_co", covariant=True, default=Any)
+else:
+    ResultT_co = TypeVar("ResultT_co", covariant=True)
+
+    class _GenericToCheckers:
+        """Stand in for ``Generic`` at runtime: subscripting it gives ``object``."""
+
+        def __class_getitem__(cls, _parameters: object) -> type:
+            """Return ``object``, so the class statement gets no extra base."""
+            return object
+
+
+# How a Schema's validator moves: the ``_compiled`` state machine
+#
+# ``Schema.__call__`` runs whatever ``_compiled`` holds. What it holds only ever
+# moves forward, through these states:
+#
+#                           __init__
+#                LAZY policy   |   anything else
+#              +---------------+---------------+
+#              v                               |
+#          DEFERRED                            |
+#     _compiled = _not_built                   |
+#              | first __call__, or            |
+#              | _ensure_built() (*)           |
+#              v                               v
+#          BUILT: _build() puts the interpreted engine in _compiled,
+#                 then _arm_compile() asks: compile it? (flag or policy says
+#                 so, and the shape is a mapping or sequence with no Self)
+#                       no |                        | yes
+#                          v                        v
+#                    INTERPRETED                  ARMED
+#               _compiled = engine        _interpreted = engine
+#                          ^              _compiled = _bootstrap
+#                          |                        |
+#                          | policy turned OFF      | first call: _bootstrap,
+#                          | since arming           | under _BOOTSTRAP_LOCK
+#                          +------------------------+
+#                                 flag or ON |      | AUTO
+#                                            v      v
+#                                 COMPILED  <------ COUNTING
+#                  _compiled = generated   call N   _compiled = _auto_counter
+#                  (or the engine, when the         (N = _AUTO_COMPILE_THRESHOLD)
+#                   shape does not generate)
+#
+#   (*) ``_ensure_built`` runs wherever the compiled form is read directly: a
+#       nested schema compiled into a parent, ``compile()``, a dataclass or
+#       TypedDict schema binding its recursive reference.
+#
+# A deferred subclass also parks the arguments its ``__init__`` received in
+# ``_deferred_declaration`` and builds from those, not from its live attributes;
+# ``_build`` drops them once the walk succeeds.
+#
+# ``compile()`` jumps from DEFERRED, INTERPRETED or ARMED straight to COMPILED.
+# From COUNTING a plain ``Schema`` stays put: the counter is not an engine the
+# generator reads, so it keeps counting and compiles at call N as usual. A
+# ``DataclassSchema`` (which overrides ``_compilable`` and ``_compile_from`` to
+# generate from its inner mapping) does compile there, with the counter as its
+# bail-out fallback, until call N replaces it once more.
+#
+# Who moves it: only ``Schema`` writes this state. ``__init__``, ``_build`` and
+# ``_arm_compile`` set it up; ``_install_validator`` makes every move after that;
+# ``_replace_interpreted`` is the one entry point for another module (the dataclass
+# schema swapping in its fused validate-and-construct engine while it is built).
+# Everyone else only reads: ``_interpreted_validator()`` while compiling a parent,
+# and ``_compiled`` itself on the validation path, which stays a plain attribute
+# read because it is the hot path (a method call there costs a frame per nested
+# value, and recursive ``Self`` validation budgets its stack in frames).
+#
+# Invariants:
+#
+# - ``_interpreted`` is in the instance dict exactly while the schema is ARMED.
+#   ``_install_validator`` stores the new validator before it drops
+#   ``_interpreted``, so a lock-free reader that finds ``_interpreted`` gone also
+#   finds ``_compiled`` final.
+# - ``_built`` flips from False to True once (under ``_BUILD_LOCK`` when deferred),
+#   and ``_uses_self`` is final from then on. The interpreted engine is final once
+#   the schema is handed to its caller (the dataclass fuse happens before that).
+# - A combinator or recursive reference may capture ``_compiled`` while it is
+#   still ``_bootstrap`` or the counter. Both delegate forever, so a stale capture
+#   is slower by one call, never wrong.
+# - Threads: the build and the ARMED resolution are each serialized by their lock.
+#   The AUTO counter is not, on purpose (see ``_auto_counter``): two threads can
+#   both reach N and compile twice, to the same result. ``compile()`` takes no
+#   lock, so call it before sharing a schema across threads, not while it races
+#   its own first validation.
 
 # ``_COMPILING_ROOT``/``_COMPILING_FOR_COMBINATOR`` (compile time) and
 # ``_ACTIVE_ROOT`` (validation time) live in ``_compile`` alongside the walk that
@@ -61,10 +188,10 @@ _VALIDATION_CONTEXT: ContextVar[Any] = ContextVar(
     default=None,
 )
 
-# True while an internal builder (a combinator branch through ``compile_schema``, a
-# dataclass/TypedDict inner) constructs a ``Schema`` whose compiled form it reads
-# immediately. Such a schema must build eagerly even under the LAZY policy, so the
-# deferral applies only to a top-level user schema.
+# True while ``compile_schema`` builds a combinator branch, whose compiled form it
+# reads immediately. Such a schema must build eagerly even under the LAZY policy.
+# (The dataclass and TypedDict builders do not set it: they force their schemas to
+# build with ``_ensure_built`` instead.)
 _INTERNAL_BUILD: ContextVar[bool] = ContextVar(
     "probatio_internal_build",
     default=False,
@@ -124,6 +251,20 @@ _EXTRA_TO_NAME = {
     REMOVE_EXTRA: "REMOVE_EXTRA",
 }
 
+
+def _extra_name(extra: ExtraPolicy) -> str:
+    """Name an extra policy for ``repr``: a constant by its public name.
+
+    A callable reads as the name it was written under; one without a name (a
+    ``functools.partial``, a callable instance) falls back to its own repr.
+    """
+    if isinstance(extra, int):
+        return _EXTRA_TO_NAME.get(extra, "??")
+
+    name = getattr(extra, "__qualname__", None)
+    return name if isinstance(name, str) else repr(extra)
+
+
 # Under the AUTO policy, a schema validates interpreted until it has been called
 # this many times, then compiles once. Compiling saves roughly 1 us per validation,
 # but the cost is sharply asymmetric: the first schema of a shape pays the full code
@@ -166,6 +307,26 @@ def _not_built(data: Any) -> Any:  # noqa: ARG001  # pragma: no cover
     message = "internal: a deferred schema's validator was read before it built"
     raise SchemaError(message)
 
+
+# The methods voluptuous calls on a ``Schema`` while building one, so a subclass
+# that overrides them changes how it validates there. Probatio's compiler calls
+# none of them, which ``Schema.__init_subclass__`` warns about. The list is what
+# voluptuous 0.16.0 was observed to call across scalar, mapping, sequence, set,
+# ``Object``, and nested schemas; ``__voluptuous_compile__`` it calls on a nested
+# schema node.
+_VOLUPTUOUS_COMPILE_HOOKS = frozenset(
+    {
+        "_compile",
+        "_compile_dict",
+        "_compile_list",
+        "_compile_mapping",
+        "_compile_object",
+        "_compile_sequence",
+        "_compile_set",
+        "_compile_tuple",
+        "__voluptuous_compile__",
+    }
+)
 
 # "no key in the base schema matched", for the merge in ``extend``. A private
 # object rather than ``UNDEFINED``, which is public and can itself be a mapping key:
@@ -210,41 +371,99 @@ def _literal_index(keys: dict[Any, Any]) -> dict[Any, Any]:
     return index
 
 
-class Schema:
+class Schema(_GenericToCheckers[ResultT_co]):
     """A compiled, callable schema.
 
     Build it from a type, a literal, a callable, or a nested ``Schema``, then
     call it with a value to validate that value.
+
+    It is generic in what a call returns, ``Any`` unless you say otherwise.
+    ``Schema[Config](...)`` types the call as returning a ``Config``. Nothing checks
+    that promise against the definition, much like ``cast``; ``DataclassSchema``
+    and ``TypedDictSchema`` are the ones that derive it from a type.
     """
 
-    # The active validator: the compiled engine, the compile bootstrap, or, under
-    # the LAZY policy before first use, the ``_lazy_build`` stub (all callables of a
-    # value). Declared so every assignment site checks against the one type.
+    # The active validator, one per state of the machine drawn at the top of this
+    # module: ``_not_built``, the interpreted engine, ``_bootstrap``, the AUTO
+    # counter, or the generated validator (all callables of a value). Declared so
+    # every assignment site checks against the one type.
     _compiled: CompiledSchema
+    # The interpreted engine, parked here only while the schema is ARMED; absent
+    # from the instance dict in every other state, which is how ARMED is told apart.
+    _interpreted: CompiledSchema
+
+    def __class_getitem__(cls, item: Any) -> GenericAlias:
+        """Subscribe at runtime the way ``list[int]`` does, with no ``Generic`` base.
+
+        ``Schema[Config]`` is a ``types.GenericAlias``: calling it builds a plain
+        Schema, and subclassing it subclasses Schema. Type checkers read the
+        ``Generic[ResultT_co]`` base instead, so this never changes what they infer.
+
+        A subclass declared with type parameters, like ``DataclassSchema[T]``, does
+        have ``Generic`` further down its MRO. It gets ``Generic``'s subscription,
+        so ``DataclassSchema[A, B]`` still raises and its parameters substitute.
+        """
+        generic_subscribe = getattr(super(), "__class_getitem__", None)
+        if generic_subscribe is not None:
+            return generic_subscribe(item)  # type: ignore[no-any-return]
+
+        return GenericAlias(cls, item)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Warn when the subclass overrides a voluptuous compile hook Probatio never calls.
+
+        Code written for voluptuous sometimes customizes a schema by overriding
+        one of its private compile methods. Probatio has its own compiler and
+        cannot honor the override, so such a subclass validates as a plain
+        ``Schema``; this says so where the class is defined instead of staying
+        silent. Only the class's own dictionary is read (through ``type``'s
+        descriptor, so a metaclass runs nothing), so a subclass of a warned class
+        does not warn again.
+        """
+        super().__init_subclass__(**kwargs)
+
+        overridden = _VOLUPTUOUS_COMPILE_HOOKS.intersection(NAMESPACE_OF.__get__(cls))
+        for hook in sorted(overridden):
+            name = QUALNAME_OF.__get__(cls)
+            message = (
+                f"{VOLUPTUOUS_HOOK_WARNING} {name}.{hook}, so {name} validates as "
+                "a plain Schema; write a callable validator, or define "
+                "__probatio_validate__ on a type, instead"
+            )
+            warnings.warn(message, UserWarning, skip_file_prefixes=(PACKAGE_DIR,))
 
     def __init__(
         self,
         schema: Any,
         required: bool = False,  # noqa: FBT001, FBT002
-        extra: int = PREVENT_EXTRA,
+        extra: int | Callable[[Any], int] = PREVENT_EXTRA,
         *,
         compile: bool | None = None,  # noqa: A002 - the public, re.compile-style name
     ) -> None:
         """Compile ``schema``; ``required`` and ``extra`` govern mapping keys.
 
         ``required`` and ``extra`` are positional to match voluptuous, so
-        ``Schema({...}, True, ALLOW_EXTRA)`` keeps working.
+        ``Schema({...}, True, ALLOW_EXTRA)`` keeps working. Besides the three
+        constants, ``extra`` may be a callable that decides per unknown key: it is
+        called with each key no schema key took and returns the constant to apply
+        to that one key, or raises ``Invalid`` to reject it with its own error.
 
         ``compile`` opts this schema into a specialized, faster validator: ``True``
         always, ``False`` never, ``None`` (the default) defers to the process-wide
-        :func:`set_compile_policy`. Compiled and interpreted schemas validate
-        identically; the flag only affects speed. Generation is lazy: a schema builds
-        its specialized validator on first use (or eagerly through :meth:`compile`),
-        and any shape the generator does not handle stays on the interpreted engine.
+        :func:`set_compile_policy`. With pure validators and default factories, compiled and interpreted
+        schemas return the same value and raise the same error; a validator with side
+        effects can run twice when the generated code bails, and runs in schema order
+        rather than input order ("Life of a validation" in the docs walks through
+        both). Generation is lazy: with ``compile=True`` a schema builds its
+        specialized validator on first use, under the default ``AUTO`` policy once it
+        has been called enough to be worth it. :meth:`compile` builds it now on a
+        schema that has not validated yet; on one already counting under ``AUTO`` it
+        leaves the counter to reach its threshold. Any shape the generator does not
+        handle stays on the interpreted engine.
         """
         self.schema = schema
         self.required = required
-        self.extra = extra
+        self.extra = extra_policy(extra)
         # ``None`` defers to the policy, resolved lazily in ``_should_compile`` so a
         # policy set after this schema was built (at import time) still applies.
         self._compile_requested = compile
@@ -261,12 +480,12 @@ class Schema:
         # service, trigger, or websocket schema registered at startup) never pays to
         # build and never holds its validator tree. The default stays EAGER, so the
         # drop-in promise holds: a malformed schema still raises where it is defined.
-        # Only a plain top-level schema defers; a combinator branch, a dataclass or
-        # TypedDict inner (``_INTERNAL_BUILD``), a subclass, or an explicit
-        # ``compile=`` request builds now, since their compiled form is read at once.
+        # A combinator branch (``_INTERNAL_BUILD``) or an explicit ``compile=``
+        # request builds now, since its compiled form is read at once. The schemas
+        # the dataclass and TypedDict builders make may defer, and are forced to
+        # build by the builder before it reads them.
         if (
-            type(self) is Schema
-            and compile is None
+            compile is None
             and not _INTERNAL_BUILD.get()
             and get_build_policy() is BuildPolicy.LAZY
         ):
@@ -274,6 +493,20 @@ class Schema:
             # read the compiled form directly force a build first. ``_compiled`` is a
             # sentinel until then, so a stray read fails loudly instead of silently.
             self._compiled = _not_built
+            if type(self) is not Schema:
+                # A subclass may reassign ``schema``, ``required`` or ``extra`` once
+                # this returns. ESPHome's does: it builds from a prepared dict and
+                # then puts the declared form back on ``schema`` for introspection.
+                # An eager build has already compiled the attributes as they stood
+                # right here, so a deferred one keeps them to compile later, and a
+                # reassignment changes nothing either way. These are references,
+                # not copies: an in-place edit to the declaration before the first
+                # validation still shows, as for a plain Schema. Read back through
+                # the attributes, not the arguments: a subclass may normalize them
+                # through a property or ``__setattr__``.
+                # A plain Schema builds from its live attributes instead (the
+                # lazy-building guide documents that window), so it keeps nothing.
+                self._deferred_declaration = (self.schema, self.required, self.extra)
         else:
             self._build()
 
@@ -286,15 +519,38 @@ class Schema:
         ``_compile`` as free functions; a small context carries the policies it reads
         and reports back whether a ``Self`` was seen.
         """
-        ctx = CompileCtx(self.extra, self.required)
+        schema, required, extra = self._build_declaration()
+        ctx = CompileCtx(extra, required)
         token = _COMPILING_ROOT.set(self)
         try:
-            self._compiled = compile_node(self.schema, ctx)
+            self._compiled = compile_node(schema, ctx)
         finally:
             _COMPILING_ROOT.reset(token)
+        # Released only once the walk succeeded: a malformed declaration raises
+        # again from the same arguments on the next call, and a built schema keeps
+        # no second reference to its declaration alive.
+        self.__dict__.pop("_deferred_declaration", None)
         self._uses_self = ctx.uses_self
         self._built = True
         self._arm_compile()
+
+    def _build_declaration(self) -> tuple[Any, bool, ExtraPolicy]:
+        """Return the ``schema``, ``required`` and ``extra`` a build compiles.
+
+        A deferred subclass compiles what it held once ``Schema.__init__`` assigned
+        it; everything else compiles its live attributes. See ``__init__`` for why.
+        The compile walk asks too, to tell a bare ``Schema(Self)`` from a ``Self``
+        inside a mapping.
+        """
+        # Not ``dict.get`` with a default: that reads the live attributes even when
+        # a saved declaration exists, and a subclass may have made them unreadable.
+        if "_deferred_declaration" in self.__dict__:
+            declaration: tuple[Any, bool, ExtraPolicy] = self.__dict__[
+                "_deferred_declaration"
+            ]
+            return declaration
+
+        return (self.schema, self.required, self.extra)
 
     def _ensure_built(self) -> None:
         """Force a lazily-deferred schema to build now; a no-op once built.
@@ -311,7 +567,7 @@ class Schema:
                 if not self._built:  # pragma: no branch
                     self._build()
 
-    def __call__(self, data: Any, *, context: Any = _INHERIT_CONTEXT) -> Any:
+    def __call__(self, data: Any, *, context: Any = _INHERIT_CONTEXT) -> ResultT_co:
         """Validate ``data``, returning the result or raising ``MultipleInvalid``.
 
         ``context`` is made available to validators that read ``current_context()``
@@ -329,24 +585,31 @@ class Schema:
         if not self._built:
             self._ensure_built()
 
+        # The engine is untyped, so each return below hands back ``Any`` as the
+        # promised ``ResultT_co``. Ignored rather than routed through a typed local:
+        # this is the hot path, and the promise is unchecked by design anyway.
         if context is not _INHERIT_CONTEXT:
-            return self._call_with_context(data, context)
+            return self._call_with_context(data, context)  # type: ignore[no-any-return]
 
         # The body is inlined here (no helper call) so recursive ``Self`` and
         # ``$ref`` validation keeps the same stack-frame budget the depth guard is
         # tuned against; an extra frame per level would trip RecursionError early.
         if self._uses_self:
-            return self._call_recursive(data)
+            return self._call_recursive(data)  # type: ignore[no-any-return]
 
         try:
-            return self._compiled(data)
+            return self._compiled(data)  # type: ignore[no-any-return]
         except MultipleInvalid:
             raise
         except Invalid as exc:
             error = exc
         # Raised outside the except block so the single error is reported on its
         # own, not chained as "during handling of the above exception".
-        raise MultipleInvalid([error])
+        try:
+            raise MultipleInvalid([error])
+        finally:
+            # Drop the error so this frame does not form a cycle (see ``Invalid``).
+            del error
 
     def __str__(self) -> str:
         """Render as the wrapped schema, matching voluptuous.
@@ -360,9 +623,8 @@ class Schema:
 
     def __repr__(self) -> str:
         """Render as voluptuous does: the inner schema, extra policy, and required."""
-        extra = _EXTRA_TO_NAME.get(self.extra, "??")
         return (
-            f"<Schema({self.schema}, extra={extra}, "
+            f"<Schema({self.schema}, extra={_extra_name(self.extra)}, "
             f"required={self.required}) object at 0x{id(self):x}>"
         )
 
@@ -379,43 +641,90 @@ class Schema:
         # never. Both ON and AUTO mean "set up to compile", so both arm.
         return get_compile_policy() is not CompilePolicy.OFF
 
-    def compile(self) -> Schema:
+    def compile(self) -> TypingSelf:
         """Eagerly opt this schema into a compiled validator, and return ``self``.
 
         The explicit twin of ``compile=True``, spelled to mirror ``re.compile``. It
         wins over a ``compile=False`` flag, because calling it is a more explicit
         request than the construction-time default. Unlike the flag, it generates
-        now rather than on first use. A schema shape the generator does not handle
-        stays interpreted (and identical); only the speedup is lost.
+        now rather than on first use, whatever state the schema is in: built,
+        armed, or already counting calls under ``AUTO``. A schema shape the
+        generator does not handle stays interpreted (and identical); only the
+        speedup is lost.
         """
         self._compile_requested = True
         # A lazily-deferred schema must build before it can be compiled from.
         self._ensure_built()
-        # Resolve now. A schema armed for lazy compilation keeps the interpreted
-        # validator in ``_interpreted``; otherwise ``_compiled`` is still it. The
-        # swap lands before ``_interpreted`` is dropped: a combinator holding the
-        # armed bootstrap reads "``_interpreted`` gone" as "``_compiled`` is
-        # final", so the reverse order would hand it the bootstrap itself.
-        interpreted = self.__dict__.get("_interpreted", self._compiled)
-        self._compiled = self._compile_from(interpreted)
-        self.__dict__.pop("_interpreted", None)
+
+        validator = self._interpreted_validator()
+        # A counting schema finishes through its counter, so a combinator that
+        # captured the counter follows the swap. Only the counter is a function
+        # with this attribute, so nothing user-supplied is asked for it.
+        compile_now = (
+            validator.__dict__.get("compile_now")
+            if isinstance(validator, FunctionType)
+            else None
+        )
+        if compile_now is not None:
+            compile_now()
+        else:
+            self._install_validator(self._compile_from(validator))
         return self
+
+    def _interpreted_validator(self) -> CompiledSchema:
+        """Return the interpreted engine, wherever the current state keeps it.
+
+        An ARMED schema parks it in ``_interpreted`` (``_compiled`` is the
+        bootstrap); a BUILT or INTERPRETED one runs it as ``_compiled``. Past
+        ARMED this is whatever ``_compiled`` holds: the generated validator, which
+        callers treat as "not an engine to build from", or the AUTO counter, which
+        ``compile()`` finishes through its ``compile_now`` instead. Read at compile
+        time only, never per validation.
+        """
+        validator: CompiledSchema = self.__dict__.get("_interpreted", self._compiled)
+        return validator
+
+    def _replace_interpreted(self, engine: CompiledSchema) -> None:
+        """Swap in ``engine`` as the interpreted engine, wherever it is kept.
+
+        The one write another module makes: the dataclass schema replaces its
+        ``All`` tower with a fused validate-and-construct engine. Only valid
+        while the schema is still being built (BUILT, INTERPRETED, or ARMED,
+        before any call): an ARMED schema then generates from, and bails to,
+        the new engine.
+        """
+        if "_interpreted" in self.__dict__:
+            self._interpreted = engine
+        else:
+            self._compiled = engine
+
+    def _install_validator(self, validator: CompiledSchema) -> None:
+        """Make ``validator`` the active one, leaving ARMED (or COUNTING) for good.
+
+        The order is the invariant: ``_compiled`` is stored *before*
+        ``_interpreted`` is dropped. A combinator holding the armed bootstrap
+        reads "``_interpreted`` gone" as "``_compiled`` is final", so the
+        reverse order would hand it the bootstrap itself.
+        """
+        self._compiled = validator
+        self.__dict__.pop("_interpreted", None)
 
     def _arm_compile(self) -> None:
         """Set up first-use compilation when this schema is eligible.
 
-        Eligibility is decided now from the flag and the current policy, so the
-        common default (policy off, no flag) arms nothing and pays nothing. An
-        eligible schema swaps its validator for a one-shot bootstrap that generates
-        on the first call, keeping construction cheap: no code generation at import.
+        Eligibility is decided now from the flag and the current policy. Under the
+        default (``AUTO``, no flag) a mapping or sequence schema arms, and its first
+        call installs the call counter rather than generating anything. An eligible
+        schema swaps its validator for a one-shot bootstrap that resolves on the
+        first call, keeping construction cheap: no code generation at import.
         """
         if not self._should_compile() or not self._compilable():
-            # ``compile=False`` or the off policy arms nothing (the default pays
-            # nothing). A literal, type, or sequence schema never generates, so
-            # arming it would only add a bootstrap a combinator could capture.
+            # ``compile=False`` or the off policy arms nothing and pays nothing. A
+            # literal, type, callable, or ``Self``-recursive schema never generates,
+            # so arming it would only add a bootstrap a combinator could capture.
             return
 
-        self._interpreted: CompiledSchema = self._compiled
+        self._interpreted = self._compiled
         self._compiled = self._bootstrap
 
     def _compilable(self) -> bool:
@@ -443,6 +752,8 @@ class Schema:
         gone, and delegates. The lock covers only the swap, not the validation
         call after it.
         """
+        # A direct dict check, not an accessor: a combinator that captured this
+        # bootstrap calls it on every validation for as long as it lives.
         if "_interpreted" not in self.__dict__:
             return self._compiled(data)
 
@@ -454,14 +765,11 @@ class Schema:
             if interpreted is not None:  # pragma: no branch
                 flag = self._compile_requested
                 if flag is None and get_compile_policy() is CompilePolicy.AUTO:
-                    self._compiled = self._auto_counter(interpreted)
+                    self._install_validator(self._auto_counter(interpreted))
                 elif self._should_compile():
-                    self._compiled = self._compile_from(interpreted)
+                    self._install_validator(self._compile_from(interpreted))
                 else:
-                    self._compiled = interpreted
-                # Deleted only after the swap above, so the lock-free check can
-                # never observe the transition half-done.
-                del self.__dict__["_interpreted"]
+                    self._install_validator(interpreted)
 
         return self._compiled(data)
 
@@ -473,26 +781,56 @@ class Schema:
         schema never reaches the threshold, so it is never compiled. A combinator
         that captured this counter keeps delegating through it to the compiled
         validator after the swap.
+
+        The counter is not synchronized, on purpose: a lock per call would cost
+        more than compiling saves. So the threshold is a level to reach, not a
+        value to hit. Another thread can add to the count between this call's
+        increment and its test, and a test for the exact value would then never be
+        true again, leaving the schema interpreted for good. Reaching the level
+        twice at once only compiles twice, to the same result.
+
+        ``compile()`` does not wait for the threshold: it finishes the count now
+        through the counter's ``compile_now`` attribute, the same step the
+        threshold takes. So a combinator that captured the counter delegates to
+        the generated validator afterwards, and the threshold never generates a
+        second time.
+
+        The counter keeps the validator it currently runs in a variable of its
+        own and never looks itself up. A closure that named itself would be a
+        reference cycle: replaced by the compiled validator, it would stay behind
+        for the cyclic collector, once for every schema that compiles.
+        ``compile_now`` hangs off the counter but never refers back to it, so it
+        adds no cycle either.
         """
         calls = 0
+        current = interpreted
+
+        def compile_now() -> None:
+            """Generate the compiled validator and make every path run it."""
+            nonlocal calls, current
+            # Counted out first, so a call arriving while the generation runs
+            # does not start a second one.
+            calls = _AUTO_COMPILE_THRESHOLD
+            # Assigned only once the generation is done. Code generation is not
+            # quick, and a caller that arrives while it runs keeps validating
+            # interpreted.
+            current = self._compile_from(interpreted)
+            self._install_validator(current)
 
         def validate(data: Any) -> Any:
             nonlocal calls
-            calls += 1
-            if calls == _AUTO_COMPILE_THRESHOLD:
-                self._compiled = self._compile_from(interpreted)
+            # Past the threshold there is nothing left to count: a combinator
+            # that captured this counter keeps calling it for as long as it lives.
+            if calls < _AUTO_COMPILE_THRESHOLD:
+                calls += 1
+                if calls >= _AUTO_COMPILE_THRESHOLD:
+                    compile_now()
 
-            # Read once, and never call it if it is still this counter. Another
-            # caller can cross the threshold while the generation above is still
-            # running, and code generation is not quick; delegating to
-            # ``_compiled`` then lands back here, increments again, and recurses
-            # until the stack gives out. Validating interpreted for the few calls
-            # that fall in that window costs nothing and cannot recurse.
-            compiled = self._compiled
-            if compiled is validate:
-                return interpreted(data)
-            return compiled(data)
+            return current(data)
 
+        # Through ``__dict__``, as ``compile()`` reads it: a function attribute
+        # the type checkers cannot see on a ``def``.
+        validate.__dict__["compile_now"] = compile_now
         return validate
 
     def _compile_from(self, interpreted: CompiledSchema) -> CompiledSchema:
@@ -508,7 +846,7 @@ class Schema:
         if isinstance(interpreted, _MappingValidator):
             generated = compile_mapping(interpreted)
         elif isinstance(interpreted, _SequenceValidator):
-            generated = compile_sequence(self.schema, interpreted)
+            generated = compile_sequence(interpreted)
         else:
             return interpreted
 
@@ -544,7 +882,10 @@ class Schema:
         finally:
             _ACTIVE_ROOT.reset(token)
 
-        raise MultipleInvalid([error])
+        try:
+            raise MultipleInvalid([error])
+        finally:
+            del error
 
     def __eq__(self, other: object) -> bool:
         """Two schemas are equal when their definitions match (voluptuous semantics).
@@ -564,7 +905,7 @@ class Schema:
     __hash__ = None  # type: ignore[assignment]
 
     @classmethod
-    def infer(cls, data: Any, **kwargs: Any) -> Schema:
+    def infer(cls, data: Any, **kwargs: Any) -> TypingSelf:
         """Build a Schema from concrete example data (an API response, say).
 
         Each value becomes its type: a scalar maps to ``type(value)``, a non-empty
@@ -592,8 +933,8 @@ class Schema:
         self,
         schema: Schemable,
         required: bool | None = None,  # noqa: FBT001
-        extra: int | None = None,
-    ) -> Schema:
+        extra: int | Callable[[Any], int] | None = None,
+    ) -> TypingSelf:
         """Return a new Schema with ``schema``'s keys merged into this mapping.
 
         Keys are matched by the bare key underneath any marker, and a key in
@@ -615,10 +956,10 @@ class Schema:
             raise SchemaError(message)
 
         result_required = self.required if required is None else required
-        result_extra = self.extra if extra is None else extra
+        result_extra = self.extra if extra is None else extra_policy(extra)
 
         if isinstance(schema, Schema):
-            if schema.extra != result_extra:
+            if not same_extra_policy(schema.extra, result_extra):
                 message = (
                     "extend cannot preserve the extension Schema's extra when it "
                     "differs from the resulting Schema's extra; pass its .schema "
@@ -634,40 +975,14 @@ class Schema:
             message = "extend expects a mapping schema"
             raise SchemaError(message)
 
-        merged = dict(self.schema)
-        # Match on the bare key underneath every marker, so an extension key
-        # replaces the existing one whatever marker either side wears: a bare key
-        # overrides a ``Required`` one, and a ``Remove`` overrides both. Popping by
-        # the key object instead would rely on marker hashing, which ``Remove``
-        # breaks by hashing on identity: the pop misses and the shadowed key stays
-        # in the merged schema, neither removed nor optional (issue #352).
-        existing_keys = _literal_index(merged)
-
-        for key, value in schema.items():
-            try:
-                # Consumed from the map as well as from ``merged``, so a second
-                # extension key for the same literal adds rather than pops twice.
-                existing_key = existing_keys.pop(_key_literal(key), _NO_MATCH)
-            except TypeError:
-                # An unhashable literal is not in the index, so nothing matches
-                # there. The marker around it is still hashable (``Remove`` hashes
-                # by identity), so fall back to the key object: an extension that
-                # reuses the very same marker addresses the entry it already keys,
-                # and a nested mapping under it still merges rather than replaces.
-                existing_key = key if key in merged else _NO_MATCH
-            existing = (
-                merged.pop(existing_key) if existing_key is not _NO_MATCH else _NO_MATCH
-            )
-            # When both sides are mappings, merge them recursively rather than
-            # replacing wholesale, so an extension touching one nested key keeps
-            # the base's other nested keys (voluptuous semantics).
-            if isinstance(existing, dict) and isinstance(value, dict):
-                merged[key] = Schema(existing).extend(value).schema
-            else:
-                merged[key] = value
         # Rebuild as the same class, so extending a Schema subclass returns that
-        # subclass (voluptuous PR, parity with ``type(self)``).
-        return type(self)(merged, required=result_required, extra=result_extra)
+        # subclass (voluptuous PR, parity with ``type(self)``). The merge itself
+        # only moves dictionary entries; the result is compiled once, here.
+        return type(self)(
+            _merge_mappings(self.schema, schema),
+            required=result_required,
+            extra=result_extra,
+        )
 
     @staticmethod
     def _normalize_schema_extension(
@@ -704,10 +1019,51 @@ class Schema:
         return result
 
 
+def _merge_mappings(base: dict[Any, Any], extension: dict[Any, Any]) -> dict[Any, Any]:
+    """Return ``base`` with ``extension``'s keys merged in, for ``Schema.extend``.
+
+    A key in ``extension`` replaces the matching one in ``base``, marker and value
+    both. Where both values are mappings they merge the same way, so an extension
+    touching one nested key keeps the base's other nested keys (voluptuous
+    semantics).
+    """
+    merged = dict(base)
+    # Match on the bare key underneath every marker, so an extension key
+    # replaces the existing one whatever marker either side wears: a bare key
+    # overrides a ``Required`` one, and a ``Remove`` overrides both. Popping by
+    # the key object instead would rely on marker hashing, which ``Remove``
+    # breaks by hashing on identity: the pop misses and the shadowed key stays
+    # in the merged schema, neither removed nor optional (issue #352).
+    existing_keys = _literal_index(merged)
+
+    for key, value in extension.items():
+        try:
+            # Consumed from the map as well as from ``merged``, so a second
+            # extension key for the same literal adds rather than pops twice.
+            existing_key = existing_keys.pop(_key_literal(key), _NO_MATCH)
+        except TypeError:
+            # An unhashable literal is not in the index, so nothing matches
+            # there. The marker around it is still hashable (``Remove`` hashes
+            # by identity), so fall back to the key object: an extension that
+            # reuses the very same marker addresses the entry it already keys,
+            # and a nested mapping under it still merges rather than replaces.
+            existing_key = key if key in merged else _NO_MATCH
+        existing = (
+            merged.pop(existing_key) if existing_key is not _NO_MATCH else _NO_MATCH
+        )
+
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _merge_mappings(existing, value)
+        else:
+            merged[key] = value
+
+    return merged
+
+
 def compile_schema(
     schema: Any,
     required: bool = False,  # noqa: FBT001, FBT002
-    extra: int = PREVENT_EXTRA,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> CompiledSchema:
     """Compile a schemable into its raw validating callable.
 
@@ -722,6 +1078,14 @@ def compile_schema(
     combinator (also matching voluptuous); it defaults to ``PREVENT_EXTRA``, so a
     combinator built on its own keeps the strict default.
     """
+    if schema is not Self and not isinstance(schema, _STRUCTURED_BRANCHES):
+        # A leaf: a type, a literal, or a callable. Building a ``Schema`` around
+        # it would compile this same node and then be thrown away. Nothing in
+        # that compile reads what the ``Schema`` sets up: the deferral flag is
+        # for a ``Self``, the root for a mapping or a sequence that holds one,
+        # and a leaf is never armed for code generation.
+        return compile_node(schema, CompileCtx(extra, required))
+
     # Flag the compile so a ``Self`` wrapped here (``Any(Self, ...)``) is deferred
     # to validation time rather than rejected as a bare ``Schema(Self)`` would be.
     # ``_INTERNAL_BUILD`` forces the branch eager under the LAZY policy: the
@@ -734,6 +1098,11 @@ def compile_schema(
         _COMPILING_FOR_COMBINATOR.reset(token)
         _INTERNAL_BUILD.reset(internal)
 
+
+# The branches of a combinator that need a ``Schema`` built around them to compile:
+# a mapping or a sequence can hold a ``Self`` and can be armed for code generation,
+# and a ``Schema`` brings its own policies. Everything else is a leaf.
+_STRUCTURED_BRANCHES = (dict, list, tuple, set, frozenset, Schema)
 
 # Register ``Schema`` with the compile walk, which lives in ``_compile`` and needs
 # the class for one ``isinstance`` check (a nested ``Schema`` reused as a value).

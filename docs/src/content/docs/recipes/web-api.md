@@ -87,8 +87,10 @@ Three problems, three entries, and the nested one reads as
 `address.postal_code`. The client can highlight each field.
 
 For a machine-readable contract, each error also offers `as_dict()`, the whole
-structured layer in one serializable dict: a stable `code`, the `path` as a
-list, and localization slots:
+structured layer in one dict that is safe to JSON-encode: a stable `code`, the
+`path` as a list, and localization slots. Enum keys, `date` bounds, and other
+values JSON cannot carry are converted on the way out (see
+[JSON-safe output](/reference/errors/#json-safe-output)):
 
 ```python
 try:

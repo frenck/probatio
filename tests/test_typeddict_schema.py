@@ -8,18 +8,25 @@ the dataclass builder.
 
 from __future__ import annotations
 
-from typing import Annotated, NotRequired, Required, TypedDict
+import sys
+import typing
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Annotated, Never, NotRequired, Required, TypedDict
 
 import pytest
+import typing_extensions
 
 from probatio import (
     ALLOW_EXTRA,
     PREVENT_EXTRA,
     REMOVE_EXTRA,
+    DataclassSchema,
     Key,
     Range,
     TypedDictSchema,
     create_typeddict_schema,
+    to_json_schema,
 )
 from probatio.error import ExtraKeysInvalid, MultipleInvalid, SchemaError
 from probatio.humanize import humanize_error
@@ -383,3 +390,497 @@ def test_key_extra_pins_a_strict_nested_typeddict() -> None:
         TypedDictSchema(_XTDMixed, extra=REMOVE_EXTRA)(data)
     (error,) = caught.value.errors
     assert error.path == ["strict", "j"]
+
+
+# --- typing_extensions TypedDicts and PEP 728 ---------------------------------
+
+
+class _Extended(typing_extensions.TypedDict):
+    """A TypedDict from typing_extensions, with its own qualifiers."""
+
+    port: int
+    host: typing_extensions.NotRequired[str]
+    tag: typing_extensions.ReadOnly[typing_extensions.NotRequired[int]]
+
+
+class _OpenItems(typing_extensions.TypedDict, extra_items=int):
+    """Extra keys are allowed, each holding an int (PEP 728)."""
+
+    name: str
+
+
+class _OpenItemsChild(_OpenItems):
+    """Declares nothing itself, so it inherits ``extra_items=int``."""
+
+    label: NotRequired[str]
+
+
+class _Closed(typing_extensions.TypedDict, closed=True):
+    """No keys beyond its fields (PEP 728)."""
+
+    name: str
+
+
+class _ClosedChild(_Closed):
+    """Declares nothing itself, so it stays closed."""
+
+
+class _Loose(typing_extensions.TypedDict, closed=False):
+    """Explicitly open: extra keys pass as they are."""
+
+    name: str
+
+
+class _Undeclared(typing_extensions.TypedDict):
+    """A typing_extensions TypedDict that says nothing about extra keys."""
+
+    name: str
+
+
+class _UndeclaredChild(_Undeclared):
+    """Inherits nothing to say either."""
+
+
+class _NeverItems(typing_extensions.TypedDict, extra_items=Never):
+    """``extra_items=Never`` is ``closed=True`` spelled another way."""
+
+    name: str
+
+
+class _GenericItems[T](typing_extensions.TypedDict, extra_items=list[T]):
+    """Extra keys hold a list of the type argument."""
+
+    name: T
+
+
+class _NoneItems(typing_extensions.TypedDict, extra_items=None):
+    """``extra_items=None``: every extra value must be None."""
+
+    name: str
+
+
+class _ReadOnlyNeverItems(
+    typing_extensions.TypedDict, extra_items=typing_extensions.ReadOnly[Never]
+):
+    """``Never`` under ``ReadOnly`` still admits no extra key."""
+
+    name: str
+
+
+class _ItemsOf[T](typing_extensions.TypedDict, extra_items=T):
+    """Extra keys hold the type argument itself, ``Never`` included."""
+
+    name: str
+
+
+class _NamedItems(typing_extensions.TypedDict, extra_items="int"):
+    """``extra_items`` written as a string, resolved like a field annotation."""
+
+    name: str
+
+
+class _ParamItems[T](typing_extensions.TypedDict, extra_items="list[T]"):
+    """A string ``extra_items`` naming the class's own type parameter."""
+
+    name: str
+
+
+class _TreeItems(typing_extensions.TypedDict, extra_items="_TreeItems"):
+    """Every extra key holds another ``_TreeItems``: a recursive declaration."""
+
+    name: str
+
+
+class _ForwardItems(typing_extensions.TypedDict, extra_items="_LaterItems"):
+    """``extra_items`` naming a class defined further down."""
+
+    name: str
+
+
+class _LaterItems(typing_extensions.TypedDict):
+    """The value type ``_ForwardItems`` refers to before it exists."""
+
+    size: int
+
+
+class _MissingItems(typing_extensions.TypedDict, extra_items="_NoSuchItems"):  # noqa: F821 - never defined, on purpose
+    """``extra_items`` naming something that never exists."""
+
+    name: str
+
+
+class _PolicyNode(typing_extensions.TypedDict, extra_items=int):
+    """Open itself, but its child is pinned strict by ``Key(extra=...)``."""
+
+    name: str
+    child: NotRequired[Annotated[_PolicyNode, Key(extra=PREVENT_EXTRA)]]
+
+
+_LegacyT = typing.TypeVar("_LegacyT")
+
+
+class _GenericParent[T](typing_extensions.TypedDict):
+    """A generic TypedDict, inherited from below."""
+
+    value: typing_extensions.ReadOnly[T]
+
+
+class _NarrowedChild[U](_GenericParent[object]):
+    """Inherits a parameterized generic TypedDict, which is refused."""
+
+    value: U
+
+
+class _BoundChild(_GenericParent[int]):
+    """Inherits ``_GenericParent`` with its parameter bound, which is refused."""
+
+
+class _LegacyChild(_GenericParent[int], typing.Generic[_LegacyT]):  # noqa: UP046 - the spelling under test
+    """The ``Generic``-style spelling of a refused base."""
+
+    label: _LegacyT
+
+
+class _GrandChild(_BoundChild):
+    """Inherits a refused class bare, which is refused too."""
+
+
+class _HoldsBoundChild(TypedDict):
+    """Nests a refused TypedDict as a field."""
+
+    child: _BoundChild
+
+
+@dataclass
+class _HoldsOpen:
+    """A dataclass with a PEP 728 TypedDict field."""
+
+    items: _OpenItems
+
+
+def test_typing_extensions_typeddict_is_accepted() -> None:
+    """A typing_extensions TypedDict validates like a typing one, qualifiers included."""
+    schema = TypedDictSchema(_Extended)
+    assert schema({"port": 1}) == {"port": 1}
+    assert schema({"port": 1, "host": "h", "tag": 2}) == {
+        "port": 1,
+        "host": "h",
+        "tag": 2,
+    }
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"port": 1, "tag": "x"})
+    assert caught.value.errors[0].path == ["tag"]
+    assert create_typeddict_schema(_Extended)({"port": 2}) == {"port": 2}
+
+
+def test_typing_extensions_typeddict_as_a_field() -> None:
+    """A typing_extensions TypedDict nested in a dataclass validates as a mapping."""
+
+    @dataclass
+    class Holder:
+        config: _Extended
+
+    assert DataclassSchema(Holder)({"config": {"port": 1}}).config == {"port": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(Holder)({"config": {"port": "x"}})
+    assert caught.value.errors[0].path == ["config", "port"]
+
+
+def test_typeddict_without_typing_extensions_imported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With typing_extensions never imported, a typing TypedDict still works."""
+    monkeypatch.delitem(sys.modules, "typing_extensions")
+    assert TypedDictSchema(Config)({"port": 1, "host": "x"}) == {"port": 1, "host": "x"}
+    with pytest.raises(SchemaError, match="expects a TypedDict type"):
+        create_typeddict_schema(int)
+
+
+def test_extra_items_validates_each_extra_value() -> None:
+    """``extra_items=int`` keeps extra keys and checks each value is an int."""
+    schema = TypedDictSchema(_OpenItems)
+    assert schema({"name": "a", "x": 1, "y": 2}) == {"name": "a", "x": 1, "y": 2}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": "one"})
+    assert caught.value.errors[0].path == ["x"]
+
+
+def test_extra_items_does_not_capture_a_declared_field() -> None:
+    """A declared field is checked against its own type, never against extra_items."""
+    with pytest.raises(MultipleInvalid) as caught:
+        TypedDictSchema(_OpenItems)({"name": 1})
+    assert caught.value.errors[0].path == ["name"]
+    assert "expected str" in str(caught.value)
+
+
+def test_extra_items_is_inherited() -> None:
+    """A subclass that declares nothing keeps its base's extra_items."""
+    schema = TypedDictSchema(_OpenItemsChild)
+    assert schema({"name": "a", "label": "b", "x": 1}) == {
+        "name": "a",
+        "label": "b",
+        "x": 1,
+    }
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", "x": "one"})
+
+
+def test_extra_items_of_a_generic_typeddict_takes_the_argument() -> None:
+    """``extra_items=list[T]`` on ``_GenericItems[int]`` checks extra lists of ints."""
+    schema = TypedDictSchema(_GenericItems[int])
+    assert schema({"name": 1, "x": [1]}) == {"name": 1, "x": [1]}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": 1, "x": ["a"]})
+    assert caught.value.errors[0].path == ["x", 0]
+
+
+@pytest.mark.parametrize(
+    "typeddict",
+    [
+        _Closed,
+        _ClosedChild,
+        _NeverItems,
+        _ReadOnlyNeverItems,
+        _ItemsOf[Never],
+        _Undeclared,
+        _UndeclaredChild,
+    ],
+)
+def test_closed_and_undeclared_typeddicts_reject_extra_keys(typeddict: type) -> None:
+    """``closed=True``, an ``extra_items`` of ``Never``, and no declaration reject extras."""
+    schema = TypedDictSchema(typeddict)
+    assert schema({"name": "a"}) == {"name": "a"}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": 1})
+    assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+def test_extra_items_none_admits_only_none() -> None:
+    """``extra_items=None`` keeps an extra key holding None and rejects any other."""
+    schema = TypedDictSchema(_NoneItems)
+    assert schema({"name": "a", "x": None}) == {"name": "a", "x": None}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": 1})
+    assert caught.value.errors[0].path == ["x"]
+
+
+def test_extra_items_of_a_generic_typeddict_can_be_the_argument_itself() -> None:
+    """``extra_items=T`` on ``_ItemsOf[int]`` checks each extra value is an int."""
+    schema = TypedDictSchema(_ItemsOf[int])
+    assert schema({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", "x": "one"})
+
+
+@pytest.mark.parametrize(
+    ("typeddict", "good", "bad"),
+    [
+        (_NamedItems, 1, "one"),
+        (_ParamItems[int], [1], ["one"]),
+        (_ForwardItems, {"size": 1}, {"size": "one"}),
+    ],
+)
+def test_string_extra_items_resolves_like_a_field(
+    typeddict: type, good: object, bad: object
+) -> None:
+    """A string ``extra_items`` resolves in the class's module and type parameters."""
+    schema = TypedDictSchema(typeddict)
+    assert schema({"name": "a", "x": good}) == {"name": "a", "x": good}
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", "x": bad})
+
+
+def test_recursive_string_extra_items_refers_back_to_the_class() -> None:
+    """``extra_items="_TreeItems"`` validates each extra value as a nested tree."""
+    schema = TypedDictSchema(_TreeItems)
+    tree = {"name": "a", "x": {"name": "b", "y": {"name": "c"}}}
+    assert schema(tree) == tree
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"name": "a", "x": {"name": "b", "y": {"name": 1}}})
+    assert caught.value.errors[0].path == ["x", "y", "name"]
+
+
+def test_extra_items_that_does_not_resolve_is_refused() -> None:
+    """A string ``extra_items`` naming nothing is a SchemaError naming the class."""
+    with pytest.raises(
+        SchemaError, match=r"extra_items of '_MissingItems': .*resolved"
+    ):
+        TypedDictSchema(_MissingItems)
+
+
+def test_key_extra_on_a_recursive_field_builds_under_its_own_policy() -> None:
+    """A recursive field pinned by ``Key(extra=...)`` does not reuse the open schema."""
+    schema = TypedDictSchema(_PolicyNode)
+    assert schema({"name": "a", "x": 1, "child": {"name": "b"}}) == {
+        "name": "a",
+        "x": 1,
+        "child": {"name": "b"},
+    }
+    for nested in (
+        {"name": "b", "x": 1},
+        {"name": "b", "child": {"name": "c", "x": 1}},
+    ):
+        with pytest.raises(MultipleInvalid) as caught:
+            schema({"name": "a", "child": nested})
+        assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+@pytest.mark.parametrize(
+    "typeddict",
+    [_NarrowedChild, _NarrowedChild[int], _BoundChild, _LegacyChild[str], _GrandChild],
+)
+def test_parameterized_generic_typeddict_base_is_refused(typeddict: object) -> None:
+    """A TypedDict inheriting ``Base[X]``, directly or further up, is refused."""
+    with pytest.raises(SchemaError, match="parameterized generic TypedDict is not"):
+        TypedDictSchema(typeddict)  # type: ignore[arg-type]
+
+
+def test_parameterized_generic_typeddict_base_is_refused_as_a_field() -> None:
+    """Nested as a field, the refused TypedDict is named with the field."""
+    with pytest.raises(SchemaError, match="field 'child' of '_HoldsBoundChild'"):
+        TypedDictSchema(_HoldsBoundChild)
+
+
+class _LegacyShaped(TypedDict):
+    """Carries the metadata an old typing_extensions puts on every TypedDict."""
+
+    name: str
+
+
+_LegacyShaped.__extra_items__ = None  # type: ignore[attr-defined]
+_LegacyShaped.__closed__ = False  # type: ignore[attr-defined]
+
+
+def test_legacy_extra_items_metadata_reads_as_undeclared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the NoExtraItems sentinel, ``None`` and ``False`` declare nothing."""
+    monkeypatch.delattr(typing_extensions, "NoExtraItems")
+    # From Python 3.15 typing has PEP 728 (and the sentinel) itself.
+    monkeypatch.delattr(typing, "NoExtraItems", raising=False)
+    with pytest.raises(MultipleInvalid) as caught:
+        TypedDictSchema(_LegacyShaped)({"name": "a", "x": None})
+    assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+    assert TypedDictSchema(_OpenItems)({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+
+
+class _DiamondTop(typing_extensions.TypedDict, extra_items=int):
+    """The shared base of a diamond, declaring the extra items."""
+
+    name: str
+
+
+class _DiamondLeft(_DiamondTop):
+    """One side of the diamond."""
+
+
+class _DiamondRight(_DiamondTop):
+    """The other side of the diamond."""
+
+
+class _DiamondJoin(_DiamondLeft, _DiamondRight):
+    """Inherits the declaration through both sides."""
+
+
+class _DiamondUndeclared(TypedDict):
+    """The shared base of a diamond that declares nothing."""
+
+    name: str
+
+
+class _DiamondUndeclaredLeft(_DiamondUndeclared):
+    """One side of the undeclared diamond."""
+
+
+class _DiamondUndeclaredRight(_DiamondUndeclared):
+    """The other side of the undeclared diamond."""
+
+
+class _DiamondUndeclaredJoin(_DiamondUndeclaredLeft, _DiamondUndeclaredRight):
+    """Inherits nothing about extra keys, through both sides."""
+
+
+def test_extra_items_is_found_through_a_diamond() -> None:
+    """A declaration reached through two bases applies, and is read once."""
+    assert TypedDictSchema(_DiamondJoin)({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+    with pytest.raises(MultipleInvalid):
+        TypedDictSchema(_DiamondUndeclaredJoin)({"name": "a", "x": 1})
+
+
+def test_explicitly_open_typeddict_keeps_extra_keys() -> None:
+    """``closed=False`` keeps any extra string key as it is."""
+    schema = TypedDictSchema(_Loose)
+    assert schema({"name": "a", "x": [object]}) == {"name": "a", "x": [object]}
+    with pytest.raises(MultipleInvalid):
+        schema({"name": "a", 1: "not a string key"})
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (ALLOW_EXTRA, {"name": "a", "x": "one"}),
+        (REMOVE_EXTRA, {"name": "a"}),
+    ],
+)
+def test_explicit_extra_wins_over_extra_items(extra: int, expected: object) -> None:
+    """An ``extra`` passed to TypedDictSchema replaces the class's declaration."""
+    assert (
+        TypedDictSchema(_OpenItems, extra=extra)({"name": "a", "x": "one"}) == expected
+    )
+
+
+def test_explicit_prevent_extra_wins_over_extra_items() -> None:
+    """``extra=PREVENT_EXTRA`` passed explicitly closes even an extra_items class."""
+    with pytest.raises(MultipleInvalid) as caught:
+        TypedDictSchema(_OpenItems, extra=PREVENT_EXTRA)({"name": "a", "x": 1})
+    assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+def test_explicit_allow_extra_wins_over_closed() -> None:
+    """``extra=ALLOW_EXTRA`` passed explicitly opens a ``closed=True`` class."""
+    schema = TypedDictSchema(_Closed, extra=ALLOW_EXTRA)
+    assert schema({"name": "a", "x": 1}) == {"name": "a", "x": 1}
+
+
+def test_nested_extra_items_typeddict_keeps_its_declaration() -> None:
+    """A PEP 728 TypedDict nested in a dataclass applies its own extra_items."""
+    schema = DataclassSchema(_HoldsOpen)
+    assert schema({"items": {"name": "a", "x": 1}}).items == {"name": "a", "x": 1}
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"items": {"name": "a", "x": "one"}})
+    assert caught.value.errors[0].path == ["items", "x"]
+
+
+def test_enclosing_policy_wins_over_a_nested_declaration() -> None:
+    """An ``extra`` passed to the enclosing schema reaches the nested TypedDict too."""
+    data = {"items": {"name": "a", "x": "one"}}
+    assert DataclassSchema(_HoldsOpen, extra=ALLOW_EXTRA)(data).items == data["items"]
+
+
+def test_key_extra_wins_over_a_nested_declaration() -> None:
+    """A ``Key(extra=...)`` on the field pins the policy over extra_items."""
+
+    @dataclass
+    class Holder:
+        items: Annotated[_OpenItems, Key(extra=PREVENT_EXTRA)]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        DataclassSchema(Holder)({"items": {"name": "a", "x": 1}})
+    assert isinstance(caught.value.errors[0], ExtraKeysInvalid)
+
+
+def test_extra_items_that_cannot_be_validated_is_refused() -> None:
+    """An ``extra_items`` the translator refuses names the TypedDict it sits on."""
+
+    class Stream(typing_extensions.TypedDict, extra_items=Iterable[int]):
+        name: str
+
+    with pytest.raises(SchemaError, match="extra_items of 'Stream': "):
+        TypedDictSchema(Stream)
+
+
+def test_extra_items_is_described_by_json_schema() -> None:
+    """The JSON Schema export renders extra_items as ``additionalProperties``."""
+    assert to_json_schema(TypedDictSchema(_OpenItems))["additionalProperties"] == {
+        "type": "integer"
+    }

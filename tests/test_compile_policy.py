@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import inspect
+import sys
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
@@ -10,18 +13,24 @@ import pytest
 
 from probatio import (
     Any,
+    BuildPolicy,
     CompilePolicy,
     DataclassSchema,
+    Optional,
     Required,
     Schema,
     TypedDictSchema,
+    get_build_policy,
     get_compile_policy,
+    set_build_policy,
     set_compile_policy,
 )
 from probatio._compile_policy import _DEFAULT_POLICY
+from probatio.schema import _AUTO_COMPILE_THRESHOLD
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
+    from types import FrameType
 
 
 @pytest.fixture(autouse=True)
@@ -191,3 +200,210 @@ def test_dataclass_and_typeddict_schemas_accept_the_flag() -> None:
 
     assert DataclassSchema(Point, compile=True)._should_compile() is True
     assert TypedDictSchema(Movie, compile=False)._should_compile() is False
+
+
+def test_auto_compiles_when_the_count_moves_on_before_it_is_tested() -> None:
+    """A count that passes the threshold between increment and test still compiles.
+
+    The counter is not synchronized, so a second caller can add to it right after
+    the first one did. That interleaving is replayed here on one thread: a trace
+    function calls the schema again at the moment the count has just reached the
+    threshold, before the line that tests it runs.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = Schema({"a": int})
+    data = {"a": 1}
+    for _ in range(_AUTO_COMPILE_THRESHOLD - 1):
+        schema(data)
+
+    counter = schema._compiled
+    interleaved: list[bool] = []
+
+    def tracer(frame: FrameType, event: str, _arg: object) -> object:
+        """Call the counter once more, right after the count reaches the threshold."""
+        if frame.f_code is not counter.__code__:
+            return None
+        if (
+            event == "line"
+            and not interleaved
+            and frame.f_locals["calls"] == _AUTO_COMPILE_THRESHOLD
+        ):
+            interleaved.append(True)
+            counter(data)
+        return tracer
+
+    previous = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        schema(data)
+    finally:
+        sys.settrace(previous)
+
+    assert interleaved
+    assert schema._compiled is not counter
+    assert schema(data) == data
+
+
+def test_a_captured_auto_counter_stops_counting_once_it_compiled() -> None:
+    """A counter something still holds delegates after the swap and compiles once."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = Schema({"a": int})
+    data = {"a": 1}
+    schema(data)
+    counter = schema._compiled
+
+    compiles: list[object] = []
+    original = schema._compile_from
+
+    def counting(interpreted: object) -> object:
+        """Record the compile, then do it."""
+        compiles.append(interpreted)
+        return original(interpreted)
+
+    schema._compile_from = counting  # type: ignore[method-assign]
+    for _ in range(_AUTO_COMPILE_THRESHOLD * 3):
+        assert counter(data) == data
+
+    assert len(compiles) == 1
+    assert schema._compiled is not counter
+
+
+@dataclass
+class _Point:
+    """A dataclass for the compile-while-counting tests."""
+
+    x: int
+
+
+@pytest.mark.parametrize(
+    ("build", "data"),
+    [
+        pytest.param(lambda: Schema({"a": int}), {"a": 1}, id="mapping"),
+        pytest.param(lambda: Schema([int]), [1, 2], id="sequence"),
+        pytest.param(lambda: DataclassSchema(_Point), {"x": 1}, id="dataclass"),
+    ],
+)
+@pytest.mark.parametrize("build_policy", [BuildPolicy.EAGER, BuildPolicy.LAZY])
+def test_compile_while_counting_generates_now(
+    build: Callable[[], Schema], data: object, build_policy: BuildPolicy
+) -> None:
+    """compile() on a counting AUTO schema generates now, through the counter.
+
+    A combinator that captured the counter must delegate to the generated validator
+    from then on, and reaching the threshold later must not generate again.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(build_policy)
+    try:
+        schema = build()
+        expected = schema(data)
+    finally:
+        set_build_policy(original_build_policy)
+    counter = schema._compiled
+
+    assert schema.compile() is schema
+
+    generated = schema._compiled
+    assert generated is not counter
+    assert generated.__name__ == "_validate"
+    assert inspect.getclosurevars(counter).nonlocals["current"] is generated
+
+    compiles: list[object] = []
+    original = schema._compile_from
+
+    def counting(interpreted: object) -> object:
+        """Record the compile, then do it."""
+        compiles.append(interpreted)
+        return original(interpreted)
+
+    schema._compile_from = counting  # type: ignore[method-assign]
+    for _ in range(_AUTO_COMPILE_THRESHOLD * 2):
+        assert counter(data) == expected
+
+    assert compiles == []
+    assert schema._compiled is generated
+
+
+@pytest.mark.parametrize("build_policy", [BuildPolicy.EAGER, BuildPolicy.LAZY])
+def test_compile_before_any_call_generates_now(build_policy: BuildPolicy) -> None:
+    """compile() on an armed AUTO schema that never ran generates without counting."""
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(build_policy)
+    try:
+        schema = Schema({"a": int}).compile()
+    finally:
+        set_build_policy(original_build_policy)
+
+    assert schema._compiled.__name__ == "_validate"
+    assert schema({"a": 1}) == {"a": 1}
+
+
+def test_compile_while_counting_leaves_nothing_for_the_collector() -> None:
+    """The counter compile() replaces is freed by its reference count, like the swap."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = Schema({"a": int})
+
+    gc.collect()
+    gc.disable()
+    try:
+        schema({"a": 1})
+        schema.compile()
+        unreachable = gc.collect()
+    finally:
+        gc.enable()
+
+    assert unreachable == 0
+
+
+@pytest.mark.parametrize(
+    ("spec", "data"),
+    [
+        pytest.param({"a": int}, {"a": 1}, id="mapping"),
+        pytest.param([int], [1, 2], id="sequence"),
+        pytest.param(Any({"a": int}, {"b": int}), {"b": 1}, id="mapping_branches"),
+    ],
+)
+def test_crossing_the_auto_threshold_leaves_nothing_for_the_collector(
+    spec: object, data: object
+) -> None:
+    """The counter a compiled validator replaces is freed by its reference count."""
+    set_compile_policy(CompilePolicy.AUTO)
+    schema = Schema(spec)
+
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(_AUTO_COMPILE_THRESHOLD + 5):
+            schema(data)
+        unreachable = gc.collect()
+    finally:
+        gc.enable()
+
+    assert unreachable == 0
+
+
+def test_a_lazy_auto_schema_reads_the_default_afresh_once_compiled() -> None:
+    """A lazily built AUTO schema reads the marker's default after it compiles.
+
+    The schema builds on first use, counts its calls, and swaps in the generated
+    validator at the threshold. A default changed after that must still be the one
+    the generated code fills in, since it reads the marker, not a copy.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    original_build_policy = get_build_policy()
+    set_build_policy(BuildPolicy.LAZY)
+    try:
+        marker = Optional("b", default=1)
+        schema = Schema({marker: int, "a": int})
+        for _ in range(_AUTO_COMPILE_THRESHOLD + 1):
+            assert schema({"a": 0}) == {"a": 0, "b": 1}
+    finally:
+        set_build_policy(original_build_policy)
+
+    assert schema._compiled.__name__ == "_validate"
+
+    marker.default = lambda: 5
+
+    assert schema({"a": 0}) == {"a": 0, "b": 5}

@@ -68,15 +68,16 @@ export default defineConfig({
               description:
                 "Reference material: the API surface, built-ins by role, the error " +
                 "classes and their translation keys, voluptuous compatibility, " +
-                "typing, and performance.",
+                "codec coverage, typing, and performance.",
               paths: ["reference/**"],
             },
             {
               label: "Project",
               description:
-                "About the project: why it exists, the architecture, the security " +
-                "model, the comparison to alternatives, who uses it, the stability " +
-                "and 1.0 policy, credits, and the license.",
+                "About the project: why it exists, the architecture and the life of " +
+                "one validation through it, the security model, the comparison to " +
+                "alternatives, who uses it, the stability and 1.0 policy, credits, " +
+                "and the license.",
               paths: ["project/**"],
             },
           ],
@@ -226,6 +227,7 @@ export default defineConfig({
               label: "voluptuous compatibility",
               slug: "reference/compatibility-matrix",
             },
+            { label: "Codec coverage", slug: "reference/codec-coverage" },
             { label: "Typing", slug: "reference/typing" },
             { label: "Performance", slug: "reference/performance" },
           ],
@@ -235,6 +237,10 @@ export default defineConfig({
           items: [
             { label: "About", slug: "project/about" },
             { label: "Architecture", slug: "project/architecture" },
+            {
+              label: "Life of a validation",
+              slug: "project/life-of-a-validation",
+            },
             { label: "Security", slug: "project/security" },
             { label: "Comparison to alternatives", slug: "project/comparison" },
             { label: "Projects using Probatio", slug: "project/projects" },

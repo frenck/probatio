@@ -26,9 +26,24 @@ test *args:
 test-compiled:
     uv run --no-sync pytest --compiled -o addopts="" -p no:cacheprovider
 
+# Run the deterministic behavioral suite the way a large application runs
+# probatio: schemas build on first use and compile once they prove hot, with the
+# call threshold lowered so the suite crosses it. The conftest skips the tests
+# that need an eager, interpreted schema; no coverage gate here either.
+test-lazy-auto:
+    uv run --no-sync pytest --lazy-auto -o addopts="" -p no:cacheprovider
+
 # Run the workspace packages' own suites (the core coverage gate does not apply).
 test-packages:
     uv run --no-sync pytest packages/pytest-probatio/tests -o addopts=""
+
+# Regenerate tests/codecs/codec_expectations.json after an intended codec change,
+# and the codec coverage reference page generated from it. Keeps every narrowing
+# reason already named; a new narrower cell gets a null reason, which the
+# completeness test refuses until someone names it.
+codec-matrix:
+    uv run --no-sync python -m tests.codecs.codec_matrix --update
+    uv run --no-sync python -m tests.codecs.codec_page --update
 
 # Lint and format-check Python (read-only; use `just fmt` to fix).
 lint:
@@ -40,10 +55,11 @@ fmt:
     uv run --no-sync ruff check --fix .
     uv run --no-sync ruff format .
 
-# Type-check with both mypy and ty.
+# Type-check with both mypy and ty. tests/test_typing.py holds `assert_type`
+# regressions, so it is checked along with the package.
 typecheck:
-    uv run --no-sync mypy src/probatio
-    uv run --no-sync ty check src/probatio
+    uv run --no-sync mypy src/probatio tests/test_typing.py
+    uv run --no-sync ty check src/probatio tests/test_typing.py
     uv run --no-sync mypy packages/pytest-probatio/src
 
 # Spell-check the codebase (codespell; config in pyproject.toml).
@@ -105,7 +121,7 @@ fuzz seconds='30':
     for harness in fuzz/fuzz_*.py; do
       echo "=== ${harness} ({{seconds}}s) ==="
       uv run --no-project --isolated --python 3.13 \
-        --with 'atheris==3.1.0' --with-editable '.[fast,yaml,toml]' \
+        --with 'atheris==3.1.0' --with-editable . \
         python "${harness}" -max_total_time={{seconds}} -artifact_prefix=./
     done
 
@@ -123,6 +139,42 @@ ha-proof:
     PYTHONPATH="{{justfile_directory()}}/compat/home_assistant" \
       .venv/bin/python -m pytest tests/helpers/test_config_validation.py \
       -p probatio_vol_swap -q
+
+# Run a validation-heavy slice of Home Assistant Core's tests against the probatio
+# Core pins and against this checkout's src; fails only on new failures. Pass the
+# Core checkout (with its .venv set up) or set HOME_ASSISTANT_CORE. Extra args
+# pass through, like `--only tests/helpers/test_selector.py`. The arguments reach
+# the script as "$@", one by one, so a path with a space in it stays one argument.
+[positional-arguments]
+home-assistant-differential core=env("HOME_ASSISTANT_CORE", "") *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "${1:-}" ]; then
+      echo "Pass a Home Assistant 'core' checkout, or set HOME_ASSISTANT_CORE." >&2
+      exit 1
+    fi
+    uv run --no-sync python compat/home_assistant/core_differential.py "$@"
+
+# Run voluptuous's own 0.16.0 test suite against probatio (the drop-in proof).
+# The upstream file is fetched at a pinned commit and checksum, not vendored; the
+# conftest next to it marks the documented deviations as strict xfails.
+compat-voluptuous:
+    uv run --no-sync python compat/voluptuous/fetch_upstream.py
+    uv run --no-sync pytest compat/voluptuous/tests.py -o addopts="" -p no:cacheprovider
+
+# Run from_json_schema against the official JSON-Schema-Test-Suite (draft 7,
+# 2019-09, 2020-12). The suite is checked out at a pinned commit, not vendored;
+# the verdicts are pinned in compat/json-schema-suite/expectations.json.
+json-schema-suite:
+    uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+    uv run --no-sync pytest compat/json-schema-suite/test_json_schema_suite.py -o addopts="" -p no:cacheprovider
+
+# Regenerate the JSON Schema suite expectations after an intended decoder change.
+# Keeps every wrong-reject reason already written; a new one gets a null reason,
+# which the test refuses until someone names it.
+json-schema-suite-update:
+    uv run --no-sync python compat/json-schema-suite/fetch_suite.py
+    uv run --no-sync python compat/json-schema-suite/conformance.py --update
 
 # Build the documentation site.
 docs:

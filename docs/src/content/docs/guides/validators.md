@@ -184,8 +184,9 @@ position, `Unordered` does the same but lets the items appear in any order.
 `Object` validates an object's attributes like a mapping. `Maybe` allows `None`,
 otherwise it defers to the wrapped validator. `EnsureList` normalizes the common
 "one value or a list of them" shape: a scalar becomes a single-item list, a list
-passes through, and `None` becomes an empty list. `NonEmpty` requires a sized
-value (string, list, mapping) to not be empty.
+passes through, and `None` becomes an empty list. Only a `list` counts as a list:
+a tuple or a set is one value like any other. `NonEmpty` requires a sized value
+(string, list, mapping) to not be empty.
 
 ```python
 from probatio import Schema, Length, Unique, ExactSequence, Unordered, Maybe, EnsureList
@@ -198,6 +199,38 @@ Schema(Maybe(int))(None)  # None
 Schema(Maybe(int))(5)  # 5
 Schema(EnsureList())("one")  # ['one']
 ```
+
+Give `EnsureList` an item schema and it validates the items too: every item of a
+list, or a lone value as the one item. `EnsureList(item)` accepts what
+`All(EnsureList(), [item])` accepts, but reports a failing lone value where it
+was written. The `All` form wraps the value first, so its error points at `[0]`,
+an index the input never had:
+
+```python
+from probatio import All, Coerce, EnsureList, MultipleInvalid, Schema
+
+schema = Schema({"targets": EnsureList(Coerce(int))})
+schema({"targets": "5"})  # {'targets': [5]}
+schema({"targets": ["1", "2"]})  # {'targets': [1, 2]}
+schema({"targets": None})  # {'targets': []}
+
+
+def error_path(schema, data):
+    try:
+        schema(data)
+    except MultipleInvalid as exc:
+        return exc.errors[0].path
+
+
+error_path(schema, {"targets": "x"})  # ['targets']
+error_path(schema, {"targets": ["1", "x"]})  # ['targets', 1]
+
+wrapped_first = Schema({"targets": All(EnsureList(), [Coerce(int)])})
+error_path(wrapped_first, {"targets": "x"})  # ['targets', 0]
+```
+
+A `Self` inside the item schema refers to the item schema, as it does inside a
+`Maybe`.
 
 `Maybe` composes with a coercer for the "optional, coerce if present" field:
 `Maybe(Coerce(float))` leaves `None` alone and coerces anything else, so there is

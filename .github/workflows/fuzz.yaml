@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
       - name: 🏗 Set up uv and Python 3.13
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.13"
@@ -60,7 +60,7 @@ jobs:
           MAX_TIME: ${{ github.event_name == 'pull_request' && 60 || 600 }}
         run: >
           uv run --no-project --isolated --python 3.13
-          --with 'atheris==3.1.0' --with-editable '.[fast,yaml,toml]'
+          --with 'atheris==3.1.0' --with-editable .
           python "fuzz/${HARNESS}.py"
           -max_total_time="${MAX_TIME}"
           -artifact_prefix=./

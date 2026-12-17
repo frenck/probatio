@@ -10,46 +10,129 @@ The shape differs from JSON Schema in small but load-bearing ways (the 3.0/3.1
 nullable split, ``required`` always present, ``additionalProperties`` only when
 open, ``format`` names, a type fallback for bare numeric/string constraints), so
 this is a distinct codec rather than a tweak of ``to_json_schema``.
+
+A Schema object has nowhere to keep definitions of its own. Given an OpenAPI
+Components Object, ``to_openapi`` puts what ``to_json_schema`` would hoist into
+``$defs`` under ``components/schemas`` instead.
 """
 
 from __future__ import annotations
 
 import contextvars
 import itertools
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from inspect import isroutine, signature
 from types import UnionType
-from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
-from probatio.codecs._shared import (
-    FORMAT_BY_TYPE,
-    STRING_TYPES,
-    UNSUPPORTED,
-    ExclusiveGroup,
-    abandoned_group_names,
-    conditional_required_constraint,
-    constraint_names,
-    contested_names,
-    covers_every_property_name,
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from probatio._engine import ExtraPolicy
+    from probatio.codecs._shared import _EncodingState
+
+from probatio.codecs._describe import (
+    claimed_on_the_way,
     custom_field,
+    describing,
+    describing_chain,
+    describing_scope,
+    description_of,
+    encoded_as,
+    has_its_own_say,
+)
+from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
+from probatio.codecs._shared import (
+    COMPONENTS_POINTER,
+    MIXED_ITEMS,
+    UNIQUE_REASON,
+    UNREPRESENTABLE,
+    DecodedDialect,
+    ExclusiveGroup,
+    RawNumber,
+    TypeScoped,
+    UniqueChain,
+    bare_bounds,
+    can_hoist,
+    compared_members,
+    conditional_required_constraint,
+    count_polarity_narrowing,
+    covers_every_property_name,
+    decoded_renderer,
+    default_to_schema,
+    drop_unfit_default,
+    ecma_pattern,
+    either,
+    encoding_root,
     ensure_list_branches,
     exclusive_constraint,
+    first_branch_converting,
+    first_part_dropping_keys,
+    first_part_reshaping_list,
+    follows_a_part,
+    forbid_listed_names,
+    forbids_every_other_name,
+    hoisted_reference,
+    hoisted_root,
+    hoisted_scope,
     inclusive_constraints,
+    inexact_renderings,
+    is_bounds_validator,
     is_one_of,
+    json_safe,
     key_presence_constraint,
-    literal_any_names,
+    let_removed_properties_pass_on,
+    may_match_a_name,
     member_present,
+    members_a_json_value_can_equal,
+    membership_normalizes_strings,
+    note_cross_type_narrowing,
+    note_widening,
+    numeric_bounds,
+    only_string_members,
+    ordered_values,
+    overridden_base,
+    overridden_call,
+    passing_on_is_exact,
+    pipeline_parts,
+    policy_sees_a_name,
+    property_names_for,
+    reachable_definitions,
+    renamed_references,
+    render_self,
+    render_typed,
+    report_unpaired_values,
+    same_up_to_references,
+    self_is_document_root,
+    settle_bounds,
+    single_item_type,
+    some_of_as_a_pipeline,
+    standalone,
+    string_format,
+    tagged_format,
+    temporal_format,
+    widenings,
+    with_cross_type_twins,
+    wraps_items,
 )
-from probatio.codecs._shared import UNREPRESENTABLE as _UNREPRESENTABLE
-from probatio.codecs._shared import json_safe as _json_safe
-from probatio.codecs._shared import ordered_values as _ordered
-from probatio.codecs.jsonschema import _JsonNumberType, _JsonPattern
+from probatio.codecs.jsonschema._decode import component_schemas
+from probatio.codecs.jsonschema._nodes import _DeferredRef, _json_equal, _unique_key
 from probatio.error import SchemaError
 from probatio.markers import (
     Alias,
     Exclusive,
-    Extra,
     Forbidden,
     Inclusive,
     Optional,
@@ -57,22 +140,15 @@ from probatio.markers import (
     Required,
     Self,
     Undefined,
-    resolve_key,
 )
-from probatio.schema import ALLOW_EXTRA, REMOVE_EXTRA, Schema
+from probatio.schema import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
 from probatio.validators import (
     All,
-    AsDate,
-    AsDatetime,
-    AsTime,
     AsTimedelta,
-    Base64,
     Capitalize,
     Clamp,
     Coerce,
     Contains,
-    Date,
-    Datetime,
     Duration,
     Email,
     EnsureList,
@@ -80,22 +156,16 @@ from probatio.validators import (
     ExactSequence,
     FqdnUrl,
     FromEpoch,
-    FromPercentage,
     In,
-    Length,
     Literal,
     Lower,
     Match,
     Maybe,
     Msg,
-    MultipleOf,
     NotIn,
-    Percentage,
-    Port,
     Range,
     SomeOf,
     Strip,
-    Time,
     Title,
     Unique,
     Upper,
@@ -105,6 +175,8 @@ from probatio.validators import Any as AnyValidator
 from probatio.validators import Union as UnionValidator
 
 _NONE_TYPE = type(None)
+# The names ``_definition_name`` generates (see ``_reuse_candidates``).
+_GENERATED_NAME = re.compile(r"schema[0-9]+")
 _V3_0 = "3.0"
 _V3_1 = "3.1.0"
 # The only spellings ``to_openapi`` accepts, matching voluptuous-openapi's
@@ -133,10 +205,8 @@ _OPENAPI_FORMATS: dict[Any, str] = {
     FqdnUrl: "fqdnurl",
 }
 _OPEN_OBJECT: dict[str, Any] = {"type": "object", "additionalProperties": True}
-_OA_PORT_MIN = 1
-_OA_PORT_MAX = 65535
-_OA_PERCENT_MIN = 0
-_OA_PERCENT_MAX = 100
+# The schema no value satisfies, spelled with the keywords OpenAPI 3.0 has.
+_NOTHING: dict[str, Any] = {"not": {}}
 
 
 # Whether the active ``to_openapi`` call raises on a construct with no OpenAPI
@@ -159,6 +229,8 @@ def _open(reason: str) -> dict[str, Any]:
             "schema (pass strict=False to allow it)"
         )
         raise SchemaError(message)
+
+    note_widening()
     return {}
 
 
@@ -171,6 +243,7 @@ def _imprecise(reason: str) -> None:
     the document to be exact.
     """
     if not _STRICT.get():
+        note_widening()
         return
 
     message = (
@@ -183,6 +256,7 @@ def _imprecise(reason: str) -> None:
 def to_openapi(
     schema: Any,
     *,
+    components: dict[str, Any] | None = None,
     custom_serializer: Any = None,
     openapi_version: str = _V3_0,
     strict: bool = False,
@@ -195,6 +269,24 @@ def to_openapi(
     neither. ``custom_serializer`` is called first
     for each node and may return a dict to override the default, or ``UNSUPPORTED``
     to defer.
+
+    The document describes the values to send, as ``to_json_schema`` does: a
+    validator that converts to a JSON type renders that type, and one that
+    parses into a Python object renders the form it reads, so a value the
+    schema only accepts by converting it may not pass the document.
+
+    ``components`` is an OpenAPI Components Object (``{"schemas": {...}}``) to
+    put shared definitions in. A Schema object has no place of its own for
+    them, so without it a ``$ref`` read in by ``from_json_schema`` or
+    ``from_openapi``, and a ``Self`` inside a nested ``Schema``, render open.
+    With it, each target is written to ``components["schemas"]`` once and
+    referenced as ``#/components/schemas/<name>``, keeping the name it was
+    decoded with where it had one. An entry already there is never replaced:
+    one that is the same is reused, and a different one makes the new
+    definition take another name. A ``Self`` at the top refers to the whole
+    schema, which then goes into the components as well, since ``#`` points at
+    the OpenAPI document rather than at the schema. Nothing is written when the
+    call raises.
 
     By default a construct with no OpenAPI form widens to an open schema (``{}``).
     With ``strict=True`` such a construct raises ``SchemaError`` instead, so a
@@ -213,9 +305,38 @@ def to_openapi(
         )
         raise ValueError(message)
 
+    existing = component_schemas(components)
     token = _STRICT.set(strict)
     try:
-        rendered = _oa(schema, custom_serializer, openapi_version)
+        with (
+            describing_scope(custom_serializer),
+            encoding_root(
+                schema,
+                pointer=None if existing is None else COMPONENTS_POINTER,
+                reserved=existing or (),
+                # Only 3.0 admits null by widening (a nullable object), which a
+                # ``not`` or ``oneOf`` around a reference has to know of while it
+                # renders. On 3.1 null is a ``type`` entry that widens nothing, and
+                # a list-valued ``type`` would only trip a merge, so the final pass
+                # does it there.
+                finish=(
+                    partial(_admit_null, version=openapi_version)
+                    if openapi_version == _V3_0
+                    else None
+                ),
+            ) as state,
+        ):
+            rendered = hoisted_root(
+                state, _oa(schema, custom_serializer, openapi_version)
+            )
+            # Still inside the encoding: the passes below count what they
+            # widen, and that is about this document alone, not about a call
+            # around it that a custom serializer made this one from.
+            document = _finished(rendered, openapi_version)
+            if components is not None:
+                document = _with_components(
+                    document, state, components, openapi_version
+                )
     except RecursionError as exc:
         message = (
             "schema is too deeply nested or references itself; use the Self "
@@ -224,7 +345,145 @@ def to_openapi(
         raise SchemaError(message) from exc
     finally:
         _STRICT.reset(token)
-    return cast("dict[str, Any]", _admit_null(rendered, openapi_version))
+
+    return cast("dict[str, Any]", document)
+
+
+def _with_components(
+    document: Any,
+    state: _EncodingState,
+    components: dict[str, Any],
+    version: str,
+) -> Any:
+    """Write the hoisted definitions into the components, and refer to them.
+
+    The entries are read again here rather than at the start: a custom
+    serializer may have changed them while the schema was rendered, and what
+    is reused or kept alive has to be what is there now.
+    """
+    finished = {
+        name: _finished(body, version) for name, body in state.definitions.items()
+    }
+    existing = component_schemas(components) or {}
+
+    # A definition that came out the same as an entry already there is that
+    # entry: refer to it, and add nothing.
+    reused = _reused_entries(state.renamed, finished, existing)
+    document = renamed_references(document, reused, COMPONENTS_POINTER)
+    definitions = {
+        name: renamed_references(body, reused, COMPONENTS_POINTER)
+        for name, body in finished.items()
+        if name not in reused
+    }
+
+    definitions = reachable_definitions(
+        document, definitions, COMPONENTS_POINTER, existing
+    )
+    _write_components(components, definitions)
+    return document
+
+
+def _reuse_candidates(natural: str, existing: dict[str, Any]) -> list[str]:
+    """Return the entries a definition with this name could be, best first.
+
+    The name it would have had, then the ones an earlier call gave a
+    definition that had to step aside the same way (``Pet_2``, ``Pet_3``, or
+    for a generated name every other generated one), in numeric order. That
+    order makes the choice the same on every call.
+    """
+    # A kept name steps aside to ``<name>_2``. A generated one takes the next
+    # free ``schemaN``, but a kept name can look generated (a decoded
+    # ``schema1``), so a name of that shape looks in both families.
+    suffixed = re.compile(rf"{re.escape(natural)}_([0-9]+)")
+    generated = _GENERATED_NAME.fullmatch(natural) is not None
+    family = [
+        name
+        for name in existing
+        if suffixed.fullmatch(name) or (generated and _GENERATED_NAME.fullmatch(name))
+    ]
+
+    others = sorted(
+        (name for name in family if name != natural),
+        key=lambda name: (
+            int(name.rsplit("_", 1)[-1].removeprefix("schema")),
+            name,
+        ),
+    )
+    return [natural, *others] if natural in existing else others
+
+
+def _reused_entries(
+    renamed: dict[str, str],
+    definitions: dict[str, Any],
+    existing: dict[str, Any],
+) -> dict[str, str]:
+    """Pick, for each definition that stepped aside, the entry it is the same as.
+
+    ``renamed`` maps each definition that had to take another name to the name
+    it would have had. Sameness holds or fails for a whole group at once: two
+    definitions referring to each other are only the same as two entries
+    referring to each other. So every pairing the names allow starts out as
+    possible, and one that does not hold, given the others, is dropped, until
+    none is. What is left agrees with itself, and each definition takes the
+    best entry left for it. On the same input that is always the same entry.
+    """
+    candidates = {
+        name: _reuse_candidates(natural, existing)
+        for name, natural in renamed.items()
+        if name in definitions
+    }
+    pairs = {(name, entry) for name, options in candidates.items() for entry in options}
+    while failing := {
+        (name, entry)
+        for name, entry in pairs
+        if not same_up_to_references(
+            definitions[name], existing[entry], COMPONENTS_POINTER, pairs, candidates
+        )
+    }:
+        pairs -= failing
+
+    reused: dict[str, str] = {}
+    for name, options in candidates.items():
+        pick = next((entry for entry in options if (name, entry) in pairs), None)
+        if pick is not None:
+            reused[name] = pick
+
+    return reused
+
+
+def _write_components(components: dict[str, Any], definitions: dict[str, Any]) -> None:
+    """Add the finished definitions to the caller's Components Object.
+
+    The names were chosen around the entries the caller had when the call
+    began. A custom serializer could have added one since (by calling
+    ``to_openapi`` with the same components, say), and replacing that would
+    break whatever refers to it, so a clash is refused instead.
+    """
+    if not definitions:
+        return
+
+    schemas = component_schemas(components) or {}
+    clashing = sorted(
+        name
+        for name, body in definitions.items()
+        if name in schemas and not _json_equal(schemas[name], body)
+    )
+    if clashing:
+        message = (
+            f"to_openapi cannot add {', '.join(clashing)} to components: an "
+            "entry by that name was added while the schema was rendered"
+        )
+        raise SchemaError(message)
+
+    components.setdefault("schemas", schemas).update(definitions)
+
+
+def _finished(node: Any, version: str) -> Any:
+    """Run the passes over a rendered schema that need all of it to be there."""
+    finished = _admit_null(node, version)
+    if version == _V3_0:
+        finished = _as_3_0(finished)
+    return finished
 
 
 def _admit_null(node: Any, version: str) -> Any:
@@ -234,18 +493,193 @@ def _admit_null(node: Any, version: str) -> Any:
     null is in the enum (the flag admits the null *type*, not a value outside the
     enumerated set), so null is added to such an enum. On 3.1 there is no
     ``nullable`` keyword at all, so it is rewritten as ``"null"`` on the type.
+
+    Admitting null can widen a branch (see ``_oa_null``), and a ``oneOf`` chosen
+    while rendering did not know that yet. One with a branch that widened here is
+    relaxed to ``anyOf``, the way ``_oa_some_of`` does it for a widening it saw.
+    Only its own branches count: a widening elsewhere in the schema, in a
+    property say, leaves a ``oneOf`` beside it exact.
     """
-    if isinstance(node, dict):
-        result = {key: _admit_null(value, version) for key, value in node.items()}
-        if result.get("nullable") is True:
-            _mark_nullable(result, version)
+    if not isinstance(node, dict):
+        return node
+
+    result: dict[str, Any] = {}
+    relax = False
+    for key, value in node.items():
+        before = widenings()
+        if key in _SUBSCHEMA_KEYWORDS:
+            result[key] = _admit_null(value, version)
+        elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
+            result[key] = [_admit_null(branch, version) for branch in value]
+            if key == "oneOf":
+                relax = widenings() != before
+        elif key in _NAME_MAPS and isinstance(value, dict):
+            result[key] = {
+                name: _admit_null(child, version) for name, child in value.items()
+            }
+        else:
+            # Data, not a schema: ``{"nullable": true}`` in a ``const``, an ``x-``
+            # extension or a ``discriminator`` is a value someone wrote, and
+            # rewriting it would change what it says.
+            result[key] = value
+
+    if relax:
+        result = _one_of_as_any_of(result)
+    if result.get("nullable") is True:
+        _mark_nullable(result, version)
+    return result
+
+
+def _as_3_0(node: Any) -> Any:
+    """Apply the 3.0 fix-ups to every schema in a finished document, in one walk.
+
+    Each fix-up only looks at the schema it is given, after its subschemas are
+    done, so both run on the same walk: a document is walked once, not once per
+    fix-up. Only the keywords that hold subschemas are followed: anything else
+    (an ``x-`` extension, a ``discriminator`` mapping, an ``enum``, a
+    ``default``) is data that merely may look like a schema, and stays as
+    written.
+    """
+    if not isinstance(node, dict):
+        return node
+
+    result = dict(node)
+    for key in _SUBSCHEMA_KEYWORDS:
+        if key in result:
+            result[key] = _as_3_0(result[key])
+    for key in _SUBSCHEMA_LIST_KEYWORDS:
+        if isinstance(result.get(key), list):
+            result[key] = [_as_3_0(branch) for branch in result[key]]
+    for key in _NAME_MAPS:
+        if isinstance(result.get(key), dict):
+            result[key] = {name: _as_3_0(child) for name, child in result[key].items()}
+
+    _give_array_items(result)
+    return _with_lone_reference(result)
+
+
+def _give_array_items(result: dict[str, Any]) -> None:
+    """Give an array schema in a 3.0 document an ``items``, as 3.0 requires.
+
+    OpenAPI 3.0 says ``items`` must be present when ``type`` is ``array``. Many
+    renderings type an array without saying what its items are: an empty list
+    (``maxItems: 0``), a ``Length`` branch, a ``Unique``, a 3.0 ``ExactSequence``
+    or ``Contains`` that dropped its keyword. Each gets ``items: {}``, any item,
+    which is what it already meant.
+
+    It runs on the finished document (see ``_as_3_0``). Added while an ``All``
+    still merges, an empty ``items`` would conflict with a sibling's typed one.
+    """
+    if result.get("type") == "array" and "items" not in result:
+        result["items"] = {}
+
+
+def _with_lone_reference(result: dict[str, Any]) -> dict[str, Any]:
+    """Move what sits beside a ``$ref`` in a 3.0 schema where it still counts.
+
+    OpenAPI 3.0 ignores every keyword next to a ``$ref``. A merge can still put
+    one there (an ``All`` of a reference and a bound, say), and a 3.0 reader
+    would then let through what the bound turns away. In an ``allOf`` beside
+    the reference it holds again.
+
+    What describes the schema is ignored there just as well, and some of it
+    is no description at all: ``writeOnly`` from a ``Secret`` tells a client
+    never to show the value. So any keyword beside a reference makes it an
+    ``allOf`` of its own, and the description sits next to that, where 3.0
+    reads it. Choosing which annotations matter would only be a list to get
+    wrong. A bare reference stays as it is.
+    """
+    if "$ref" not in result or len(result) == 1:
         return result
-    if isinstance(node, list):
-        return [_admit_null(item, version) for item in node]
-    return node
+
+    # An extension is about the schema as written, so it stays outside too.
+    described = {
+        key: value
+        for key, value in result.items()
+        if key in _ANNOTATIONS or (isinstance(key, str) and key.startswith("x-"))
+    }
+    asserted = {
+        key: value
+        for key, value in result.items()
+        if key != "$ref" and key not in described
+    }
+    branches = (
+        [{"$ref": result["$ref"]}, asserted] if asserted else [{"$ref": result["$ref"]}]
+    )
+    return {"allOf": branches, **described}
+
+
+# The keywords whose value is one subschema, and those whose value is a list of
+# them, from the JSON Schema 2020-12 vocabulary that OpenAPI 3.1 takes in whole
+# (and ``additionalItems`` from before it). With ``_NAME_MAPS`` these are every
+# place a schema nests in another, including the ones only a custom serializer
+# answer would use.
+_SUBSCHEMA_KEYWORDS = (
+    "items",
+    "additionalItems",
+    "additionalProperties",
+    "not",
+    "contains",
+    "propertyNames",
+    "if",
+    "then",
+    "else",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
+)
+_SUBSCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems")
 
 
 _COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+# Keywords whose value maps names to schemas (so a property named ``enum`` still
+# holds a schema). Any keyword outside these and the subschema keywords holds
+# data, which the passes over a finished document leave as written.
+_NAME_MAPS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"},
+)
+
+
+def _one_of_as_any_of(result: dict[str, Any]) -> dict[str, Any]:
+    """Relax a ``oneOf`` to ``anyOf``, keeping the place of the keyword.
+
+    Beside an ``anyOf`` the schema already has, the relaxed one cannot share the
+    key, so the two stand as separate entries of an ``allOf``. What describes the
+    schema as a whole, its ``nullable`` flag above all, stays on the outside,
+    where the rest of the pass still reads it.
+    """
+    if "anyOf" not in result:
+        return {
+            ("anyOf" if key == "oneOf" else key): value for key, value in result.items()
+        }
+
+    described = {key: value for key, value in result.items() if key in _ANNOTATIONS}
+    asserted = {
+        key: value
+        for key, value in result.items()
+        if key != "oneOf" and key not in _ANNOTATIONS
+    }
+    return {"allOf": [asserted, {"anyOf": result["oneOf"]}], **described}
+
+
+# Keywords that describe a schema without deciding what it accepts.
+_ANNOTATIONS = frozenset(
+    {"nullable", "description", "title", "default", "readOnly", "writeOnly"}
+)
+
+
+def _takes_a_null_branch(result: dict[str, Any]) -> bool:
+    """Whether a null branch can simply join the schema's ``anyOf``.
+
+    Only when the schema is nothing but that ``anyOf``: a branch added there is
+    an alternative for the whole schema. Beside anything else that asserts (a
+    ``type``, an ``enum``, a second combinator, a ``not``) the new branch would be
+    an alternative within that one keyword, and the others would go on refusing
+    null. In an ``allOf`` it would be one more thing every value has to satisfy,
+    and in a ``oneOf`` a second match for a null another branch takes already.
+    """
+    return "anyOf" in result and result.keys() <= _ANNOTATIONS | {"anyOf"}
 
 
 def _mark_nullable(result: dict[str, Any], version: str) -> None:
@@ -260,27 +694,41 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
     if isinstance(enum, list) and None not in enum:
         result["enum"] = [*enum, None]
 
-    if "not" in result:
-        # A negation has no type to carry null either, and 3.0 ignores the flag
-        # beside one, so ``Maybe(NotIn([None]))`` came out rejecting the null it
-        # exists to accept. Everything the schema asserted moves into one branch
-        # of a union with null, which keeps the siblings honest: "all of this, or
-        # null" rather than "all of this, and separately maybe null".
-        #
-        # Checked before the combinator below, and not instead of it: a result can
-        # carry both (``All(NotIn(...), Any(...))`` renders sibling ``not`` and
-        # ``anyOf`` keys), and adding a branch to the combinator leaves the
-        # negation still excluding null. Rewriting the whole thing covers both.
-        asserted = {key: value for key, value in result.items() if key != "nullable"}
-        result.clear()
-        result["anyOf"] = [asserted, _oa_null(version)]
+    if _takes_a_null_branch(result):
+        # A combinator has no type to carry null, so admit it with a branch.
+        result["anyOf"] = [*result["anyOf"], _oa_null(version)]
+        result.pop("nullable", None)
         return
 
-    combinator = next((key for key in _COMBINATORS if key in result), None)
-    if combinator is not None:
-        # A combinator has no type to carry null, so admit it with a branch.
-        result[combinator] = [*result[combinator], _oa_null(version)]
-        result.pop("nullable", None)
+    described = {
+        key: value
+        for key, value in result.items()
+        if key in _ANNOTATIONS and key != "nullable"
+    }
+    asserted = {key: value for key, value in result.items() if key not in _ANNOTATIONS}
+    if version != _V3_1 and asserted == _NOTHING:
+        # Nothing or null is null alone, like ``Maybe(In([]))``. A branch of the
+        # null 3.0 spells as a nullable object would let every object through,
+        # where an enum of null alone is exact. (3.1 spells nothing ``false``.)
+        result.clear()
+        result.update({"enum": [None], "nullable": True})
+        result.update(described)
+        return
+
+    if "not" in result or "$ref" in result or any(k in result for k in _COMBINATORS):
+        # A negation has no type to carry null either, and 3.0 ignores the flag
+        # beside one, so ``Maybe(NotIn([None]))`` came out rejecting the null it
+        # exists to accept. A combinator that cannot simply take a null branch is
+        # in the same position, and so is a reference, beside which 3.0 ignores
+        # every keyword. Everything the schema asserted moves into one
+        # branch of a union with null, which keeps the siblings honest: "all of
+        # this, or null" rather than "all of this, and separately maybe null".
+        #
+        # What describes the schema (its description, its default, ``writeOnly``)
+        # stays on the outside, where a reader of the property looks for it.
+        result.clear()
+        result["anyOf"] = [asserted, _oa_null(version)]
+        result.update(described)
         return
 
     if version == _V3_1:
@@ -292,32 +740,13 @@ def _mark_nullable(result: dict[str, Any], version: str) -> None:
             result["type"] = [node_type, "null"]
 
 
-def _ensure_default(value: dict[str, Any]) -> dict[str, Any]:
-    """Type a schema that carries only numeric bounds as a number.
-
-    A ``Range`` renders as bare ``minimum``/``maximum`` bounds, and those compare
-    numbers, so the schema is typed ``number`` the way voluptuous-openapi does it.
-    Nothing else earns a type. An enum already pins its values, whatever their
-    types (a mixed one is left untyped on purpose, see ``_oa_enum``). A bare
-    ``Length`` counts strings, arrays and objects alike. A ``$ref`` (a recursive
-    ``Self``) is complete on its own. The empty schema is what ``object``, an
-    un-hinted callable and a widened construct render as, and it accepts every
-    value, which is exactly what those validate. voluptuous-openapi stamps
-    ``type: string`` on every one of those, and each stamp rejects values the
-    validator accepts: the ``1`` in ``In([1, "x"])``, the ``[1]`` a ``Length``
-    takes, anything but a string for ``object``.
-    """
-    if "$ref" in value:
-        return value
-    typed = any(key in value for key in ("type", "anyOf", "oneOf", "allOf", "not"))
-    bounds = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
-    if not typed and any(key in value for key in bounds):
-        value["type"] = "number"
-    return value
-
-
 def _oa(
-    node: Any, custom: Any, version: str, *, required_default: bool = False
+    node: Any,
+    custom: Any,
+    version: str,
+    *,
+    required_default: bool = False,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Convert one schema node into an OpenAPI Schema object.
 
@@ -326,63 +755,146 @@ def _oa(
     presence. It is read off each ``Schema`` as it is unwrapped (a nested one with
     its own setting overrides the outer), carried into mapping values and sequence
     items, and, matching ``to_json_schema``, not into leaf validators.
+
+    ``extra`` is the extra-key policy for that mapping, read off each ``Schema``
+    the same way. It travels further than ``required_default``: the engine hands
+    it on through mapping values, sequence items, combinator branches and
+    ``Maybe``, so a bare dict in any of those is as open as the mapping around it.
     """
-    additional: Any = None
-    # The strict default (``PREVENT_EXTRA``) closes the object; ``ALLOW_EXTRA`` and
-    # ``REMOVE_EXTRA`` both accept extra keys, so they stay open. A bare nested dict
-    # has no policy of its own and defaults to closed.
-    closed = True
     # A ``Schema`` value is itself a valid validator, so schemas can nest. Unwrap
-    # every layer: the innermost one does the validation, so its extra policy wins.
-    while isinstance(node, Schema):
-        closed = node.extra not in (ALLOW_EXTRA, REMOVE_EXTRA)
-        additional = True if node.extra == ALLOW_EXTRA else None
-        required_default = node.required
-        node = node.schema
+    # every layer: the innermost one does the validation, so its policy wins. A
+    # subclass with its own ``__call__`` is not unwrapped: the override decides
+    # what it accepts, and the gate below widens it once the custom hook has had
+    # its say. Nor is one the custom hook claims, or that describes itself.
+    if (
+        isinstance(node, Schema)
+        and overridden_base(node) is None
+        and not has_its_own_say(node)
+    ):
+        return hoisted_scope(
+            partial(
+                _oa,
+                node.schema,
+                custom,
+                version,
+                required_default=node.required,
+                extra=node.extra,
+            ),
+            node,
+        )
 
     if custom is not None:
-        result = custom(node)
-        if result is not UNSUPPORTED:
-            return cast("dict[str, Any]", result)
+        claimed = custom_field(node, custom)
+        if claimed is not None:
+            return claimed
+
+    # The author's description of the node comes before anything read off the
+    # node itself, and renders as if it were written here.
+    description = description_of(node)
+    if description is not None:
+        with describing(node):
+            return _oa(
+                description,
+                custom,
+                version,
+                required_default=required_default,
+                extra=extra,
+            )
+
+    base = overridden_base(node)
+    if base is not None:
+        return _open(overridden_call(node, base))
 
     if node is Self:
-        # ``Self`` is the recursive reference to the whole enclosing schema; ``#``
-        # targets the document root, the common top-level recursive-schema case.
-        return {"$ref": "#"}
+        return _oa_self()
+
+    if isinstance(node, _DeferredRef):
+        return _oa_reference(node, custom, version)
 
     if isinstance(node, dict):
+        # The strict default (``PREVENT_EXTRA``) closes the object; ``ALLOW_EXTRA``
+        # and ``REMOVE_EXTRA`` both accept extra keys, so they stay open. A
+        # callable policy may keep any key, so it renders as ``ALLOW_EXTRA`` does,
+        # which is wider than the schema whenever a name can reach the callable.
+        keeps_unknown = callable(extra) or extra == ALLOW_EXTRA
+        if callable(extra) and policy_sees_a_name(node):
+            _imprecise("a per-key extra= callable")
         return _oa_mapping(
             node,
             custom,
             version,
-            additional,
-            closed=closed,
+            True if keeps_unknown else None,
+            closed=not keeps_unknown and extra != REMOVE_EXTRA,
             required_default=required_default,
+            extra=extra,
         )
     if isinstance(node, list | tuple | set | frozenset):
-        return _oa_sequence(node, custom, version, required_default=required_default)
+        return _oa_sequence(
+            node, custom, version, required_default=required_default, extra=extra
+        )
 
     generic = _oa_generic(node, custom, version)
     if generic is not None:
         return generic
 
-    return _oa_leaf(node, custom, version)
+    return _oa_leaf(node, custom, version, extra=extra)
+
+
+def _oa_self() -> dict[str, Any]:
+    """Render a ``Self``, the recursive reference to the schema it is bound to.
+
+    Without components that is ``#``, the document root, the common top-level
+    recursive-schema case. A ``Self`` inside a nested ``Schema`` refers to that
+    schema instead, which a reference to the root would get wrong in both
+    directions, and with no place to hoist it to it renders open. With
+    components every scope a ``Self`` refers to goes there, the root included.
+    """
+    if can_hoist():
+        return render_self()
+
+    if self_is_document_root():
+        return {"$ref": "#"}
+
+    return _open("a Self inside a nested Schema, which is not the document root")
+
+
+def _oa_reference(node: _DeferredRef, custom: Any, version: str) -> dict[str, Any]:
+    """Render a ``$ref`` the decoder read in, as a reference into the components.
+
+    Its target is rendered once, under the name it was decoded with where it
+    had one. Without components there is nowhere to put it, and inlining it
+    instead could double the document with every reference, or never end.
+    """
+    if not can_hoist():
+        return _open(
+            f"the $ref {node.pointer!r} without components= to hold its target"
+        )
+
+    return hoisted_reference(
+        node, node.pointer, partial(_oa, node.schema, custom, version)
+    )
 
 
 def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     """Render a parameterized ``list``/``set``/``tuple``/``dict``, or None.
 
-    Mirrors voluptuous-openapi: a parameterized sequence describes its items by
-    the first type argument only (``tuple[int, str]`` becomes an array of int);
-    a ``dict[K, V]`` becomes an object whose ``additionalProperties`` come from
-    the ``{K: V}`` mapping, with ``V`` being ``Any`` or a ``TypeVar`` meaning an
-    open object. Anything else (a bare type, ``frozenset[int]``) returns None.
+    Mirrors voluptuous-openapi: the schema calls the alias and never checks the
+    items, so the document names the type the author declared. A parameterized
+    sequence is an array of its item type; a tuple of mixed types declares no
+    single item type and is a plain array (voluptuous-openapi renders the first
+    type, which rejects the declared rest). A ``dict[K, V]`` becomes an object
+    whose ``additionalProperties`` come from the ``{K: V}`` mapping, with ``V``
+    being ``Any`` or a ``TypeVar`` meaning an open object. Anything else (a bare
+    type, ``frozenset[int]``) returns None.
     """
     origin = get_origin(node)
     args = get_args(node)
 
     if origin in (list, set, tuple) and args:
-        return _oa_sequence([args[0]], custom, version)
+        item_type = single_item_type(args)
+        if item_type is MIXED_ITEMS:
+            return _oa_type(list, version)
+        return _oa_sequence([item_type], custom, version)
     if origin is dict and len(args) == 2:
         key_type, value_type = args
         if value_type is Any or isinstance(value_type, TypeVar):
@@ -415,32 +927,6 @@ def _resolve_default(marker: Any) -> Any:
     return factory()
 
 
-def _demands_presence(marker: Any, *, required_default: bool) -> bool:
-    """Whether a key demands presence, given its marker and the schema's policy.
-
-    This mirrors the engine's own rule (``_compile.py``, the mapping compiler). A
-    ``Required`` marker demands presence unless it carries a default: the engine
-    fills a defaulted key in when it is absent, so the mapping accepts input
-    without it, and emitting ``required`` for it would reject what the mapping
-    accepts. Under a schema-wide ``required=True`` every other key is demanded
-    too, including a bare key, a bare ``Marker`` and any custom ``Marker``
-    subclass, except the kinds that opt out: ``Optional`` (and so ``Inclusive`` and
-    ``Exclusive``, which derive from it), ``Remove``, ``Forbidden``, and ``Alias``,
-    which carries its own ``required`` flag and is handled by its own branch here.
-
-    Only the *presence* of a factory is consulted, never what it returns. A factory
-    may decline (return an ``Undefined``), and it may decline this time and yield a
-    value the next, so a document built from one sample of it could demand a key the
-    very next validation fills in. Declining is reported under ``strict`` instead,
-    where a false alarm costs nothing and a wrong document costs correctness.
-    """
-    if isinstance(marker, Required):
-        return isinstance(marker.default, Undefined)
-    if isinstance(marker, Optional | Remove | Forbidden | Alias):
-        return False
-    return required_default
-
-
 def _record_variable_key(
     pkey: Any,
     pval: dict[str, Any],
@@ -462,7 +948,36 @@ def _record_variable_key(
     variable_values.append(pval)
 
 
-def _oa_mapping(  # noqa: PLR0913 - the mapping and each of its policies
+def _oa_property_names(
+    key_names: list[Any],
+    constraining_keys: list[MappingKey],
+    custom: Any,
+    version: str,
+    *,
+    every_name_reaches_them: bool,
+) -> dict[str, Any] | None:
+    """Return the ``propertyNames`` the variable keys add up to, or None.
+
+    The rule is ``to_json_schema``'s, since OpenAPI 3.1 is JSON Schema. OpenAPI
+    3.0 has no ``propertyNames`` keyword, so a key constraint the rule would emit
+    is dropped there instead, and the drop reported: the document accepts names
+    the mapping rejects.
+    """
+    property_names = property_names_for(
+        key_names,
+        constraining_keys,
+        render=lambda key: _oa(key, custom, version),
+        every_name_reaches_them=every_name_reaches_them,
+        widen=_open,
+    )
+    if property_names is None or version == _V3_1:
+        return property_names
+
+    _open("a key validator on OpenAPI 3.0, which has no propertyNames keyword")
+    return None
+
+
+def _oa_mapping(  # noqa: PLR0913, PLR0915 - the mapping and each of its policies
     node: dict[Any, Any],
     custom: Any,
     version: str,
@@ -470,8 +985,13 @@ def _oa_mapping(  # noqa: PLR0913 - the mapping and each of its policies
     *,
     closed: bool = True,
     required_default: bool = False,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
-    """Render a mapping as an OpenAPI object, mirroring convert()'s key rules."""
+    """Render a mapping as an OpenAPI object, mirroring convert()'s key rules.
+
+    ``closed`` and ``additional`` say how this object treats an undeclared key;
+    ``extra`` is the policy they came from, handed on to the values.
+    """
     properties: dict[str, Any] = {}
     required: list[str] = []
     # The variable keys and their value schemas, gathered so universality is
@@ -479,28 +999,61 @@ def _oa_mapping(  # noqa: PLR0913 - the mapping and each of its policies
     # key must not undo what a universal one established.
     variable_keys: list[Any] = []
     variable_values: list[dict[str, Any]] = []
+    # ...and the keys that do not cover every name, which become
+    # ``propertyNames``. Kept raw and rendered only once it is known they are
+    # needed (see ``property_names_for``).
+    constraining_keys: list[MappingKey] = []
+    # The variable keys that keep what they match. A ``Remove`` is left out: it
+    # never rejects, it passes the key on, so it does not stand between a property
+    # and the extra-key policy.
+    keeping_keys: list[Any] = []
+    # The variable ``Remove`` keys that may match a name, and their value
+    # schemas: what a name can still hold when a ``Forbidden`` key rejects
+    # everything after them.
+    removing_keys: list[Any] = []
+    removing_values: list[dict[str, Any]] = []
+    # The properties a ``Remove`` key wrote, which are finished once the object's
+    # ``additionalProperties`` is known.
+    removed: dict[str, dict[str, Any]] = {}
     constraint_groups: list[list[str]] = []
     inclusive: dict[str, list[list[str]]] = {}
     exclusive: dict[str, ExclusiveGroup] = {}
 
-    # A name two keys can match belongs to whichever the engine tries first, so a
-    # constraint over it would not agree with validation; collected up front
-    # because precedence does not follow declaration order.
-    contested = contested_names(node)
-    # A group with an unrenderable member is not rendered at all: the rest would
-    # say something the mapping does not.
-    abandoned = abandoned_group_names(node, contested)
-    for key, value in node.items():
-        facets = resolve_key(key)
-        marker = facets.marker
-        pkey = facets.key
-        pval = _oa(value, custom, version, required_default=required_default)
-        # Infer the type from the value schema alone, before the marker's
-        # description and default land on it. Those are annotations, not
-        # constraints, and must not turn an open value into a string.
-        pval = _ensure_default(pval)
-        if facets.description:
-            pval["description"] = facets.description
+    # Every key read once, marker chain and all, with the facts that depend on all
+    # of them: precedence does not follow declaration order, so a name two keys
+    # can match, the names an ``Alias`` claims and the groups that cannot be
+    # rendered are known before the first key is.
+    keys = classify_mapping(node, required_default=required_default)
+    for entry in keys.entries:
+        marker = entry.marker
+        pkey = entry.name
+        if isinstance(marker, Forbidden):
+            # Checked before the value is rendered: the engine never validates it,
+            # so it says nothing about what the object accepts, and a value with
+            # no OpenAPI form must not make strict mode refuse. One that matches by
+            # shape names no property; ``forbids_every_other_name`` weighs it once
+            # every key is known, since what it rejects depends on the others.
+            forbid_listed_names(
+                entry,
+                properties,
+                keys,
+                nothing=partial(_oa_nothing, version),
+                widen=_open,
+            )
+            continue
+
+        pval = _oa(
+            entry.value,
+            custom,
+            version,
+            required_default=required_default,
+            extra=extra,
+        )
+        # The wildcard shortcut below is about what the value rendered as: an
+        # ``object`` a custom serializer answered for constrains what it says.
+        wildcard = not pval and encoded_as(entry.value) is object
+        if entry.description:
+            pval["description"] = entry.description
         # User code, possibly one-shot or stateful: ask it once, read it twice.
         resolved_default = _resolve_default(marker)
         if (
@@ -510,73 +1063,127 @@ def _oa_mapping(  # noqa: PLR0913 - the mapping and each of its policies
             # A non-JSON default (a ``datetime``, say) is rendered JSON-safe, or
             # omitted when it has no representation, so the emitted document never
             # crashes ``json.dumps``.
-            default = _json_safe(resolved_default)
-            if default is not _UNREPRESENTABLE:
+            default = json_safe(resolved_default)
+            if default is not UNREPRESENTABLE:
                 pval["default"] = default
-        if facets.secret:
+        if entry.secret:
             pval["writeOnly"] = True
         if isinstance(marker, Required) and _declines(resolved_default):
             # A required key may go unfilled and then be reported missing, which
             # no keyword here can express; the document accepts its absence. An
             # optional key's absence never fails, so a decline there loses nothing.
             _open("a default that may decline to fill a required key")
-        # A raw ``Extra`` key is the catch-all for names nothing else matched; the
-        # compiler special-cases exactly that spelling as optional, whatever the
-        # schema-wide policy says. A *wrapped* one (``Required(Extra)``) resolves to
-        # the same key but follows ordinary marker rules, so the test is on the raw
-        # mapping key, not on what it resolves to.
-        demands = key is not Extra and _demands_presence(
-            marker, required_default=required_default
-        )
         # Only a concrete string key can be named in ``required``. A key that
         # matches by shape (a type, a callable) has no name to demand.
-        if demands and isinstance(pkey, str):
+        if entry.demands and entry.kind is KeyKind.NAME:
             required.append(pkey)
 
         _record_group_member(
-            marker, pkey, _GroupState(contested, abandoned, inclusive, exclusive)
+            entry,
+            _GroupState(keys.contested, keys.abandoned_groups, inclusive, exclusive),
         )
 
         if isinstance(marker, Alias):
-            # Each accepted name renders as a property (the value is the same), and
-            # a required Alias with no default demands at least one of them, an
-            # object-level constraint like a required ``Any`` key. A default fills
-            # the empty case, so a required Alias carrying one demands no name.
-            names = [str(alias_name) for alias_name in marker.input_names]
-            for alias_name in names:
-                properties[alias_name] = pval.copy()
-            if marker.required and isinstance(marker.default, Undefined):
-                constraint_groups.append(names)
-        elif (any_names := literal_any_names(pkey)) is not None:
+            _declare_alias(marker, entry.claimed, pval, properties, constraint_groups)
+        elif entry.kind is KeyKind.NAMES:
             props, any_group = _expand_any_key(
-                any_names,
+                entry.names,
                 pval,
-                required=_demands_presence(marker, required_default=required_default),
-                wildcard=value is object,
+                required=entry.demands,
+                wildcard=wildcard,
             )
-            properties.update(props)
+            # A name an alias claims is dropped before this key could match it,
+            # so it stays the open property the alias declares.
+            # A name that already has a property keeps it. A literal key is found
+            # before this key is tried, wherever it is declared, and one declared
+            # later overwrites what is written here.
+            written = {
+                name: (
+                    _open("a property for a name another key is tried for first")
+                    if name in keys.handed_elsewhere
+                    else prop
+                )
+                for name, prop in props.items()
+                if name not in keys.claimed_names and name not in properties
+            }
+            properties.update(written)
+            if isinstance(marker, Remove):
+                removed.update(written)
             # The properties stand either way; only the at-least-one rule needs
             # this key to own every name it lists.
             if any_group is not None:
-                if contested.isdisjoint(any_group):
+                if keys.contested.isdisjoint(any_group):
                     constraint_groups.append(any_group)
                 else:
                     _open("a presence rule for a name another key can also match")
-        elif isinstance(pkey, str):
+        elif entry.kind is KeyKind.NAME:
             properties[pkey] = pval
+            if isinstance(marker, Remove):
+                # A dict of its own, so the property can be told from one a later
+                # key writes, whatever a custom serializer hands back.
+                properties[pkey] = removed[pkey] = pval.copy()
+        elif entry.kind is KeyKind.NAMELESS:
+            # A non-string literal key (``1``, ``None``) never matches a property
+            # name, which is always a string, so it adds nothing to the document.
+            # Treating it as a shape key would hand its value schema to every
+            # undeclared name. A required one rejects every object, though, and
+            # the document cannot say that.
+            if entry.demands:
+                _open("a required key no property name can be")
         else:
             _record_variable_key(
-                pkey, pval, variable_keys, variable_values, demands=demands
+                pkey, pval, variable_keys, variable_values, demands=entry.demands
             )
+            if not covers_every_property_name(pkey):
+                # A universal key is no constraint. It constrains nothing, and
+                # ``Extra`` has no leaf form, so rendering it would report a
+                # widening that is not happening.
+                constraining_keys.append(entry)
+            if isinstance(marker, Remove):
+                if may_match_a_name(pkey):
+                    removing_keys.append(pkey)
+                    removing_values.append(pval)
+            else:
+                keeping_keys.append(pkey)
 
-    additional = _absorb_extra(
-        variable_values, variable_keys, additional, closed=closed
+    if forbids_every_other_name(keys, closed=closed, widen=_open):
+        # Only the ``Remove`` keys tried before it still let a name through; every
+        # other variable key is never reached. No key schema is left for
+        # ``propertyNames``: a ``Remove`` that matches every name has none, and one
+        # that does not was just reported as a widening.
+        variable_keys = removing_keys
+        variable_values = removing_values
+        keeping_keys = []
+        constraining_keys = []
+        additional = either(removing_values) if removing_values else dict(_NOTHING)
+    else:
+        additional = _absorb_extra(
+            variable_values, keeping_keys, additional, closed=closed
+        )
+    let_removed_properties_pass_on(
+        keys,
+        properties,
+        removed,
+        _undeclared_values(variable_values, keeping_keys, additional, closed=closed),
+        exact=passing_on_is_exact(variable_keys, keeping_keys, open_policy=not closed),
+        widen=_open,
+    )
+
+    # A declared property is matched ahead of the variable keys and never sees
+    # them, and an open mapping lets an unmatched key through with any value.
+    property_names = _oa_property_names(
+        variable_keys,
+        constraining_keys,
+        custom,
+        version,
+        every_name_reaches_them=closed and not properties,
     )
 
     dependent_required, group_constraints = _group_constraints(
         inclusive, exclusive, version
     )
     constraints = _ObjectConstraints(
+        property_names=property_names,
         required_any=constraint_groups,
         dependent_required=dependent_required,
         all_of=group_constraints,
@@ -586,16 +1193,55 @@ def _oa_mapping(  # noqa: PLR0913 - the mapping and each of its policies
     )
 
 
+def _declare_alias(
+    marker: Alias,
+    claimed: str | None,
+    value: dict[str, Any],
+    properties: dict[str, Any],
+    constraint_groups: list[list[str]],
+) -> None:
+    """Add the properties and the presence rule an ``Alias`` key stands for.
+
+    Each accepted name renders as a property carrying the value schema. A
+    canonical name the alias does not accept (``claimed``) is still claimed by it,
+    so the object has to let it through with any value. A required alias with no default demands
+    at least one of its names, an object-level constraint like a required ``Any``
+    key; a default fills the empty case, so with one it demands no name.
+    """
+    names = [str(alias_name) for alias_name in marker.input_names]
+    for name in names:
+        properties[name] = value.copy()
+
+    if claimed is not None:
+        properties[claimed] = {}
+
+    if marker.required and isinstance(marker.default, Undefined):
+        constraint_groups.append(names)
+
+
+def _oa_nothing(version: str) -> Any:
+    """Render the schema no value satisfies, in the version's own spelling.
+
+    OpenAPI 3.1 is JSON Schema, where ``false`` says it. OpenAPI 3.0 has no
+    boolean schemas, so there it is the negation of the empty schema.
+    """
+    if version == _V3_1:
+        return False
+    return dict(_NOTHING)
+
+
 @dataclass
 class _ObjectConstraints:
     """The object-level constraints collected while walking a mapping's keys.
 
+    ``property_names`` is the 3.1 key schema every property name must match.
     ``required_any`` is the list of at-least-one name groups (a required ``Any``
     key), combined into one ``anyOf``. ``dependent_required`` is the merged 3.1
     all-or-none map. ``all_of`` holds the remaining group constraints (3.0
     all-or-none and every ``Exclusive`` group).
     """
 
+    property_names: dict[str, Any] | None = None
     required_any: list[list[str]] = field(default_factory=list)
     dependent_required: dict[str, list[str]] = field(default_factory=dict)
     all_of: list[dict[str, Any]] = field(default_factory=list)
@@ -648,7 +1294,7 @@ class _GroupState:
     exclusive: dict[str, ExclusiveGroup]
 
 
-def _record_group_member(marker: Any, pkey: Any, state: _GroupState) -> None:
+def _record_group_member(entry: MappingKey, state: _GroupState) -> None:
     """Record a group marker's member, when its names can carry a constraint.
 
     The member is the names that satisfy it: one for a literal key, all of them for
@@ -656,11 +1302,12 @@ def _record_group_member(marker: Any, pkey: Any, state: _GroupState) -> None:
     variable key names nothing renderable, and a name another key can also match
     belongs to whichever the engine tries first, so neither takes a constraint.
     """
+    marker = entry.marker
     if not isinstance(marker, Inclusive | Exclusive):
         return
 
-    names = constraint_names(pkey)
-    if names is None:
+    names = entry.names
+    if not names:
         # A variable key matches by shape, so its group was never expressible.
         return
     if not state.contested.isdisjoint(names):
@@ -730,7 +1377,7 @@ def _expand_any_key(
 
 def _absorb_extra(
     variable_values: list[dict[str, Any]],
-    variable_keys: list[Any],
+    keeping_keys: list[Any],
     additional: Any,
     *,
     closed: bool,
@@ -749,6 +1396,10 @@ def _absorb_extra(
     ``additionalProperties: {"type": "integer"}`` would reject what the mapping
     accepts. That drop is a widening, and so an error under ``strict``.
 
+    A ``Remove`` is not among ``keeping_keys``. It passes on a value it does not
+    match, so ``{Remove(str): int}`` with ``ALLOW_EXTRA`` accepts any value under
+    any name, however universal its key is, and rendering that open loses nothing.
+
     Universality is judged by identity. ``key in (str, object)`` would ask an
     arbitrary key validator whether it equals ``str``, and a validator's ``__eq__``
     is user code that can answer anything.
@@ -756,9 +1407,14 @@ def _absorb_extra(
     if not variable_values:
         return additional
 
-    if not (closed or any(map(covers_every_property_name, variable_keys))):
-        _open("a partial variable key on an open mapping")
+    if not (closed or any(map(covers_every_property_name, keeping_keys))):
+        if keeping_keys:
+            _open("a partial variable key on an open mapping")
         return True
+
+    # The merge below forgets which value goes with which key; say so where that
+    # lets a value through under a name whose key would refuse it.
+    report_unpaired_values(variable_values, widen=_open)
 
     # An "any value" value (``object``, an un-hinted callable) folds to the open
     # ``additionalProperties``: ``{}`` and ``true`` say the same thing, and ``true``
@@ -776,6 +1432,38 @@ def _absorb_extra(
     # name is a string, so an integer-only rendering rejects most of what the
     # mapping allows. The union is the only rendering that does not narrow.
     return {"anyOf": variable_values}
+
+
+def _undeclared_values(
+    variable_values: list[dict[str, Any]],
+    keeping_keys: list[Any],
+    additional: Any,
+    *,
+    closed: bool,
+) -> Any:
+    """Return what a name the object does not declare may hold.
+
+    A ``Remove`` passes a key on to exactly that, so this is what its property
+    borrows.
+
+    That is ``additional`` once the extra-key policy is filled in: with no
+    variable key to say so, a closed mapping takes nothing and an open one
+    anything.
+
+    One case differs. ``_absorb_extra`` folds an "any object" value to an open
+    ``additionalProperties``, which is how voluptuous-openapi renders it. A
+    property that borrowed that would take a string where the mapping wants an
+    object, so here the value schemas are kept as they were rendered.
+    """
+    reaches_the_policy = not (
+        closed or any(map(covers_every_property_name, keeping_keys))
+    )
+    if additional is True and all(variable_values) and not reaches_the_policy:
+        if len(variable_values) == 1:
+            return variable_values[0]
+        return {"anyOf": variable_values}
+
+    return additional or not closed
 
 
 def _assemble_object(
@@ -796,6 +1484,12 @@ def _assemble_object(
     """
     result: dict[str, Any] = {"type": "object"}
 
+    if additional == _NOTHING:
+        # Every undeclared name meets a ``Forbidden`` key, so the object takes no
+        # name it does not declare, whatever the extra-key policy says. Both
+        # versions spell that ``false``.
+        additional, closed = False, True
+
     if properties or not additional:
         result["properties"] = properties
         # OpenAPI 3.0 requires ``required`` to be non-empty, so an empty list is
@@ -809,6 +1503,8 @@ def _assemble_object(
         # A closed mapping rejects undeclared keys; an open (REMOVE_EXTRA) one is
         # left without the keyword, accepting extra keys the way it strips them.
         result["additionalProperties"] = False
+    if constraints.property_names is not None:
+        result["propertyNames"] = constraints.property_names
     if constraints.required_any:
         result["anyOf"] = [
             {"required": list(combination)}
@@ -825,7 +1521,12 @@ def _assemble_object(
 
 
 def _oa_sequence(
-    node: Any, custom: Any, version: str, *, required_default: bool = False
+    node: Any,
+    custom: Any,
+    version: str,
+    *,
+    required_default: bool = False,
+    extra: ExtraPolicy = PREVENT_EXTRA,
 ) -> dict[str, Any]:
     """Render a sequence schema as an OpenAPI array.
 
@@ -835,8 +1536,8 @@ def _oa_sequence(
     position). An empty sequence accepts only the empty array.
     """
     items = [
-        _ensure_default(_oa(item, custom, version, required_default=required_default))
-        for item in _ordered(node)
+        _oa(item, custom, version, required_default=required_default, extra=extra)
+        for item in ordered_values(node)
     ]
     if len(items) == 1:
         return {"type": "array", "items": items[0]}
@@ -845,16 +1546,32 @@ def _oa_sequence(
     return {"type": "array", "items": {"anyOf": items}}
 
 
-def _oa_leaf(node: Any, custom: Any, version: str) -> dict[str, Any]:
+def _oa_leaf(
+    node: Any, custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
     """Render a leaf node: a validator, a literal, a type, or None."""
-    combinator = _oa_combinator(node, custom, version)
+    decoded = _oa_decoded(node, custom, version)
+    if decoded is not None:
+        return decoded
+
+    formatted = tagged_format(node)
+    if formatted is not None:
+        return formatted
+
+    combinator = _oa_combinator(node, custom, version, extra=extra)
     if combinator is not None:
         return combinator
 
     if isinstance(node, Coerce):
         node = node.type
     if isinstance(node, str | int | float | bool):
-        return {"type": _OPENAPI_TYPES[type(node)], "enum": [node]}
+        # An infinity or NaN is no JSON number: open, never emitted raw.
+        if json_safe(node) is UNREPRESENTABLE:
+            return _open("a literal with no JSON form")
+        note_cross_type_narrowing([node])
+        return _integer_stamp_noted(
+            {"type": _OPENAPI_TYPES[type(node)], "enum": [node]}, version
+        )
     if node is None:
         return _oa_null(version)
 
@@ -890,7 +1607,9 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
             node if isroutine(node) or isinstance(node, type) else node.__call__
         )
         params = list(signature(node).parameters.keys())
-    except (TypeError, NameError, ValueError):
+    except (AttributeError, TypeError, NameError, ValueError):
+        # ``get_type_hints`` reads a class's ``__mro__`` through its metaclass,
+        # which may hide it.
         return _open(f"the callable {node!r} (its signature cannot be inspected)")
 
     hint = hints.get(params[0], Any) if params else Any
@@ -906,83 +1625,125 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
         else:
             return _open(f"the callable {node!r} (its only hint is None or a TypeVar)")
 
-    return _ensure_default(_oa(hint, custom, version))
+    return _oa(hint, custom, version)
 
 
-def _oa_combinator(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
-    """Render the combinators and constraint validators, or None if not one."""
+def _oa_combinator(
+    node: Any, custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any] | None:
+    """Render the combinators and constraint validators, or None if not one.
+
+    The engine rebinds a combinator and a ``Maybe`` under the enclosing ``extra``
+    policy, so their branches render under it too. ``Msg`` and the collection
+    validators compile their contents under their own policy and do not.
+    """
     if isinstance(node, All):
-        return _oa_all(node, custom, version)
-    if isinstance(node, Clamp | Range):
-        return _oa_range(node, version)
-    if isinstance(node, Length):
-        return _oa_length_alone(node)
+        return _oa_all(node, custom, version, extra=extra)
+    bare = bare_bounds(node, partial(_oa_range, version=version))
+    if bare is not None:
+        return standalone(bare)
 
-    # Date and Time subclass Datetime, so they must be matched before it. The As*
-    # parsers are not subclasses, but describe the same string on the wire.
-    if isinstance(node, Time | AsTime):
-        return {"type": "string", "format": "time"}
-    if isinstance(node, Date | AsDate):
-        return {"type": "string", "format": "date"}
-    if isinstance(node, Datetime | AsDatetime):
-        return {"type": "string", "format": "date-time"}
+    temporal = temporal_format(node)
+    if temporal is not None:
+        return temporal
 
     if isinstance(node, FromEpoch):
         # A Unix timestamp on the wire is a number (``FromEpoch`` takes an int or a
         # fractional-second float); the datetime is internal.
         return {"type": "number"}
-    if isinstance(node, _JsonPattern):
-        # A decoded JSON Schema ``pattern``. OpenAPI ``pattern`` is an unanchored
-        # search too, so it goes back out exactly as it came in.
-        return {"pattern": node.pattern.pattern}
+
+    default = default_to_schema(node)
+    if default is not None:
+        return default
+
     if isinstance(node, Match):
-        source = node.pattern.pattern
-        # A bytes pattern has no OpenAPI form (schema strings are text), so it
-        # renders as a plain string rather than crashing on the missing ``.pattern``.
-        if isinstance(source, bytes):
+        # The same ECMA-262 dialect as JSON Schema, and an unanchored search too,
+        # so the start anchor ``Match`` implies has to be written out. ``Match``
+        # rejects anything but a string, and ``pattern`` on its own constrains only
+        # strings, so the type has to travel with it.
+        source = ecma_pattern(node.pattern, anchor=True)
+        if source is None:
+            _imprecise(f"the pattern of {node!r}")
             return {"type": "string"}
-        # ``Match`` rejects anything but a string, and ``pattern`` on its own
-        # constrains only strings, so the type has to travel with it.
+
         return {"type": "string", "pattern": source}
+
     if isinstance(node, Equal | Literal):
-        return _oa_enum([node.target if isinstance(node, Equal) else node.lit])
+        target = node.target if isinstance(node, Equal) else node.lit
+        note_cross_type_narrowing([target])
+        return _integer_stamp_noted(_oa_enum([target]), version)
     if isinstance(node, In):
-        return _oa_enum(list(node.container))
+        return _oa_in(node, version)
     if isinstance(node, NotIn):
-        enum = _oa_enum(list(node.container))
-        return {"not": enum} if enum else {}
+        return _oa_not_in(node)
     if is_one_of(node, _OPENAPI_FORMATS):
+        # A ``format`` widens (see ``string_format``), and this one has no type.
+        note_widening()
         return {"format": _OPENAPI_FORMATS[node]}
 
     if isinstance(node, Msg):
         # ``Msg`` only swaps the error message; the shape is the wrapped validator.
-        return _oa(node.validator, custom, version)
+        return hoisted_scope(partial(_oa, node.validator, custom, version), node)
     if isinstance(node, Maybe):
-        return _oa_any([None, node.validator], custom, version)
+        return _oa_maybe(node, custom, version, extra=extra)
+    if wraps_items(node):
+        return _oa_ensure_list(node, custom, version, extra=extra)
     # ``Union``/``Switch`` accept any branch (the discriminant is an optimization),
     # so they render like ``Any``, sharing its version-aware nullable handling.
     if isinstance(node, AnyValidator | UnionValidator):
-        return _oa_any(list(node.validators), custom, version)
+        return _oa_any(list(node.validators), custom, version, extra=extra)
     if isinstance(node, SomeOf):
-        return _oa_some_of(node, custom, version)
+        return _oa_some_of(node, custom, version, extra=extra)
 
     collection = _oa_collection(node, custom, version)
     if collection is not None:
         return collection
 
-    return _oa_typed(node)
+    return render_typed(node)
 
 
-def _oa_some_of(node: SomeOf, custom: Any, version: str) -> dict[str, Any]:
-    """Render a SomeOf for the counts OpenAPI can express, else an open schema.
+def _oa_some_of(
+    node: SomeOf, custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
+    r"""Render a SomeOf for the counts OpenAPI can express, else an open schema.
 
     Exactly one branch (``min == max == 1``) is ``oneOf``, at least one
     (``min == 1``, ``max`` the branch count) is ``anyOf``, and every branch
     (``min == max == count``) is ``allOf``; any other count widens to open.
+
+    ``oneOf`` is only right when every branch rendered exactly. A branch that came
+    out wider than its validator can match a value another branch matches too, and
+    ``oneOf`` would then reject a value exactly one validator accepts. Exactly one
+    then renders as ``anyOf``, which is wider and never rejects such a value. A
+    branch with a named narrowing does the same from the other side: ``enum: [1]``
+    turns ``true`` away where ``In([1])`` takes it (and a ``pattern``'s ASCII
+    ``\d`` turns ``"٣"`` away), so a second branch that takes ``true`` matches
+    alone, and ``oneOf`` accepts what the validator counted twice.
     """
-    branches = [_oa(validator, custom, version) for validator in node.validators]
+    before = inexact_renderings()
+    # Before the branches render, so the custom hook's answers on the way to a
+    # converter are kept for them.
+    converted = first_branch_converting(node)
+    branches = [
+        _oa(validator, custom, version, extra=extra) for validator in node.validators
+    ]
     count = len(branches)
+
+    chained = some_of_as_a_pipeline(
+        node, branches, extra, converted=converted, widen=_open
+    )
+    if chained is not None:
+        return chained
+
     if node.min_valid == node.max_valid == 1:
+        if count > 1 and inexact_renderings() != before:
+            # Taking the fallback is a widening of its own, whatever prompted it:
+            # ``anyOf`` passes a value two branches match. A branch that only
+            # widened quietly, a ``format`` say, refused nothing in strict mode,
+            # so this is where strict mode hears it, as in ``to_json_schema``.
+            _imprecise("an exactly-one SomeOf whose branches are not all exact")
+            return {"anyOf": branches}
+
         return {"oneOf": branches}
     if node.min_valid == 1 and node.max_valid == count:
         return {"anyOf": branches}
@@ -1001,109 +1762,393 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
     says so instead of quietly handing back a looser array.
     """
     if isinstance(node, Unique):
+        # Without an ``All`` around it nothing says what the items are (see
+        # ``_oa_all_part``).
+        _imprecise(UNIQUE_REASON)
         return {"type": "array", "uniqueItems": True}
     if isinstance(node, Contains):
         if version == _V3_1:
             return {
                 "type": "array",
-                "contains": _ensure_default(_oa(node.item, custom, version)),
+                "contains": _oa(node.item, custom, version),
             }
         _open("a Contains on OpenAPI 3.0, which has no contains keyword")
         return {"type": "array"}
     if isinstance(node, ExactSequence):
+        # An empty sequence has no position to describe, and ``prefixItems`` must
+        # hold at least one schema. On 3.1 ``items: false`` closes the array, also
+        # when a ``Length`` beside it in an ``All`` rewrites the length keywords.
+        count = len(node.validators)
+        if not count and version == _V3_1:
+            return {"type": "array", "items": False, "minItems": 0, "maxItems": 0}
         if version == _V3_1:
-            prefix = [_ensure_default(_oa(v, custom, version)) for v in node.validators]
+            prefix = _oa_positions(node.validators, custom, version)
             return {"type": "array", "prefixItems": prefix, "items": False}
         # The per-position types need prefixItems, but the length the sequence
-        # pins is plain minItems/maxItems, so that much survives. An empty
-        # sequence has no position to lose: the length says all of it.
-        count = len(node.validators)
+        # pins is plain minItems/maxItems, so that much survives.
         if count:
             _open("the per-position types of an ExactSequence on OpenAPI 3.0")
         return {"type": "array", "minItems": count, "maxItems": count}
     if isinstance(node, Duration | AsTimedelta):
-        return {"type": "string", "format": "duration"}
+        return string_format("duration")
     return None
 
 
-def _oa_typed(node: Any) -> dict[str, Any] | None:
-    """Render the network, identifier, and numeric-bound validators."""
-    for validator_type, json_format in FORMAT_BY_TYPE.items():
-        if isinstance(node, validator_type):
-            return {"type": "string", "format": json_format}
+def _oa_decoded(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
+    """Render a validator ``from_json_schema`` builds, or None if not one.
 
-    if isinstance(node, STRING_TYPES):
-        return {"type": "string"}
-    if isinstance(node, Port):
-        return {"type": "integer", "minimum": _OA_PORT_MIN, "maximum": _OA_PORT_MAX}
-    if isinstance(node, Percentage | FromPercentage):
-        return {
-            "type": "number",
-            "minimum": _OA_PERCENT_MIN,
-            "maximum": _OA_PERCENT_MAX,
-        }
-    if isinstance(node, MultipleOf):
-        return {"type": "number", "multipleOf": node.factor}
-    if isinstance(node, Base64):
-        return {"type": "string", "contentEncoding": "base64"}
+    Each re-emits the keyword it was decoded from (see ``decoded_renderer``), so
+    a document read back in goes out again with its constraints, as it does
+    through ``to_json_schema``. A recursive ``$ref`` is the one exception, and
+    opens.
+    """
+    renderer = decoded_renderer(node)
+    if renderer is None:
+        return None
 
-    # The decoder's JSON-strict numeric types re-emit their keyword, so a
-    # decoded schema round-trips.
-    if isinstance(node, _JsonNumberType):
-        return {"type": "integer" if node.integer else "number"}
-
-    return None
+    return renderer(node, _oa_dialect(custom, version))
 
 
-def _oa_all(node: All[Any], custom: Any, version: str) -> dict[str, Any]:
-    """Merge an All's parts, falling back to allOf when keys conflict."""
-    merged: dict[str, Any] = {}
-    all_of: list[dict[str, Any]] = []
-    fallback = False
+def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
+    """Say how ``to_openapi`` renders the parts of a node the decoder built.
 
+    Built per node, since a child renders with the serializer and the version of
+    the call. OpenAPI 3.0 has no ``const`` and none of the 2019-09 array
+    keywords, so it gets the one-member enum and the wider forms.
+    """
+
+    def subschema(child: Any) -> dict[str, Any]:
+        return _oa(child, custom, version)
+
+    def negated(child: Any) -> dict[str, Any]:
+        # Null is admitted here rather than in the final pass, so a child that
+        # widens doing it (3.0 spells null as a nullable object) opens the
+        # negation instead of narrowing it.
+        return cast("dict[str, Any]", _admit_null(subschema(child), version))
+
+    def positions(node: Any) -> list[dict[str, Any]]:
+        return _oa_positions(node.validators, custom, version)
+
+    def tail(node: Any) -> dict[str, Any]:
+        # The tail is a schema of its own too, like each position.
+        return _oa_positions([node.tail], custom, version)[0]
+
+    def enum(values: list[Any]) -> dict[str, Any]:
+        return _integer_stamp_noted(_oa_enum(values), version)
+
+    return DecodedDialect(
+        name=f"OpenAPI {version}",
+        modern_keywords=version == _V3_1,
+        subschema=subschema,
+        negated=negated,
+        # The wrapper compiles its contents under its own policy, so the
+        # enclosing one stops here.
+        scoped=partial(
+            _oa_all_part, custom=custom, version=version, extra=PREVENT_EXTRA
+        ),
+        positions=positions,
+        tail=tail,
+        enum=enum,
+        const=partial(_oa_const, version=version),
+        widen=_open,
+        imprecise=_imprecise,
+    )
+
+
+def _oa_positions(
+    validators: Iterable[Any], custom: Any, version: str
+) -> list[dict[str, Any]]:
+    """Render the positions of a fixed-length array, each a scope of its own.
+
+    Every position is validated as a schema in its own right, so a ``Self`` in
+    one refers to that position alone, never to a neighbour or the whole array.
+    """
+    return [
+        hoisted_scope(partial(_oa, validator, custom, version))
+        for validator in validators
+    ]
+
+
+def _oa_const(value: Any, version: str) -> dict[str, Any]:
+    """Render a decoded ``const``: itself on 3.1, a one-member enum on 3.0.
+
+    OpenAPI 3.0 has no ``const``. An enum of one value says the same, and goes
+    through ``_oa_enum`` the way an ``Equal`` does.
+    """
+    if version != _V3_1:
+        return _integer_stamp_noted(_oa_enum([value]), version)
+
+    safe = json_safe(value)
+    if safe is UNREPRESENTABLE:
+        return _open("a const value with no OpenAPI form")
+
+    return {"const": safe}
+
+
+def _listed(part: dict[str, Any], parts: list[dict[str, Any]]) -> bool:
+    """Whether an equal part of the same kind is among ``parts`` already.
+
+    The kind counts: the built-in bounds of a ``Length`` and a
+    ``custom_serializer`` answer can look alike and still render differently.
+    """
+    return any(
+        type(other) is type(part) and _json_equal(other, part) for other in parts
+    )
+
+
+def _oa_all(
+    node: All[Any],
+    custom: Any,
+    version: str,
+    *,
+    extra: ExtraPolicy,
+    chain: UniqueChain | None = None,
+) -> dict[str, Any]:
+    """Merge an All's parts, falling back to allOf when keys conflict.
+
+    ``chain`` is what the parts before this ``All`` did to the items, when it is
+    a part of another: its own parts carry on in the same chain (see
+    ``UniqueChain``).
+    """
     validators = list(node.validators)
     # A leading EnsureList says nothing on its own; what it means is the extra
     # branches below, so it is read from there rather than converted and lost.
     # The custom hook still gets first refusal: an override for that node is the
-    # caller's answer, not ours.
+    # caller's answer, not ours. A subclass with its own ``__call__`` is not read
+    # as one: it is converted like any other part, and ``_oa`` widens it.
+    # A head that describes itself as an EnsureList is read as that one.
+    first = validators[0] if validators else None
+    first_rendered = encoded_as(first)
     head = (
-        validators[0] if validators and isinstance(validators[0], EnsureList) else None
+        first
+        if isinstance(first_rendered, EnsureList)
+        and overridden_base(first_rendered) is None
+        else None
     )
     # One visit per node: ask the hook once and keep what it said, rather than
     # asking again while converting the member it claimed.
-    claimed = custom_field(head, custom) if head is not None else None
+    claimed = claimed_on_the_way(head, custom) if head is not None else None
     leading = head is not None and claimed is None
 
     rest = validators[1:] if head is not None else validators
-    for part in ([claimed] if claimed is not None else []) + [
-        _oa_all_part(validator, custom, version) for validator in rest
-    ]:
-        if not part or part in all_of or part == _OPEN_OBJECT:
+    # ``EnsureList(item)`` at the head is ``EnsureList()`` and then ``[item]``:
+    # its items run first, so they count as the first part of the pipeline.
+    items_head = first_rendered if leading and wraps_items(first_rendered) else None
+    pipeline = [items_head, *rest] if items_head is not None else rest
+    # A part after one that drops keys validates a value the document never
+    # sees, so it has no rendering against the input; it is left out.
+    cut = first_part_dropping_keys(pipeline, extra)
+    if cut is not None:
+        _open("the parts of an All after one that drops keys")
+        pipeline = pipeline[: cut + 1]
+    # The same goes for the parts after one that wraps the value in a list or
+    # drops items from it: they see the list it made, never the input.
+    reshaped = first_part_reshaping_list(pipeline, items_head=items_head is not None)
+    if reshaped is not None:
+        _open("the parts of an All after one that makes or thins out a list")
+        pipeline = pipeline[: reshaped + 1]
+    rest = pipeline[1:] if items_head is not None else pipeline
+
+    chain = chain if chain is not None else UniqueChain()
+    listed = None
+    if items_head is not None:
+        # A head read through its description renders its item with that
+        # description still in force, as rendering it in place would.
+        with describing_chain(first):
+            listed = _oa_listed_items(items_head, custom, version, extra=extra)
+        chain.follow([items_head.validator])
+        if items_head is not first:
+            chain.changed = True
+    parts = pipeline_parts(
+        rest,
+        custom,
+        render=partial(
+            _oa_all_part, custom=custom, version=version, extra=extra, chain=chain
+        ),
+        widen=_open,
+        after_a_part=head is not None or follows_a_part(node),
+        items_described=items_head is not None or claimed is not None,
+    )
+    if claimed is not None:
+        parts.insert(0, claimed)
+    if listed is not None:
+        parts.insert(0, listed)
+    # A part with its own ``__call__`` never reaches ``_oa_all_part``, and nobody
+    # knows what it hands on, so a ``Unique`` after this ``All`` has no say.
+    if any(overridden_base(encoded_as(member)) is not None for member in rest):
+        chain.changed = True
+
+    # Keywords scoped to one type stay out of the merge until it is done. The
+    # merge types bare bounds as a number and spreads bare length bounds over
+    # every sized type. Both would reject the values these keywords let pass.
+    scoped = [part for part in parts if isinstance(part, TypeScoped)]
+    unscoped = [part for part in parts if not isinstance(part, TypeScoped)]
+    rendered = _oa_merge_parts(unscoped, version, leading=leading)
+
+    # After a leading EnsureList the schema checks these on the wrapped list,
+    # while beside the alternatives it offers they would check the value as
+    # sent: a ``contains`` would let the scalar 2 pass that ``[2]`` fails. They
+    # are left out instead, which only widens.
+    if leading and scoped:
+        _imprecise("a keyword scoped to one type after a leading EnsureList")
+        return rendered
+
+    return _with_type_scoped(rendered, scoped)
+
+
+def _oa_merge_parts(
+    parts: list[dict[str, Any]], version: str, *, leading: bool
+) -> dict[str, Any]:
+    """Merge the rendered parts of an All into one schema, or an allOf on a conflict.
+
+    Agreement is judged under JSON's type model, as ``to_json_schema`` judges it:
+    ``enum: [1]`` and ``enum: [true]`` are different there, however Python
+    compares them, so they keep their own branches.
+    """
+    # A part that turns null away decides null for the whole ``All``, so the
+    # other parts no longer need to admit it. Their ``nullable`` would otherwise
+    # keep them apart under ``allOf`` below, and a decoded nullable enum
+    # (``Maybe(All(enum, type))``) would come back in a larger form every trip.
+    if any(_shuts_out_null(part) for part in parts):
+        parts = [_without_null(part) for part in parts]
+
+    # A ``dict`` part says "an object" and nothing more. Beside a part that is an
+    # object itself, that adds nothing, and its ``additionalProperties: true``
+    # would only clash with a closed mapping's. Anywhere else it is what types
+    # the merge: ``All(dict, Length(min=1))`` takes objects alone.
+    absorbs_open_object = any(
+        part.get("type") == "object" and part != _OPEN_OBJECT for part in parts
+    )
+
+    merged: dict[str, Any] = {}
+    all_of: list[dict[str, Any]] = []
+    fallback = False
+
+    for part in parts:
+        # An empty part says nothing, except a ``Range`` with only an infinite
+        # bound: it renders no keyword, yet still turns every non-number away,
+        # and ``settle_bounds`` has to see it to type the merge.
+        compares = isinstance(part, RawNumber) and part.compares
+        if (not part and not compares) or _listed(part, all_of):
             continue
-        if any(part[key] != merged[key] for key in part.keys() & merged.keys()):
+        if absorbs_open_object and part == _OPEN_OBJECT:
+            continue
+        if any(
+            not _json_equal(part[key], merged[key])
+            for key in part.keys() & merged.keys()
+        ):
             fallback = True
         all_of.append(part)
         if not fallback:
             merged.update(part)
 
-    if fallback:
-        return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
-    merged = _retarget_length(merged)
+    # ``nullable`` says "this part, or null", about the part as a whole. Merged
+    # into one schema it would speak for the other parts too, which may not take
+    # null, or leave their keywords shutting null out again. Kept apart under
+    # ``allOf``, each part admits null on its own terms.
+    if len(all_of) > 1 and any("nullable" in part for part in all_of):
+        fallback = True
 
-    # Length bounds no sized type owns after the retarget: the merge has no type
-    # at all (``All(Length(min=1))``), a union, or a type with no length
-    # (``All(int, Length(min=1))``, which nothing satisfies). Merged raw they would
-    # constrain strings only, so they keep their own typed branches and the rest
-    # of the merge intersects them.
-    bounds: dict[str, Any] = {
-        key: merged.pop(key) for key in ("minLength", "maxLength") if key in merged
-    }
-    if bounds and merged.get("type") != "string":
-        typed = _oa_length_branches(bounds)
-        sized = {"allOf": [_ensure_default(merged), typed]} if merged else typed
-        return _widen_for_ensure_list(sized, version, leading=leading)
-    merged.update(bounds)
-    return _ensure_default(_widen_for_ensure_list(merged, version, leading=leading))
+    if fallback:
+        # A bare part waits for a sibling to type it. With no merge there is no
+        # sibling, so it takes the form it has on its own.
+        all_of = [standalone(part) for part in all_of]
+        return _widen_for_ensure_list({"allOf": all_of}, version, leading=leading)
+
+    settled = drop_unfit_default(settle_bounds(merged, all_of))
+    return _widen_for_ensure_list(settled, version, leading=leading)
+
+
+def _shuts_out_null(part: dict[str, Any]) -> bool:
+    """Whether a rendered part turns null away, whatever its siblings say.
+
+    A named type other than null does, unless the part is ``nullable``.
+    """
+    part_type = part.get("type")
+    return (
+        isinstance(part_type, str)
+        and part_type != "null"
+        and part.get("nullable") is not True
+    )
+
+
+def _without_null(part: dict[str, Any]) -> dict[str, Any]:
+    """Drop what a nullable enum part does to admit null, keeping its other members.
+
+    Only for an ``All`` that turns null away elsewhere, so the part keeps every
+    value it took apart from null. An enum of null alone, or the nullable object
+    3.0 spells null with, is left taking nothing.
+
+    Any other nullable part stays as it is and keeps its own ``allOf`` branch:
+    without its flag, an open nullable object would drop out of the merge
+    altogether, and the object it asked for with it.
+    """
+    if isinstance(part, _NullOn30):
+        return dict(_NOTHING)
+
+    enum = part.get("enum")
+    if part.get("nullable") is not True or not isinstance(enum, list):
+        return part
+
+    members = [member for member in enum if member is not None]
+    if not members:
+        return dict(_NOTHING)
+
+    stripped = {key: value for key, value in part.items() if key != "nullable"}
+    stripped["enum"] = members
+    return stripped
+
+
+def _with_type_scoped(
+    rendered: dict[str, Any], scoped: list[TypeScoped]
+) -> dict[str, Any]:
+    """Add the type-scoped keywords of an All to the rest of it, once merged.
+
+    Keywords in one schema all hold at once, and these hold for their own type
+    only, so they join the rest as they are. One the rest already carries with
+    another value keeps its own ``allOf`` branch instead. The result stays
+    type-scoped, so nothing above stamps a type on the bounds it carries.
+    """
+    if not scoped:
+        return rendered
+
+    merged = TypeScoped(rendered)
+    for part in scoped:
+        if any(
+            not _json_equal(part[key], merged[key])
+            for key in part.keys() & merged.keys()
+        ):
+            branches = [branch for branch in (rendered, *scoped) if branch]
+            return TypeScoped({"allOf": branches})
+
+        merged.update(part)
+
+    return merged
+
+
+def _oa_ensure_list(
+    node: EnsureList[Any], custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
+    """Render an ``EnsureList(item)``: one item, a list of them, or null.
+
+    It accepts exactly what ``All(EnsureList(), [item])`` accepts, so it renders
+    the way that does, through the same merge.
+    """
+    listed = _oa_listed_items(node, custom, version, extra=extra)
+    return _oa_merge_parts([listed], version, leading=True)
+
+
+def _oa_listed_items(
+    node: EnsureList[Any], custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
+    """Render the list an ``EnsureList(item)`` validates: an array of the item.
+
+    The item is a schema of its own, which a ``Self`` inside it refers to, so it
+    is rendered as one scope, as a ``Maybe`` renders what it wraps. The engine
+    rebinds the item under the enclosing extra policy, so it renders under it.
+    """
+    render_item = partial(_oa, node.validator, custom, version, extra=extra)
+    return {"type": "array", "items": hoisted_scope(render_item)}
 
 
 def _widen_for_ensure_list(
@@ -1152,48 +2197,32 @@ def _widen_for_ensure_list(
     return rendered
 
 
-# A ``Length`` always renders the string-length keys, so an All that pins an
-# array or object length has to move the bounds onto the type's own keyword.
-_LENGTH_KEYS_BY_TYPE: dict[str, tuple[str, str]] = {
-    "array": ("minItems", "maxItems"),
-    "object": ("minProperties", "maxProperties"),
-}
-
-
-def _retarget_length(merged: dict[str, Any]) -> dict[str, Any]:
-    """Move a merged Length's string-length keys onto the array/object keyword."""
-    keys = _LENGTH_KEYS_BY_TYPE.get(merged.get("type", ""))
-    if keys is None:
-        return merged
-    min_key, max_key = keys
-    if "minLength" in merged:
-        merged[min_key] = merged.pop("minLength")
-    if "maxLength" in merged:
-        merged[max_key] = merged.pop("maxLength")
-    return merged
-
-
 def _oa_range(node: Clamp | Range, version: str) -> dict[str, Any]:
     """Render a Range or Clamp as OpenAPI numeric bounds (Clamp is inclusive).
 
     OpenAPI 3.0 (Draft 4) spells an exclusive bound as a boolean flag beside the
     inclusive keyword (``minimum`` plus ``exclusiveMinimum: true``); 3.1 (JSON
     Schema) uses the numeric ``exclusiveMinimum`` form. A non-numeric bound (a
-    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted.
+    ``datetime``, say) has no OpenAPI numeric keyword, so it is omitted: a
+    widening, which strict mode refuses. A ``bool`` bound becomes the number it
+    compares as.
     """
     result: dict[str, Any] = {}
     min_exclusive = isinstance(node, Range) and not node.min_included
     max_exclusive = isinstance(node, Range) and not node.max_included
-    minimum = _json_safe(node.min)
-    maximum = _json_safe(node.max)
-    if node.min is not None and isinstance(minimum, int | float):
+    minimum, maximum, lost = numeric_bounds(node.min, node.max)
+    if minimum is not None:
         result.update(
             _oa_bound("minimum", minimum, exclusive=min_exclusive, version=version)
         )
-    if node.max is not None and isinstance(maximum, int | float):
+    if maximum is not None:
         result.update(
             _oa_bound("maximum", maximum, exclusive=max_exclusive, version=version)
         )
+
+    if lost:
+        _imprecise(f"a bound with no JSON number form in {node!r}")
+
     return result
 
 
@@ -1214,63 +2243,150 @@ def _oa_bound(
     return {key: value, exclusive_key: True}
 
 
-def _oa_all_part(validator: Any, custom: Any, version: str) -> dict[str, Any]:
-    """Render one part of an All for the merge.
+def _oa_all_part(
+    validator: Any,
+    custom: Any,
+    version: str,
+    *,
+    extra: ExtraPolicy,
+    chain: UniqueChain | None = None,
+) -> dict[str, Any]:
+    """Render one part of an All for the merge, following it in the chain.
 
-    A ``Length`` goes in as raw string-length bounds: a sibling supplies the type
-    they apply to, and ``_retarget_length`` moves them onto that type's keyword.
-    On its own a ``Length`` renders one branch per sized type, which has no place
-    in a merge. A ``custom_serializer`` still gets the first say, as in ``_oa``.
+    A ``Length``, ``NonEmpty``, ``Range``, ``Clamp`` or ``MultipleOf`` goes in
+    bare: a sibling may supply the type, and ``settle_bounds`` types whatever it
+    leaves. A ``Unique`` is judged by what the parts before it did to the items (see
+    ``UniqueChain``), and a nested ``All`` carries on in the same chain, since it
+    is the same pipeline as its parts in place. A ``custom_serializer`` still
+    gets the first say, as in ``_oa``, and a described part then renders as its
+    description would in its place. A subclass with its own ``__call__`` never
+    gets here: ``pipeline_parts`` widens it.
     """
-    if isinstance(validator, Length):
-        override = custom(validator) if custom is not None else UNSUPPORTED
-        if override is UNSUPPORTED:
-            return _oa_length(validator)
-        return cast("dict[str, Any]", override)
-    return _oa(validator, custom, version)
+    chain = chain if chain is not None else UniqueChain()
+    # A description is only there when the custom hook deferred on the node.
+    description = description_of(validator)
+    if description is not None:
+        with describing(validator):
+            rendered = _oa_all_part(
+                description, custom, version, extra=extra, chain=chain
+            )
+        # The description says what the part hands on, not that it keeps the
+        # items it got, so a ``Unique`` after it has no exemption to claim.
+        chain.changed = True
+        return rendered
+
+    if not (is_bounds_validator(validator) or isinstance(validator, Unique | All)):
+        rendered = _oa(validator, custom, version, extra=extra)
+        chain.follow(validator)
+        return rendered
+
+    override = custom_field(validator, custom)
+    if override is not None:
+        return override
+
+    if isinstance(validator, All):
+        return _oa_all(validator, custom, version, extra=extra, chain=chain)
+
+    if isinstance(validator, Unique):
+        if not chain.exempts_unique(custom):
+            _imprecise(UNIQUE_REASON)
+        return {"type": "array", "uniqueItems": True}
+
+    chain.follow(validator)
+    return cast(
+        "dict[str, Any]", bare_bounds(validator, partial(_oa_range, version=version))
+    )
 
 
-def _oa_length(node: Length) -> dict[str, Any]:
-    """Render a Length as OpenAPI string-length bounds."""
-    result: dict[str, Any] = {}
-    if node.min is not None:
-        result["minLength"] = node.min
-    if node.max is not None:
-        result["maxLength"] = node.max
-    return result
+def _oa_in(node: In, version: str) -> dict[str, Any]:
+    """Render an ``In`` as an enum, unless its options widen what it accepts.
 
+    ``fold_case`` and ``space`` normalize the value and the string members before
+    comparing, so an enum of the exact members would reject a spelling the
+    validator accepts. Such an ``In`` widens to what is certain: a string when every
+    member is one, anything otherwise. Strict mode refuses the widening like any
+    other. Options that cannot matter (no string member) keep the exact enum.
 
-def _oa_length_alone(node: Length) -> dict[str, Any]:
-    """Render a Length that no sibling types: one branch per sized JSON type.
-
-    With no bounds at all ``Length`` never measures the value and passes every
-    one, numbers included, so that is the empty schema.
+    An ``In`` with no members accepts nothing. OpenAPI 3.0 wants at least one
+    member in an enum, so there it takes the version's own spelling of nothing.
     """
-    bounds = _oa_length(node)
-    if not bounds:
+    members = ordered_values(node.container)
+    if not members and version != _V3_1:
+        return cast("dict[str, Any]", _oa_nothing(version))
+
+    if not membership_normalizes_strings(node, members):
+        note_cross_type_narrowing(compared_members(node.container, members))
+        return _integer_stamp_noted(_oa_enum(members), version)
+
+    _open("an In that normalizes the case or spacing of its string members")
+    if only_string_members(members):
+        return {"type": "string"}
+
+    return {}
+
+
+def _oa_not_in(node: NotIn) -> dict[str, Any]:
+    """Render a ``NotIn`` as a ``not`` over the members a JSON value can equal.
+
+    A member whose JSON form no longer equals it (a tuple rendered as a list, say)
+    is left out: the validator accepts that list, so excluding it would reject a
+    valid value. Leaving a member out widens, which strict mode refuses.
+
+    What Python equates across types is excluded too: ``NotIn([1])`` rejects
+    ``True``, so the ``not`` lists ``true`` beside ``1`` (see
+    ``with_cross_type_twins``). A list or a dict with such a twin inside keeps
+    only its own form, which lets its twins through, and that is reported.
+
+    The enum goes under the ``not`` without a type. There a type only shrinks
+    what is excluded: ``type: integer`` would let ``1.0`` through on 3.0, which
+    does not count it as an integer, where ``NotIn([1])`` rejects it.
+    """
+    members = ordered_values(node.container)
+    excluded = members_a_json_value_can_equal(members)
+    if len(excluded) != len(members):
+        _open("a NotIn member that no JSON value equals")
+
+    # Nothing to exclude accepts everything, which is the empty schema. An empty
+    # enum under the ``not`` would say the same, and is no OpenAPI 3.0 schema.
+    if not excluded:
         return {}
-    return _oa_length_branches(bounds)
+
+    excluded, complete = with_cross_type_twins(excluded)
+    if not complete:
+        _imprecise("a NotIn member holding a value Python equates across types")
+
+    enum = _oa_enum(excluded)
+    enum.pop("type", None)
+    return {"not": enum} if enum else {}
 
 
-def _oa_length_branches(bounds: dict[str, Any]) -> dict[str, Any]:
-    """Spread string-length bounds over one typed branch per sized JSON type.
+def _oa_scalar_type(member: Any) -> str | None:
+    """Name the OpenAPI scalar type of an enum member, or ``None`` if it has none.
 
-    ``Length`` counts strings, arrays and objects alike and rejects anything with
-    no length. OpenAPI has a length keyword per type (``minLength`` is ignored on
-    anything but a string), so one untyped keyword would leave the other two
-    types unconstrained. Each sized type gets its own typed branch, with the
-    bounds on that type's keyword; a value with no length matches none of them,
-    which is what the validator does with it.
+    A subclass counts as its base, so a ``StrEnum`` member is a string and an
+    ``IntEnum`` member an integer. ``bool`` is asked before ``int``, which it
+    subclasses.
     """
-    branches: list[dict[str, Any]] = [{"type": "string", **bounds}]
-    for json_type, (min_key, max_key) in _LENGTH_KEYS_BY_TYPE.items():
-        branch: dict[str, Any] = {"type": json_type}
-        if "minLength" in bounds:
-            branch[min_key] = bounds["minLength"]
-        if "maxLength" in bounds:
-            branch[max_key] = bounds["maxLength"]
-        branches.append(branch)
-    return {"anyOf": branches}
+    for scalar, name in _OPENAPI_TYPES.items():
+        if isinstance(member, scalar):
+            return name
+
+    return None
+
+
+def _integer_stamp_noted(rendered: dict[str, Any], version: str) -> dict[str, Any]:
+    """Count an OpenAPI 3.0 ``type: integer`` beside an enum as a cross-type narrowing.
+
+    The stamp is kept for voluptuous-openapi parity, but on 3.0 ``integer`` does
+    not take ``2.0``, which ``In([2])`` does (``2 == 2.0``). That is a narrowing
+    of every integral member, not only of ``0`` and ``1``, so it is counted
+    outright, and a ``not`` or an exactly-one around it hears it. On 3.1, which is
+    JSON Schema 2020-12, ``integer`` takes ``2.0``, so nothing is turned away.
+    """
+    if version != _V3_1 and rendered.get("type") == "integer":
+        count_polarity_narrowing()
+
+    return rendered
 
 
 def _oa_enum(values: list[Any]) -> dict[str, Any]:
@@ -1284,15 +2400,15 @@ def _oa_enum(values: list[Any]) -> dict[str, Any]:
     """
     has_null = False
     cleaned: list[Any] = []
-    for value in _ordered(values):
+    for value in ordered_values(values):
         if value is None or value is _NONE_TYPE:
             has_null = True
             continue
         # An enum member with no JSON form (a ``datetime``, an ``Enum``) is
         # rendered JSON-safe. A member with no representation at all (``bytes``)
         # drops the whole enum to open rather than leak an unserializable value.
-        safe = _json_safe(value)
-        if safe is _UNREPRESENTABLE:
+        safe = json_safe(value)
+        if safe is UNREPRESENTABLE:
             # In strict mode this lossy drop is an error; otherwise keep any
             # nullability the enum still carries.
             _open("an enum member with no OpenAPI form")
@@ -1302,33 +2418,57 @@ def _oa_enum(values: list[Any]) -> dict[str, Any]:
     # OpenAPI requires enum members to be unique, so drop duplicates the container
     # may hold (``In([0, 0])``), keeping first-seen order.
     cleaned = _dedup_preserving_order(cleaned)
-    member_types = {type(member) for member in cleaned}
     result: dict[str, Any] = {}
-    if len(member_types) == 1:
-        result["type"] = _OPENAPI_TYPES.get(cleaned[0].__class__, "string")
+    # A type is only true when every member shares it. A list or a dict member has
+    # no scalar type at all, and stamping one would reject it.
+    member_types = {_oa_scalar_type(member) for member in cleaned}
+    if len(member_types) == 1 and (member_type := member_types.pop()) is not None:
+        result["type"] = member_type
     result["enum"] = [*cleaned, None] if has_null else cleaned
     if has_null:
         result["nullable"] = True
     return result
 
 
+class _NullOn30(dict[str, Any]):
+    """The nullable object ``_oa_null`` spells null with on OpenAPI 3.0.
+
+    A type of its own, so an ``All`` merge knows this part stands for null alone.
+    A ``custom_serializer`` can return the same keywords for a nullable object,
+    and that one takes every object as well, so the contents cannot tell.
+    """
+
+
 def _oa_null(version: str) -> dict[str, Any]:
-    """Render ``None`` per the OpenAPI version."""
+    """Render ``None`` per the OpenAPI version.
+
+    3.0 has no null type. Its spelling is a nullable object, which lets every
+    object through as well, so it is recorded as a widening: a ``oneOf`` around it
+    would otherwise count an object twice.
+    """
     if version == _V3_1:
         return {"type": "null"}
-    return {"type": "object", "nullable": True, "description": "Must be null"}
+
+    note_widening()
+    return _NullOn30(
+        {"type": "object", "nullable": True, "description": "Must be null"}
+    )
 
 
-def _oa_any(validators: list[Any], custom: Any, version: str) -> dict[str, Any]:
+def _oa_any(
+    validators: list[Any], custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
     """Render an Any (or Maybe), a faithful port of voluptuous-openapi's Any block.
 
     On 3.0 a top-level ``None`` becomes the ``nullable`` flag; on 3.1 it stays a
     ``{"type": "null"}`` branch. Branches are flattened, de-duplicated (treating a
     nullable and non-nullable twin as one), and same-type enums merged.
     """
+    # A branch counts as null by what it renders as, so a callable described as
+    # ``None`` is the null branch it stands for.
     nullable = False
-    if version == _V3_0 and any(v is None or v is _NONE_TYPE for v in validators):
-        validators = [v for v in validators if v is not None and v is not _NONE_TYPE]
+    if version == _V3_0 and any(_is_null(v) for v in validators):
+        validators = [v for v in validators if not _is_null(v)]
         nullable = True
 
     if not validators:
@@ -1336,15 +2476,52 @@ def _oa_any(validators: list[Any], custom: Any, version: str) -> dict[str, Any]:
         # accepted; an empty ``anyOf`` is invalid, so render the null schema.
         return _oa_null(version)
 
-    if len(validators) == 1:
-        result = _oa(validators[0], custom, version)
+    branches = [
+        _oa(validator, custom, version, extra=extra) for validator in validators
+    ]
+    return _any_of_rendered(branches, nullable=nullable)
+
+
+def _oa_maybe(
+    node: Maybe[Any], custom: Any, version: str, *, extra: ExtraPolicy
+) -> dict[str, Any]:
+    """Render a Maybe the way ``_oa_any`` renders ``Any(None, validator)``.
+
+    The wrapped validator is a schema of its own, which a ``Self`` inside it
+    refers to, so it is rendered as one scope. ``None`` is not part of it.
+    Wrapping null itself renders exactly as ``Any(None, None)`` does.
+    """
+    if _is_null(node.validator):
+        # Null or null is null alone. ``_oa_any`` says so without rendering the
+        # inner one, so a custom serializer's answer for ``None`` is not asked.
+        return _oa_any([None, node.validator], custom, version, extra=extra)
+
+    render_inner = partial(_oa, node.validator, custom, version, extra=extra)
+    if version == _V3_0:
+        # 3.0 spells the null as the ``nullable`` flag, not as a branch.
+        return _any_of_rendered([hoisted_scope(render_inner)], nullable=True)
+
+    null = _oa(None, custom, version, extra=extra)
+    return _any_of_rendered([null, hoisted_scope(render_inner)], nullable=False)
+
+
+def _is_null(node: Any) -> bool:
+    """Whether a node renders as null alone: ``None``, its type, or one described so."""
+    rendered = encoded_as(node)
+    return rendered is None or rendered is _NONE_TYPE
+
+
+def _any_of_rendered(
+    branches: list[dict[str, Any]], *, nullable: bool
+) -> dict[str, Any]:
+    """Combine rendered ``Any`` branches, flattened, de-duplicated and collapsed."""
+    if len(branches) == 1:
+        result = branches[0]
         if nullable:
             result["nullable"] = True
         return result
 
-    any_of, nested_nullable = _flatten_any(
-        [_oa(validator, custom, version) for validator in validators],
-    )
+    any_of, nested_nullable = _flatten_any(branches)
     nullable = nullable or nested_nullable
 
     return _collapse_any(_dedup_any(any_of), nullable=nullable)
@@ -1356,7 +2533,10 @@ def _flatten_any(any_of: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bo
     nullable = False
 
     for item in any_of:
-        if item.get("anyOf"):
+        # Only a branch that is nothing but an ``anyOf`` (and maybe nullable)
+        # unfolds: a keyword beside it holds for every inner branch, and would be
+        # lost once they stand on their own.
+        if item.get("anyOf") and item.keys() <= {"anyOf", "nullable"}:
             flattened.extend(item["anyOf"])
             nullable = nullable or bool(item.get("nullable"))
         else:
@@ -1368,50 +2548,72 @@ def _flatten_any(any_of: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bo
 def _dedup_preserving_order(values: list[Any]) -> list[Any]:
     """Drop duplicate enum values by equality, keeping first-seen order.
 
-    Used when a member is unhashable (an enum of lists or dicts, valid in JSON
-    Schema), where ``list(set(...))`` would raise. Enums are short, so the
-    quadratic scan does not matter.
+    The order is part of the document: a consumer that caches on it, an LLM tool
+    definition for one, must get the same bytes on every run. A set would drop the
+    duplicates too, but hands the members back in an order that changes from one
+    process to the next.
+
+    Members compare the way JSON compares them, since a JSON consumer reads the
+    enum: ``1`` and ``true`` are two members there, however Python compares
+    them, and an enum decoded from a document holds both. Each member reduces to
+    a hashable key that keeps that apart, in one pass. A member with no such key
+    falls back to comparing it with the ones kept so far.
     """
     result: list[Any] = []
+    seen: set[Any] = set()
     for value in values:
-        if value not in result:
+        try:
+            key = _unique_key(value)
+            duplicate = key in seen
+            seen.add(key)
+        except TypeError:
+            duplicate = any(_json_equal(value, kept) for kept in result)
+
+        if not duplicate:
             result.append(value)
+
     return result
 
 
 def _dedup_any(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """De-duplicate branches, unifying nullable twins and merging same-type enums."""
+    """De-duplicate branches, unifying nullable twins and merging same-type enums.
+
+    Branches compare under JSON's type model: ``enum: [1]`` and ``enum: [true]``
+    are two branches, however Python compares them.
+    """
     out: list[dict[str, Any]] = []
     for item in items:
-        if item in out:
+        if _equal_branch(item, out) is not None:
             continue
         probe = dict(item)
         if item.get("nullable"):
             probe.pop("nullable")
-            if probe in out:
-                out[out.index(probe)]["nullable"] = True
+            twin = _equal_branch(probe, out)
+            if twin is not None:
+                twin["nullable"] = True
                 continue
         probe["nullable"] = True
-        if probe in out:
+        if _equal_branch(probe, out) is not None:
             continue
         twin = _enum_twin(item, out)
         if twin is not None:
             if item.get("nullable"):
                 twin["nullable"] = True
-            combined = twin["enum"] + item["enum"]
-            try:
-                # Match voluptuous-openapi's ``list(set(...))`` for the common
-                # hashable case, so the converted output stays identical.
-                twin["enum"] = list(set(combined))
-            except TypeError:
-                # Unhashable enum members (an enum of lists or dicts) cannot go
-                # through a set; dedup by equality instead, keeping order. The
-                # oracle cannot convert these at all, so there is nothing to match.
-                twin["enum"] = _dedup_preserving_order(combined)
+            # voluptuous-openapi merges these through a set, so its member order
+            # is whatever that process hashed to. Declaration order holds the
+            # same members and is the same every time.
+            twin["enum"] = _dedup_preserving_order(twin["enum"] + item["enum"])
             continue
         out.append(item)
 
     return out
+
+
+def _equal_branch(
+    item: dict[str, Any], branches: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Return the branch that JSON-equals ``item``, or None if there is none."""
+    return next((branch for branch in branches if _json_equal(item, branch)), None)
 
 
 def _collapse_any(any_of: list[dict[str, Any]], *, nullable: bool) -> dict[str, Any]:
@@ -1434,7 +2636,7 @@ def _enum_twin(
     item: dict[str, Any],
     merged: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Find an already-merged entry that shares this item's enum type, if any.
+    """Find an already-merged entry whose enum this item's can join, if any.
 
     A *non-empty* enum is required on both sides, matching voluptuous-openapi's
     truthiness check (an empty enum, as ``In([None])`` produces, never merges).
@@ -1442,9 +2644,23 @@ def _enum_twin(
     if not item.get("enum"):
         return None
     for candidate in merged:
-        if candidate.get("enum") and candidate.get("type") == item.get("type"):
+        if candidate.get("enum") and _json_equal(
+            _beside_enum(candidate), _beside_enum(item)
+        ):
             return candidate
     return None
+
+
+def _beside_enum(branch: dict[str, Any]) -> dict[str, Any]:
+    """Everything a branch asserts next to its enum, apart from ``nullable``.
+
+    Two enum branches merge into one only when the rest agrees: under one
+    ``minimum: 2``, the ``0`` of ``enum: [0]`` would no longer pass. A
+    ``nullable`` on either side carries over to the merge, which stays exact.
+    """
+    return {
+        key: value for key, value in branch.items() if key not in ("enum", "nullable")
+    }
 
 
 def _oa_type(node: Any, version: str) -> dict[str, Any] | None:
@@ -1456,9 +2672,11 @@ def _oa_type(node: Any, version: str) -> dict[str, Any] | None:
         if node is dict:
             return dict(_OPEN_OBJECT)
         if node in (list, set, tuple):
-            return {"type": "array", "items": _ensure_default({})}
+            return {"type": "array", "items": {}}
         if issubclass(node, Enum):
-            return _oa_enum([item.value for item in node])
+            values = [item.value for item in node]
+            note_cross_type_narrowing(values)
+            return _integer_stamp_noted(_oa_enum(values), version)
         if node is _NONE_TYPE:
             return _oa_null(version)
 

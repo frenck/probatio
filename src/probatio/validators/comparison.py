@@ -6,6 +6,10 @@ import math
 import re
 import typing
 
+# Imported at runtime, not under TYPE_CHECKING: ``In`` and ``NotIn`` are public, so
+# ``get_type_hints`` on their constructors must resolve these names.
+from collections.abc import Container, Iterable  # noqa: TC003
+
 from probatio._messages import plain_strings
 from probatio.error import (
     ContainsInvalid,
@@ -32,6 +36,31 @@ _MAX_BYTE = 255
 # Geographic coordinate bounds.
 _MAX_LATITUDE = 90
 _MAX_LONGITUDE = 180
+
+
+class _SupportsAllComparisons(typing.Protocol):
+    """A bound that ``Range``, ``Clamp``, and ``Length`` order a value against.
+
+    The four ordering operators, the same contract voluptuous annotates its bounds
+    with (typeshed's ``SupportsAllComparisons``). Defined here, not imported under
+    ``TYPE_CHECKING``, so ``get_type_hints`` resolves the constructors at runtime.
+    """
+
+    def __lt__(self, other: typing.Any, /) -> bool:
+        """Whether this is less than ``other``."""
+        ...
+
+    def __le__(self, other: typing.Any, /) -> bool:
+        """Whether this is less than or equal to ``other``."""
+        ...
+
+    def __gt__(self, other: typing.Any, /) -> bool:
+        """Whether this is greater than ``other``."""
+        ...
+
+    def __ge__(self, other: typing.Any, /) -> bool:
+        """Whether this is greater than or equal to ``other``."""
+        ...
 
 
 def _sorted_for_message(container: typing.Any) -> list[typing.Any]:
@@ -157,8 +186,8 @@ class Range(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         min_included: bool = True,
         max_included: bool = True,
         msg: str | None = None,
@@ -225,8 +254,8 @@ class Clamp(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         msg: str | None = None,
     ) -> None:
         """Store the lower and upper limits."""
@@ -840,8 +869,8 @@ class Length(_SafeValidator):
 
     def __init__(
         self,
-        min: typing.Any = None,
-        max: typing.Any = None,
+        min: _SupportsAllComparisons | None = None,
+        max: _SupportsAllComparisons | None = None,
         msg: str | None = None,
     ) -> None:
         """Store the minimum and maximum allowed lengths."""
@@ -912,14 +941,17 @@ class In(_SafeValidator):
 
     def __init__(
         self,
-        container: typing.Any,
+        container: Container[typing.Any] | Iterable[typing.Any],
         msg: str | None = None,
         *,
         fold_case: bool = False,
         space: str | None = None,
     ) -> None:
         """Store the container (read as ``.container``), message, and normalization."""
-        self.container = container
+        # Kept as Any: membership needs only ``in``, but a miss lists the members, so
+        # the same object is iterated too. Narrowing the attribute to the union would
+        # make every reader prove it iterable first.
+        self.container: typing.Any = container
         self.msg = msg
         self.fold_case = fold_case
         self.space = space
@@ -946,10 +978,6 @@ class In(_SafeValidator):
         """
         return any(candidate == self._normalize(member) for member in self.container)
 
-    def _string_members(self) -> list[str]:
-        """Return the string members, the pool a 'did you mean ...?' hint matches."""
-        return [member for member in self.container if isinstance(member, str)]
-
     def __call__(self, value: typing.Any) -> typing.Any:
         """Return the (normalized) value if it is in the container, else raise."""
         # The common ``In`` has no case-folding and no space normalization, so the
@@ -966,15 +994,18 @@ class In(_SafeValidator):
 
         if not present:
             # The suggestion match is deferred to the error, so a miss inside a
-            # combinator branch that is then discarded never pays for difflib.
+            # combinator branch that is then discarded never pays for difflib. The
+            # hint matches the same list the message lists (the match skips the
+            # members that are not strings), but only when it holds a string: a
+            # pool with nothing to suggest must not count toward the hint cap.
+            values = plain_strings(_sorted_for_message(self.container))
+            has_string = any(isinstance(member, str) for member in values)
             raise InInvalid(
                 self.msg,
                 translation_key="value_one_of",
-                placeholders={
-                    "values": plain_strings(_sorted_for_message(self.container))
-                },
+                placeholders={"values": values},
                 suggest_value=value,
-                suggest_pool=self._string_members(),
+                suggest_pool=values if has_string else (),
                 suffix=self.msg is None,
             )
         return candidate
@@ -983,7 +1014,7 @@ class In(_SafeValidator):
 class NotIn(_SafeValidator):
     """Require the value to be absent from a container."""
 
-    def __init__(self, container: typing.Any, msg: str | None = None) -> None:
+    def __init__(self, container: Iterable[typing.Any], msg: str | None = None) -> None:
         """Store the disallowed container and an optional message."""
         self.container = container
         self.msg = msg

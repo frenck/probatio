@@ -8,9 +8,13 @@ schema into a specialized validator: a flat function generated for that exact
 schema, with the common per-key work unrolled and the common validators inlined.
 It is faster, and it is the same result: on a representative config schema,
 compiling takes a validation from roughly 2 µs to under 1 µs, about seven times
-faster than the same schema in voluptuous (see [Numbers](#numbers)). Compiling
-only changes speed, never what a schema accepts, rejects, or how it reports an
-error.
+faster than the same schema in voluptuous (see [Numbers](#numbers)). With pure
+validators and default factories, compiling only changes speed, never what a schema accepts, rejects, or
+how it reports an error. One with side effects can see the difference:
+the "Keep validators pure" caution under
+[What compiles](#what-compiles-and-what-does-not) and
+[the seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)
+explain how.
 
 By default this happens on its own. You do not have to do anything to get it, and in
 most cases you should not have to think about it at all. This page explains what it
@@ -127,19 +131,30 @@ inlines the validators that show up most: `Coerce` to `int`/`float`, numeric
 validated value), and `All`/`Any` chains of those. A subclass of one of these that
 overrides `__call__` is not inlined: its override always runs, compiled or not.
 
+Keys are string literals, plain `str` or a `StrEnum` member. In a plain mapping
+schema, a literal `Remove` key, an `Inclusive` group, and an `Exclusive` group
+without a default compile too, so a Home Assistant entity service schema
+(`Remove("metadata")`, `StrEnum` field names, a brightness group) runs generated.
+A dataclass compiles with plain `str` keys only.
+
 Anything it does not handle is simply left interpreted. A recursive schema (`Self`,
 a recursive JSON Schema `$ref`, or the part of a dataclass or TypedDict reached
-through a reference back to itself), an exclusive or inclusive group, a multi-element
-list (an "each item matches one of these" union), a list whose element does not
-inline, an exotic key: the schema works exactly as before, just without the speedup.
-You never lose correctness by compiling; at worst you do not gain speed.
+through a reference back to itself), an `Exclusive` group with a default, a
+`Remove` that is also required, defaulted, grouped, or matches by type, a
+dataclass with a `Remove`, a group, or a `StrEnum` key, a `str` subclass key with
+its own equality or hash, a multi-element list (an "each item matches one of
+these" union), a list whose element does not inline, an exotic key (a type, a
+validator, an `Alias`, `Forbidden`), a mapping whose `extra` is a callable
+that decides per key: the schema works exactly as before, just
+without the speedup. You never lose
+correctness by compiling; at worst you do not gain speed.
 
 This is the heart of the design. The generated function is a fast **success path
 only**. The moment anything is off (a missing required key, a type mismatch, a
 validator that raises, an unexpected key) it hands the value back to the interpreted
 engine, which produces every error, path, code, and ordering. So there is one set of
 validation semantics, not two, and the compiled path differs only by speed (with one
-caveat for side-effecting validators on a failing validation, noted below).
+caveat for side-effecting validators, noted below).
 
 :::note
 Because failures run through the interpreted engine, an error-heavy workload sees
@@ -148,13 +163,29 @@ is the one that runs in a steady system.
 :::
 
 :::caution[Keep validators pure]
-The fast path runs fields optimistically. When a validation fails, a validator or a
-`default` factory that already ran before a later field bailed runs a second time in
-the interpreted re-run. The returned value and the raised error are always identical;
-only the count of side effects differs, and only on a failing validation. So a
-validator or default factory that mutates state (a counter, a log line, an external
-call) can fire more than once for input that is then rejected. Keep them pure, which
-is the right shape for a validator regardless of compilation.
+The fast path runs fields optimistically. When it hands the value back to the
+interpreted engine, a validator or a `default` factory that already ran before that
+point runs a second time in the interpreted re-run. That happens on every failing
+validation, and on the few valid inputs the generated code does not settle itself,
+like a float for `Coerce(int)`, anywhere in the schema, nested mappings included. With
+pure validators and default factories the returned value and the raised error are always identical; only
+the number of calls differs. So a validator or default factory that mutates state (a counter, a
+log line, an external call) can fire more than once for a single validation. The
+order differs too: generated code calls the validators in schema order, the
+interpreted engine in input order. Keep them
+pure, which is the right shape for a validator regardless of compilation.
+:::
+
+:::note[Settings are read once]
+Generated code bakes in the settings of the validators it inlines (`Coerce`,
+`Range`, `Length`, `Match`, `In`) as they are when the code is generated.
+Reassigning one of those later, like `Coerce.type` or a `Range` bound, is seen
+by the regular engine, but a schema that already compiled keeps accepting what
+the old settings accepted. Only the values the generated code hands back to the
+regular engine (a failure, or a case it defers) see the new settings, so the
+result depends on which path a value takes. Treat a validator as fixed once it
+is in a schema; to change one, build a new schema. See the
+[compatibility matrix](/reference/compatibility-matrix/#intentional-deviations).
 :::
 
 ## The one time to turn it off

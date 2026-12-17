@@ -7,16 +7,30 @@ data matters more than the exact internal shape, so that is what is asserted.
 
 from __future__ import annotations
 
+import time
+from functools import partial
+from typing import Any
+
+import jsonschema
 import pytest
 
+import probatio.codecs.jsonschema._decode as decoder_module
 from probatio import (
     Invalid,
+    Maybe,
+    Msg,
     MultipleInvalid,
+    Optional,
     Schema,
+    Self,
     from_json_schema,
+    from_openapi,
     to_json_schema,
+    to_openapi,
 )
-from probatio.error import SchemaError
+from probatio.codecs._shared import _opens_a_class_on_a_bracket, compile_ecma_pattern
+from probatio.codecs.jsonschema._nodes import _JsonMultipleOf, _JsonPrefixItems
+from probatio.error import LengthInvalid, SchemaError, SequenceTypeInvalid
 from probatio.markers import Forbidden
 from probatio.validators import (
     All,
@@ -25,10 +39,13 @@ from probatio.validators import (
     ExactSequence,
     In,
     Length,
+    Match,
     MultipleOf,
     Range,
+    RequiredWith,
     Unique,
 )
+from probatio.validators import Any as AnyOf
 
 
 def test_primitive_types() -> None:
@@ -424,6 +441,167 @@ def test_multiple_of_decodes() -> None:
         schema(7)
 
 
+# Values a fractional ``multipleOf`` is probed with: multiples in decimal that
+# binary floating point gets right and wrong, near misses, integers, and the
+# values only a number type check turns away.
+_MULTIPLE_OF_PROBES: list[Any] = [
+    0,
+    1,
+    3,
+    -2,
+    0.0,
+    0.1,
+    0.2,
+    0.3,
+    0.5,
+    0.7,
+    1.1,
+    2.5,
+    0.35,
+    0.075,
+    1e-9,
+    1e20,
+    10**30,
+    True,
+    "1",
+    None,
+]
+
+
+@pytest.mark.parametrize("factor", [0.1, 0.01, 0.5, 0.25, 1.5, 0.3, 1e-7])
+@pytest.mark.parametrize("json_type", ["number", "integer", None])
+def test_fractional_multiple_of_agrees_with_the_reference(
+    factor: float, json_type: str | None
+) -> None:
+    """A fractional multipleOf accepts exactly what the reference validator does."""
+    document: dict[str, Any] = {"multipleOf": factor}
+    if json_type is not None:
+        document["type"] = json_type
+
+    _agrees_with_reference(document, _MULTIPLE_OF_PROBES)
+
+
+def test_fractional_multiple_of_is_the_decoder_check() -> None:
+    """A fractional factor gets the decoder's check, a whole one keeps MultipleOf."""
+    fractional = from_json_schema({"type": "number", "multipleOf": 0.1}).schema
+    whole = from_json_schema({"type": "number", "multipleOf": 2.0}).schema
+
+    assert isinstance(fractional, All)
+    assert isinstance(fractional.validators[-1], _JsonMultipleOf)
+    assert isinstance(whole, All)
+    assert isinstance(whole.validators[-1], MultipleOf)
+    assert whole.validators[-1].factor == 2
+
+
+@pytest.mark.parametrize("factor", [-0.5, 0.0, float("inf"), float("nan")])
+def test_a_multiple_of_at_or_below_zero_is_refused(factor: float) -> None:
+    """The keyword's factor is above zero; anything else is refused, not guessed at."""
+    with pytest.raises(SchemaError, match=r"[mM]ultipleOf"):
+        from_json_schema({"type": "number", "multipleOf": factor})
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"type": "number", "multipleOf": 0.1},
+        {"type": "integer", "multipleOf": 0.5},
+        {"multipleOf": 0.01},
+        {"type": ["number", "null"], "multipleOf": 0.25, "minimum": 1},
+    ],
+)
+def test_fractional_multiple_of_round_trips(document: dict[str, Any]) -> None:
+    """A fractional multipleOf goes back out through every encoder, and settles."""
+    schema = from_json_schema(document)
+    written = to_json_schema(schema, strict=True)
+
+    assert written["multipleOf"] if "multipleOf" in written else written["anyOf"]
+    assert to_json_schema(from_json_schema(written), strict=True) == written
+    for version in ("3.0", "3.1.0"):
+        rendered = to_openapi(schema, openapi_version=version, strict=True)
+        assert (
+            to_openapi(from_openapi(rendered), openapi_version=version, strict=True)
+            == rendered
+        )
+
+
+def test_fractional_multiple_of_settles_huge_values_exactly() -> None:
+    """A quotient too large for a float is settled on the exact values."""
+    # 0.75 is exact in binary, so a whole number is a multiple of it when three
+    # divides it.
+    three_quarters = _JsonMultipleOf(0.75)
+
+    assert three_quarters(3 * 10**400) == 3 * 10**400
+    for rejected in (10**400, float("inf"), float("nan")):
+        with pytest.raises(Invalid):
+            three_quarters(rejected)
+    for factor in (0.1, 0.3, 0.7):
+        reference = jsonschema.Draft202012Validator({"multipleOf": factor})
+        for value in (1e308, 1.7e308, 1.2345e307):
+            assert _accepts(Schema(_JsonMultipleOf(factor)), value) is (
+                reference.is_valid(value)
+            ), (factor, value)
+
+
+def test_fractional_multiple_of_takes_a_number_only() -> None:
+    """A boolean, a string or None is no number, so it is not a multiple."""
+    check = _JsonMultipleOf(0.5)
+
+    assert repr(check) == "JsonMultipleOf(0.5)"
+    for rejected in (True, "1", None, [1]):
+        with pytest.raises(Invalid) as caught:
+            check(rejected)
+        assert caught.value.translation_key == "value_multiple_of"
+
+
+def test_fractional_multiple_of_reads_the_plain_number() -> None:
+    """A subclass's own arithmetic is never what decides the answer."""
+
+    class Lying(float):
+        """A float that claims every division comes out whole."""
+
+        def __truediv__(self, other: object) -> float:
+            return 1.0
+
+    with pytest.raises(Invalid):
+        _JsonMultipleOf(0.5)(Lying(0.3))
+    assert _JsonMultipleOf(0.5)(Lying(1.5)) == 1.5
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+        "minContains",
+        "maxContains",
+    ],
+)
+def test_a_whole_float_count_reads_as_its_integer(keyword: str) -> None:
+    """JSON has one number type, so 2.0 is the count 2, and decodes as it."""
+    document = {keyword: 2.0}
+    if keyword.endswith("Contains"):
+        document["contains"] = {"type": "integer"}
+
+    rendered = to_json_schema(from_json_schema(document))
+    instances = ["a", "ab", "abc", [1], [1, 2], [1, 2, 3], {"a": 1}, {"a": 1, "b": 2}]
+    instances.append({"a": 1, "b": 2, "c": 3})
+
+    assert rendered[keyword] == 2
+    assert type(rendered[keyword]) is int
+    _agrees_with_reference(document, instances)
+
+
+@pytest.mark.parametrize("count", [2.5, -1.0, -1, True, "2", float("inf")])
+def test_a_count_that_is_no_whole_number_is_still_refused(count: object) -> None:
+    """A fraction, a negative, a boolean or a non-number is not a count."""
+    with pytest.raises(SchemaError, match="non-negative integer"):
+        from_json_schema({"type": "array", "minItems": count})
+
+
 def test_write_only_property_decodes_to_a_secret_key() -> None:
     """A writeOnly property decodes to a Secret key, so its value is redacted."""
     from probatio.humanize import humanize_error  # noqa: PLC0415
@@ -539,19 +717,106 @@ def test_non_list_prefix_items_is_a_clean_schema_error() -> None:
             "items": {"type": "integer"},
         },
         {"type": "array", "prefixItems": [{"type": "string"}], "items": True},
+        {"prefixItems": [{"type": "string"}], "items": {"type": "integer"}},
+        {
+            "type": "array",
+            "prefixItems": [{"type": "string"}],
+            "items": {"type": "integer"},
+            "minItems": 3,
+        },
+        {
+            "type": "array",
+            "prefixItems": [{"type": "string"}, {"type": "string"}],
+            "maxItems": 3,
+        },
+        {
+            "type": "array",
+            "prefixItems": [{"type": "string"}],
+            "items": {"type": "integer"},
+            "minItems": 3,
+            "maxItems": 2,
+        },
     ],
 )
-def test_prefix_items_open_tail_is_a_clean_schema_error(
+def test_prefix_items_with_a_tail_agrees_with_the_reference(
     node: dict[str, object],
 ) -> None:
-    """prefixItems with an open or typed tail is refused, not mapped to a fixed length.
+    """prefixItems with an open or typed tail accepts what the reference does."""
+    instances = [
+        [],
+        ["a"],
+        [1],
+        ["a", "b"],
+        ["a", 1],
+        ["a", 1, 2],
+        ["a", "b", 1],
+        ["a", 1, "b"],
+        ["a", "b", "c", "d"],
+        "a",
+        None,
+    ]
 
-    Only the closed form (``items: false``) maps to an ``ExactSequence``. Without it,
-    JSON Schema allows items beyond the prefix, so decoding to a fixed-length tuple
-    would wrongly reject a valid array; refuse it with a clean SchemaError instead.
-    """
-    with pytest.raises(SchemaError, match="prefixItems"):
-        from_json_schema(node)
+    _agrees_with_reference(node, instances)
+
+
+def test_prefix_items_tail_reports_a_bad_item_at_its_index() -> None:
+    """An item past the positions that fails the tail is reported at its own index."""
+    schema = from_json_schema(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "string"}],
+            "items": {"type": "integer"},
+        },
+    )
+
+    assert schema(["a", 1, 2]) == ["a", 1, 2]
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(["a", 1, "b", 3, "c"])
+    assert [error.path for error in caught.value.errors] == [[2], [4]]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"type": "array", "prefixItems": [{"type": "integer"}]},
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}],
+            "items": {"type": "string"},
+            "minItems": 2,
+            "maxItems": 4,
+        },
+    ],
+)
+def test_prefix_items_with_a_tail_round_trips(document: dict[str, Any]) -> None:
+    """A tailed prefixItems goes back out as it came in, and settles there."""
+    written = to_json_schema(from_json_schema(document))
+
+    assert written == document
+    assert to_json_schema(from_json_schema(written)) == written
+    assert to_openapi(from_json_schema(document), openapi_version="3.1.0") == document
+
+
+def test_prefix_items_with_a_tail_widens_on_openapi_30() -> None:
+    """OpenAPI 3.0 has no prefixItems, so the tail goes with the positions."""
+    schema = from_json_schema(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}],
+            "items": {"type": "string"},
+            "maxItems": 3,
+        },
+    )
+
+    assert to_openapi(schema) == {"type": "array", "maxItems": 3, "items": {}}
+    with pytest.raises(SchemaError, match=r"prefixItems and its tail on OpenAPI 3\.0"):
+        to_openapi(schema, strict=True)
+
+
+def test_prefix_items_beside_a_positional_items_list_is_refused() -> None:
+    """The draft 4 positional items list stays refused beside prefixItems too."""
+    with pytest.raises(SchemaError, match="positional list"):
+        from_json_schema({"prefixItems": [{}], "items": [{}]})
 
 
 @pytest.mark.parametrize(
@@ -710,7 +975,6 @@ def test_format_byte_decodes_to_base64() -> None:
     "node",
     [
         {"patternProperties": {"^x": {"type": "integer"}}},
-        {"dependentRequired": {"a": ["b"]}},
         {"dependentSchemas": {"a": {"type": "object"}}},
         {"if": {"type": "string"}, "then": {"minLength": 1}},
     ],
@@ -820,7 +1084,6 @@ def test_vacuous_dependent_required_adds_no_group() -> None:
     "dependent",
     [
         {"a": ["a"]},  # a self-dependency is not a group
-        {"a": ["b"], "b": ["a"], "c": ["a"]},  # asymmetric: c requires a, not back
         ["a", "b"],  # not an object
         {1: ["a"]},  # a non-string key
         {"a": "b"},  # a dependency list that is not a list
@@ -828,7 +1091,7 @@ def test_vacuous_dependent_required_adds_no_group() -> None:
     ],
 )
 def test_malformed_dependent_required_is_refused(dependent: object) -> None:
-    """A dependentRequired that is not a clean symmetric group is refused."""
+    """A dependentRequired the keyword does not allow is refused."""
     node = {
         "type": "object",
         "properties": {name: {} for name in ("a", "b", "c")},
@@ -838,15 +1101,124 @@ def test_malformed_dependent_required_is_refused(dependent: object) -> None:
         from_json_schema(node)
 
 
-def test_dependent_required_naming_an_undeclared_property_is_refused() -> None:
-    """A dependentRequired member without a declared optional property is refused."""
-    node = {
+def test_dependent_required_naming_an_undeclared_property_is_a_rule() -> None:
+    """A group with an undeclared member cannot be Inclusive, so each entry is a rule."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {"a": {}},
+            "dependentRequired": {"a": ["b"], "b": ["a"]},
+        },
+    )
+
+    assert schema({}) == {}
+    with pytest.raises(Invalid):
+        schema({"a": 1})
+
+
+def test_asymmetric_dependent_required_decodes_to_required_with() -> None:
+    """One name requiring others, and not the reverse, is a RequiredWith rule."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {"tls": {}, "cert": {}, "key": {}},
+            "dependentRequired": {"tls": ["cert", "key"]},
+        },
+    )
+
+    assert schema({}) == {}
+    assert schema({"cert": 1}) == {"cert": 1}
+    assert schema({"tls": 1, "cert": 2, "key": 3}) == {"tls": 1, "cert": 2, "key": 3}
+    with pytest.raises(Invalid):
+        schema({"tls": 1, "cert": 2})
+
+
+@pytest.mark.parametrize(
+    ("dependent", "required"),
+    [
+        ({"a": ["b"]}, []),
+        ({"a": ["b"], "b": ["a"], "c": ["a"]}, []),
+        ({"a": ["b", "b"], "c": []}, []),
+        ({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"]}, []),
+        ({"a": ["b"], "b": ["c"]}, []),
+        ({"b": ["a"], "c": ["a"], "a": ["b"]}, []),
+        ({"a": ["b"], "b": ["a"]}, ["a"]),
+    ],
+)
+def test_dependent_required_agrees_with_the_reference(
+    dependent: dict[str, list[str]], required: list[str]
+) -> None:
+    """Every dependentRequired shape accepts exactly what the reference accepts."""
+    names = "abcd"
+    document = {
         "type": "object",
-        "properties": {"a": {}},
-        "dependentRequired": {"a": ["b"], "b": ["a"]},
+        "properties": {name: {} for name in names},
+        "required": required,
+        "dependentRequired": dependent,
     }
-    with pytest.raises(SchemaError, match="not a declared optional property"):
-        from_json_schema(node)
+    # Every subset of the four names, each present with a value.
+    instances = [
+        {name: 1 for index, name in enumerate(names) if mask & (1 << index)}
+        for mask in range(16)
+    ]
+
+    _agrees_with_reference(document, instances)
+
+
+def test_a_dependent_required_rule_is_not_met_by_a_default() -> None:
+    """A default fills the output, but the rule judges the instance as it came in."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {"tls": {}, "cert": {"type": "string", "default": "x"}},
+            "dependentRequired": {"tls": ["cert"]},
+        },
+    )
+
+    assert schema({}) == {"cert": "x"}
+    with pytest.raises(Invalid):
+        schema({"tls": True})
+
+
+def test_required_with_round_trips_as_dependent_required() -> None:
+    """A RequiredWith goes out as dependentRequired and comes back the same rule."""
+    original = Schema(
+        All({"tls": bool, "cert": str, "key": str}, RequiredWith("tls", "cert", "key")),
+    )
+    instances = [{}, {"tls": True}, {"tls": True, "cert": "c"}, {"cert": "c"}]
+    instances.append({"tls": True, "cert": "c", "key": "k"})
+
+    for encode, decode in (
+        (to_json_schema, from_json_schema),
+        (partial(to_openapi, openapi_version="3.1.0"), from_openapi),
+    ):
+        written = encode(original, strict=True)
+        rebuilt = decode(written)
+
+        assert written["dependentRequired"] == {"tls": ["cert", "key"]}
+        assert encode(rebuilt, strict=True) == written
+        for instance in instances:
+            assert _accepts(rebuilt, instance) == _accepts(original, instance)
+
+
+def test_mixed_dependent_required_keeps_its_inclusive_group() -> None:
+    """An all-or-none group stays Inclusive beside a one-way rule."""
+    from probatio.markers import Inclusive  # noqa: PLC0415
+
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {name: {} for name in "abcd"},
+            "dependentRequired": {"a": ["b"], "b": ["a"], "c": ["d"]},
+        },
+    )
+
+    assert isinstance(schema.schema, All)
+    mapping = schema.schema.validators[-1].schema
+    assert sorted(key.schema for key in mapping if isinstance(key, Inclusive)) == [
+        "a",
+        "b",
+    ]
 
 
 def test_exclusive_and_inclusive_bounds_keep_the_tighter_one() -> None:
@@ -1505,6 +1877,274 @@ def test_ref_resolves_rfc6901_escapes() -> None:
         schema("x")
 
 
+@pytest.mark.parametrize(
+    ("name", "ref"),
+    [
+        ("a b", "#/$defs/a%20b"),
+        ("100%", "#/$defs/100%25"),
+        ("a/b", "#/$defs/a~1b"),
+        ("a~1b", "#/$defs/a~01b"),
+        ("naïve", "#/$defs/na%C3%AFve"),
+    ],
+)
+def test_ref_is_percent_decoded_before_it_is_unescaped(name: str, ref: str) -> None:
+    """A $ref is a URI, so its fragment is percent-decoded, then read as a pointer."""
+    document = {"$ref": ref, "$defs": {name: {"type": "integer"}}}
+
+    _agrees_with_reference(document, [5, "x", None])
+
+
+def test_a_percent_encoded_slash_separates_segments() -> None:
+    """The pointer is read after percent-decoding, so %2F is a separator."""
+    document = {
+        "$ref": "#/$defs%2Fa",
+        "$defs": {"a": {"type": "integer"}, "$defs/a": {"type": "string"}},
+    }
+
+    _agrees_with_reference(document, [5, "x"])
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"$defs": {"a b": {"type": "integer"}}, "$ref": "#/$defs/a%20b"},
+        {
+            "$defs": {"a-b": {"type": "integer"}},
+            "type": "object",
+            "properties": {"p": {"$ref": "#/$defs/a%2Db"}},
+        },
+        {
+            "$defs": {"node": {"type": "array", "items": {"$ref": "#/$defs/n%6Fde"}}},
+            "$ref": "#/$defs/node",
+        },
+    ],
+)
+def test_a_percent_encoded_reference_round_trip_settles(
+    document: dict[str, Any],
+) -> None:
+    """Written back out, a percent-encoded reference neither narrows nor drifts."""
+    schema = from_json_schema(document)
+    written = to_json_schema(schema, strict=True)
+    instances = [5, "x", None, {"p": 1}, {"p": "x"}, [], [[]], [1]]
+
+    assert to_json_schema(from_json_schema(written), strict=True) == written
+    validator = jsonschema.Draft202012Validator(written)
+    for instance in instances:
+        assert validator.is_valid(instance) == _accepts(schema, instance)
+
+
+def test_a_percent_encoded_definition_name_is_kept_as_decoded() -> None:
+    """The kept definition name is the one the pointer resolves to."""
+    written = to_json_schema(
+        from_json_schema(
+            {
+                "$defs": {"a-b": {"type": "integer"}},
+                "type": "object",
+                "properties": {"p": {"$ref": "#/$defs/a%2Db"}},
+            },
+        ),
+    )
+
+    assert written["properties"]["p"] == {"$ref": "#/$defs/a-b"}
+    assert written["$defs"] == {"a-b": {"type": "integer"}}
+
+
+def test_ref_resolves_a_plain_name_anchor() -> None:
+    """A plain-name fragment refers to the subschema declaring that $anchor."""
+    document = {
+        "$defs": {"a": {"$anchor": "x", "type": "integer"}},
+        "$ref": "#x",
+    }
+
+    _agrees_with_reference(document, [5, "x", None])
+
+
+def test_two_anchors_resolve_in_one_document() -> None:
+    """Each plain-name reference finds its own anchor."""
+    document = {
+        "$defs": {
+            "a": {"$anchor": "int", "type": "integer"},
+            "b": {"$anchor": "str", "type": "string"},
+        },
+        "type": "object",
+        "properties": {"i": {"$ref": "#int"}, "s": {"$ref": "#str"}},
+    }
+
+    _agrees_with_reference(document, [{"i": 1, "s": "x"}, {"i": "x"}, {"s": 1}])
+
+
+def test_an_anchor_can_close_a_recursive_loop() -> None:
+    """A reference by anchor to an enclosing schema ties the knot like a pointer."""
+    document = {
+        "$anchor": "node",
+        "type": "object",
+        "properties": {"next": {"$ref": "#node"}, "v": {"type": "integer"}},
+    }
+
+    _agrees_with_reference(
+        document,
+        [{}, {"v": 1}, {"next": {"next": {"v": 2}}}, {"next": {"v": "x"}}, 1],
+    )
+
+
+def test_an_anchor_under_the_root_id_resolves() -> None:
+    """The root's $id names the document, so an anchor in it still resolves."""
+    document = {
+        "$id": "https://example.com/root.json",
+        "$defs": {"a": {"items": {"$anchor": "x", "type": "string"}}},
+        "$ref": "#x",
+    }
+
+    _agrees_with_reference(document, [5, "x"])
+
+
+def test_a_dynamic_anchor_is_a_plain_name_for_a_ref() -> None:
+    """A plain $ref may name a $dynamicAnchor, which declares the name too."""
+    document = {
+        "type": "array",
+        "items": {"$ref": "#items"},
+        "$defs": {
+            "foo": {"$dynamicAnchor": "items", "$anchor": "items", "type": "string"},
+        },
+    }
+
+    _agrees_with_reference(document, [["a"], [1], []])
+
+
+def test_an_anchor_in_data_declares_nothing() -> None:
+    """A const, enum, default or example holding $anchor is data, not a schema."""
+    document = {
+        "$defs": {
+            "a": {"$anchor": "x", "type": "integer"},
+            "b": {"const": {"$anchor": "x"}, "default": {"$anchor": "x"}},
+        },
+        "$ref": "#x",
+    }
+
+    _agrees_with_reference(document, [5, "x"])
+
+
+def test_an_anchor_under_a_property_named_like_a_keyword_resolves() -> None:
+    """A property called default or $id is a schema, so its anchor resolves."""
+    document = {
+        "type": "object",
+        "properties": {
+            "$id": {"type": "string"},
+            "default": {"$anchor": "x", "type": "integer"},
+        },
+        "additionalProperties": {"$ref": "#x"},
+    }
+
+    _agrees_with_reference(document, [{"default": 1, "other": 2}, {"other": "x"}])
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ({"$defs": {"a": {"type": "integer"}}, "$ref": "#x"}, "names no '\\$anchor'"),
+        (
+            {
+                "$defs": {"a": {"$anchor": "x"}, "b": {"$anchor": "x"}},
+                "$ref": "#x",
+            },
+            "more than once",
+        ),
+        (
+            {
+                "$defs": {
+                    "a": {
+                        "$id": "https://example.com/a.json",
+                        "$defs": {"b": {"$anchor": "x", "type": "integer"}},
+                    },
+                },
+                "$ref": "#x",
+            },
+            "nested '\\$id'",
+        ),
+        (
+            {
+                "$defs": {
+                    "a": {"$id": "other.json", "$anchor": "x", "type": "integer"},
+                },
+                "$ref": "#x",
+            },
+            "nested '\\$id'",
+        ),
+        (
+            {
+                "$defs": {"a": {"$id": "#legacy", "items": {"$anchor": "x"}}},
+                "$ref": "#x",
+            },
+            "nested '\\$id'",
+        ),
+        (
+            {
+                "$defs": {"a": {"$anchor": "x", "type": "integer"}},
+                "x-metadata": {"$anchor": "x"},
+                "$ref": "#x",
+            },
+            "more than once",
+        ),
+        (
+            {
+                "$defs": {"a": {"$anchor": "x", "type": "integer"}},
+                "type": "object",
+                "properties": {"p": {"$id": "child.json", "$ref": "#x"}},
+            },
+            "from under a nested '\\$id'",
+        ),
+    ],
+)
+def test_an_anchor_that_cannot_be_resolved_is_refused(
+    document: dict[str, Any], message: str
+) -> None:
+    """A missing, repeated, or embedded anchor is refused rather than guessed at."""
+    with pytest.raises(SchemaError, match=message):
+        from_json_schema(document)
+
+
+def test_an_anchor_under_a_component_named_like_a_keyword_resolves() -> None:
+    """An OpenAPI component called default is a schema, so its anchor resolves."""
+    document = {
+        "components": {
+            "schemas": {"default": {"$anchor": "item", "type": "integer"}},
+            "parameters": {"p": {"schema": {"$anchor": "other", "type": "string"}}},
+        },
+        "type": "array",
+        "items": {"$ref": "#item"},
+    }
+
+    assert from_json_schema(document)([1, 2]) == [1, 2]
+    with pytest.raises(Invalid):
+        from_json_schema(document)(["x"])
+
+
+def test_a_shared_reference_under_a_nested_id_is_still_refused() -> None:
+    """One $ref dict used inside and outside a nested $id is refused, whichever is walked first."""
+    shared = {"$ref": "#x"}
+    for properties in (
+        {"a": shared, "b": {"$id": "child.json", "items": shared}},
+        {"b": {"$id": "child.json", "items": shared}, "a": shared},
+    ):
+        document = {
+            "$defs": {"d": {"$anchor": "x", "type": "integer"}},
+            "type": "object",
+            "properties": properties,
+        }
+        with pytest.raises(SchemaError, match="from under a nested"):
+            from_json_schema(document)
+
+
+def test_the_anchor_index_survives_a_cyclic_document() -> None:
+    """A Python document that holds itself is walked once per container."""
+    document: dict[str, Any] = {"$defs": {"a": {"$anchor": "x", "type": "integer"}}}
+    document["$defs"]["loop"] = document
+    document["$defs"]["list"] = [document]
+    document["$ref"] = "#x"
+
+    assert from_json_schema(document)(5) == 5
+
+
 def test_draft4_exclusive_minimum_false_keeps_the_inclusive_bound() -> None:
     """Draft-4 exclusiveMinimum: false leaves minimum inclusive."""
     schema = from_json_schema(
@@ -1524,18 +2164,15 @@ def test_min_contains_zero_makes_contains_vacuous() -> None:
     assert schema([1, 2]) == [1, 2]
 
 
-def test_property_default_is_validated_after_it_is_applied() -> None:
-    """A default that violates its own subschema fails validation (voluptuous parity).
+def test_property_default_that_violates_its_subschema_is_not_applied() -> None:
+    """A default its own subschema rejects is left out, so an absent key stays valid.
 
-    JSON Schema treats default as annotation-only; probatio applies it and then
-    validates, a deliberate deviation, so a default that breaks its subschema is
-    rejected rather than silently emitted.
+    JSON Schema treats default as an annotation: it never makes an instance invalid.
     """
     schema = from_json_schema(
         {"type": "object", "properties": {"a": {"type": "integer", "default": "oops"}}},
     )
-    with pytest.raises(MultipleInvalid):
-        schema({})
+    assert schema({}) == {}
 
 
 def test_property_names_constrains_undeclared_keys() -> None:
@@ -1871,3 +2508,1620 @@ def test_pattern_round_trips_unanchored() -> None:
     encoded = to_json_schema(from_json_schema({"type": "string", "pattern": "x"}))
     again = from_json_schema(encoded)
     assert again("ax") == "ax"
+
+
+# What ECMA-262 (no ``u`` flag) matches, one BMP code unit at a time, as node 22
+# measured it: ASCII digits and word characters, its own whitespace (with the
+# byte order mark, without Python's ``\x1c``-``\x1f`` and ``\x85``), and a ``.``
+# that stops at every line terminator.
+_ECMA_DIGITS = frozenset(range(0x30, 0x3A))
+_ECMA_WORD = _ECMA_DIGITS | set(range(0x41, 0x5B)) | {0x5F} | set(range(0x61, 0x7B))
+_ECMA_WHITESPACE = frozenset(
+    [
+        *range(0x09, 0x0E),
+        0x20,
+        0xA0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        0xFEFF,
+    ]
+)
+_BMP = frozenset(range(0x10000))
+_ECMA_DOT = _BMP - {0x0A, 0x0D, 0x2028, 0x2029}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(r"\d", _ECMA_DIGITS, id="digit"),
+        pytest.param(r"\D", _BMP - _ECMA_DIGITS, id="non_digit"),
+        pytest.param(r"\w", _ECMA_WORD, id="word"),
+        pytest.param(r"\W", _BMP - _ECMA_WORD, id="non_word"),
+        pytest.param(r"\s", _ECMA_WHITESPACE, id="space"),
+        pytest.param(r"\S", _BMP - _ECMA_WHITESPACE, id="non_space"),
+        pytest.param(r"[^\d]", _BMP - _ECMA_DIGITS, id="negated_digit_class"),
+        pytest.param(r"[\D]", _BMP - _ECMA_DIGITS, id="non_digit_class"),
+        pytest.param(r"[^\w]", _BMP - _ECMA_WORD, id="negated_word_class"),
+        pytest.param(r"[\s]", _ECMA_WHITESPACE, id="space_class"),
+        pytest.param(r"[^\s]", _BMP - _ECMA_WHITESPACE, id="negated_space_class"),
+        pytest.param(r"[\S]", _BMP - _ECMA_WHITESPACE, id="non_space_class"),
+        pytest.param(r"[^\S]", _ECMA_WHITESPACE, id="negated_non_space_class"),
+        pytest.param(r"[\s\S]", _BMP, id="anything"),
+        pytest.param(r"[^\s\S]", frozenset(), id="nothing"),
+        pytest.param(r"[\d\S]", _BMP - _ECMA_WHITESPACE, id="digit_or_non_space"),
+        pytest.param(r"[^a\S]", _ECMA_WHITESPACE, id="space_but_not_a"),
+        pytest.param(r"[^^\S]", _ECMA_WHITESPACE, id="space_but_not_a_caret"),
+        pytest.param(r"[\b]", frozenset({0x08}), id="backspace"),
+        pytest.param(r".", _ECMA_DOT, id="dot"),
+        pytest.param(r".\b", _ECMA_WORD, id="boundary_after"),
+        pytest.param(r".\B", _ECMA_DOT - _ECMA_WORD, id="no_boundary_after"),
+    ],
+)
+def test_a_decoded_pattern_reads_its_escapes_the_ecma_way(
+    source: str, expected: frozenset[int]
+) -> None:
+    """Over every BMP character, a decoded escape matches what ECMA-262 matches."""
+    compiled = compile_ecma_pattern(f"^(?:{source})$")
+
+    matched = {point for point in _BMP if compiled.search(chr(point))}
+
+    assert matched == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "accepted", "rejected"),
+    [
+        pytest.param(r"^\d+$", "12", "\N{ARABIC-INDIC DIGIT THREE}", id="digit"),
+        pytest.param(r"^\w+$", "a_1", "\N{LATIN SMALL LETTER E WITH ACUTE}", id="word"),
+        pytest.param(r"^\s$", "\N{ZERO WIDTH NO-BREAK SPACE}", "\x1c", id="space"),
+        pytest.param(r"^a\b", "a\N{ARABIC-INDIC DIGIT THREE}", "a1", id="boundary"),
+        pytest.param(r"^a.b$", "a b", "a\rb", id="dot"),
+        pytest.param(r"^a$", "a", "a\n", id="dollar"),
+    ],
+)
+def test_a_decoded_pattern_matches_what_every_json_schema_validator_does(
+    pattern: str, accepted: str, rejected: str
+) -> None:
+    r"""A decoded ``\d`` turns ``"٣"`` away, as the ECMA ``pattern`` it came from does."""
+    for decode in (from_json_schema, from_openapi):
+        schema = decode({"type": "string", "pattern": pattern})
+
+        assert schema(accepted) == accepted
+        with pytest.raises(Invalid):
+            schema(rejected)
+
+
+def test_a_decoded_not_pattern_lets_a_unicode_digit_through() -> None:
+    r"""ECMA's ``\d`` misses ``"٣"``, so a ``not`` around it accepts ``"٣"``."""
+    schema = from_json_schema({"not": {"type": "string", "pattern": r"^\d+$"}})
+
+    assert schema("\N{ARABIC-INDIC DIGIT THREE}") == "\N{ARABIC-INDIC DIGIT THREE}"
+    with pytest.raises(Invalid):
+        schema("12")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^\d+$",
+        r"[\s\S]",
+        r"^\D.$",
+        r"[^a\S]\b",
+        r"^[a-z-\s]+$",
+        r"^[a-z-\S]+$",
+        r"^[\]]$",
+    ],
+)
+def test_a_decoded_ecma_pattern_goes_back_out_as_written(pattern: str) -> None:
+    """The decoder reads ECMA escapes its own way, but encodes the source unchanged."""
+    document = {"type": "string", "pattern": pattern}
+
+    assert to_json_schema(from_json_schema(document), strict=True) == document
+    assert to_openapi(from_openapi(document), strict=True) == document
+
+
+def test_a_decoded_python_only_pattern_does_not_go_back_out() -> None:
+    """A decoded ``(?i)`` loads, but no ECMA consumer could compile it as written."""
+    document = {"type": "string", "pattern": "(?i)a"}
+
+    assert to_json_schema(from_json_schema(document)) == {"type": "string"}
+    assert to_openapi(from_openapi(document)) == {"type": "string"}
+    with pytest.raises(SchemaError):
+        to_json_schema(from_json_schema(document), strict=True)
+    with pytest.raises(SchemaError):
+        to_openapi(from_openapi(document), strict=True)
+
+
+@pytest.mark.parametrize("source", ["[]a]", "[^]", "a[]"])
+def test_a_class_opening_on_a_bracket_is_found(source: str) -> None:
+    """A class that opens on ``]`` is found, wherever it stands."""
+    assert _opens_a_class_on_a_bracket(source)
+
+
+@pytest.mark.parametrize("source", ["[[]]", "[a[]", r"[\]]", r"\[]"])
+def test_a_bracket_inside_a_class_is_not_an_opening(source: str) -> None:
+    """``[]`` inside a class (a member ``[``, then the close) is not an opening."""
+    assert not _opens_a_class_on_a_bracket(source)
+
+
+def test_a_decoded_octal_escape_keeps_its_length_beside_non_space() -> None:
+    r"""``[\0\S11]`` is NUL, non-space, ``1``: never ``\011``, a tab."""
+    schema = from_json_schema({"type": "string", "pattern": r"^[\0\S11]$"})
+
+    assert schema("\x00") == "\x00"
+    assert schema("1") == "1"
+    with pytest.raises(Invalid):
+        schema("\t")
+
+
+def test_a_decoded_unicode_digit_range_beside_non_space_stays_a_range() -> None:
+    """A Unicode digit range after ``\\S`` stays a range; a no-break space is not in it."""
+    schema = from_json_schema({"type": "string", "pattern": "^[\\S\u0663-\u0665]$"})
+
+    assert schema("\u0664") == "\u0664"
+    with pytest.raises(Invalid):
+        schema("\xa0")
+
+
+def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
+    r"""ECMA's ``\B`` matches ``""``, which Python's only does from 3.14 on."""
+    schema = from_json_schema({"type": "string", "pattern": r"^\B$"})
+
+    assert schema("") == ""
+    with pytest.raises(Invalid):
+        schema("a")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param("(?u)a", id="unicode_flag_beside_ascii"),
+        pytest.param("a[bc", id="unterminated_class"),
+        pytest.param("[]a]", id="empty_class"),
+        pytest.param("[^]", id="any_character_class"),
+        pytest.param(r"[\x00-\s]", id="range_ending_on_whitespace"),
+        pytest.param(r"[\s-z]", id="range_starting_on_whitespace"),
+        pytest.param(r"[\x00-\Sz]", id="range_ending_on_non_whitespace"),
+        pytest.param("a)", id="unbalanced_group"),
+    ],
+)
+def test_a_pattern_python_cannot_read_the_ecma_way_is_refused(pattern: str) -> None:
+    """A pattern that does not compile once read the ECMA way is refused."""
+    with pytest.raises(SchemaError, match="not a valid regular expression"):
+        from_json_schema({"type": "string", "pattern": pattern})
+
+
+@pytest.mark.parametrize("pattern", [r"^[a\S]+$", r"^[ a\S]+$"])
+def test_a_class_with_a_non_space_does_not_backtrack(pattern: str) -> None:
+    r"""A decoded ``[a\S]+`` fails fast: its split branches never take one character."""
+    schema = from_json_schema({"type": "string", "pattern": pattern})
+
+    # Two branches that both took ``a`` would try 2**40 ways before giving up.
+    started = time.perf_counter()
+    with pytest.raises(Invalid):
+        schema("a" * 40 + "\x00\t")
+    assert time.perf_counter() - started < 1
+
+
+def _agrees_with_reference(document: dict[str, Any], instances: list[Any]) -> None:
+    """Assert the decoder and the reference validator accept the same instances."""
+    schema = from_json_schema(document)
+    reference = jsonschema.Draft202012Validator(document)
+
+    for instance in instances:
+        try:
+            schema(instance)
+            accepted = True
+        except Invalid:
+            accepted = False
+
+        assert accepted is reference.is_valid(instance), (document, instance)
+
+
+_ARRAYS: list[Any] = [
+    [],
+    [1],
+    [1, 2],
+    [1, 1],
+    [1, 2, 3],
+    [1, "a"],
+    ["a"],
+    [5],
+    [5, 5],
+    [1, 5],
+    [1.0, 1],
+    [True, 1],
+    "a",
+    1,
+    None,
+    {},
+]
+_CLOSED_PAIR = {
+    "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+    "items": False,
+}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"minItems": 1},
+        {"minItems": 2},
+        {"minItems": 3},
+        {"maxItems": 0},
+        {"maxItems": 1},
+        {"maxItems": 2},
+        {"maxItems": 5},
+        {"minItems": 1, "maxItems": 1},
+        {"minItems": 2, "maxItems": 1},
+        {"uniqueItems": True},
+        {"uniqueItems": False},
+        {"contains": {"const": 5}},
+        {"contains": {"const": 5}, "minContains": 0},
+        {"contains": {"const": 5}, "minContains": 2},
+        {"contains": {"const": 5}, "maxContains": 1},
+        {"contains": {"type": "integer"}, "minContains": 2, "maxContains": 2},
+        {"minItems": 1, "uniqueItems": True, "contains": {"const": 5}},
+    ],
+)
+@pytest.mark.parametrize("typed", [True, False])
+def test_closed_prefix_items_matches_the_reference(
+    extra: dict[str, Any],
+    *,
+    typed: bool,
+) -> None:
+    """A closed prefixItems with any array keyword accepts what the document does."""
+    document = {**({"type": "array"} if typed else {}), **_CLOSED_PAIR, **extra}
+
+    _agrees_with_reference(document, _ARRAYS)
+
+
+@pytest.mark.parametrize(
+    "context",
+    ["items", "anyOf", "oneOf", "allOf", "not", "properties"],
+)
+def test_closed_prefix_items_matches_the_reference_when_nested(context: str) -> None:
+    """The prefix rule holds under each combinator, in items and in properties."""
+    inner = {"type": "array", **_CLOSED_PAIR, "maxItems": 1}
+    document: dict[str, Any] = {
+        "items": {"items": inner},
+        "anyOf": {"anyOf": [inner, {"const": "zzz"}]},
+        "oneOf": {"oneOf": [inner, {"const": "zzz"}]},
+        "allOf": {"allOf": [inner]},
+        "not": {"not": inner},
+        "properties": {
+            "type": "object",
+            "properties": {"p": inner},
+            "additionalProperties": True,
+        },
+    }[context]
+    instances = [
+        *_ARRAYS,
+        "zzz",
+        *([value] for value in _ARRAYS),
+        *({"p": value} for value in _ARRAYS),
+    ]
+
+    _agrees_with_reference(document, instances)
+
+
+def test_closed_prefix_items_accepts_a_shorter_array() -> None:
+    """prefixItems validates the positions present; only minItems makes them mandatory."""
+    schema = from_json_schema(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}, {"type": "string"}],
+            "items": False,
+        },
+    )
+
+    assert schema([]) == []
+    assert schema([1]) == [1]
+    assert schema([1, "a"]) == [1, "a"]
+    with pytest.raises(Invalid):
+        schema([1, "a", 2])
+    with pytest.raises(Invalid):
+        schema(["a"])
+
+
+def test_closed_prefix_items_reports_the_path_of_a_bad_position() -> None:
+    """An element that breaks its position schema is reported at its index."""
+    schema = from_json_schema(
+        {"type": "array", "prefixItems": [{"type": "integer"}], "items": False},
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(["a"])
+
+    assert caught.value.errors[0].path == [0]
+
+
+def test_prefix_items_pinned_to_its_length_is_an_exact_sequence() -> None:
+    """minItems and maxItems both equal to the position count keep the ExactSequence."""
+    document = {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}, {"type": "string"}],
+        "items": False,
+        "minItems": 2,
+        "maxItems": 2,
+    }
+
+    schema = from_json_schema(document)
+
+    assert isinstance(schema.schema, ExactSequence)
+    with pytest.raises(Invalid):
+        schema([1])
+
+
+def test_exact_sequence_round_trips_through_the_decoder() -> None:
+    """to_json_schema then from_json_schema gives an ExactSequence and the same document."""
+    document = to_json_schema(Schema(ExactSequence([int, str])))
+
+    decoded = from_json_schema(document)
+
+    assert isinstance(decoded.schema, ExactSequence)
+    assert to_json_schema(decoded) == document
+    assert decoded([1, "a"]) == [1, "a"]
+    for rejected in ([], [1], [1, "a", 2], ["a", 1]):
+        with pytest.raises(Invalid):
+            decoded(rejected)
+
+
+def test_empty_prefix_items_only_accepts_the_empty_array() -> None:
+    """An empty closed prefix has no position, so only [] is valid."""
+    document = {"type": "array", "prefixItems": [], "items": False}
+
+    _agrees_with_reference(document, _ARRAYS)
+
+
+def test_prefix_items_min_items_beyond_the_positions_accepts_no_array() -> None:
+    """minItems above the number of positions can never be met under items: false."""
+    document = {**_CLOSED_PAIR, "type": "array", "minItems": 3}
+
+    _agrees_with_reference(document, _ARRAYS)
+
+
+def test_typeless_prefix_items_passes_a_non_array_through() -> None:
+    """Array keywords only apply to arrays, so a value of another type is valid."""
+    schema = from_json_schema(_CLOSED_PAIR)
+
+    assert schema("text") == "text"
+    assert schema(None) is None
+    assert schema([1]) == [1]
+    with pytest.raises(Invalid):
+        schema([1, 2, 3])
+
+
+@pytest.mark.parametrize("key", ["minItems", "maxItems"])
+def test_prefix_items_refuses_a_malformed_bound(key: str) -> None:
+    """A negative bound beside prefixItems is refused like it is on a plain array."""
+    with pytest.raises(SchemaError, match=key):
+        from_json_schema({**_CLOSED_PAIR, "type": "array", key: -1})
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"const": "a", "enum": ["b", "c"]},
+        {"const": "a", "enum": ["a", "b"]},
+        {"const": "a", "enum": ["a"], "minLength": 2},
+        {"const": "a", "enum": ["a"], "type": "string"},
+        {"const": "a", "enum": ["a"], "type": "integer"},
+        {"const": 1, "enum": [1.0]},
+        {"const": 1, "enum": [True]},
+        {"const": True, "enum": [1]},
+        {"const": True, "enum": [True, False]},
+        {"const": 1.0, "enum": [1, 2]},
+        {"const": [1], "enum": [[1], [2]]},
+        {"const": [1], "enum": [[True]]},
+        {"const": None, "enum": [None]},
+        {"const": None, "enum": ["a"]},
+        {"const": "a"},
+        {"enum": ["a", "b"]},
+        {"const": 1},
+        {"enum": [1, "a"]},
+    ],
+)
+def test_const_and_enum_are_both_honored(document: dict[str, Any]) -> None:
+    """A value has to satisfy const and enum together, with JSON-strict equality."""
+    instances = [
+        "a",
+        "b",
+        "c",
+        "ab",
+        1,
+        1.0,
+        2,
+        True,
+        False,
+        None,
+        [1],
+        [True],
+        [2],
+        {},
+    ]
+
+    _agrees_with_reference(document, instances)
+
+
+@pytest.mark.parametrize("context", ["items", "anyOf", "not", "properties"])
+def test_const_and_enum_are_both_honored_when_nested(context: str) -> None:
+    """The const plus enum conjunction holds under combinators and in properties."""
+    inner = {"const": "a", "enum": ["b", "c"]}
+    document: dict[str, Any] = {
+        "items": {"type": "array", "items": inner},
+        "anyOf": {"anyOf": [inner, {"const": "d"}]},
+        "not": {"not": inner},
+        "properties": {
+            "type": "object",
+            "properties": {"p": inner},
+            "additionalProperties": True,
+        },
+    }[context]
+    instances = ["a", "b", "d", [], ["a"], ["b"], {"p": "a"}, {"p": "b"}, {}]
+
+    _agrees_with_reference(document, instances)
+
+
+def test_a_property_named_enum_is_not_the_keyword() -> None:
+    """Property names that spell keywords stay properties."""
+    document = {
+        "type": "object",
+        "additionalProperties": True,
+        "properties": {
+            "const": {"type": "string"},
+            "enum": {"type": "integer"},
+            "prefixItems": {"type": "string"},
+        },
+    }
+
+    _agrees_with_reference(
+        document,
+        [
+            {},
+            {"const": "a"},
+            {"const": 1},
+            {"enum": 1},
+            {"enum": "a"},
+            {"prefixItems": "a"},
+            {"prefixItems": [1]},
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "prop",
+    [
+        {"type": "integer", "default": "x"},
+        {"type": "integer", "default": None},
+        {"type": "integer", "default": 1.5},
+        {"type": "string", "default": 1},
+        {"type": ["integer", "null"], "default": "x"},
+        {"type": "boolean", "default": 1},
+        {"type": "array", "minItems": 1, "default": []},
+        {"default": 1},
+        {"type": "integer", "default": 1},
+        {"type": "string", "default": "x"},
+        {"type": ["integer", "null"], "default": None},
+        {"type": "null", "default": None},
+    ],
+)
+@pytest.mark.parametrize("required", [False, True])
+def test_a_default_never_rejects_an_absent_key(
+    prop: dict[str, Any],
+    *,
+    required: bool,
+) -> None:
+    """default is an annotation, so an absent key is valid exactly when the document says."""
+    document: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": True,
+        "properties": {"n": prop},
+        **({"required": ["n"]} if required else {}),
+    }
+    instances = [{}, {"n": 1}, {"n": "x"}, {"n": None}, {"n": 1.5}, {"n": []}]
+
+    _agrees_with_reference(document, instances)
+
+
+def test_an_invalid_default_is_not_filled_in() -> None:
+    """A default the property rejects is dropped, so it never lands in the output."""
+    schema = from_json_schema(
+        {"type": "object", "properties": {"n": {"type": "integer", "default": None}}},
+    )
+
+    assert schema({}) == {}
+    assert schema({"n": 3}) == {"n": 3}
+    with pytest.raises(Invalid):
+        schema({"n": None})
+
+
+def test_a_valid_default_is_still_filled_in() -> None:
+    """A default the property accepts keeps filling an absent key."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "default": 3},
+                "tags": {"type": "array", "items": {"type": "string"}, "default": []},
+                "m": {"type": ["integer", "null"], "default": None},
+            },
+        },
+    )
+
+    assert schema({}) == {"n": 3, "tags": [], "m": None}
+    assert schema({"n": 4}) == {"n": 4, "tags": [], "m": None}
+
+
+def test_a_default_beside_a_recursive_reference_never_rejects_an_absent_key() -> None:
+    """A default that cannot be checked yet is left out rather than risked."""
+    document = {
+        "type": "object",
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#/$defs/node", "default": "bad"}},
+            },
+        },
+        "properties": {"root": {"$ref": "#/$defs/node"}},
+    }
+
+    schema = from_json_schema(document)
+
+    assert schema({}) == {}
+    assert schema({"root": {}}) == {"root": {}}
+    assert schema({"root": {"next": {}}}) == {"root": {"next": {}}}
+
+
+def test_a_default_on_a_property_named_like_a_keyword_is_still_checked() -> None:
+    """A property called default or enum carries its own default like any other."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "default": {"type": "integer", "default": "x"},
+                "enum": {"type": "integer", "default": 2},
+            },
+        },
+    )
+
+    assert schema({}) == {"enum": 2}
+
+
+def _prefix_document(
+    count: int,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a closed prefixItems document with ``count`` integer positions."""
+    return {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}] * count,
+        "items": False,
+        **extra,
+    }
+
+
+def _as_prefix_validator(document: dict[str, Any]) -> _JsonPrefixItems:
+    """Decode a document that must come out as the internal prefix validator."""
+    node = from_json_schema(document).schema
+    assert isinstance(node, _JsonPrefixItems)
+    return node
+
+
+def test_a_long_prefix_decodes_to_one_validator_not_one_per_length() -> None:
+    """Decoding stays linear: one validator holds every position, whatever the range."""
+    node = _as_prefix_validator(_prefix_document(500))
+
+    assert len(node.validators) == 500
+    assert (node.shortest, node.longest) == (0, 500)
+
+
+@pytest.mark.parametrize("length", [0, 1, 2, 3])
+def test_prefix_validator_accepts_every_length_in_its_range(length: int) -> None:
+    """Any length from the shortest to the longest is valid, and is returned as is."""
+    schema = from_json_schema(_prefix_document(3))
+    value = list(range(length))
+
+    assert schema(value) == value
+
+
+def test_prefix_validator_enforces_its_length_bounds() -> None:
+    """A length outside the range raises the same length errors a plain array does."""
+    node = _as_prefix_validator(_prefix_document(4, minItems=1, maxItems=3))
+
+    assert node([1]) == [1]
+    assert node([1, 2, 3]) == [1, 2, 3]
+    with pytest.raises(LengthInvalid) as too_short:
+        node([])
+    assert too_short.value.translation_key == "length_min"
+    with pytest.raises(LengthInvalid) as too_long:
+        node([1, 2, 3, 4])
+    assert too_long.value.translation_key == "length_max"
+
+
+def test_prefix_validator_takes_a_list_only() -> None:
+    """A non-list, a tuple included, is refused the way a plain array refuses it."""
+    node = _as_prefix_validator(_prefix_document(2))
+
+    for rejected in ((1,), "ab", 1, None, {}):
+        with pytest.raises(SequenceTypeInvalid) as caught:
+            node(rejected)
+        assert caught.value.translation_key == "expected_sequence"
+    with pytest.raises(Invalid):
+        from_json_schema({"type": "array", "items": {"type": "integer"}})((1,))
+
+
+def test_prefix_validator_reports_every_bad_position_with_its_index() -> None:
+    """Each position that fails is reported at its own index, all in one error."""
+    schema = from_json_schema(
+        {
+            "type": "array",
+            "prefixItems": [
+                {"type": "integer"},
+                {"type": "string"},
+                {"type": "integer"},
+            ],
+            "items": False,
+        },
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(["a", 1])
+
+    assert sorted(error.path for error in caught.value.errors) == [[0], [1]]
+
+
+def test_prefix_validator_renders_readably() -> None:
+    """The repr names the range, for error paths."""
+    node = _as_prefix_validator(_prefix_document(2))
+
+    assert "shortest=0" in repr(node)
+    assert "longest=2" in repr(node)
+
+
+def test_an_impossible_prefix_range_accepts_no_array() -> None:
+    """minItems beyond the positions leaves no valid length, with or without a prefix."""
+    for document in (
+        _prefix_document(2, minItems=3),
+        _prefix_document(2, minItems=2, maxItems=1),
+        {"type": "array", "prefixItems": [], "items": False, "minItems": 1},
+    ):
+        _agrees_with_reference(document, _ARRAYS)
+        _as_prefix_validator(document)
+
+
+def test_prefix_validator_works_in_a_compiled_mapping() -> None:
+    """The internal validator runs under compile=True and the default policy."""
+    document = {
+        "type": "object",
+        "additionalProperties": True,
+        "properties": {"pair": _prefix_document(2, minItems=1)},
+    }
+
+    for compile_flag in (True, None):
+        schema = Schema(from_json_schema(document).schema, compile=compile_flag)
+
+        assert schema({"pair": [1]}) == {"pair": [1]}
+        assert schema({"pair": [1, 2]}) == {"pair": [1, 2]}
+        with pytest.raises(MultipleInvalid) as caught:
+            schema({"pair": ["a"]})
+        assert caught.value.errors[0].path == ["pair", 0]
+        with pytest.raises(MultipleInvalid):
+            schema({"pair": []})
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        _prefix_document(2),
+        _prefix_document(2, minItems=1),
+        _prefix_document(3, maxItems=2),
+        _prefix_document(3, minItems=1, maxItems=2),
+        _prefix_document(2, minItems=3),
+        {"type": "array", "prefixItems": [], "items": False, "minItems": 1},
+    ],
+)
+def test_prefix_validator_re_encodes_to_an_equivalent_document(
+    document: dict[str, Any],
+) -> None:
+    """to_json_schema gives back a document that decodes to the same acceptance."""
+    original = from_json_schema(document)
+    encoded = to_json_schema(original)
+
+    assert encoded.get("prefixItems") != []
+    assert encoded["items"] is False
+    _agrees_with_reference(encoded, _ARRAYS)
+    again = from_json_schema(encoded)
+    for instance in _ARRAYS:
+        try:
+            original(instance)
+            expected = True
+        except Invalid:
+            expected = False
+        try:
+            again(instance)
+            actual = True
+        except Invalid:
+            actual = False
+        assert actual is expected, (document, instance)
+
+
+def test_prefix_validator_re_encodes_the_range_keywords() -> None:
+    """minItems shows when above zero, maxItems when below the position count."""
+    assert to_json_schema(from_json_schema(_prefix_document(3))) == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}] * 3,
+        "items": False,
+    }
+    assert to_json_schema(
+        from_json_schema(_prefix_document(3, minItems=1, maxItems=2)),
+    ) == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}] * 3,
+        "items": False,
+        "minItems": 1,
+        "maxItems": 2,
+    }
+
+
+def test_prefix_validator_re_encodes_in_openapi_31() -> None:
+    """OpenAPI 3.1 gets the same keywords and decodes back to the same acceptance."""
+    original = from_openapi(_prefix_document(3, minItems=1, maxItems=2))
+
+    encoded = to_openapi(original, openapi_version="3.1.0")
+
+    assert encoded == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}] * 3,
+        "items": False,
+        "minItems": 1,
+        "maxItems": 2,
+    }
+    again = from_openapi(encoded)
+    for instance in _ARRAYS:
+        for schema in (original, again):
+            try:
+                schema(instance)
+                accepted = True
+            except Invalid:
+                accepted = False
+            assert accepted is jsonschema.Draft202012Validator(encoded).is_valid(
+                instance,
+            )
+
+
+def test_prefix_validator_in_openapi_31_leaves_an_empty_prefix_out() -> None:
+    """prefixItems must not be an empty array, so an impossible empty prefix omits it."""
+    original = from_openapi(
+        {"type": "array", "prefixItems": [], "items": False, "minItems": 1},
+    )
+
+    encoded = to_openapi(original, openapi_version="3.1.0")
+
+    assert encoded == {"type": "array", "items": False, "minItems": 1}
+
+
+def test_prefix_validator_in_openapi_30_keeps_the_length_and_reports_the_loss() -> None:
+    """OpenAPI 3.0 has no prefixItems: the range survives, the positions are reported."""
+    original = from_openapi(_prefix_document(3, minItems=1))
+
+    assert to_openapi(original, openapi_version="3.0") == {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 3,
+        "items": {},
+    }
+    with pytest.raises(SchemaError, match="prefixItems"):
+        to_openapi(original, openapi_version="3.0", strict=True)
+
+    empty = from_openapi(
+        {"type": "array", "prefixItems": [], "items": False, "minItems": 1},
+    )
+    assert to_openapi(empty, openapi_version="3.0", strict=True) == {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 0,
+        "items": {},
+    }
+
+
+def test_prefix_validator_without_a_minimum_leaves_min_items_out_of_openapi() -> None:
+    """A range that starts at zero needs no minItems in either OpenAPI version."""
+    original = from_openapi(_prefix_document(2))
+
+    assert to_openapi(original, openapi_version="3.0") == {
+        "type": "array",
+        "maxItems": 2,
+        "items": {},
+    }
+    assert to_openapi(original, openapi_version="3.1.0") == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}] * 2,
+        "items": False,
+    }
+
+
+def _doubling_chain(levels: int) -> dict[str, Any]:
+    """A document whose definitions each name the one before them twice."""
+    definitions: dict[str, Any] = {"level0": {"type": "integer"}}
+    for level in range(1, levels + 1):
+        previous = {"$ref": f"#/$defs/level{level - 1}"}
+        definitions[f"level{level}"] = {"allOf": [previous, previous]}
+
+    return {
+        "$defs": definitions,
+        "type": "object",
+        "properties": {"n": {"$ref": f"#/$defs/level{levels}", "default": 1}},
+    }
+
+
+def test_a_default_behind_a_doubling_reference_chain_is_not_checked() -> None:
+    """A schema that is exponential to validate does not make decoding exponential."""
+    # Thirty levels would be 2**30 validator calls if the default were checked.
+    schema = from_json_schema(_doubling_chain(30))
+
+    # The default is not carried, so an absent key stays absent.
+    assert schema({}) == {}
+
+
+def test_a_default_behind_a_short_reference_chain_is_still_filled_in() -> None:
+    """A reference that stays within the budget keeps its valid default."""
+    schema = from_json_schema(_doubling_chain(3))
+
+    assert schema({}) == {"n": 1}
+
+
+def test_a_default_behind_a_dangling_reference_is_refused_by_the_decoder() -> None:
+    """A reference that resolves nowhere is still the decoder's error to raise."""
+    document = {
+        "type": "object",
+        "properties": {"n": {"$ref": "#/$defs/missing", "default": 1}},
+    }
+
+    with pytest.raises(SchemaError):
+        from_json_schema(document)
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        pytest.param(
+            {
+                "prefixItems": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}],
+                "items": False,
+            },
+            id="prefix_items",
+        ),
+        pytest.param({"items": {"$ref": "#/$defs/a"}}, id="items"),
+    ],
+)
+def test_array_checks_judge_the_array_before_defaults_are_filled_in(
+    array: dict[str, Any],
+) -> None:
+    """``uniqueItems`` and ``contains`` see the items as they came in."""
+    definitions = {
+        "a": {"type": "object", "properties": {"x": {"type": "integer", "default": 1}}},
+        "b": {"type": "object", "properties": {"x": {"type": "integer", "default": 1}}},
+    }
+    unique = {"$defs": definitions, "type": "array", **array, "uniqueItems": True}
+    contains = {
+        "$defs": definitions,
+        "type": "array",
+        **array,
+        "contains": {"type": "object", "required": ["x"]},
+    }
+
+    # Distinct as given; alike only once the default is filled in.
+    distinct = [{}, {"x": 1}]
+    assert jsonschema.Draft202012Validator(unique).is_valid(distinct)
+    assert from_json_schema(unique)(distinct) == [{"x": 1}, {"x": 1}]
+
+    # No item has ``x`` as given, so nothing satisfies ``contains``.
+    assert not jsonschema.Draft202012Validator(contains).is_valid([{}, {}])
+    with pytest.raises(Invalid):
+        from_json_schema(contains)([{}, {}])
+
+
+def test_a_length_beside_a_decoded_prefix_keeps_the_tighter_bound() -> None:
+    """Re-encoding intersects the bounds of a ``Length`` with those the prefix has."""
+    decoded = from_json_schema(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}] * 3,
+            "items": False,
+            "maxItems": 1,
+        }
+    )
+    schema = Schema(All(decoded, Length(max=2)))
+
+    with pytest.raises(Invalid):
+        schema([1, 2])
+    assert to_json_schema(schema)["maxItems"] == 1
+    assert to_openapi(schema, openapi_version="3.1.0")["maxItems"] == 1
+
+
+def test_a_default_holding_a_reference_like_key_does_not_break_decoding() -> None:
+    """Literal data with a ``$ref`` key that points nowhere is not a decode error."""
+    document = {
+        "type": "object",
+        "properties": {
+            "link": {"type": "object", "default": {"$ref": "#/nowhere"}},
+        },
+    }
+
+    # The default is data, not a reference, and a valid one: it is filled in.
+    assert from_json_schema(document)({}) == {"link": {"$ref": "#/nowhere"}}
+
+
+def test_a_default_behind_a_wide_node_reached_many_times_is_not_checked() -> None:
+    """A wide definition named over and over is charged for its width each time."""
+    wide = {"anyOf": [{"type": "integer"}] * 2_000}
+    document = {
+        "$defs": {"wide": wide},
+        "type": "object",
+        "properties": {
+            "n": {"allOf": [{"$ref": "#/$defs/wide"}] * 50, "default": 1},
+        },
+    }
+
+    assert from_json_schema(document)({}) == {}
+
+
+def test_a_long_default_is_not_matched_against_a_pattern_while_decoding() -> None:
+    """A pattern that is slow on a long string never sees a long default."""
+    document = {
+        "type": "object",
+        "properties": {
+            "s": {
+                "type": "string",
+                "pattern": "^a+aa+$",
+                "default": "a" * 50_000 + "!",
+            },
+        },
+    }
+
+    # Matching this default would take time quadratic in its length.
+    assert from_json_schema(document)({}) == {}
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        pytest.param(list(range(300)), id="long_list"),
+        pytest.param({str(index): index for index in range(200)}, id="wide_object"),
+        pytest.param([["x" * 10] * 10] * 10, id="nested"),
+    ],
+)
+def test_a_large_default_is_not_carried(default: object) -> None:
+    """A default past the size limit is left out without being checked."""
+    document = {"type": "object", "properties": {"v": {"default": default}}}
+
+    assert from_json_schema(document)({}) == {}
+
+
+def test_a_modest_default_is_still_checked_and_filled_in() -> None:
+    """An ordinary list or object default is within the limit."""
+    default = {"tags": ["a", "b"], "retries": 3, "nested": {"on": True}}
+    document = {"type": "object", "properties": {"v": {"default": default}}}
+
+    assert from_json_schema(document)({}) == {"v": default}
+
+
+def _scope() -> dict[object, object]:
+    """Build a scope body with a Self in a mapping value, under an ``Any``."""
+    return {Optional("n"): AnyOf(int, Self)}
+
+
+def _nested_values() -> list[object]:
+    """Build values three levels deep: chains of mappings, lists and pairs."""
+    values: list[object] = [None, "s", 1, {}, []]
+    for _ in range(3):
+        values = [
+            *values,
+            *({key: value} for key in ("a", "n", "i") for value in values),
+            *([value] for value in values),
+            *([value, 1] for value in values),
+            *([1, value] for value in values),
+        ]
+    return values
+
+
+def _accepts(schema: Schema, value: object) -> bool:
+    """Whether the schema accepts the value."""
+    try:
+        schema(value)
+    except Invalid:
+        return False
+    return True
+
+
+_HOISTED_ROUND_TRIPS = {
+    "mapping_value": Schema({Optional("a"): Schema(_scope())}),
+    "sequence_element": Schema({Optional("a"): [Schema(_scope())]}),
+    "any": Schema({Optional("a"): AnyOf(Schema(_scope()), int)}),
+    "maybe": Schema({Optional("a"): Maybe(_scope())}),
+    "msg": Schema({Optional("a"): Msg(_scope(), "message")}),
+    "exact_sequence_position": Schema({Optional("a"): ExactSequence([_scope(), int])}),
+    "two_levels": Schema(
+        {
+            Optional("a"): Schema(
+                {Optional("n"): AnyOf(int, Self), Optional("i"): Schema(_scope())}
+            )
+        }
+    ),
+    "root_beside_nested": Schema(
+        {Optional("a"): Schema(_scope()), Optional("n"): AnyOf(int, Self)}
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "schema", _HOISTED_ROUND_TRIPS.values(), ids=list(_HOISTED_ROUND_TRIPS)
+)
+def test_a_hoisted_self_survives_the_round_trip(schema: Schema) -> None:
+    """The decoded schema accepts and rejects what the original does, nested values included."""
+    decoded = from_json_schema(to_json_schema(schema))
+    reencoded = jsonschema.Draft202012Validator(to_json_schema(decoded))
+
+    verdicts = []
+    for value in _nested_values():
+        expected = _accepts(schema, value)
+        assert _accepts(decoded, value) is expected, value
+        if expected:
+            assert reencoded.is_valid(value), value
+        verdicts.append(expected)
+
+    assert verdicts.count(True) >= 3
+    assert verdicts.count(False) >= 3
+
+
+def test_a_document_with_a_recursive_definition_is_decoded() -> None:
+    """A ``$ref`` into ``$defs`` that refers to itself ties the knot at every depth."""
+    document = to_json_schema(
+        Schema({"schema": {str: Schema(AnyOf(Match(r"^str$"), {str: Self}))}})
+    )
+    decoded = from_json_schema(document)
+
+    assert _accepts(decoded, {"schema": {"a": "str", "b": {"c": {"d": "str"}}}})
+    assert not _accepts(decoded, {"schema": {"a": {"b": {"c": "nope"}}}})
+
+
+_INTEGER = {"type": "integer"}
+
+# Documents whose objects sit under a combinator, where JSON Schema leaves them
+# open. Each decodes to exactly what the reference validator accepts.
+_OPEN_UNDER_A_COMBINATOR = {
+    "not over a property set": {
+        "type": "object",
+        "not": {"properties": {"a": _INTEGER}},
+    },
+    "oneOf whose branches both match": {
+        "type": "object",
+        "oneOf": [{"properties": {"a": _INTEGER}}, {"properties": {"b": _INTEGER}}],
+    },
+    "allOf of property sets": {
+        "allOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": _INTEGER}, "required": ["b"]},
+        ],
+    },
+    "anyOf complex": {
+        "anyOf": [
+            {"properties": {"a": _INTEGER}, "required": ["a"]},
+            {"properties": {"b": {"type": "string"}}, "required": ["b"]},
+        ],
+    },
+    "object nested inside a not branch": {
+        "type": "object",
+        "not": {"properties": {"n": {"type": "object", "properties": {"x": _INTEGER}}}},
+    },
+    "explicit additionalProperties under allOf": {
+        "allOf": [{"properties": {"a": _INTEGER}, "additionalProperties": False}],
+    },
+    "explicit additionalProperties under not": {
+        "not": {"properties": {"a": _INTEGER}, "additionalProperties": False},
+    },
+    "items written as an anyOf": {
+        "type": "array",
+        "items": {"anyOf": [{"properties": {"a": _INTEGER}}, {"type": "null"}]},
+    },
+    "contains capped by maxContains": {
+        "type": "array",
+        "contains": {"properties": {"a": _INTEGER}},
+        "maxContains": 1,
+    },
+}
+
+_OBJECT_INSTANCES: list[Any] = [
+    {},
+    {"a": 1},
+    {"b": 1},
+    {"b": "x"},
+    {"a": "x"},
+    {"a": 1, "b": 1},
+    {"a": 1, "b": "x"},
+    {"a": 1, "c": 1},
+    {"n": {"x": 1}},
+    {"n": {"y": 1}},
+    {"n": {"x": "s"}},
+    [],
+    [None],
+    [{"a": 1}],
+    [{"a": 1, "z": 1}],
+    [{"a": 1}, {"b": 1}],
+    [{"a": 1}, {"a": 2}],
+    [{"a": "x"}, {"a": "y"}],
+]
+
+
+@pytest.mark.parametrize(
+    "document",
+    _OPEN_UNDER_A_COMBINATOR.values(),
+    ids=list(_OPEN_UNDER_A_COMBINATOR),
+)
+def test_objects_under_a_combinator_decode_open(document: dict[str, Any]) -> None:
+    """An object inside a combinator subtree accepts exactly what the reference does."""
+    _agrees_with_reference(document, _OBJECT_INSTANCES)
+
+
+def test_not_over_a_property_set_rejects_an_undeclared_key() -> None:
+    """``not`` over an open property set rejects ``{"b": 1}``, the former widening."""
+    schema = from_json_schema(
+        {"type": "object", "not": {"properties": {"a": _INTEGER}}},
+    )
+
+    assert not _accepts(schema, {"b": 1})
+    assert schema({"a": "x"}) == {"a": "x"}
+
+
+def test_oneof_rejects_a_value_both_open_branches_accept() -> None:
+    """``{"a": 1}`` matches both open ``oneOf`` branches, so it is rejected."""
+    schema = from_json_schema(
+        {
+            "type": "object",
+            "oneOf": [
+                {"properties": {"a": _INTEGER}},
+                {"properties": {"b": _INTEGER}},
+            ],
+        },
+    )
+
+    assert not _accepts(schema, {"a": 1})
+    assert schema({"a": 1, "b": "x"}) == {"a": 1, "b": "x"}
+
+
+def test_top_level_property_set_stays_closed() -> None:
+    """Outside any combinator a declared property set still rejects an undeclared key."""
+    schema = from_json_schema(
+        {"properties": {"a": _INTEGER, "n": {"properties": {"x": _INTEGER}}}},
+    )
+
+    assert schema({"a": 1, "n": {"x": 1}}) == {"a": 1, "n": {"x": 1}}
+    assert not _accepts(schema, {"b": 1})
+    assert not _accepts(schema, {"n": {"y": 1}})
+
+
+def test_closed_base_admits_the_names_its_branches_declare() -> None:
+    """A base beside ``allOf`` admits the branch's names and stays closed to the rest."""
+    schema = from_json_schema(
+        {
+            "properties": {"bar": _INTEGER},
+            "required": ["bar"],
+            "allOf": [{"properties": {"foo": {"type": "string"}}, "required": ["foo"]}],
+        },
+    )
+
+    assert schema({"foo": "x", "bar": 2}) == {"foo": "x", "bar": 2}
+    assert not _accepts(schema, {"foo": 1, "bar": 2})
+    assert not _accepts(schema, {"foo": "x", "bar": 2, "baz": 3})
+
+
+def test_closed_base_follows_nested_branches_and_references() -> None:
+    """Names reached through nested combinators, ``required`` and ``$ref`` are admitted."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                {"oneOf": [{"$ref": "#/$defs/A"}, {"required": ["c"]}]},
+                {"$ref": "#/$defs/A"},
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert schema({"b": 2, "c": 3}) == {"b": 2, "c": 3}
+    assert not _accepts(schema, {"a": 1, "d": 4})
+
+
+def test_closed_base_does_not_admit_names_from_a_not_sibling() -> None:
+    """A name only a ``not`` sibling declares stays undeclared on the closed base."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "not": {"properties": {"c": {"type": "string"}}, "required": ["c"]},
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        {"additionalProperties": True},
+        {"additionalProperties": _INTEGER},
+        {"propertyNames": {"maxLength": 3}},
+    ],
+    ids=["additionalProperties true", "additionalProperties schema", "propertyNames"],
+)
+def test_closed_base_opens_when_a_branch_admits_unlisted_names(
+    branch: dict[str, Any],
+) -> None:
+    """A branch that admits names it does not list leaves the base open, like the spec."""
+    document = {"properties": {"b": _INTEGER}, "allOf": [branch]}
+    _agrees_with_reference(document, [{"b": 1}, {"b": "x"}, {"c": 1}, {"long": 1}])
+
+
+def test_closed_base_stays_closed_beside_a_branch_that_filters_its_own_names() -> None:
+    """``propertyNames`` beside ``additionalProperties: false`` admits no new names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [
+                True,
+                {
+                    "additionalProperties": False,
+                    "propertyNames": {"maxLength": 3},
+                    "properties": {"a": {}},
+                },
+            ],
+        },
+    )
+
+    assert schema({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert not _accepts(schema, {"extra": 1})
+
+
+def test_reference_beside_only_annotations_fills_its_defaults() -> None:
+    """A ``$ref`` next to ``title`` or ``description`` feeds no check, so defaults fill."""
+    schema = from_json_schema(
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "$ref": "#/$defs/D",
+            "title": "T",
+            "description": "d",
+        },
+    )
+
+    assert schema({}) == {"a": 1}
+
+
+def test_closed_base_ignores_object_keywords_a_branch_does_not_apply() -> None:
+    """A boolean branch, or one whose ``type`` skips object keywords, admits no names."""
+    schema = from_json_schema(
+        {
+            "properties": {"b": _INTEGER},
+            "anyOf": [True, {"type": "string", "properties": 5, "required": 5}],
+        },
+    )
+
+    assert schema({"b": 1}) == {"b": 1}
+    assert not _accepts(schema, {"c": 1})
+
+
+@pytest.mark.parametrize(
+    ("budget", "closed"),
+    [(0, False), (2, False), (3, True)],
+    ids=["out while walking", "out on the names", "enough"],
+)
+def test_closed_base_reads_open_once_the_branch_budget_runs_out(
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+    closed: bool,  # noqa: FBT001
+) -> None:
+    """Past the branch-name budget a base reads open, the spec's reading, never wider."""
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", budget)
+    document = {
+        "properties": {"b": _INTEGER},
+        "allOf": [{"properties": {"c": _INTEGER, "d": _INTEGER}}],
+    }
+    schema = from_json_schema(document)
+
+    # One branch walked plus two names admitted: three units of budget.
+    assert _accepts(schema, {"b": 1, "c": 2, "d": 3})
+    assert _accepts(schema, {"e": 1}) is not closed
+    assert not _accepts(schema, {"c": "x"})
+
+
+def test_branch_budget_charges_every_repeated_required_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``required`` list repeating one name costs one unit per entry, not one in all."""
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 5)
+    schema = from_json_schema(
+        {"properties": {"b": _INTEGER}, "allOf": [{"required": ["c"] * 5}]},
+    )
+
+    # One branch plus five entries is six units: over the budget, so it reads open.
+    assert _accepts(schema, {"c": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x", "c": 1})
+
+
+def test_branch_budget_charges_a_queued_branch_list_before_copying_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested branch list is paid for when queued, even if the walk stops early."""
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 4)
+    early_out = [True, True, True, {"additionalProperties": True}]
+    schema = from_json_schema(
+        {
+            "properties": {
+                "first": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"allOf": early_out}],
+                },
+                "second": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+            },
+        },
+    )
+
+    # The first object spent one unit on its branch and four on the queued list,
+    # so the budget is gone before the second object asks, and it reads open.
+    assert _accepts(schema, {"second": {"c": 1, "e": 1}})
+
+
+def test_each_reference_resolves_once_per_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pointer followed by many closed objects' walks is resolved a single time."""
+    resolved: list[str] = []
+    resolve = decoder_module._resolve_pointer
+
+    def counting(ref: str, root: dict[str, Any]) -> Any:
+        resolved.append(ref)
+        return resolve(ref, root)
+
+    monkeypatch.setattr(decoder_module, "_resolve_pointer", counting)
+    shared = {"properties": {"b": _INTEGER}, "allOf": [{"$ref": "#/$defs/base"}]}
+    from_json_schema(
+        {
+            "$defs": {"base": {"properties": {"c": _INTEGER}}},
+            "properties": {"x": shared, "y": dict(shared), "z": dict(shared)},
+        },
+    )
+
+    assert resolved == ["#/$defs/base"]
+
+
+def test_branch_budget_runs_out_on_a_queued_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Following a ``$ref`` costs a unit too; with none left the base reads open."""
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 1)
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {"b": _INTEGER},
+            "allOf": [{"$ref": "#/$defs/A"}],
+        },
+    )
+
+    assert _accepts(schema, {"b": 1, "e": 1})
+    assert not _accepts(schema, {"b": "x"})
+
+
+def test_repeated_type_entries_decode_the_node_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``type`` list repeating ``object`` decodes the object once, not per entry."""
+    decoded: list[str] = []
+    from_typed = decoder_module._from_typed
+
+    def counting(node: dict[str, Any], ctx: Any) -> Any:
+        decoded.append(node["type"])
+        return from_typed(node, ctx)
+
+    monkeypatch.setattr(decoder_module, "_from_typed", counting)
+    schema = from_json_schema(
+        {"type": ["object", "object", "null", "object"], "properties": {"a": _INTEGER}},
+    )
+
+    assert decoded.count("object") == 1
+    assert schema({"a": 1}) == {"a": 1}
+    assert schema(None) is None
+    assert not _accepts(schema, {"a": "x"})
+
+
+def test_spent_branch_budget_leaves_objects_without_combinators_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the budget is gone, a closed object with no combinator still stays closed."""
+    monkeypatch.setattr(decoder_module, "_BRANCH_NAME_BUDGET", 0)
+    schema = from_json_schema(
+        {
+            "properties": {
+                "spent": {
+                    "properties": {"b": _INTEGER},
+                    "allOf": [{"required": ["c"]}],
+                },
+                "plain": {"properties": {"b": _INTEGER}},
+            },
+        },
+    )
+
+    assert schema({"plain": {"b": 1}}) == {"plain": {"b": 1}}
+    assert not _accepts(schema, {"plain": {"e": 1}})
+
+
+_DEFAULTED_A: dict[str, Any] = {"properties": {"a": {**_INTEGER, "default": 1}}}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [_DEFAULTED_A, {"required": ["a"]}]},
+        {"oneOf": [_DEFAULTED_A, {"properties": {"a": {"type": "string"}}}]},
+        {"required": ["a"], "anyOf": [_DEFAULTED_A]},
+        {
+            "properties": {"x": {"allOf": [_DEFAULTED_A, {"required": ["a"]}]}},
+            "additionalProperties": True,
+        },
+        {"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D", "required": ["a"]},
+        {
+            "$defs": {"D": _DEFAULTED_A},
+            "properties": {"x": {"$ref": "#/$defs/D", "required": ["a"]}},
+            "additionalProperties": True,
+        },
+    ],
+    ids=[
+        "allOf",
+        "oneOf",
+        "anyOf into the node's required",
+        "nested allOf",
+        "$ref beside required",
+        "nested $ref beside required",
+    ],
+)
+def test_chained_default_never_satisfies_another_check(
+    document: dict[str, Any],
+) -> None:
+    """A default whose output feeds another check is left out, so it meets no ``required``."""
+    _agrees_with_reference(
+        document,
+        [{}, {"b": 1}, {"a": 1}, {"a": "x"}, {"x": {}}, {"x": {"a": 1}}],
+    )
+
+
+def test_default_under_a_combinator_is_not_filled_in() -> None:
+    """The default only fills the output outside a combinator; inside one it is left out."""
+    schema = from_json_schema({"anyOf": [_DEFAULTED_A]})
+
+    assert schema({}) == {}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"properties": {"a": {"default": 1}, "b": {}}, "minProperties": 2},
+        {"properties": {"a": {"default": 1}, "b": {}}, "maxProperties": 1},
+        {
+            "properties": {"a": {"default": 1}},
+            "allOf": [{"properties": {"b": {}}}],
+            "minProperties": 2,
+        },
+    ],
+    ids=["minProperties", "maxProperties", "minProperties beside allOf"],
+)
+def test_property_count_ignores_a_filled_in_default(document: dict[str, Any]) -> None:
+    """``minProperties`` and ``maxProperties`` count the instance, not its defaults."""
+    _agrees_with_reference(document, [{}, {"a": 1}, {"b": 1}, {"a": 1, "b": 1}])
+
+
+def test_default_behind_a_lone_reference_is_filled_in() -> None:
+    """A ``$ref`` with no sibling keyword feeds no other check, so its default fills."""
+    schema = from_json_schema({"$defs": {"D": _DEFAULTED_A}, "$ref": "#/$defs/D"})
+
+    assert schema({}) == {"a": 1}
+
+
+_CLOSED_Y: dict[str, Any] = {
+    "type": "object",
+    "properties": {"y": {}},
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"allOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"anyOf": [{"properties": {"x": _CLOSED_Y}}]},
+        {"properties": {"x": _CLOSED_Y}, "additionalProperties": True},
+        {"allOf": [{"properties": {"x": {"properties": {"z": _CLOSED_Y}}}}]},
+        {
+            "allOf": [{"properties": {"x": {"$ref": "#/$defs/C"}}}],
+            "$defs": {"C": _CLOSED_Y},
+        },
+        {
+            "allOf": [
+                {
+                    "properties": {
+                        "x": {
+                            "properties": {"y": {}},
+                            "propertyNames": {"maxLength": 1},
+                        },
+                    },
+                },
+            ],
+        },
+    ],
+    ids=[
+        "allOf",
+        "anyOf",
+        "additionalProperties true parent",
+        "two levels down",
+        "through a reference",
+        "propertyNames",
+    ],
+)
+def test_closed_object_stays_closed_inside_an_open_parent(
+    document: dict[str, Any],
+) -> None:
+    """An open parent's ``extra`` never reaches a nested object that closes itself."""
+    _agrees_with_reference(
+        document,
+        [
+            {"x": {"y": 1}},
+            {"x": {"y": 1, "extra": 1}},
+            {"x": {"z": {"y": 1}}},
+            {"x": {"z": {"y": 1, "extra": 1}}},
+        ],
+    )
+
+
+def test_reference_decodes_closed_outside_and_open_inside_a_combinator() -> None:
+    """One ``$defs`` target reads closed beside a property and open under ``not``."""
+    schema = from_json_schema(
+        {
+            "$defs": {"A": {"properties": {"a": _INTEGER}}},
+            "properties": {
+                "r": {"$ref": "#/$defs/A"},
+                "s": {"not": {"$ref": "#/$defs/A"}},
+            },
+        },
+    )
+
+    assert schema({"r": {"a": 1}, "s": {"a": "x"}}) == {
+        "r": {"a": 1},
+        "s": {"a": "x"},
+    }
+    assert not _accepts(schema, {"r": {"a": 1, "q": 1}})
+    assert not _accepts(schema, {"s": {"q": 1}})
+
+
+def test_recursive_reference_through_a_combinator_reads_open_below_it() -> None:
+    """A ``$ref "#"`` under ``anyOf`` decodes the root again, open, and still recurses."""
+    schema = from_json_schema(
+        {
+            "properties": {
+                "a": _INTEGER,
+                "n": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+            },
+        },
+    )
+
+    nested = {"a": 1, "n": {"a": 2, "q": 1, "n": {"a": 3, "n": None}}}
+    assert schema(nested) == nested
+    assert not _accepts(schema, {"a": 1, "q": 1})
+    assert not _accepts(schema, {"a": 1, "n": {"a": "x"}})

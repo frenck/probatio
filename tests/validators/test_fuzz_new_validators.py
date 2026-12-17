@@ -97,6 +97,7 @@ _VALIDATORS = (
     TimeZone(),
     TimeZoneInfo(),
     EnsureList(),
+    EnsureList(int),
     Slug(),
     Negative(),
     NonNegative(),

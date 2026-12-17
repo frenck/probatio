@@ -71,9 +71,30 @@ generates a flat, success-path-only function for a schema's exact shape, and
 compiles itself only once it has proven hot. The generated code handles only
 the happy path. On any failure (a missing key, a type mismatch, a validator
 raising) it bails to the interpreted engine, which produces every error, path,
-and ordering. So compiling changes speed, never behavior, and the semantics
-still live in one place. The knobs are in the
-[compiled schemas guide](/guides/compiled-schemas/).
+and ordering. For pure validators and default factories compiling changes speed, not the
+value or the error, and the semantics still live in one place. A validator with side effects
+can tell the difference: a bail runs it a second time, and generated code calls
+validators in schema order where the engine walks the input.
+[The seam](/project/life-of-a-validation/#the-seam-a-bail-runs-things-twice)
+shows both. The knobs are in the
+[compiled schemas guide](/guides/compiled-schemas/). To watch one schema go
+through all of this, from construction to the generated source to a failing
+call, read [Life of a validation](/project/life-of-a-validation/).
+
+Generated code is not a black box. Every `exec` of it lives in `_codegen.py`,
+and each generated source gets a name of its own, like
+`<probatio-generated-17>`, so a traceback tells them apart. To see the actual
+lines, run in Python's development mode (`python -X dev`, or
+`PYTHONDEVMODE=1`). Probatio then registers each generated source with
+`linecache`: tracebacks show the real lines, and
+`inspect.getsource(schema.compile()._compiled)` returns the code a schema runs.
+That is a private attribute, fine for debugging and nothing to build on. A shape
+that does not generate keeps its interpreted validator there instead: an engine
+object, on which `inspect.getsource` raises a `TypeError`, or a plain Probatio
+function, whose source it shows from the package. Generated code is the function
+whose `__code__.co_filename` starts with `<probatio-generated-`. Registration is off otherwise
+because the lines cost about twice the memory of the compiled code, for every
+distinct source, and a large application generates thousands.
 
 One small optimization stays: validators can declare `__probatio_safe__` to
 promise they only raise `Invalid`, and the engine then calls them without the
@@ -129,8 +150,10 @@ decorator. They share a small base in `validators/_base.py`.
 ### The codecs
 
 `codecs/` converts schemas to and from other schema languages, for the
-constructs that map cleanly: JSON Schema (`jsonschema.py`), OpenAPI
-(`openapi.py`), and a plain field-list serialization (`fields.py`). A custom
+constructs that map cleanly: JSON Schema (the `jsonschema/` package, with the
+encoder in `_encode.py`, the decoder in `_decode.py`, and the validators the
+decoder builds in `_nodes.py`), OpenAPI (`openapi.py`), and a plain field-list
+serialization (`fields.py`). A custom
 serializer returns the `UNSUPPORTED` sentinel to defer a construct it does not
 handle to the built-in logic.
 
@@ -152,6 +175,8 @@ was copied ([ADR-001](https://github.com/frenck/probatio/blob/main/adr/001-clean
 
 ## Where to read next
 
+- [Life of a validation](/project/life-of-a-validation/): one schema traced
+  through these layers, with the code that runs at each step.
 - [`adr/README.md`](https://github.com/frenck/probatio/blob/main/adr/README.md):
   the index of architecture decision records, with the why behind each major
   decision.

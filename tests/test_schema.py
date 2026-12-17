@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+import typing
 from typing import Any
 
 import pytest
 
 from probatio import (
     ALLOW_EXTRA,
+    PREVENT_EXTRA,
+    REMOVE_EXTRA,
+    All,
+    Coerce,
     Invalid,
     MultipleInvalid,
     Optional,
+    Range,
     Required,
     Schema,
     Self,
 )
 from probatio import Any as AnyOf
 from probatio.error import ScalarInvalid, TypeInvalid, ValueInvalid
+from probatio.schema import compile_schema
 
 
 def test_type_schema_accepts_matching_type() -> None:
@@ -192,6 +201,157 @@ def test_repr_mirrors_voluptuous_with_extra_and_required() -> None:
     assert rendered.endswith(">")
 
 
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        (int, TypeError),
+        (None, TypeError),
+        ("x", ValueError),
+    ],
+    ids=["class", "None", "not a number"],
+)
+def test_an_extra_no_policy_is_made_of_fails_where_it_is_written(
+    extra: Any, error: type[Exception]
+) -> None:
+    """``extra`` goes through ``int()`` at construction, raising what voluptuous raises."""
+    with pytest.raises(error):
+        Schema({"a": int}, extra=extra)
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [(int, TypeError), ("x", ValueError)],
+    ids=["class", "not a number"],
+)
+def test_extend_reads_extra_like_the_constructor(
+    extra: Any, error: type[Exception]
+) -> None:
+    """``extend`` refuses what the constructor refuses; its ``None`` means inherit."""
+    with pytest.raises(error):
+        Schema({"a": int}).extend({"b": int}, extra=extra)
+    assert Schema({"a": int}, extra=ALLOW_EXTRA).extend({}, extra=None).extra == 1
+
+
+def test_extend_compares_a_schema_extension_by_the_policy_extra_names() -> None:
+    """An ``ALLOW_EXTRA`` extension merges into a result built with ``extra="1"``."""
+    extension = Schema({"b": int}, extra=ALLOW_EXTRA)
+
+    extended = Schema({"a": int}).extend(extension, extra="1")
+
+    assert extended({"a": 1, "b": 2, "c": 3}) == {"a": 1, "b": 2, "c": 3}
+
+
+@pytest.mark.parametrize(
+    ("extra", "policy"),
+    [
+        (True, ALLOW_EXTRA),
+        (False, PREVENT_EXTRA),
+        ("1", ALLOW_EXTRA),
+        (2.7, REMOVE_EXTRA),
+        (5, 5),
+        (-1, -1),
+    ],
+)
+def test_extra_is_read_as_the_int_it_converts_to(extra: Any, policy: int) -> None:
+    """``True`` and ``"1"`` mean ``ALLOW_EXTRA``, and the schema keeps the int."""
+    schema = Schema({"a": int}, extra=extra)
+
+    assert schema.extra == policy
+    assert type(schema.extra) is int
+    assert Schema({"a": int}).extend({}, extra=extra).extra == policy
+
+
+@pytest.mark.parametrize("extra", [5, -1, "7"])
+def test_an_extra_naming_no_policy_rejects_unknown_keys(extra: Any) -> None:
+    """An int outside the three policies rejects an unknown key, like voluptuous."""
+    schema = Schema({"a": int}, extra=extra)
+
+    assert schema({"a": 1}) == {"a": 1}
+    with pytest.raises(MultipleInvalid):
+        schema({"a": 1, "b": 2})
+
+
+def test_an_extra_string_allows_unknown_keys_in_a_nested_mapping() -> None:
+    """``extra="1"`` reaches a nested mapping as the ``ALLOW_EXTRA`` it means."""
+    schema = Schema({"a": AnyOf({"x": int})}, extra="1")
+
+    assert schema({"a": {"x": 1, "y": 2}}) == {"a": {"x": 1, "y": 2}}
+
+
+def test_a_schema_can_be_parameterized_at_runtime() -> None:
+    """``Schema[int]`` subscripts at runtime and builds a plain ``Schema``."""
+    schema = Schema[int](int)
+
+    assert type(schema) is Schema
+    assert schema(5) == 5
+    with pytest.raises(MultipleInvalid):
+        schema("five")
+
+
+def test_a_generic_subclass_keeps_its_own_subscription() -> None:
+    """A Schema subclass with type parameters still counts and substitutes them."""
+
+    class Pair[First, Second](Schema[First]):
+        """Declare two parameters, only one of them the result."""
+
+    with pytest.raises(TypeError, match="Too many arguments"):
+        Pair[int, str, bytes]  # type: ignore[misc]
+
+    assert typing.get_args(Pair[int, str]) == (int, str)
+    assert Pair[int, typing.TypeVar("T")][str] == Pair[int, str]
+
+
+def test_a_parameterized_schema_reprs_and_compares_like_a_plain_one() -> None:
+    """The type argument leaves repr, str, and equality as they were."""
+    promised = Schema[int](int)
+    plain = Schema(int)
+
+    assert repr(promised).split(" object at ")[0] == repr(plain).split(" object at ")[0]
+    assert str(promised) == str(plain)
+    assert promised == plain
+
+
+def test_a_parameterized_schema_copies_and_pickles() -> None:
+    """copy, deepcopy, and a pickle round trip keep a parameterized schema working."""
+    schema = Schema[int](int)
+
+    for clone in (
+        copy.copy(schema),
+        copy.deepcopy(schema),
+        pickle.loads(pickle.dumps(schema)),  # noqa: S301 - our own bytes
+    ):
+        assert clone == schema
+        assert clone(5) == 5
+
+
+def test_a_parameterized_mapping_schema_validates_on_both_engines() -> None:
+    """A parameterized mapping schema validates interpreted, compiled, and nested."""
+    interpreted = Schema[dict[str, int]]({"port": int}, compile=False)
+    compiled = Schema[dict[str, int]]({"port": int}, compile=True)
+    outer = Schema({"server": interpreted})
+
+    assert interpreted({"port": 80}) == {"port": 80}
+    assert compiled({"port": 80}) == {"port": 80}
+    assert outer({"server": {"port": 80}}) == {"server": {"port": 80}}
+    with pytest.raises(MultipleInvalid):
+        compiled({"port": "eighty"})
+
+
+def test_a_subclass_of_a_parameterized_schema_validates() -> None:
+    """A class deriving from ``Schema[int]`` is a working Schema subclass."""
+
+    class ConfigSchema(Schema[dict[str, Any]]):
+        """Promise a dict, through the class rather than the instance."""
+
+    schema = ConfigSchema({"port": int})
+    extended = schema.extend({"host": str})
+
+    assert isinstance(schema, Schema)
+    assert schema({"port": 80}) == {"port": 80}
+    assert type(extended) is ConfigSchema
+    assert extended({"port": 80, "host": "a"}) == {"port": 80, "host": "a"}
+
+
 def test_composed_schema_matches_the_inline_form() -> None:
     """A nested Schema value validates and errors exactly like the inline dict.
 
@@ -281,3 +441,66 @@ def test_composed_self_referential_schema_still_recurses() -> None:
         outer({"tree": {"name": "a", "child": {"name": 1}}})
     (error,) = caught.value.errors
     assert error.path == ["tree", "child", "name"]
+
+
+def _counting_schema_builds(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record every ``Schema`` built from here on, by what it was built from."""
+    built: list[object] = []
+    original = Schema.__init__
+
+    def recording(
+        self: Schema, schema: object, *args: object, **kwargs: object
+    ) -> None:
+        """Note the declaration, then build as usual."""
+        built.append(schema)
+        original(self, schema, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Schema, "__init__", recording)
+    return built
+
+
+def test_a_combinator_builds_no_schema_for_its_leaf_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A type, a literal and a validator branch compile without a ``Schema`` each."""
+    built = _counting_schema_builds(monkeypatch)
+
+    All(int, Range(min=0, max=9))
+    AnyOf("on", "off", None, str)
+
+    assert built == []
+
+
+def test_a_combinator_still_builds_a_schema_for_a_structured_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mapping or a sequence branch can hold a ``Self``, so it gets its ``Schema``."""
+    built = _counting_schema_builds(monkeypatch)
+    mapping = {"a": int}
+    sequence = [str]
+
+    AnyOf(mapping, sequence, int)
+
+    assert built == [mapping, sequence]
+
+
+@pytest.mark.eager_interpreted(reason="reads the interpreted validator off the schema")
+@pytest.mark.parametrize(
+    "leaf",
+    [int, None, "on", 5, Range(min=0, max=9), Coerce(int), lambda value: value],
+    ids=["type", "none", "string", "number", "range", "coerce", "callable"],
+)
+@pytest.mark.parametrize("value", [1, "on", 5, None, 42, "x", 1.5])
+def test_a_leaf_branch_validates_like_a_schema_of_that_leaf(
+    leaf: object, value: object
+) -> None:
+    """The branch a combinator compiles agrees with ``Schema(leaf)`` on every value."""
+
+    def outcome(validate: object) -> tuple[str, object]:
+        """The result of one validation, or the error it raised."""
+        try:
+            return ("ok", validate(value))  # type: ignore[operator]
+        except Invalid as error:
+            return ("error", str(error))
+
+    assert outcome(compile_schema(leaf)) == outcome(Schema(leaf)._compiled)

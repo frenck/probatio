@@ -10,6 +10,11 @@ from typing import Any, Self, get_args, get_origin, get_overloads, get_type_hint
 import pytest
 
 from probatio import (
+    ALLOW_EXTRA,
+    PREVENT_EXTRA,
+    REMOVE_EXTRA,
+    All,
+    Coerce,
     Dedupe,
     EnsureList,
     ExactSequence,
@@ -19,6 +24,9 @@ from probatio import (
     Maybe,
     Msg,
     MultipleInvalid,
+    Optional,
+    Range,
+    Remove,
     Schema,
     SchemaError,
     Set,
@@ -29,6 +37,8 @@ from probatio import (
     Unordered,
     Without,
 )
+from probatio import Any as AnyValidator
+from probatio import Self as SelfMarker
 from probatio.error import ExactSequenceInvalid, Invalid, TypeInvalid, ValueInvalid
 
 
@@ -196,6 +206,85 @@ def test_maybe_custom_message() -> None:
     assert caught.value.errors[0].error_message == "optional whole number"
 
 
+def test_allow_extra_propagates_into_a_mapping_inside_maybe() -> None:
+    """ALLOW_EXTRA reaches a dict schema inside Maybe, as it does inside Any."""
+    schema = Schema({"device": Maybe({"name": str})}, extra=ALLOW_EXTRA)
+
+    assert schema({"device": {"name": "Lamp", "area": "Hall"}, "other": 1}) == {
+        "device": {"name": "Lamp", "area": "Hall"},
+        "other": 1,
+    }
+    assert schema({"device": None}) == {"device": None}
+
+
+def test_remove_extra_propagates_into_a_mapping_inside_maybe() -> None:
+    """REMOVE_EXTRA drops the unknown keys of a dict schema inside Maybe."""
+    schema = Schema({"device": Maybe({"name": str})}, extra=REMOVE_EXTRA)
+    assert schema({"device": {"name": "Lamp", "area": "Hall"}}) == {
+        "device": {"name": "Lamp"}
+    }
+
+
+_DEVICE = {"name": "Lamp", "area": "Hall"}
+
+
+@pytest.mark.parametrize(
+    ("wrapped", "value"),
+    [
+        (Maybe([{"name": str}]), [_DEVICE]),
+        (Maybe(AnyValidator({"name": str}, str)), _DEVICE),
+        (Maybe(Maybe({"name": str})), _DEVICE),
+        (AnyValidator(str, Maybe({"name": str})), _DEVICE),
+        (All(Maybe({"name": str})), _DEVICE),
+        ([Maybe({"name": str})], [_DEVICE, None]),
+    ],
+    ids=["a list", "an Any", "a Maybe", "in an Any", "in an All", "in a list"],
+)
+def test_the_extra_policy_passes_through_maybe_in_both_directions(
+    wrapped: object, value: object
+) -> None:
+    """The policy reaches a mapping through a Maybe, and a Maybe through a combinator."""
+    schema = Schema({"device": wrapped}, extra=ALLOW_EXTRA)
+    assert schema({"device": value}) == {"device": value}
+
+
+def test_a_mapping_inside_maybe_still_rejects_extra_keys_by_default() -> None:
+    """With the default PREVENT_EXTRA, an unknown key inside Maybe still rejects."""
+    with pytest.raises(MultipleInvalid):
+        Schema({"device": Maybe({"name": str})})(
+            {"device": {"name": "Lamp", "area": 1}}
+        )
+
+
+def test_extra_rebind_does_not_change_a_shared_maybe() -> None:
+    """Wrapping a Maybe with ALLOW_EXTRA must not change it for another schema."""
+    shared = Maybe({"name": str})
+    assert Schema(shared, extra=ALLOW_EXTRA)({"name": "Lamp", "area": "Hall"}) == {
+        "name": "Lamp",
+        "area": "Hall",
+    }
+
+    with pytest.raises(Invalid):
+        shared({"name": "Lamp", "area": "Hall"})
+
+
+@pytest.mark.parametrize("policy", [PREVENT_EXTRA, ALLOW_EXTRA, REMOVE_EXTRA])
+@pytest.mark.parametrize("validator_class", [All, Maybe], ids=["All", "Maybe"])
+def test_a_validator_class_as_a_branch_is_a_plain_type_check(
+    validator_class: type, policy: int
+) -> None:
+    """A validator class used as a schema holds no mapping for the policy to reach."""
+    schema = Schema({"device": AnyValidator(validator_class, str)}, extra=policy)
+    assert schema({"device": "Lamp"}) == {"device": "Lamp"}
+
+
+def test_a_schema_inside_maybe_keeps_its_own_extra_policy() -> None:
+    """An explicit Schema is compiled under its own policy, inside Maybe as elsewhere."""
+    schema = Schema({"device": Maybe(Schema({"name": str}))}, extra=ALLOW_EXTRA)
+    with pytest.raises(MultipleInvalid):
+        schema({"device": {"name": "Lamp", "area": "Hall"}})
+
+
 @pytest.mark.parametrize("wrapper", [Maybe, Msg], ids=lambda cls: cls.__name__)
 def test_a_wrapper_carries_the_wrapped_validators_type(wrapper: type) -> None:
     """Maybe and Msg are generic in whatever the validator they wrap produces."""
@@ -225,6 +314,15 @@ def test_msg_replaces_the_error_message() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         Schema(Msg(int, "must be a whole number"))("x")
     assert caught.value.errors[0].error_message == "must be a whole number"
+
+
+def test_unique_reports_duplicates_as_a_value_error() -> None:
+    """Unique's duplicate error is a ValueInvalid, so it carries the value code."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unique())([1, 1])
+    error = caught.value.errors[0]
+    assert isinstance(error, ValueInvalid)
+    assert error.code == "value"
 
 
 def test_unique_fails_cleanly_on_non_iterable() -> None:
@@ -296,7 +394,7 @@ def test_ensure_list_turns_none_into_empty() -> None:
 
 def test_ensure_list_keeps_the_element_type() -> None:
     """EnsureList overloads __call__ so a caller keeps its element type."""
-    none_case, list_case, union_case = (
+    none_case, list_case, union_case, item_case = (
         # A type parameter is scoped to its own overload, so resolving the
         # annotations needs it in the local namespace.
         get_type_hints(
@@ -306,6 +404,12 @@ def test_ensure_list_keeps_the_element_type() -> None:
         for overload in get_overloads(EnsureList.__call__)
     )
 
+    # The first three are for the form without an item schema, which hands each
+    # item back as it came in.
+    unchecked = none_case.pop("self")
+    assert list_case.pop("self") == union_case.pop("self") == unchecked
+    assert "self" not in item_case
+
     assert none_case == {"value": type(None), "return": list[Any]}
     # The element type that goes in is the element type that comes back out.
     assert get_args(list_case["value"])[0] is get_args(list_case["return"])[0]
@@ -313,6 +417,290 @@ def test_ensure_list_keeps_the_element_type() -> None:
     # value or a list of them, both yielding a list of that element type.
     element = get_args(union_case["return"])[0]
     assert get_args(union_case["value"]) == (list[element], element)
+    # With an item schema, the items are what the schema promises: the class's
+    # own type parameter.
+    assert get_origin(item_case["return"]) is list
+    assert get_args(item_case["return"]) == EnsureList.__parameters__
+
+
+def test_ensure_list_without_an_item_schema_keeps_its_default_repr() -> None:
+    """EnsureList() keeps the plain object repr it always had."""
+    validator = EnsureList()
+
+    assert repr(validator) == object.__repr__(validator)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, [], [1, "a"], "x", 5, (1, 2), {1}, {"a": 1}],
+    ids=["none", "empty", "list", "str", "int", "tuple", "set", "dict"],
+)
+def test_ensure_list_without_an_item_schema_is_unchanged(value: Any) -> None:
+    """EnsureList() still passes a list through and wraps anything else."""
+    if value is None:
+        expected: Any = []
+    elif isinstance(value, list):
+        expected = value
+    else:
+        expected = [value]
+
+    assert Schema(EnsureList())(value) == expected
+
+
+def test_ensure_list_item_turns_none_into_empty() -> None:
+    """With an item schema, None still becomes an empty list."""
+    assert Schema(EnsureList(int))(None) == []
+
+
+def test_ensure_list_item_validates_every_item_of_a_list() -> None:
+    """A list has each of its items validated."""
+    assert Schema(EnsureList(int))([1, 2, 3]) == [1, 2, 3]
+
+
+def test_ensure_list_item_takes_an_empty_list() -> None:
+    """An empty list has no items to fail."""
+    assert Schema(EnsureList(int))([]) == []
+
+
+def test_ensure_list_item_wraps_a_valid_scalar() -> None:
+    """A lone value is validated as one item and comes back wrapped."""
+    assert Schema(EnsureList(int))(5) == [5]
+
+
+@pytest.mark.parametrize("value", [(1, 2), {1, 2}], ids=["tuple", "set"])
+def test_ensure_list_item_takes_only_a_list_as_a_list(value: Any) -> None:
+    """A tuple or a set is one value, validated as one item."""
+    schema = Schema(EnsureList(object))
+
+    assert schema(value) == [value]
+    with pytest.raises(Invalid) as excinfo:
+        Schema(EnsureList(int))(value)
+    assert excinfo.value.path == []
+
+
+def test_ensure_list_item_returns_transformed_items() -> None:
+    """A transforming item schema hands back what it produced, in both forms."""
+    schema = Schema(EnsureList(Coerce(int)))
+
+    assert schema(["1", "2"]) == [1, 2]
+    assert schema("3") == [3]
+
+
+def test_ensure_list_item_validates_a_mapping_item() -> None:
+    """A mapping item schema validates a lone mapping and a list of them."""
+    schema = Schema(EnsureList({"name": str, Optional("port", default=80): int}))
+
+    assert schema({"name": "a"}) == [{"name": "a", "port": 80}]
+    assert schema([{"name": "a"}, {"name": "b", "port": 1}]) == [
+        {"name": "a", "port": 80},
+        {"name": "b", "port": 1},
+    ]
+
+
+def test_ensure_list_item_reports_each_failing_item_at_its_index() -> None:
+    """Every failing item of a list is reported, each at its own index."""
+    with pytest.raises(MultipleInvalid) as excinfo:
+        Schema(EnsureList(int))([1, "a", 2, "b"])
+
+    assert [error.path for error in excinfo.value.errors] == [[1], [3]]
+
+
+def test_ensure_list_item_reports_a_failing_scalar_without_an_index() -> None:
+    """A failing lone value is reported at its own path, not at [0]."""
+    with pytest.raises(MultipleInvalid) as excinfo:
+        Schema(EnsureList(int))("a")
+
+    assert [error.path for error in excinfo.value.errors] == [[]]
+
+
+def test_ensure_list_item_paths_inside_a_mapping() -> None:
+    """Inside a mapping, a lone value fails at its key and a list item at its index."""
+    schema = Schema({"targets": EnsureList(int)})
+
+    with pytest.raises(MultipleInvalid) as scalar:
+        schema({"targets": "x"})
+    with pytest.raises(MultipleInvalid) as listed:
+        schema({"targets": [1, "x"]})
+
+    assert [error.path for error in scalar.value.errors] == [["targets"]]
+    assert [error.path for error in listed.value.errors] == [["targets", 1]]
+
+
+def test_ensure_list_item_paths_of_a_mapping_item() -> None:
+    """A failing key in a mapping item carries the item index only for a list."""
+    schema = Schema({"hosts": EnsureList({"port": int})})
+
+    with pytest.raises(MultipleInvalid) as scalar:
+        schema({"hosts": {"port": "x"}})
+    with pytest.raises(MultipleInvalid) as listed:
+        schema({"hosts": [{"port": 1}, {"port": "x"}]})
+
+    assert [error.path for error in scalar.value.errors] == [["hosts", "port"]]
+    assert [error.path for error in listed.value.errors] == [["hosts", 1, "port"]]
+
+
+def test_ensure_list_item_paths_inside_a_list() -> None:
+    """Inside a list, a lone value fails at its outer index alone."""
+    schema = Schema([EnsureList(int)])
+
+    with pytest.raises(MultipleInvalid) as scalar:
+        schema([1, "x"])
+    with pytest.raises(MultipleInvalid) as listed:
+        schema([[1], [2, "x"]])
+
+    assert schema([1, [2, 3], None]) == [[1], [2, 3], []]
+    assert [error.path for error in scalar.value.errors] == [[1]]
+    assert [error.path for error in listed.value.errors] == [[1, 1]]
+
+
+def _ensure_list_outcome(schema: Any, value: Any) -> Any:
+    """Reduce a validation to its result, or to the messages and paths it raised."""
+    try:
+        return ("ok", schema(value))
+    except MultipleInvalid as exc:
+        return ("err", [(error.msg, error.path) for error in exc.errors])
+
+
+_ENSURE_LIST_ITEMS: list[Any] = [
+    int,
+    Coerce(int),
+    {"a": int},
+    {"a": int, Optional("b", default=1): str},
+    [int],
+    AnyValidator(int, "x"),
+    All(int, Range(min=3)),
+    Maybe(int),
+    None,
+    "x",
+]
+
+
+@pytest.mark.parametrize("item", _ENSURE_LIST_ITEMS, ids=repr)
+@pytest.mark.parametrize(
+    "value",
+    [[], [1], [1, "x", 2.5], [{"a": "x"}, {"a": 1, "c": 2}], [[1, "x"]], [None]],
+    ids=repr,
+)
+def test_ensure_list_item_matches_a_list_schema_on_a_list(
+    item: Any, value: Any
+) -> None:
+    """On a list, results and errors match those of Schema([item])."""
+    assert _ensure_list_outcome(
+        Schema(EnsureList(item)), value
+    ) == _ensure_list_outcome(Schema([item]), value)
+
+
+@pytest.mark.parametrize("item", _ENSURE_LIST_ITEMS, ids=repr)
+@pytest.mark.parametrize(
+    "value", [1, "x", 2.5, "5", {"a": "x"}, {"a": 1, "c": 2}, (1, 2)], ids=repr
+)
+def test_ensure_list_item_matches_the_item_schema_on_a_scalar(
+    item: Any, value: Any
+) -> None:
+    """On a lone value, results and errors match Schema(item), the result wrapped."""
+    expected = _ensure_list_outcome(Schema(item), value)
+    if expected[0] == "ok":
+        expected = ("ok", [expected[1]])
+
+    assert _ensure_list_outcome(Schema(EnsureList(item)), value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [[1, 2], 1, None, [], ["x", 1], "x", [[1]], {"a": 1}],
+    ids=repr,
+)
+def test_ensure_list_remove_item_drops_as_its_all_twin(value: Any) -> None:
+    """A Remove item drops what it matches, with the results of All(EnsureList(), [item]).
+
+    Errors differ only in the path of a lone value, which has no index.
+    """
+    item_form = _ensure_list_outcome(Schema(EnsureList(Remove(int))), value)
+    all_form = _ensure_list_outcome(Schema(All(EnsureList(), [Remove(int)])), value)
+
+    if not isinstance(value, list) and all_form[0] == "err":
+        all_form = ("err", [(msg, path[:-1]) for msg, path in all_form[1]])
+    assert item_form == all_form
+
+
+def test_ensure_list_remove_item_keeps_the_list_schema_marker_semantics() -> None:
+    """On a list, a Remove item validates like Schema([Remove(item)])."""
+    for value in ([1, 2], [], ["x"], [1, "x"]):
+        assert _ensure_list_outcome(
+            Schema(EnsureList(Remove(int))), value
+        ) == _ensure_list_outcome(Schema([Remove(int)]), value)
+
+
+def test_ensure_list_remove_item_keeps_the_default_policy() -> None:
+    """A mapping inside a Remove item stays strict, as in a list schema."""
+    schema = Schema({"k": EnsureList(Remove({"a": int}))}, extra=ALLOW_EXTRA)
+
+    assert schema({"k": {"a": 1}}) == {"k": []}
+    assert schema({"k": [{"a": 1}]}) == {"k": []}
+    for data in ({"k": {"a": 1, "b": 2}}, {"k": [{"a": 1, "b": 2}]}):
+        with pytest.raises(MultipleInvalid):
+            schema(data)
+    assert EnsureList(Remove({"a": int})).__probatio_needs_extra__() is False
+
+
+def test_ensure_list_item_hands_the_extra_policy_on() -> None:
+    """A mapping item is as open as the mapping around it, as with Maybe."""
+    allowing = Schema({"a": EnsureList({"b": int})}, extra=ALLOW_EXTRA)
+    removing = Schema({"a": EnsureList({"b": int})}, extra=REMOVE_EXTRA)
+    validator = EnsureList({"b": int})
+
+    assert allowing({"a": {"b": 1, "c": 2}}) == {"a": [{"b": 1, "c": 2}]}
+    assert removing({"a": [{"b": 1, "c": 2}]}) == {"a": [{"b": 1}]}
+    # The shared instance keeps the strict default.
+    Schema({"a": validator}, extra=ALLOW_EXTRA)
+    with pytest.raises(MultipleInvalid):
+        Schema(validator)({"b": 1, "c": 2})
+
+
+def test_ensure_list_item_rebinds_only_over_a_mapping() -> None:
+    """Only an item schema that holds a mapping needs the enclosing extra policy."""
+    assert EnsureList({"b": int}).__probatio_needs_extra__() is True
+    assert EnsureList(int).__probatio_needs_extra__() is False
+    assert EnsureList().__probatio_needs_extra__() is False
+
+
+def test_ensure_list_item_resolves_self_to_the_item_schema() -> None:
+    """A Self inside the item schema refers to the item, in both forms, as in Maybe."""
+    schema = Schema(EnsureList({"name": str, Optional("child"): [SelfMarker]}))
+    leaf = {"name": "b"}
+    tree = {"name": "a", "child": [leaf]}
+
+    assert schema(tree) == [tree]
+    assert schema([tree, leaf]) == [tree, leaf]
+    with pytest.raises(MultipleInvalid) as excinfo:
+        schema([leaf, {"name": "a", "child": [{"name": 1}]}])
+    assert [error.path for error in excinfo.value.errors] == [[1, "child", 0, "name"]]
+
+
+@pytest.mark.eager_interpreted(
+    reason="a lazy schema reports a definition error on first use"
+)
+def test_ensure_list_item_rejects_a_bare_self() -> None:
+    """A bare Self as the item has no schema to refer to, as with Maybe."""
+    with pytest.raises(SchemaError):
+        EnsureList(SelfMarker)
+
+
+def test_ensure_list_item_reprs_as_a_constructor_call() -> None:
+    """EnsureList(item) reprs as a call holding the item schema's repr."""
+    assert repr(EnsureList(int)) == "EnsureList(<class 'int'>)"
+    assert repr(EnsureList({"a": int})) == "EnsureList({'a': <class 'int'>})"
+
+
+def test_ensure_list_item_is_compiled_once() -> None:
+    """The item schema compiles at construction, not on every call."""
+    validator = EnsureList(int)
+    compiled = validator._item_schema
+
+    validator([1])
+    validator(2)
+
+    assert validator._item_schema is compiled
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import types
 
 import pytest
@@ -16,6 +17,7 @@ from probatio import (
     Exclusive,
     Extra,
     ExtraKeysInvalid,
+    In,
     Invalid,
     MultipleInvalid,
     Optional,
@@ -23,6 +25,7 @@ from probatio import (
     Required,
     Schema,
 )
+from probatio._compile import _literal_key_is_looked_up
 from probatio.error import DictInvalid
 
 
@@ -426,3 +429,135 @@ def test_required_marker_uses_its_custom_message() -> None:
     with pytest.raises(MultipleInvalid) as caught:
         schema({})
     assert caught.value.errors[0].error_message == "name is required"
+
+
+@pytest.mark.eager_interpreted(reason="reads the interpreted validator off the schema")
+def test_literal_string_keys_share_one_key_check() -> None:
+    """No closure is built per literal key, since the engine looks those keys up."""
+    schema = Schema({"a": int, Required("b"): str, Optional("c"): int, str: int})
+    schema({"a": 1, "b": "x"})
+
+    candidates = schema._compiled._candidates
+    literal_checks = {
+        id(candidate.check_key) for candidate in candidates if candidate.is_literal
+    }
+    assert len(literal_checks) == 1
+    assert candidates[0].check_key is _literal_key_is_looked_up
+    # The type key is matched by its check, so it keeps one of its own.
+    assert candidates[-1].check_key is not _literal_key_is_looked_up
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {str: int, Coerce(str): str},
+        {Coerce(str): str, str: int},
+    ],
+    ids=["type first", "callable first"],
+)
+def test_a_callable_key_is_tried_before_a_type_key(
+    schema: dict[object, object],
+) -> None:
+    """A callable key gets a data key before a type key does, wherever it sits."""
+    assert Schema(schema)({"k": "x"}) == {"k": "x"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {str: str, Remove(str): int},
+        {Remove(str): int, str: str},
+    ],
+    ids=["type first", "remove first"],
+)
+def test_a_remove_key_is_tried_before_a_type_key(schema: dict[object, object]) -> None:
+    """A Remove drops what it matches before another key can keep it."""
+    assert Schema(schema)({"dropped": 1, "kept": "x"}) == {"kept": "x"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {Extra: int, Coerce(str): str},
+        {Extra: int, In(["k"]): str},
+        {Extra: int, str: str},
+        {Optional(Extra): int, str: str},
+        {Optional(Extra): int, Coerce(str): str},
+    ],
+    ids=["callable", "validator", "type", "wrapped, type", "wrapped, callable"],
+)
+def test_extra_is_tried_after_every_other_key(schema: dict[object, object]) -> None:
+    """Extra catches only what no other key took, even when it is written first."""
+    assert Schema(schema)({"k": "x"}) == {"k": "x"}
+
+
+def test_a_remove_around_extra_is_tried_first_like_any_remove() -> None:
+    """A Remove of the catch-all drops what it matches before a type key keeps it."""
+    schema = Schema({str: str, Remove(Extra): int})
+    assert schema({"dropped": 1, "kept": "x"}) == {"kept": "x"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {Remove(str): int, str: int},
+        {str: int, Remove(str): int},
+        {Remove("k"): int, str: int},
+        {Remove("k"): int, Extra: object},
+        {Remove(str): int, Extra: object},
+    ],
+    ids=[
+        "remove first",
+        "remove last",
+        "literal remove",
+        "literal remove beside extra",
+        "remove beside extra",
+    ],
+)
+def test_a_remove_that_matches_removes(schema: dict[object, object]) -> None:
+    """A key a Remove takes is dropped, also when a later key accepts it as well."""
+    assert Schema(schema)({"k": 1}) == {}
+
+
+def test_a_literal_key_is_found_before_a_remove_can_take_it() -> None:
+    """A key the schema names is looked up first, so a Remove of its type never sees it."""
+    assert Schema({Remove(str): int, "k": int})({"k": 1, "other": 2}) == {"k": 1}
+
+
+def test_reordering_matching_keys_leaves_literal_keys_in_place() -> None:
+    """Defaults fill in the order the keys were written, around the matching keys."""
+    schema = Schema(
+        {
+            str: int,
+            Optional("b", default=2): int,
+            Coerce(str): int,
+            Optional("a", default=1): int,
+        }
+    )
+    assert list(schema({})) == ["b", "a"]
+
+
+def test_the_shared_literal_key_check_refuses_to_be_called() -> None:
+    """Calling the stand-in is a bug in the engine, and says so."""
+    with pytest.raises(RuntimeError, match="matched by lookup"):
+        _literal_key_is_looked_up("a")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"a": 1},
+        {"a": 1, "b": "x"},
+        {"a": "wrong"},
+        {"unknown": 1},
+        {"a": 1, 5: "not a string key"},
+        {},
+    ],
+)
+def test_validation_never_reaches_the_shared_literal_key_check(data: object) -> None:
+    """Matching, missing, wrong and unknown keys all resolve without the key check."""
+    schema = Schema({Required("a"): int, Optional("b"): str}, compile=False)
+
+    # A ``RuntimeError`` from the stand-in would not be suppressed here.
+    with contextlib.suppress(Invalid):
+        schema(data)

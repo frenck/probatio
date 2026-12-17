@@ -125,6 +125,15 @@ prefix and differ after it (`device_class` against `device_info`) are different
 fields, not a typo of one another, so no suggestion is offered: a hint pointing at
 the wrong field costs more than no hint at all.
 
+The match runs on data you did not write, so it is bounded. A key longer than 200
+characters gets no suggestion (no real key is that long), and neither does any
+error past the first 20 that could carry one in a single validation: a payload
+with ten thousand unknown keys gets the same errors, without paying for ten
+thousand matches. An `In` with more than 1,000 options suggests nothing either; its
+message already lists them. Past a limit the error is otherwise unchanged:
+`candidates` is empty, as when nothing was close. A `SomeOf` joins the messages of
+its failed branches while it validates, so those carry no suggestion at all.
+
 The three policies are `PREVENT_EXTRA` (the default), `ALLOW_EXTRA` (keep unknown
 keys untouched), and `REMOVE_EXTRA` (drop them from the result):
 
@@ -136,6 +145,102 @@ Schema({"name": str}, extra=ALLOW_EXTRA)(
 )  # {'name': 'app', 'x': 1}
 Schema({"name": str}, extra=REMOVE_EXTRA)({"name": "app", "x": 1})  # {'name': 'app'}
 ```
+
+### Deciding per key
+
+When the answer depends on the key, pass a callable as `extra`. It is called
+once for each key no schema key took, with that key as its only argument, and
+returns the policy for that one key: `ALLOW_EXTRA` keeps it, `REMOVE_EXTRA`
+drops it, and `PREVENT_EXTRA` rejects it with exactly the error (and the "did
+you mean" suggestion) the constant gives.
+
+ESPHome stamps an `id` on component configs that most component schemas have no
+use for. Dropping that one key while keeping everything else strict is a
+one-liner:
+
+```python
+from probatio import PREVENT_EXTRA, REMOVE_EXTRA, Invalid, Schema
+
+
+def drop_id(key):
+    return REMOVE_EXTRA if key == "id" else PREVENT_EXTRA
+
+
+schema = Schema({"name": str, "port": int}, extra=drop_id)
+
+schema({"name": "app", "port": 80, "id": "node"})  # {'name': 'app', 'port': 80}
+
+try:
+    schema({"name": "app", "prot": 80})
+except Invalid as err:
+    print(err)  # not a valid option, did you mean 'port'? at 'prot'
+```
+
+The callable can mix all three in one payload. Here vendor `x-` keys are kept,
+private `_` keys are dropped, and anything else is rejected:
+
+```python
+from probatio import ALLOW_EXTRA, PREVENT_EXTRA, REMOVE_EXTRA, Schema
+
+
+def vendor_keys(key):
+    if key.startswith("x-"):
+        return ALLOW_EXTRA
+    if key.startswith("_"):
+        return REMOVE_EXTRA
+    return PREVENT_EXTRA
+
+
+schema = Schema({"name": str}, extra=vendor_keys)
+
+schema(
+    {"name": "app", "x-trace": "on", "_cache": 1}
+)  # {'name': 'app', 'x-trace': 'on'}
+```
+
+To reject a key with a message of your own, raise `Invalid` from the callable.
+The error is reported at that key's path and collected with the other errors,
+like any key error:
+
+```python
+from probatio import PREVENT_EXTRA, Invalid, Schema
+
+
+def renamed(key):
+    if key == "host":
+        raise Invalid("renamed to 'address'")
+    return PREVENT_EXTRA
+
+
+schema = Schema({"address": str}, extra=renamed)
+
+try:
+    schema({"host": "example.com"})
+except Invalid as err:
+    print(err)  # renamed to 'address' at 'host'
+```
+
+A few things to know:
+
+- A key the schema matches never reaches the callable, so a payload without
+  unknown keys costs nothing extra.
+- The callable travels into nested mappings exactly as the constants do: mapping
+  values, lists of mappings, `Maybe` and combinator branches. A nested `Schema`
+  with its own `extra` keeps its own.
+- The answer must be one of the three constants, or an int equal to one, so
+  `True` and `False` work as `ALLOW_EXTRA` and `PREVENT_EXTRA`. Anything else,
+  like a `None` from a callable that forgot to return, raises `SchemaError`
+  naming the key and the value: it is a bug in the callable, not in the data.
+- `schema.extra` holds the callable, and `extend()` keeps it unless you pass an
+  `extra` of your own. A schema with a callable policy pickles when the callable
+  does (a module-level function, not a lambda).
+- A [compiled schema](/guides/compiled-schemas/) leaves a mapping with a callable
+  policy on the interpreted engine, since the answer is only known at run time.
+- `to_json_schema` and `to_openapi` render such a mapping open, like
+  `ALLOW_EXTRA`. That is wider than the schema wherever the callable would reject
+  a key, so `strict=True` refuses it.
+- This is a Probatio extension. voluptuous takes only the constants (it raises
+  `TypeError` for a callable), so no working voluptuous code changes meaning.
 
 For finer control than a whole-schema policy, `Extra` is a catch-all key:
 `{Extra: validator}` validates every otherwise-unmatched key against `validator`.
@@ -237,11 +342,12 @@ spelling to look up in the input or to emit under.
 ## Redacting secret values
 
 `Secret` marks a key whose value is a credential, so a validation failure under it
-is redacted: the error still reports the path and the reason, but shows
-`<redacted>` instead of the offending value (in `Invalid` rendering and
-`humanize_error`, see [error handling](/guides/error-handling/)). The value
-passes through validation unchanged; `Secret` marks the key, it does not
-transform the value.
+is redacted: the error still reports the path and its `code`, but its message is
+the generic `not a valid value`, and `humanize_error` shows `<redacted>` instead
+of the offending value (see [error handling](/guides/error-handling/)). The
+specific message is dropped too, because a validator's message can quote the
+value. The value passes through validation unchanged; `Secret` marks the key, it
+does not transform the value.
 
 ```python
 from probatio import Schema, Required, Secret, MultipleInvalid
@@ -253,7 +359,7 @@ try:
     schema(data)
 except MultipleInvalid as err:
     print(humanize_error(data, err))
-    # expected int at 'password'. Got <redacted>
+    # not a valid value at 'password'. Got <redacted>
 ```
 
 Secrecy is an independent facet, so it composes with the presence markers by
@@ -262,10 +368,11 @@ is an optional, redacted key. Order does not matter. The marker names a concrete
 key, so `Secret(str)` (a type key) is refused at build time.
 
 Redaction covers validation errors only, the output a schema controls, not values
-you log yourself elsewhere. The `secret` flag also rides on each error
-(`err.errors[0].secret`, and in `as_dict()`), so a consumer building its own output
-can redact the same values. The [security guide](/project/security/) covers the
-threat model.
+you log yourself elsewhere. A missing required secret key keeps `required key not
+provided` (or the marker's own `msg`), since neither quotes a value. The `secret` flag
+rides on each redacted error (`err.errors[0].secret`, and in `as_dict()`), so a
+consumer building its own output from the input data can redact the same values.
+The [security guide](/project/security/) covers the threat model.
 
 ## Type and callable keys
 

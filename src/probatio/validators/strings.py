@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from probatio.error import (
     EmailInvalid,
+    Invalid,
     LengthInvalid,
     MatchInvalid,
     SchemaError,
@@ -21,7 +22,7 @@ from probatio.error import (
     UrlInvalid,
     ValueInvalid,
 )
-from probatio.validators._base import _SafeValidator
+from probatio.validators._base import _error_factory, _ErrorFactory, _SafeValidator
 
 # The characters allowed in a slug: lowercase ASCII letters, digits, and the two
 # word separators. A frozenset test is linear, so no input can make it backtrack.
@@ -230,7 +231,9 @@ class HexColor(_SafeValidator):
 class Match(_SafeValidator):
     """Require a string to match a regular expression."""
 
-    def __init__(self, pattern: typing.Any, msg: str | None = None) -> None:
+    def __init__(
+        self, pattern: re.Pattern[typing.Any] | str | bytes, msg: str | None = None
+    ) -> None:
         """Compile ``pattern`` (read its source as ``.pattern.pattern``).
 
         A ``str`` or ``bytes`` pattern is compiled now, so an invalid regular
@@ -276,29 +279,31 @@ class Match(_SafeValidator):
         return value
 
 
-def Lower(value: typing.Any) -> str:
+# The case and whitespace helpers name their parameter ``v``, as voluptuous does,
+# so a keyword call like ``Upper(v="x")`` ports over unchanged.
+def Lower(v: str) -> str:
     """Lower-case the value (coercing to a string first)."""
-    return str(value).lower()
+    return str(v).lower()
 
 
-def Upper(value: typing.Any) -> str:
+def Upper(v: str) -> str:
     """Upper-case the value (coercing to a string first)."""
-    return str(value).upper()
+    return str(v).upper()
 
 
-def Capitalize(value: typing.Any) -> str:
+def Capitalize(v: str) -> str:
     """Capitalize the value (coercing to a string first)."""
-    return str(value).capitalize()
+    return str(v).capitalize()
 
 
-def Title(value: typing.Any) -> str:
+def Title(v: str) -> str:
     """Title-case the value (coercing to a string first)."""
-    return str(value).title()
+    return str(v).title()
 
 
-def Strip(value: typing.Any) -> str:
+def Strip(v: str) -> str:
     """Strip surrounding whitespace (coercing to a string first)."""
-    return str(value).strip()
+    return str(v).strip()
 
 
 _EMAIL_LOCAL_CHARS = frozenset(
@@ -359,7 +364,9 @@ def _valid_email_domain(domain: str) -> bool:
     return True
 
 
-def Email(msg: str | None = None) -> typing.Callable[[typing.Any], str]:
+def Email(
+    msg: str | None = None, clsoverride: type[Invalid] | None = None
+) -> typing.Callable[[typing.Any], str]:
     """Return a validator for a basic email address.
 
     Like voluptuous, this is a factory: ``Email()`` builds the validator, so a
@@ -367,13 +374,15 @@ def Email(msg: str | None = None) -> typing.Callable[[typing.Any], str]:
     character-set and structure tests (no backtracking regular expression), so a
     crafted input cannot hang it. The RFC quoted local-part form (``"a..b"@x``)
     is not supported, a deliberate deviation from voluptuous; it is effectively
-    never used in configuration.
+    never used in configuration. ``clsoverride`` replaces the ``EmailInvalid`` it
+    raises with another ``Invalid`` subclass.
     """
+    make_error = _error_factory(clsoverride, EmailInvalid)
 
     def validate(value: typing.Any) -> str:
         """Validate a basic email address with simple string checks."""
         if not isinstance(value, str) or value.count("@") != 1:
-            raise EmailInvalid(msg, translation_key="expected_email_address")
+            raise make_error(msg, translation_key="expected_email_address")
 
         local, _, domain = value.partition("@")
         if (
@@ -381,7 +390,7 @@ def Email(msg: str | None = None) -> typing.Callable[[typing.Any], str]:
             or not _valid_email_local(local)
             or not _valid_email_domain(domain)
         ):
-            raise EmailInvalid(msg, translation_key="expected_email_address")
+            raise make_error(msg, translation_key="expected_email_address")
 
         return value
 
@@ -391,45 +400,59 @@ def Email(msg: str | None = None) -> typing.Callable[[typing.Any], str]:
     return validate
 
 
-def _validate_url(value: typing.Any, msg: str | None) -> typing.Any:
+def _validate_url(
+    value: typing.Any, msg: str | None, make_error: _ErrorFactory
+) -> typing.Any:
     """Validate that a value is a URL with a scheme and a host."""
     # Only a string or bytes can be a URL; anything else makes ``urlparse`` leak
     # an AttributeError (it reaches for ``.decode``), so reject it up front.
     if not isinstance(value, str | bytes):
-        raise UrlInvalid(msg, translation_key="expected_url")
+        raise make_error(msg, translation_key="expected_url")
 
     try:
         parsed = urlparse(value)
     except (ValueError, TypeError) as exc:
-        raise UrlInvalid(msg, translation_key="expected_url") from exc
+        raise make_error(msg, translation_key="expected_url") from exc
 
     if not parsed.scheme or not parsed.netloc:
-        raise UrlInvalid(msg, translation_key="expected_url")
+        raise make_error(msg, translation_key="expected_url")
 
     return value
 
 
-def Url(msg: str | None = None) -> typing.Callable[[typing.Any], str | bytes]:
+def Url(
+    msg: str | None = None, clsoverride: type[Invalid] | None = None
+) -> typing.Callable[[typing.Any], str | bytes]:
     """Return a validator for a URL with a scheme and a host (voluptuous factory).
 
     The validator returns its input unchanged on success: a URL is a ``str`` or
     ``bytes``, so the result is typed ``str | bytes`` rather than ``Any``.
+    ``clsoverride`` replaces the ``UrlInvalid`` it raises with another ``Invalid``
+    subclass.
     """
+    make_error = _error_factory(clsoverride, UrlInvalid)
 
     def validate(value: typing.Any) -> str | bytes:
         """Validate a URL, parsing with the standard library."""
-        return typing.cast("str | bytes", _validate_url(value, msg))
+        return typing.cast("str | bytes", _validate_url(value, msg, make_error))
 
     setattr(validate, "__probatio_json_format__", "uri")  # noqa: B010
     return validate
 
 
-def FqdnUrl(msg: str | None = None) -> typing.Callable[[typing.Any], str | bytes]:
-    """Return a validator for a URL whose host is a fully-qualified domain name."""
+def FqdnUrl(
+    msg: str | None = None, clsoverride: type[Invalid] | None = None
+) -> typing.Callable[[typing.Any], str | bytes]:
+    """Return a validator for a URL whose host is a fully-qualified domain name.
+
+    ``clsoverride`` replaces the ``UrlInvalid`` it raises with another ``Invalid``
+    subclass.
+    """
+    make_error = _error_factory(clsoverride, UrlInvalid)
 
     def validate(value: typing.Any) -> str | bytes:
         """Validate a URL and require its host to contain a dot."""
-        _validate_url(value, msg)
+        _validate_url(value, msg, make_error)
 
         # Check the dot in the host, not the whole netloc: the netloc also holds the
         # userinfo and port, so ``http://user.name@localhost`` would otherwise pass
@@ -439,7 +462,7 @@ def FqdnUrl(msg: str | None = None) -> typing.Callable[[typing.Any], str | bytes
         host = urlparse(value).hostname
         dot = b"." if isinstance(value, bytes) else "."
         if host is None or dot not in host:
-            raise UrlInvalid(msg, translation_key="expected_url_with_fqdn")
+            raise make_error(msg, translation_key="expected_url_with_fqdn")
 
         return typing.cast("str | bytes", value)
 
@@ -504,7 +527,7 @@ class Replace(_SafeValidator):
 
     def __init__(
         self,
-        pattern: typing.Any,
+        pattern: re.Pattern[str] | str,
         substitution: str,
         msg: str | None = None,
     ) -> None:

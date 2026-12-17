@@ -27,7 +27,7 @@ Clean-room does not mean invented in a vacuum. Several ideas in Probatio are
 borrowed from [mashumaro](https://github.com/Fatal1ty/mashumaro), and the debt
 is recorded where each decision was made:
 [ADR-008](https://github.com/frenck/probatio/blob/main/adr/008-type-to-validator-registry.md)
-(the type-to-validator registry),
+(the type-to-validator registry, since reversed),
 [ADR-009](https://github.com/frenck/probatio/blob/main/adr/009-call-time-validation-context.md)
 (the call-time validation context),
 [ADR-012](https://github.com/frenck/probatio/blob/main/adr/012-trusted-construction-without-validation.md)
