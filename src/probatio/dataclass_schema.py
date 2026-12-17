@@ -164,11 +164,14 @@ class _RecursiveSchemaRef:
     ``Self``.
     """
 
-    __slots__ = ("_validate", "used")
+    __slots__ = ("_validate", "on_cycle", "used")
 
     def __init__(self) -> None:
         """Start unbound; ``bind`` fills in the compiled schema before any call."""
         self._validate: CompiledSchema | None = None
+        # Set once a field takes this reference, or one to an ancestor through
+        # it: the schema it stands for is on a recursion cycle. See ``_mark_cycle``.
+        self.on_cycle = False
         # Set when a recursive type alias actually refers back to itself, so an
         # alias that does not recurse never pays for a bound schema.
         self.used = False
@@ -1229,6 +1232,7 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
         key = _class_key(annotation, cls)
         reference = self_refs.get(_PolicyKey(key, extra))
         if reference is not None:
+            _mark_cycle(self_refs, _PolicyKey(key, extra))
             return reference
         if isinstance(key, tuple):
             _guard_alias_growth(annotation, key, self_refs, "generic class")
@@ -1427,6 +1431,31 @@ def _make_discriminant(
         return validators
 
     return discriminant
+
+
+def _mark_cycle(
+    self_refs: dict[TypingAny, _RecursiveSchemaRef], target: TypingAny
+) -> None:
+    """Flag every schema from ``target`` down to the current level as on a cycle.
+
+    A recursive reference is only taken for a type still under construction, so
+    the schemas built between it and the field taking the reference all lie on
+    the cycle the reference closes (``self_refs`` is in build-stack order).
+
+    A TypedDict schema reads the flag: it is a plain mapping schema that arms
+    itself by policy and swaps its own engine for generated code, and a generated
+    validator bails to its interpreted twin on a failure. On a cycle the twin
+    re-enters that same generated code one level down, so a failing validation
+    doubles once per level of data, exponential in its depth. A dataclass schema
+    needs no flag: it never swaps its own engine (see ``_FusedDataclassSchema``),
+    so a recursive reference to it always lands on the interpreted one.
+    """
+    marking = False
+    for referenced_type, ref in self_refs.items():
+        if referenced_type == target:
+            marking = True
+        if marking:
+            ref.on_cycle = True
 
 
 def _tuple_to_schema(
@@ -1863,7 +1892,9 @@ def create_dataclass_schema(
             callable(inner.extra) or inner.extra == ALLOW_EXTRA or bool(remove)
         ),
     )
-    schema = Schema(All(inner, constructor))
+    schema: _FusedDataclassSchema[TypingAny] = _FusedDataclassSchema(
+        All(inner, constructor)
+    )
     # Fused before ``bind``, so a recursive field's captured engine is the fused
     # one too, not the slower combinator tower.
     _install_fused_interpreted(schema)
@@ -1945,7 +1976,7 @@ def _fuse_validate_and_construct(
     return validate_splat
 
 
-def _install_fused_interpreted(schema: Schema) -> None:
+def _install_fused_interpreted(schema: _FusedDataclassSchema[TypingAny]) -> None:
     """Swap ``schema``'s interpreted engine for the fused validate-and-construct.
 
     ``schema`` wraps ``All(inner, _Constructor)``. The inner mapping schema is
@@ -1961,9 +1992,21 @@ def _install_fused_interpreted(schema: Schema) -> None:
     # in place before the fused engine replaces the interpreted one.
     schema._ensure_built()  # noqa: SLF001
     inner, constructor = schema.schema.validators
+
+    # What code generation compiles from, taken from the build, as the fused
+    # engine is. ``schema`` is a public attribute a caller (or a subclass) may
+    # change later, and the interpreted engine never sees that change, so neither
+    # may the generated code: not the schema's own, and not its twin.
+    schema._generation_source = (  # noqa: SLF001
+        inner._compiled,  # noqa: SLF001
+        constructor.dataclass_type,
+    )
+
     if inner._uses_self:  # noqa: SLF001
         return
     fused = _fuse_validate_and_construct(inner._compiled, constructor)  # noqa: SLF001
+    # Kept by name too: the bail-out of the generated twin.
+    schema._fused_engine = fused  # noqa: SLF001
     schema._replace_interpreted(fused)  # noqa: SLF001
 
 
@@ -2221,7 +2264,81 @@ def _build_constructor(
     return define_function(source, namespace, "_construct")
 
 
-class DataclassSchema[DataclassT](Schema[DataclassT]):
+class _FusedDataclassSchema[ResultT](Schema[ResultT]):
+    """The ``Schema(All(inner_mapping, _Constructor))`` a dataclass builds into.
+
+    ``create_dataclass_schema`` returns one for a top-level dataclass and makes one
+    for every nested dataclass field. Called as a schema it always validates
+    interpreted, through the fused engine ``_install_fused_interpreted`` puts in
+    place; it never arms and never swaps that engine for generated code.
+
+    Generated code reaches it another way. A compiling schema that holds one asks
+    for its *twin* (``_generated_twin``): one generated function that validates
+    the mapping and constructs the instance. The generated outer calls the twin
+    directly, and the twin calls the twins of the dataclasses nested under it, so
+    a tree runs generated down to where the generator stops.
+
+    Keeping the two apart is what bounds a failing validation. A twin does not
+    report its own failures: it bails, and the bail travels up to the outermost
+    generated function, which reruns its interpreted engine once. That engine
+    calls the nested schemas, not their twins, so the rerun is interpreted all the
+    way down and a failure costs one interpreted run however deep it sits. If a
+    twin reran its own engine instead, every level would repeat the work of the
+    levels below it (quadratic in the depth), and if compiling swapped a nested
+    schema's own engine, every level would double it (exponential). Nested plain
+    mappings are generated the same way (``_maybe_compile_nested``).
+    """
+
+    # Set by ``_install_fused_interpreted``: the interpreted fused engine. Absent
+    # for a ``Self``-using dataclass, which keeps the combinator tower.
+    _fused_engine: CompiledSchema
+
+    # Set by ``_install_fused_interpreted`` too: the inner mapping validator and
+    # the dataclass type the engine was built from, which code generation uses.
+    _generation_source: tuple[TypingAny, type]
+
+    def _generate(self, fallback: CompiledSchema) -> CompiledSchema | None:
+        """Generate the fused validate-and-construct function, or ``None``.
+
+        The schema is ``All(inner_mapping, _Constructor)``. The inner mapping is
+        compiled with each validated field splatted straight into the dataclass,
+        so neither the generic mapping loop nor the constructor's
+        dict-comprehension runs. Any failure is passed up to the generated caller
+        as a bail; only data that is not a dict (usually an instance, which it
+        passes through) goes to ``fallback``. An ``ALLOW_EXTRA`` dataclass is not
+        generated (``compile_mapping`` returns ``None``), since the constructor
+        would reject the unknown keys the mapping keeps.
+        """
+        mapping, dataclass_type = self._generation_source
+        if not isinstance(
+            mapping, _MappingValidator
+        ):  # pragma: no cover - the inner schema is always a mapping
+            return None
+        return compile_mapping(
+            mapping,
+            construct=dataclass_type,
+            fallback=fallback,
+            nested=True,
+        )
+
+    def _generated_twin(self) -> CompiledSchema | None:
+        """Return the generated twin, generating it on first request, or ``None``.
+
+        The code generator asks for this when a schema it is compiling holds this
+        one as a field's value, and calls the twin in place of the schema. ``None``
+        (a shape the generator does not handle, or a ``Self``-using dataclass with
+        no fused engine to hand an instance to) is remembered too, so it is decided
+        once.
+        """
+        twin: CompiledSchema | None = self.__dict__.get("_twin", _UNSET)
+        if twin is _UNSET:
+            fused = self.__dict__.get("_fused_engine")
+            twin = None if fused is None else self._generate(fused)
+            self._twin = twin
+        return twin
+
+
+class DataclassSchema[DataclassT](_FusedDataclassSchema[DataclassT]):
     """A ``Schema`` generated from a dataclass type.
 
     Calling it validates a mapping against the dataclass's fields and returns a
@@ -2262,15 +2379,6 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
         # ``create_dataclass_schema`` has already compiled every field above, so
         # deferring the thin ``All`` around them would save next to nothing.
         _install_fused_interpreted(self)
-
-        # What code generation compiles from, taken from the build, as the fused
-        # engine was. ``schema`` is a public attribute a caller (or a subclass) may
-        # change later, and the interpreted engine never sees that change.
-        inner, constructor = self.schema.validators
-        self._generation_source: tuple[TypingAny, type] = (
-            inner._compiled,  # noqa: SLF001
-            constructor.dataclass_type,
-        )
 
     def extend(self, *_args: TypingAny, **_kwargs: TypingAny) -> NoReturn:
         """Refuse to extend: a ``DataclassSchema`` is built from a type, not a mapping.
@@ -2362,6 +2470,15 @@ class DataclassSchema[DataclassT](Schema[DataclassT]):
 
         generated_before.add(generated)
         return generated
+
+    def _generated_twin(self) -> None:
+        """Offer no twin: a ``DataclassSchema`` compiles itself, by its own flag.
+
+        One a caller placed inside another schema (in an ``Annotated``, say) keeps
+        the ``compile`` choice it was built with, so the schema holding it calls it
+        as built rather than generating code for it on the side.
+        """
+        return
 
 
 # The presence each TypedDict qualifier sets. ``ReadOnly`` (PEP 705) only forbids
@@ -2496,7 +2613,10 @@ def create_typeddict_schema(
             message = f"extra_items of {cls.__name__!r}: {exc}"
             raise SchemaError(message) from exc
 
-    inner = Schema(mapping, extra=_policy(extra))
+    # ``compile=False`` never arms, under any policy: see ``_mark_cycle``.
+    inner = Schema(
+        mapping, extra=_policy(extra), compile=False if ref.on_cycle else None
+    )
     ref.bind(inner)
 
     return inner

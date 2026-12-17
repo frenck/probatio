@@ -597,19 +597,19 @@ def _emit_membership(name: str) -> list[str]:
 
     A value not in ``name`` bails to the interpreted engine, which reports the real
     "not a valid option" error. ``name`` is either the live ``In`` container or the
-    frozenset of an all-literal ``Any``. An unhashable value (a list, a dict) raises
-    ``TypeError`` from ``in`` against a set, and a value whose comparison overflows (a
-    ``decimal.InvalidOperation``, an ``ArithmeticError``) raises that; the interpreted
-    ``In`` catches both and reports a miss, so the inline form catches both too and
-    bails rather than letting either crash or leak.
+    frozenset of an all-literal ``Any``. ``in`` can raise for a value it cannot test:
+    ``TypeError`` for an unhashable value against a set, an ``ArithmeticError`` for a
+    comparison that overflows, or whatever a value's own ``__eq__`` raises. The
+    interpreted ``In`` turns any of those into an ``Invalid``, so the inline form bails
+    on all of them and lets the engine report it, rather than leaking the exception.
     """
-    # The inner ``raise _Bail`` is not caught by the ``except`` (``_Bail`` is
-    # neither error); testing inline avoids a ``_hit`` store-and-load per check.
+    # ``_Bail`` is an ``Exception`` too, so the inner one is caught and raised again
+    # as itself; testing inline avoids a ``_hit`` store-and-load per check.
     return [
         "        try:",
         f"            if _v not in {name}:",
         "                raise _Bail",
-        "        except (TypeError, ArithmeticError):",
+        "        except Exception:",
         "            raise _Bail",
     ]
 
@@ -632,12 +632,19 @@ def _inline_in(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | 
 
 
 def _inline_type(schema: type, namespace: dict[str, Any], tag: str) -> list[str] | None:
-    """Inline an isinstance check for a plain (non-Enum) type; ``_v`` is unchanged.
+    """Inline an isinstance check for a plain type; ``_v`` is unchanged.
 
     ``float`` is the exception: it honors the numeric tower (ADR-017), so an ``int``
     is coerced to ``float`` rather than rejected. A ``float`` subclass or a ``bool``
     bails to the interpreted ``_FloatCheck``, which decides them, so compiled and
     interpreted agree.
+
+    A type that validates itself is not inlined, the same two cases ``_compile_type``
+    puts ahead of the bare check: an ``Enum`` (value-or-member coercion) and a type
+    with a ``__probatio_validate__`` hook (ADR-007). The hook runs on every value,
+    an existing instance included, and may return a different one, so an
+    ``isinstance`` test that waves an instance through would skip it. Both stay a
+    call to the compiled closure, which runs the real validation.
     """
     if schema is float:
         return [
@@ -651,7 +658,9 @@ def _inline_type(schema: type, namespace: dict[str, Any], tag: str) -> list[str]
             "        else:",
             "            raise _Bail",
         ]
-    if issubclass(schema, Enum):
+    if issubclass(schema, Enum) or callable(
+        getattr(schema, "__probatio_validate__", None)
+    ):
         return None
     namespace[f"_ty{tag}"] = schema
     return [f"        if not isinstance(_v, _ty{tag}):", "            raise _Bail"]
@@ -753,8 +762,10 @@ def _emitters() -> dict[type, _Emitter]:
         from probatio.validators.combinators import Any as AnyValidator  # noqa: PLC0415
         from probatio.validators.comparison import In, Length, Range  # noqa: PLC0415
         from probatio.validators.strings import Match  # noqa: PLC0415
+        from probatio.validators.structural import Maybe  # noqa: PLC0415
 
         _EMITTERS = {
+            Maybe: _inline_maybe,
             Coerce: _inline_coerce,
             Range: _inline_range,
             In: _inline_in,
@@ -790,6 +801,47 @@ def _emitter_for(schema: Any) -> _Emitter | None:
         if emitter is not None:
             return emitter if schema_type.__call__ is cls.__call__ else None
     return None
+
+
+def _inline_twin(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline a call to a nested schema's generated twin, or ``None``.
+
+    A schema that can be generated on the side says so with ``_generated_twin``
+    (a nested dataclass schema does): it returns one function that validates and
+    builds the value, and passes a bail up to the function calling it, like a
+    nested mapping does. Calling the twin here, instead of the schema, keeps
+    generated code calling generated code all the way down while the schema itself
+    stays interpreted. That split is what bounds a failure: only the outermost
+    function reruns its interpreted engine, which calls the nested *schema*, so the
+    rerun never re-enters generated code and a failure costs one interpreted run,
+    however deep it sits. The hook is read from the type, so an object that
+    answers any attribute lookup (a mock) is not mistaken for one.
+    """
+    make_twin = getattr(type(schema), "_generated_twin", None)
+    twin = None if make_twin is None else make_twin(schema)
+    if twin is None:
+        return None
+    namespace[f"_g{tag}"] = twin
+    namespace["_Invalid"] = Invalid
+    return [
+        "        try:",
+        f"            _v = _g{tag}(_v)",
+        "        except _Invalid:",
+        "            raise _Bail",
+    ]
+
+
+def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline ``Maybe(X)`` where ``X`` has a generated twin; ``None`` passes through.
+
+    This is the shape an optional nested dataclass field (``Inner | None``) builds.
+    A failure inside bails, so the interpreted ``Maybe`` reports it, its ``msg``
+    included. Any other ``Maybe`` stays a call to the validator.
+    """
+    inner = _inline_twin(schema.validator, namespace, tag)
+    if inner is None:
+        return None
+    return ["        if _v is not None:", *["    " + line for line in inner]]
 
 
 def _inline_validator(
@@ -845,6 +897,9 @@ def _inline_value(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
         return _inline_type(schema, namespace, tag)
     if isinstance(schema, list):
         return _inline_sequence(schema, namespace, tag)
+    twin = _inline_twin(schema, namespace, tag)
+    if twin is not None:
+        return twin
     return _inline_validator(schema, namespace, tag)
 
 
@@ -1127,12 +1182,15 @@ def compile_mapping(
     keys the constructor would reject) is not generated.
 
     ``nested`` marks a mapping generated as a value inside another generated mapping,
-    which is the only caller of the result. On a bail, or on data it leaves to the
-    engine (anything but a dict or a plain dict subclass), it raises ``_Bail``
-    instead of running its own interpreted validator. When the data is invalid, the
-    enclosing function bails as well and re-validates this subtree anyway, so an
-    interpreted run here would be thrown away, once per level of nesting: a failure
-    cost that grows with the square of the depth. The price is paid by a value the
+    or a dataclass twin, which is the only caller of the result. On a bail, or on
+    data it leaves to the engine (anything but a dict or a plain dict subclass), it
+    raises ``_Bail`` instead of running its own interpreted validator. A twin is the
+    exception for data that is not a dict: that is usually an instance of the
+    dataclass, which ``fallback`` passes straight through, so it still goes there
+    rather than taking the whole tree off the generated path. When the data is
+    invalid, the enclosing function bails as well and re-validates this subtree
+    anyway, so an interpreted run here would be thrown away, once per level of
+    nesting: a failure cost that grows with the square of the depth. The price is paid by a value the
     generated code only defers on (a float for ``Coerce(int)``, say): the engine
     accepts it, but the whole tree now takes the interpreted run, not just this
     mapping, which also calls the validators of the enclosing mappings a second
@@ -1197,10 +1255,24 @@ def compile_mapping(
             f"        out = {seed}",
         ]
     else:
-        # The fused constructor path builds no out dict; just guard the type.
+        # The fused constructor path builds no out dict. It reads the fields by key,
+        # where the engine reads ``items()``, so it takes an exact dict, and a dict
+        # subclass only if it overrides nothing either side observes, the same gate
+        # as above. Anything else goes to the fused engine: a foreign type, a dict
+        # subclass that overrides one, and an existing instance of the dataclass
+        # (one that is also a dict included), which the engine passes through as is.
+        namespace["_plain_ids"] = _PLAIN_DICT_SUBCLASS_IDS
+        namespace["_is_plain_dict_subclass"] = _is_plain_dict_subclass
         prologue = [
-            "    if type(data) is not dict and not isinstance(data, dict):",
-            "        return _interpreted(data)",
+            "    if type(data) is not dict:",
+            "        _cls = type(data)",
+            "        if (",
+            "            not isinstance(data, dict)",
+            "            or isinstance(data, _Type)",
+            "            or (id(_cls) not in _plain_ids",
+            "                and not _is_plain_dict_subclass(_cls))",
+            "        ):",
+            "            return _interpreted(data)",
         ]
 
     # The field and extra-key lines are emitted at the function-body indent; they go
@@ -1250,12 +1322,6 @@ def compile_mapping(
         ]
     else:
         tail = ["        return out"]
-    # The fallback runs after the ``try``, never inside an ``except``: an error
-    # the interpreted engine raises there would carry the internal ``_Bail``, or
-    # the constructor's exception, as its ``__context__``. That shows in every
-    # traceback, and keeps the input alive for as long as the error is. A nested
-    # mapping is never constructed, and leaves the fallback to its caller.
-    fallback_lines = [] if nested else ["    return _interpreted(data)"]
     lines = [
         "def _validate(data):",
         *prologue,
@@ -1265,10 +1331,27 @@ def compile_mapping(
         "        raise" if nested else "        pass",
         "    else:",
         *tail,
-        *fallback_lines,
+        *_fallback_lines(nested=nested, constructing=constructing),
     ]
 
     return define_function("\n".join(lines), namespace, "_validate")
+
+
+def _fallback_lines(*, nested: bool, constructing: bool) -> list[str]:
+    """Return the lines a generated mapping runs once its fast path has given up.
+
+    They run after the ``try``, never inside an ``except``: an error the
+    interpreted engine raises there would carry the internal ``_Bail``, or the
+    constructor's exception, as its ``__context__``. That shows in every traceback,
+    and keeps the input alive for as long as the error is. A nested function leaves
+    the fallback to its caller. A nested mapping never gets here (its ``try``
+    returns or raises), but a twin whose constructor refused the values does, and
+    bails like any other failure.
+    """
+    if not nested:
+        return ["    return _interpreted(data)"]
+
+    return ["    raise _Bail"] if constructing else []
 
 
 def compile_sequence(validator: _SequenceValidator) -> Callable[[Any], Any] | None:

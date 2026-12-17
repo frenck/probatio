@@ -239,10 +239,13 @@ class Movie(typing.TypedDict):
 
 DataclassSchema(Point)({"x": 1})
 TypedDictSchema(Movie)({"title": "Alien"})
-assert {cls.__name__ for cls in Schema.__subclasses__()} >= {
-    "DataclassSchema",
-    "TypedDictSchema",
-}
+# Walk the whole tree: ``DataclassSchema`` subclasses Schema through a private base.
+subclasses, pending = set(), [Schema]
+while pending:
+    for cls in pending.pop().__subclasses__():
+        subclasses.add(cls.__name__)
+        pending.append(cls)
+assert subclasses >= {"DataclassSchema", "TypedDictSchema"}
 """
     result = subprocess.run(  # noqa: S603
         [sys.executable, "-W", "error", "-c", script],
