@@ -373,8 +373,8 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         and (direct := _compile_nested_schema(schema)) is not None
     ):
         return direct
-    if _is_parameterized_container(schema):
-        return compile_node(_container_from_annotation(schema), ctx)
+    if is_parameterized_container(schema):
+        return compile_node(container_from_annotation(schema, ctx.extra), ctx)
     if callable(schema):
         # A combinator compiles its branches at construction with the strict
         # default extra. When this schema sets a different policy, rebind the
@@ -427,7 +427,7 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
 _PARAMETERIZED_CONTAINERS = frozenset({list, set, frozenset, dict, tuple})
 
 
-def _is_parameterized_container(schema: Any) -> bool:
+def is_parameterized_container(schema: Any) -> bool:
     """Report whether a schema node is a built-in container with type arguments.
 
     ``list`` is a class and validates by ``isinstance``, but ``list[int]`` is a
@@ -437,25 +437,34 @@ def _is_parameterized_container(schema: Any) -> bool:
     the type arguments are validated instead, the way ``DataclassSchema`` reads the
     same annotation on a field. The check runs once per node while the schema is
     built, never while it validates.
+
+    ``tuple[()]`` counts too: its arguments are empty, but it is the empty tuple.
+    Only a bare ``typing.Tuple`` (or ``typing.List`` and friends) names no shape,
+    and only a bare one has no ``__args__`` at all.
     """
-    return get_origin(schema) in _PARAMETERIZED_CONTAINERS and bool(get_args(schema))
+    origin = get_origin(schema)
+    if origin not in _PARAMETERIZED_CONTAINERS:
+        return False
+
+    return bool(get_args(schema)) or hasattr(schema, "__args__")
 
 
-def _container_from_annotation(annotation: Any) -> Any:
+def container_from_annotation(annotation: Any, extra: ExtraPolicy) -> Any:
     """Translate a parameterized container to the schema its annotation means.
 
     The translation is ``DataclassSchema``'s own, so ``list[int]`` is ``[int]``,
     ``dict[str, int]`` is ``{str: int}`` and ``tuple[int, str]`` an exact pair,
     and a type argument that cannot be validated (``list[Iterable[int]]``) is
     refused with a ``SchemaError`` rather than passed unchecked.
-    """
-    # ``list[...]`` names no item type, only the container: it validates as that.
-    if get_args(annotation) == (Ellipsis,):
-        return get_origin(annotation)
 
+    ``extra`` is the enclosing schema's policy, handed to a dataclass or TypedDict
+    among the type arguments. The default policy is passed as None, which means
+    nobody chose one, so a TypedDict's own PEP 728 declaration still applies.
+    """
     from probatio.dataclass_schema import _annotation_to_schema  # noqa: PLC0415
 
-    return _annotation_to_schema(annotation, {}, None)
+    chosen = None if same_extra_policy(extra, PREVENT_EXTRA) else extra
+    return _annotation_to_schema(annotation, {}, chosen)
 
 
 # The order in which the keys that match rather than name are tried against a

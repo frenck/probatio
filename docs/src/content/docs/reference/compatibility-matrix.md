@@ -329,6 +329,8 @@ Probatio does.
   `list[...]`, or a list of pairs for a `dict[...]`, is rejected instead of
   converted. A type argument that cannot be validated, like
   `list[Iterable[int]]`, raises `SchemaError` when the schema is built.
+  `to_json_schema` and `to_openapi` render the schema it validates as, so
+  `tuple[int, str]` documents both positions.
 - **`Extra` beside another key that matches by shape (`{Extra: int, str: str}`).**
   voluptuous tries the keys that match rather than name a key in a fixed order:
   `Remove` keys, other markers, callables, then types. Its source says `Extra`

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from probatio._engine import ExtraPolicy
     from probatio.codecs._shared import _EncodingState
 
+from probatio._compile import container_from_annotation, is_parameterized_container
 from probatio.codecs._describe import (
     claimed_on_the_way,
     custom_field,
@@ -56,7 +57,6 @@ from probatio.codecs._describe import (
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
     COMPONENTS_POINTER,
-    MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
     DecodedDialect,
@@ -118,7 +118,6 @@ from probatio.codecs._shared import (
     same_up_to_references,
     self_is_document_root,
     settle_bounds,
-    single_item_type,
     some_of_as_a_pipeline,
     standalone,
     string_format,
@@ -834,9 +833,15 @@ def _oa(
             node, custom, version, required_default=required_default, extra=extra
         )
 
-    generic = _oa_generic(node, custom, version)
-    if generic is not None:
-        return generic
+    if is_parameterized_container(node):
+        # ``list[int]`` validates as ``[int]``, so it renders as that too.
+        return _oa(
+            container_from_annotation(node, extra),
+            custom,
+            version,
+            required_default=required_default,
+            extra=extra,
+        )
 
     return _oa_leaf(node, custom, version, extra=extra)
 
@@ -874,34 +879,6 @@ def _oa_reference(node: _DeferredRef, custom: Any, version: str) -> dict[str, An
     return hoisted_reference(
         node, node.pointer, partial(_oa, node.schema, custom, version)
     )
-
-
-def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
-    """Render a parameterized ``list``/``set``/``tuple``/``dict``, or None.
-
-    Mirrors voluptuous-openapi: the document names the type the author declared,
-    whose type arguments the schema validates. A parameterized
-    sequence is an array of its item type; a tuple of mixed types declares no
-    single item type and is a plain array (voluptuous-openapi renders the first
-    type, which rejects the declared rest). A ``dict[K, V]`` becomes an object
-    whose ``additionalProperties`` come from the ``{K: V}`` mapping, with ``V``
-    being ``Any`` or a ``TypeVar`` meaning an open object. Anything else (a bare
-    type, ``frozenset[int]``) returns None.
-    """
-    origin = get_origin(node)
-    args = get_args(node)
-
-    if origin in (list, set, tuple) and args:
-        item_type = single_item_type(args)
-        if item_type is MIXED_ITEMS:
-            return _oa_type(list, version)
-        return _oa_sequence([item_type], custom, version)
-    if origin is dict and len(args) == 2:
-        key_type, value_type = args
-        if value_type is Any or isinstance(value_type, TypeVar):
-            return _oa_type(dict, version)
-        return _oa_mapping({key_type: value_type}, custom, version, None)
-    return None
 
 
 _NO_DEFAULT = object()

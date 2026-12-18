@@ -12,13 +12,14 @@ import contextvars
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from probatio._engine import ExtraPolicy
 
+from probatio._compile import container_from_annotation, is_parameterized_container
 from probatio.codecs._describe import (
     claimed_on_the_way,
     custom_field,
@@ -37,7 +38,6 @@ from probatio.codecs._mapping_keys import (
 )
 from probatio.codecs._shared import (
     DEFS_POINTER,
-    MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
     DecodedDialect,
@@ -93,7 +93,6 @@ from probatio.codecs._shared import (
     render_typed,
     report_unpaired_values,
     settle_bounds,
-    single_item_type,
     some_of_as_a_pipeline,
     standalone,
     string_format,
@@ -360,6 +359,11 @@ def _convert(
 
     if isinstance(node, list | tuple | set | frozenset):
         return _convert_sequence(node, required_default=required_default, extra=extra)
+
+    if is_parameterized_container(node):
+        # ``list[int]`` validates as ``[int]``, so it renders as that too.
+        translated = container_from_annotation(node, extra)
+        return _convert(translated, required_default=required_default, extra=extra)
 
     return _convert_leaf(node, extra=extra)
 
@@ -912,10 +916,6 @@ def _convert_leaf(node: Any, *, extra: ExtraPolicy) -> dict[str, Any]:
     if formatted is not None:
         return formatted
 
-    generic = _convert_generic(node)
-    if generic is not None:
-        return generic
-
     if isinstance(node, type):
         return _convert_type(node)
 
@@ -929,33 +929,6 @@ def _convert_leaf(node: Any, *, extra: ExtraPolicy) -> dict[str, Any]:
 
     validator = _convert_validator(node, extra=extra)
     return validator if validator is not None else _open(f"the validator {node!r}")
-
-
-def _convert_generic(node: Any) -> dict[str, Any] | None:
-    """Render a parameterized ``list``/``set``/``tuple``/``dict`` by its declared type.
-
-    The schema validates the type arguments (``list[int]`` is ``[int]``), and the
-    document names the declared type, as ``to_openapi`` and voluptuous-openapi
-    do. A tuple of mixed types declares no single item type and renders as a
-    plain array. Anything else (a bare type,
-    ``frozenset[int]``) returns None.
-    """
-    origin = get_origin(node)
-    args = get_args(node)
-
-    if origin in (list, set, tuple) and args:
-        item_type = single_item_type(args)
-        if item_type is MIXED_ITEMS:
-            return {"type": "array"}
-        return _convert_sequence([item_type])
-    if origin is dict and len(args) == 2:
-        key_type, value_type = args
-        if value_type is Any or isinstance(value_type, TypeVar):
-            return {"type": "object"}
-        return _convert_mapping(
-            {key_type: value_type}, required_default=False, extra=PREVENT_EXTRA
-        )
-    return None
 
 
 def _convert_type(node: type) -> dict[str, Any]:
@@ -1042,7 +1015,16 @@ def _convert_any(branches: list[dict[str, Any]]) -> dict[str, Any]:
     branch at all (``Any()``) accepts nothing; an empty ``anyOf`` would say so too
     but is not a schema, since the metaschema demands at least one branch, so it
     renders as ``not: {}``, the rejection JSON Schema does spell.
+
+    Branches that render the same say the same thing, so each is kept once. A
+    ``tuple[int, ...]`` is a list or a tuple of ints, two branches that are both
+    an array of integers on the wire.
     """
+    branches = [
+        branch
+        for index, branch in enumerate(branches)
+        if branch not in branches[:index]
+    ]
     if not branches:
         return {"not": {}}
     if len(branches) == 1:

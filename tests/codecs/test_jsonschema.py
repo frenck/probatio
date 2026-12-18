@@ -427,14 +427,32 @@ def test_a_non_finite_default_is_left_out() -> None:
         (list[int], {"type": "array", "items": {"type": "integer"}}),
         (set[str], {"type": "array", "items": {"type": "string"}}),
         (tuple[int, ...], {"type": "array", "items": {"type": "integer"}}),
-        (tuple[int, str], {"type": "array"}),
         (
-            tuple[list[int], list[int]],
-            {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+            tuple[int, str],
+            {
+                "type": "array",
+                "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                "items": False,
+                "minItems": 2,
+                "maxItems": 2,
+            },
         ),
         (
             tuple[list[int], list[str]],
-            {"type": "array"},
+            {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "array", "items": {"type": "integer"}},
+                    {"type": "array", "items": {"type": "string"}},
+                ],
+                "items": False,
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        ),
+        (
+            tuple[()],
+            {"type": "array", "items": False, "minItems": 0, "maxItems": 0},
         ),
         (list[None], {"type": "array", "items": {"type": "null"}}),
         (list[...], {"type": "array"}),
@@ -446,7 +464,10 @@ def test_a_non_finite_default_is_left_out() -> None:
                 "additionalProperties": {"type": "integer"},
             },
         ),
-        (dict[str, typing.Any], {"type": "object"}),
+        (
+            dict[str, typing.Any],
+            {"type": "object", "properties": {}, "additionalProperties": {}},
+        ),
         (
             All([str], Unique()),
             {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
@@ -456,9 +477,9 @@ def test_a_non_finite_default_is_left_out() -> None:
         "list",
         "set",
         "tuple-homogeneous",
-        "tuple-mixed",
-        "tuple-repeated-generic",
-        "tuple-mixed-generic",
+        "tuple-positional",
+        "tuple-positional-generic",
+        "tuple-empty",
         "list-of-none",
         "list-of-ellipsis",
         "dict",
@@ -466,12 +487,12 @@ def test_a_non_finite_default_is_left_out() -> None:
         "unique-strings",
     ],
 )
-def test_a_declared_container_type_renders_as_declared(
+def test_a_parameterized_container_renders_as_it_validates(
     schema: object, document: dict[str, object]
 ) -> None:
-    """A parameterized container renders as the array or object it declares."""
+    """A parameterized container renders as the array or object it validates."""
     assert to_json_schema(Schema(schema), strict=True) == document
-    to_openapi(Schema(schema), strict=True)
+    to_openapi(Schema(schema), openapi_version="3.1.0", strict=True)
 
 
 def test_length_bounds() -> None:

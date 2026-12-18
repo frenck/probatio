@@ -8,6 +8,7 @@ characters. voluptuous does that. Probatio reads the annotation the way
 
 from __future__ import annotations
 
+import dataclasses
 import typing
 from collections.abc import Iterable
 
@@ -15,15 +16,25 @@ import pytest
 
 from probatio import (
     ALLOW_EXTRA,
+    REMOVE_EXTRA,
     All,
+    Any,
     CompilePolicy,
+    DataclassSchema,
     EnsureList,
     Invalid,
+    Maybe,
     MultipleInvalid,
     Schema,
     SchemaError,
     set_compile_policy,
 )
+
+
+class _Row(typing.TypedDict):
+    """A TypedDict row, to nest in a container."""
+
+    id: int
 
 
 @pytest.fixture(params=[CompilePolicy.OFF, CompilePolicy.ON], autouse=True)
@@ -45,6 +56,10 @@ def _policy(request: pytest.FixtureRequest) -> None:
         pytest.param(list[int | None], [1, None], id="list_of_optional"),
         pytest.param(list[dict[str, int]], [{"a": 1}], id="nested"),
         pytest.param(list[...], ["anything", 1], id="list_of_ellipsis"),
+        pytest.param(list[list[...]], [[1], []], id="nested_ellipsis"),
+        pytest.param(tuple[()], (), id="empty_tuple"),
+        pytest.param(typing.Tuple[()], (), id="typing_empty_tuple"),  # noqa: UP006
+        pytest.param(list[_Row], [{"id": 1}], id="typed_dict_items"),
     ],
 )
 def test_a_matching_value_passes(schema: object, value: object) -> None:
@@ -77,6 +92,15 @@ def test_a_matching_value_passes(schema: object, value: object) -> None:
             id="nested_in_a_mapping",
         ),
         pytest.param(list[...], "abc", "expected list", id="list_of_ellipsis"),
+        pytest.param(
+            tuple[()], (1,), "expected a sequence of 0 items", id="empty_tuple"
+        ),
+        pytest.param(
+            typing.Tuple[()],  # noqa: UP006
+            [1],
+            "expected a sequence of 0 items",
+            id="typing_empty_tuple",
+        ),
     ],
 )
 def test_a_wrong_value_is_rejected_not_converted(
@@ -125,3 +149,44 @@ def test_a_type_argument_that_cannot_be_validated_is_refused() -> None:
     # Built on the first call under lazy building, so the call is part of it.
     with pytest.raises(SchemaError, match="Iterable"):
         Schema(list[Iterable[int]])([1])
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [All, Any, Maybe],
+    ids=["all", "any", "maybe"],
+)
+def test_an_extra_policy_reaches_a_mapping_through_a_combinator(
+    wrap: typing.Callable[[object], object],
+) -> None:
+    """A combinator rebinds to the schema's policy for a ``dict[...]`` it holds."""
+    schema = Schema(wrap(dict[str, int]), extra=REMOVE_EXTRA)
+
+    assert schema({1: 2, "a": 3}) == {"a": 3}
+
+
+def test_an_extra_policy_reaches_a_typed_dict_inside_a_container() -> None:
+    """``REMOVE_EXTRA`` on the schema drops an unknown key of a nested TypedDict."""
+    schema = Schema(list[_Row], extra=REMOVE_EXTRA)
+
+    assert schema([{"id": 1, "junk": 2}]) == [{"id": 1}]
+
+
+def test_a_typed_dict_inside_a_container_is_strict_by_default() -> None:
+    """Without a policy, an unknown key of a nested TypedDict is still refused."""
+    with pytest.raises(Invalid, match="junk"):
+        Schema(list[_Row])([{"id": 1, "junk": 2}])
+
+
+def test_an_empty_tuple_field_takes_only_the_empty_tuple() -> None:
+    """A ``tuple[()]`` dataclass field is the empty tuple, not any tuple."""
+
+    @dataclasses.dataclass
+    class Empty:
+        nothing: tuple[()]
+
+    schema = DataclassSchema(Empty)
+
+    assert schema({"nothing": ()}) == Empty(nothing=())
+    with pytest.raises(Invalid):
+        schema({"nothing": (1,)})

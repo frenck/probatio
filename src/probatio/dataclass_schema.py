@@ -1271,6 +1271,13 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
                 "cannot be validated: it has no values once its aliases are expanded.",
             )
         return In(values)
+    if origin is tuple and not args and hasattr(annotation, "__args__"):
+        # ``tuple[()]`` has empty arguments, but it is the empty tuple. A bare
+        # ``typing.Tuple`` names no shape at all, and has no ``__args__``.
+        return ExactSequence([])
+    if args == (Ellipsis,):
+        # ``list[...]`` names the container and no item type: validate it as that.
+        return origin
     if not args:
         # A bare generic alias (``typing.List``, ``typing.Dict``): no element type
         # to descend into, so validate the container type itself.
