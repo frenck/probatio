@@ -151,10 +151,12 @@ else:
 # ``_arm_compile`` set it up; ``_install_validator`` makes every move after that;
 # ``_replace_interpreted`` is the one entry point for another module (the dataclass
 # schema swapping in its fused validate-and-construct engine while it is built).
-# Everyone else only reads: ``_interpreted_validator()`` while compiling a parent,
-# and ``_compiled`` itself on the validation path, which stays a plain attribute
-# read because it is the hot path (a method call there costs a frame per nested
-# value, and recursive ``Self`` validation budgets its stack in frames).
+# Everyone else only reads: ``_interpreted_validator()`` and ``_nesting_engine()``
+# while compiling a parent (the second also finds the engine ``_install_validator``
+# kept in ``_engine`` once the schema left ARMED), and ``_compiled`` itself on the
+# validation path, which stays a plain attribute read because it is the hot path (a
+# method call there costs a frame per nested value, and recursive ``Self``
+# validation budgets its stack in frames).
 #
 # Invariants:
 #
@@ -684,6 +686,19 @@ class Schema(_GenericToCheckers[ResultT_co]):
         validator: CompiledSchema = self.__dict__.get("_interpreted", self._compiled)
         return validator
 
+    def _nesting_engine(self) -> CompiledSchema:
+        """Return the interpreted engine for a schema that holds this one.
+
+        Unlike ``_interpreted_validator``, this finds the engine in every state:
+        once the schema counts calls or runs generated code, the engine it
+        replaced is kept for this. A schema holding this one calls the engine, or
+        generates it along with itself, and never calls the validator this schema
+        runs now: that one reruns its own engine on a failure, and a rerun at every
+        level of a chain is twice the work per level.
+        """
+        engine: CompiledSchema | None = self.__dict__.get("_engine")
+        return self._interpreted_validator() if engine is None else engine
+
     def _replace_interpreted(self, engine: CompiledSchema) -> None:
         """Swap in ``engine`` as the interpreted engine, wherever it is kept.
 
@@ -706,6 +721,15 @@ class Schema(_GenericToCheckers[ResultT_co]):
         reads "``_interpreted`` gone" as "``_compiled`` is final", so the
         reverse order would hand it the bootstrap itself.
         """
+        # The engine this replaces stays reachable for a schema that holds this one
+        # (see ``_nesting_engine``). Only a mapping or sequence engine is kept: it
+        # is the only kind a parent builds on.
+        previous = self.__dict__.get("_interpreted", self._compiled)
+        if previous is not validator and isinstance(
+            previous, (_MappingValidator, _SequenceValidator)
+        ):
+            self._engine = previous
+
         self._compiled = validator
         self.__dict__.pop("_interpreted", None)
 
