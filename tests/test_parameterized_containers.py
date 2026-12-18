@@ -252,3 +252,31 @@ def test_an_abstract_sequence_of_ellipsis_is_refused() -> None:
 
     with pytest.raises(SchemaError, match="Ellipsis"):
         DataclassSchema(Holder)
+
+
+class _RaisingEquality(type):
+    """A metaclass whose classes raise when compared with ``==``."""
+
+    def __eq__(cls, other: object) -> bool:
+        """Refuse to be compared."""
+        message = "compared"
+        raise RuntimeError(message)
+
+    __hash__ = type.__hash__
+
+
+class _Item(metaclass=_RaisingEquality):
+    """An item class nobody may compare."""
+
+
+def test_a_type_argument_is_never_compared_with_equality() -> None:
+    """Building ``tuple[_Item]`` asks for ``Ellipsis`` by identity, not by ``==``."""
+    item = _Item()
+
+    assert Schema(tuple[_Item])((item,)) == (item,)
+
+    @dataclasses.dataclass
+    class Holder:
+        single: tuple[_Item]
+
+    assert DataclassSchema(Holder)({"single": (item,)}) == Holder(single=(item,))

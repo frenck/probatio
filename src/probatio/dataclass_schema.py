@@ -1275,7 +1275,11 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
         # ``tuple[()]`` has empty arguments, but it is the empty tuple. A bare
         # ``typing.Tuple`` names no shape at all, and has no ``__args__``.
         return ExactSequence([])
-    if args == (Ellipsis,) and origin in _BUILTIN_CONTAINERS:
+    if (
+        len(args) == 1
+        and args[0] is Ellipsis
+        and any(origin is container for container in _BUILTIN_CONTAINERS)
+    ):
         # ``list[...]`` names the container and no item type: validate it as that.
         # ``Sequence[...]`` is left to the refusal below: as a plain ``isinstance``
         # check it would take a string.
@@ -1499,6 +1503,7 @@ def exact_positions(positions: list[TypingAny], extra: ExtraPolicy | None) -> Ty
 
 
 # The built-in containers whose ``X[...]`` names the container and no item type.
+# Matched by identity, like the ``Ellipsis``: ``==`` runs a metaclass's own code.
 _BUILTIN_CONTAINERS = (list, set, frozenset, dict, tuple)
 
 # How many type arguments each container takes; another count is a mistake that

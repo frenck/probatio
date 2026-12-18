@@ -489,7 +489,9 @@ def container_from_annotation(annotation: Any, extra: ExtraPolicy) -> Any:
         return {_annotation_to_schema(key_type, {}, chosen): item_schema(value_type)}
     if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
         return _list_or_tuple(item_schema(args[0]))
-    if origin is tuple and Ellipsis not in args:
+    # Asked by identity: ``in`` would run each argument's ``__eq__``, which a
+    # metaclass may make raise, or answer with code of its own.
+    if origin is tuple and not any(argument is Ellipsis for argument in args):
         return exact_positions([item_schema(argument) for argument in args], chosen)
     if origin in (list, set, frozenset) and len(args) == 1 and args[0] is not Ellipsis:
         element = item_schema(args[0])
