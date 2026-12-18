@@ -844,22 +844,32 @@ def _inline_nested_schema(
     validator, which keeps that call as fast as the nested schema is. A failure
     there reruns that schema's engine and then bails: one rerun for that level,
     never twice the levels below. A subclass with its own ``__call__``, a
-    ``Self``-using schema, and a dataclass schema (which answers
-    ``_generated_twin`` for itself) stay a call to the instance, through the
-    compiled closure.
+    ``Self``-using schema, a schema that opted out with ``compile=False``, and a
+    dataclass schema (which answers ``_generated_twin`` for itself) stay a call to
+    the instance, through the compiled closure, and so does a schema whose engine
+    is neither a mapping nor a sequence.
     """
     schema_cls = _compile._SCHEMA_CLS  # noqa: SLF001
     if (
         not isinstance(schema, schema_cls)
         or type(schema).__call__ is not schema_cls.__call__
         or hasattr(type(schema), "_generated_twin")
+        or schema._compile_requested is False  # noqa: SLF001
     ):
         return None
     schema._ensure_built()  # noqa: SLF001
     if schema._uses_self:  # noqa: SLF001
         return None
 
+    # Only a mapping or a sequence engine generates, and only those reject ``None``
+    # and every non-container value outright, which ``_inline_maybe`` relies on when
+    # it lets ``None`` through untouched. Any other engine (a callable, an
+    # ``Object``) stays a call through the compiled closure, behind the guard that
+    # normalizes what it raises, as ``_compile_nested_schema`` leaves it.
     engine = schema._nesting_engine()  # noqa: SLF001
+    if not isinstance(engine, (_MappingValidator, _SequenceValidator)):
+        return None
+
     if isinstance(engine, _SequenceValidator):
         inline = (
             _inline_sequence(engine._element_schemas, namespace, tag)  # noqa: SLF001
@@ -871,8 +881,16 @@ def _inline_nested_schema(
     else:
         generated = _maybe_compile_nested(engine)
         if generated is not engine:
+            # A default factory in the nested mapping can raise ``Invalid`` itself;
+            # bailing lets the interpreted engine report it with its full path.
             namespace[f"_g{tag}"] = generated
-            return [f"        _v = _g{tag}(_v)"]
+            namespace["_Invalid"] = Invalid
+            return [
+                "        try:",
+                f"            _v = _g{tag}(_v)",
+                "        except _Invalid:",
+                "            raise _Bail",
+            ]
 
     namespace[f"_s{tag}"] = schema
     namespace["_Invalid"] = Invalid
@@ -891,10 +909,15 @@ def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
     (``Inner | None``) builds: ``X`` is a dataclass schema with a generated twin, or
     a ``Schema``. A failure inside bails, so the interpreted ``Maybe`` reports it,
     its ``msg`` included. Any other ``Maybe`` stays a call to the validator.
+
+    The schema inlined is the one ``Maybe`` validates through, its ``_schema``,
+    fixed when it was built; ``validator`` is a public attribute and can be
+    reassigned after the fact without changing what ``Maybe`` runs.
     """
-    inner = _inline_twin(schema.validator, namespace, tag)
+    wrapped = schema._schema.schema  # noqa: SLF001
+    inner = _inline_twin(wrapped, namespace, tag)
     if inner is None:
-        inner = _inline_nested_schema(schema.validator, namespace, tag)
+        inner = _inline_nested_schema(wrapped, namespace, tag)
     if inner is None:
         return None
     return ["        if _v is not None:", *["    " + line for line in inner]]

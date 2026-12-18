@@ -100,7 +100,7 @@ POINT({"x": 1, "y": 2})  # Point(x=1, y=2)
 ```
 
 To opt a schema out, pass `compile=False`. It then stays interpreted whatever the
-process policy is.
+process policy is, and so does its use as a value inside a schema that compiles.
 
 ## The process-wide policy
 

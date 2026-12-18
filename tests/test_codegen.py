@@ -1668,6 +1668,78 @@ def test_nested_schema_that_compiled_on_its_own_is_still_generated_along() -> No
     assert caught.value.errors[0].path == ["many", 1, "name"]
 
 
+def test_nested_schema_that_opted_out_is_not_generated_along() -> None:
+    """A nested ``Schema(..., compile=False)`` stays interpreted in a compiled one."""
+    set_compile_policy(CompilePolicy.ON)
+    item = Schema({"name": str}, compile=False)
+    schema = Schema({"one": item, "many": [item], "maybe": Maybe(item)})
+    data = {"one": {"name": "a"}, "many": [{"name": "b"}], "maybe": {"name": "c"}}
+
+    assert schema(data) == data
+    assert _is_compiled(schema)
+    assert not _is_compiled(item)
+    # Nothing the generator emits for the item is a generated function.
+    namespace = schema._compiled.__globals__
+    assert not any(name.startswith("_g") for name in namespace)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({**data, "many": [{"name": 1}]})
+    assert caught.value.errors[0].path == ["many", 0, "name"]
+
+
+def test_maybe_inlines_the_schema_it_was_built_with() -> None:
+    """A compiled ``Maybe`` runs its own schema, not a reassigned ``validator``."""
+    set_compile_policy(CompilePolicy.ON)
+    maybe = Maybe(Schema({"value": int}))
+    maybe.validator = Schema({"value": str})
+    schema = Schema({"x": maybe})
+    interpreted = Schema({"x": maybe}, compile=False)
+
+    assert schema({"x": {"value": 1}}) == {"x": {"value": 1}}
+    assert _is_compiled(schema)
+    assert _outcome(schema, {"x": {"value": "text"}}) == _outcome(
+        interpreted, {"x": {"value": "text"}}
+    )
+
+
+def _refuse() -> object:
+    """Raise ``Invalid`` from a default factory."""
+    msg = "no default"
+    raise Invalid(msg)
+
+
+@pytest.mark.parametrize(
+    ("make", "data"),
+    [
+        # A nested schema that accepts ``None`` and transforms it: ``Any(X, None)``
+        # must still run ``X`` first, so ``X`` is not inlined behind a ``None`` guard.
+        pytest.param(
+            lambda flag: Schema({"k": Any(Schema(lambda _: 1), None)}, compile=flag),
+            {"k": None},
+            id="any_with_none_after_a_callable_schema",
+        ),
+        # A default factory raising inside a generated nested schema keeps its path.
+        pytest.param(
+            lambda flag: Schema(
+                [Schema({Optional("x", default=_refuse): int})], compile=flag
+            ),
+            [{}],
+            id="default_factory_in_a_list_element",
+        ),
+    ],
+)
+def test_nested_schema_generated_along_matches_interpreted(
+    make: Callable[[bool], Schema], data: object
+) -> None:
+    """A nested ``Schema`` generated along gives the interpreted outcome."""
+    schema = make(True)
+    expected = _outcome(make(False), data)
+
+    assert _outcome(schema, data) == expected
+    assert _is_compiled(schema)
+    assert _outcome(schema, data) == expected
+
+
 @pytest.mark.parametrize(
     ("element", "good", "bad", "bound"),
     [
