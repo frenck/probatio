@@ -728,7 +728,7 @@
     "json_schema_strict": "ok",
     "openapi_3.0": "wider",
     "openapi_3.0_strict": "refuses",
-    "openapi_3.1": "wider",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "ExactlyOne :: All(ExactlyOne('a','b'), {Optional('a'): int, Optional('b'): int})": {

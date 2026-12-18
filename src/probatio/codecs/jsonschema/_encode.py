@@ -19,9 +19,9 @@ if TYPE_CHECKING:
 
     from probatio._engine import ExtraPolicy
 
-from probatio._compile import container_from_annotation, is_parameterized_container
 from probatio.codecs._describe import (
     claimed_on_the_way,
+    container_schema,
     custom_field,
     describing,
     describing_chain,
@@ -360,9 +360,9 @@ def _convert(
     if isinstance(node, list | tuple | set | frozenset):
         return _convert_sequence(node, required_default=required_default, extra=extra)
 
-    if is_parameterized_container(node):
+    translated = container_schema(node, extra)
+    if translated is not node:
         # ``list[int]`` validates as ``[int]``, so it renders as that too.
-        translated = container_from_annotation(node, extra)
         return _convert(translated, required_default=required_default, extra=extra)
 
     return _convert_leaf(node, extra=extra)
@@ -1018,12 +1018,13 @@ def _convert_any(branches: list[dict[str, Any]]) -> dict[str, Any]:
 
     Branches that render the same say the same thing, so each is kept once. A
     ``tuple[int, ...]`` is a list or a tuple of ints, two branches that are both
-    an array of integers on the wire.
+    an array of integers on the wire. Same means equal as JSON, not as Python:
+    ``{"const": True}`` and ``{"const": 1}`` are two branches.
     """
     branches = [
         branch
         for index, branch in enumerate(branches)
-        if branch not in branches[:index]
+        if not any(_json_equal(branch, earlier) for earlier in branches[:index])
     ]
     if not branches:
         return {"not": {}}

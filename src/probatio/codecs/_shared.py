@@ -28,6 +28,7 @@ from probatio.codecs._describe import (
     claimed,
     claimed_ahead,
     claimed_on_the_way,
+    container_schema,
     defined_by_probatio,
     describing,
     describing_all,
@@ -1368,6 +1369,7 @@ def drops_keys(node: Any, extra: ExtraPolicy) -> bool:  # noqa: PLR0911 - one pe
     if isinstance(node, Schema):
         return drops_keys(node.schema, node.extra)
 
+    node = container_schema(node, extra)
     if isinstance(node, dict):
         # A ``Remove`` key drops what it takes whatever the policy, so beside a
         # dropping policy it counts even when the policy itself is never asked.
@@ -1486,8 +1488,10 @@ def _contents(node: Any) -> _Contents | None:
     pipeline ``All(str, Coerce(int))`` per item. A list of several elements
     tries them in turn, the way an ``Any`` does. A mapping runs each value
     through the one value schema of the key that took its name. A key that
-    converts the name hands on another key than it took.
+    converts the name hands on another key than it took. A parameterized
+    container is the list or mapping it validates as.
     """
+    node = container_schema(node, PREVENT_EXTRA)
     if isinstance(node, list | tuple | set | frozenset):
         schemas = [
             element.schema if isinstance(element, Remove) else element

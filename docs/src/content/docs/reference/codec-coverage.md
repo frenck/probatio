@@ -64,8 +64,8 @@ fits none of them is a bug in the encoder.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
-| exact              | 170         | 165         | 177         |
-| wider              | 67          | 83          | 71          |
+| exact              | 170         | 165         | 178         |
+| wider              | 67          | 83          | 70          |
 | narrower           | 24          | 16          | 16          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
@@ -184,7 +184,7 @@ The field list renders 171 rows, comes back empty on 16 and raises on 147.
 | `IsRegex()`                                                | wider                                                | wider                                                | wider                                                | renders             |
 | `Object({'a': int}, cls=Thing)`                            | wider                                                | wider                                                | wider                                                | renders             |
 | `ExactSequence([])`                                        | exact                                                | exact                                                | exact                                                | raises `ValueError` |
-| `ExactSequence([int, str])`                                | exact                                                | wider; strict refuses                                | wider                                                | raises `ValueError` |
+| `ExactSequence([int, str])`                                | exact                                                | wider; strict refuses                                | exact                                                | raises `ValueError` |
 | `Unordered([int, str])`                                    | open; strict refuses                                 | open; strict refuses                                 | open; strict refuses                                 | raises `ValueError` |
 | `All([Lower], Unique())`                                   | narrower (`converts`); strict refuses                | exact; strict refuses                                | exact; strict refuses                                | raises `ValueError` |
 | `All([int], Unique())`                                     | exact                                                | exact                                                | exact                                                | raises `ValueError` |

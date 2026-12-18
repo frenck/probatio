@@ -239,6 +239,8 @@ def test_a_fixed_tuple_renders_its_positions_on_openapi_31() -> None:
         "type": "array",
         "prefixItems": [{"type": "integer"}, {"type": "string"}],
         "items": False,
+        "minItems": 2,
+        "maxItems": 2,
     }
 
 
@@ -1137,6 +1139,8 @@ def test_exact_sequence_uses_prefix_items_only_on_3_1() -> None:
         "type": "array",
         "prefixItems": [{"type": "integer"}, {"type": "string"}],
         "items": False,
+        "minItems": 2,
+        "maxItems": 2,
     }
     assert to_openapi(schema, openapi_version="3.0") == {
         "type": "array",
@@ -4159,6 +4163,8 @@ def test_a_non_empty_exact_sequence_keeps_its_positions_on_3_1() -> None:
         "type": "array",
         "prefixItems": [{"type": "integer"}],
         "items": False,
+        "minItems": 1,
+        "maxItems": 1,
     }
 
 

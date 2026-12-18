@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import typing
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import pytest
 
@@ -190,3 +190,65 @@ def test_an_empty_tuple_field_takes_only_the_empty_tuple() -> None:
     assert schema({"nothing": ()}) == Empty(nothing=())
     with pytest.raises(Invalid):
         schema({"nothing": (1,)})
+
+
+def test_a_fixed_tuple_hands_the_policy_to_its_positions() -> None:
+    """``REMOVE_EXTRA`` reaches a mapping in a ``tuple[...]`` position too."""
+    schema = Schema(tuple[dict[int, str]], extra=REMOVE_EXTRA)
+
+    assert schema(({1: "a", "x": 1},)) == ({1: "a"},)
+    with pytest.raises(Invalid, match="x"):
+        Schema(tuple[dict[int, str]])(({1: "a", "x": 1},))
+
+
+def test_a_fixed_tuple_field_hands_the_policy_to_its_positions() -> None:
+    """A dataclass field ``tuple[dict[...]]`` drops unknown keys under ``REMOVE_EXTRA``."""
+
+    @dataclasses.dataclass
+    class Pair:
+        first: tuple[dict[int, str]]
+
+    schema = DataclassSchema(Pair, extra=REMOVE_EXTRA)
+
+    assert schema({"first": ({1: "a", "x": 1},)}) == Pair(first=({1: "a"},))
+
+
+class _Unhashable(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _Box[T](metaclass=_Unhashable):
+    """A generic class with an unhashable metaclass."""
+
+
+def test_a_generic_alias_with_an_unhashable_origin_still_builds() -> None:
+    """Only a built-in container is translated; this one is never hashed to ask."""
+    Schema(_Box[int])
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [dict[str], list[int, str], set[int, str], frozenset[int, str]],  # type: ignore[misc]
+    ids=["dict_one", "list_two", "set_two", "frozenset_two"],
+)
+def test_a_wrong_number_of_type_arguments_is_refused(annotation: object) -> None:
+    """``dict[str]`` raises ``SchemaError`` instead of failing or ignoring a spare."""
+    with pytest.raises(SchemaError, match="type argument"):
+        Schema(annotation)([])
+
+    holder = dataclasses.make_dataclass("Holder", [("field", annotation)])
+    with pytest.raises(SchemaError, match="type argument"):
+        DataclassSchema(holder)
+
+
+def test_an_abstract_sequence_of_ellipsis_is_refused() -> None:
+    """``Sequence[...]`` names no item type and would take a string, so it is refused."""
+
+    @dataclasses.dataclass
+    class Holder:
+        items: Sequence[...]  # type: ignore[misc]
+
+    with pytest.raises(SchemaError, match="Ellipsis"):
+        DataclassSchema(Holder)

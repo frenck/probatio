@@ -443,7 +443,9 @@ def is_parameterized_container(schema: Any) -> bool:
     and only a bare one has no ``__args__`` at all.
     """
     origin = get_origin(schema)
-    if origin not in _PARAMETERIZED_CONTAINERS:
+    # Only a plain class can be one of them. Asking that first keeps the set
+    # lookup from hashing an origin whose metaclass refuses to be hashed.
+    if type(origin) is not type or origin not in _PARAMETERIZED_CONTAINERS:
         return False
 
     return bool(get_args(schema)) or hasattr(schema, "__args__")
@@ -460,10 +462,42 @@ def container_from_annotation(annotation: Any, extra: ExtraPolicy) -> Any:
     ``extra`` is the enclosing schema's policy, handed to a dataclass or TypedDict
     among the type arguments. The default policy is passed as None, which means
     nobody chose one, so a TypedDict's own PEP 728 declaration still applies.
+
+    Only one level is translated. A parameterized container among the items or
+    values stays as written and is translated when its own turn comes, so the
+    codecs, and a custom serializer there, meet ``list[int]`` in
+    ``list[list[int]]`` as the author wrote it.
     """
-    from probatio.dataclass_schema import _annotation_to_schema  # noqa: PLC0415
+    from probatio.dataclass_schema import (  # noqa: PLC0415
+        _annotation_to_schema,
+        _list_or_tuple,
+        exact_positions,
+    )
 
     chosen = None if same_extra_policy(extra, PREVENT_EXTRA) else extra
+
+    def item_schema(argument: Any) -> Any:
+        if is_parameterized_container(argument):
+            return argument
+        return _annotation_to_schema(argument, {}, chosen)
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin is dict and len(args) == 2:
+        key_type, value_type = args
+        return {_annotation_to_schema(key_type, {}, chosen): item_schema(value_type)}
+    if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+        return _list_or_tuple(item_schema(args[0]))
+    if origin is tuple and Ellipsis not in args:
+        return exact_positions([item_schema(argument) for argument in args], chosen)
+    if origin in (list, set, frozenset) and len(args) == 1 and args[0] is not Ellipsis:
+        element = item_schema(args[0])
+        if origin is list:
+            return [element]
+        return {element} if origin is set else frozenset([element])
+
+    # ``list[...]``, which names no item type, and any shape the translator refuses.
     return _annotation_to_schema(annotation, {}, chosen)
 
 

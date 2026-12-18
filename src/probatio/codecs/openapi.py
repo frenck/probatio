@@ -43,9 +43,9 @@ if TYPE_CHECKING:
     from probatio._engine import ExtraPolicy
     from probatio.codecs._shared import _EncodingState
 
-from probatio._compile import container_from_annotation, is_parameterized_container
 from probatio.codecs._describe import (
     claimed_on_the_way,
+    container_schema,
     custom_field,
     describing,
     describing_chain,
@@ -833,10 +833,11 @@ def _oa(
             node, custom, version, required_default=required_default, extra=extra
         )
 
-    if is_parameterized_container(node):
+    translated = container_schema(node, extra)
+    if translated is not node:
         # ``list[int]`` validates as ``[int]``, so it renders as that too.
         return _oa(
-            container_from_annotation(node, extra),
+            translated,
             custom,
             version,
             required_default=required_default,
@@ -1755,13 +1756,21 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
     if isinstance(node, ExactSequence):
         # An empty sequence has no position to describe, and ``prefixItems`` must
         # hold at least one schema. On 3.1 ``items: false`` closes the array, also
-        # when a ``Length`` beside it in an ``All`` rewrites the length keywords.
+        # when a ``Length`` beside it in an ``All`` rewrites the length keywords,
+        # and ``minItems`` demands every position: ``prefixItems`` alone lets a
+        # shorter array through.
         count = len(node.validators)
         if not count and version == _V3_1:
             return {"type": "array", "items": False, "minItems": 0, "maxItems": 0}
         if version == _V3_1:
             prefix = _oa_positions(node.validators, custom, version)
-            return {"type": "array", "prefixItems": prefix, "items": False}
+            return {
+                "type": "array",
+                "prefixItems": prefix,
+                "items": False,
+                "minItems": count,
+                "maxItems": count,
+            }
         # The per-position types need prefixItems, but the length the sequence
         # pins is plain minItems/maxItems, so that much survives.
         if count:
