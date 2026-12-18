@@ -934,11 +934,10 @@ def _convert_leaf(node: Any, *, extra: ExtraPolicy) -> dict[str, Any]:
 def _convert_generic(node: Any) -> dict[str, Any] | None:
     """Render a parameterized ``list``/``set``/``tuple``/``dict`` by its declared type.
 
-    The schema calls the alias (``list[int](value)`` is ``list(value)``), so it
-    takes any iterable and never checks the items. The type the author declared
-    is still the value worth sending, so the document names it, as ``to_openapi``
-    and voluptuous-openapi do. A tuple of mixed types declares no single item
-    type and renders as a plain array. Anything else (a bare type,
+    The schema validates the type arguments (``list[int]`` is ``[int]``), and the
+    document names the declared type, as ``to_openapi`` and voluptuous-openapi
+    do. A tuple of mixed types declares no single item type and renders as a
+    plain array. Anything else (a bare type,
     ``frozenset[int]``) returns None.
     """
     origin = get_origin(node)

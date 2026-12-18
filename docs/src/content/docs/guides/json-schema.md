@@ -114,8 +114,8 @@ eight and marks every cell that uses one. In short:
   with `format: duration`, though their parsers take more.
 - A **second spelling** goes as the plain one. `Percentage()` takes `75` and
   `"75%"`, and renders as a `number` from 0 to 100.
-- A **declared type** renders as declared. `list[int]` is an array of integers,
-  though the schema runs `list(value)` and does not check the items.
+- A **declared type** renders as declared. `Unique()` is an array of distinct
+  items, though the schema takes any collection, a set or a tuple too.
 - **JSON equality** is not Python's: `Equal(1)` accepts `True`, the document
   asks for `1` (see [equality](#equality)).
 - A pattern reads in the **regex dialect** of JSON Schema (see

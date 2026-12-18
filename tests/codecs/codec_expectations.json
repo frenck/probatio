@@ -3003,14 +3003,11 @@
   },
   "type:dict[str,int] :: dict[str, int]": {
     "field_list": "raises:ValueError",
-    "json_schema": "NARROWER",
-    "json_schema_reason": "declared-type",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "NARROWER",
-    "openapi_3.0_reason": "declared-type",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "NARROWER",
-    "openapi_3.1_reason": "declared-type",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "type:float :: float": {
@@ -3042,14 +3039,11 @@
   },
   "type:list[int] :: list[int]": {
     "field_list": "raises:ValueError",
-    "json_schema": "NARROWER",
-    "json_schema_reason": "declared-type",
+    "json_schema": "exact",
     "json_schema_strict": "ok",
-    "openapi_3.0": "NARROWER",
-    "openapi_3.0_reason": "declared-type",
+    "openapi_3.0": "exact",
     "openapi_3.0_strict": "ok",
-    "openapi_3.1": "NARROWER",
-    "openapi_3.1_reason": "declared-type",
+    "openapi_3.1": "exact",
     "openapi_3.1_strict": "ok"
   },
   "type:object :: object": {

@@ -879,8 +879,8 @@ def _oa_reference(node: _DeferredRef, custom: Any, version: str) -> dict[str, An
 def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
     """Render a parameterized ``list``/``set``/``tuple``/``dict``, or None.
 
-    Mirrors voluptuous-openapi: the schema calls the alias and never checks the
-    items, so the document names the type the author declared. A parameterized
+    Mirrors voluptuous-openapi: the document names the type the author declared,
+    whose type arguments the schema validates. A parameterized
     sequence is an array of its item type; a tuple of mixed types declares no
     single item type and is a plain array (voluptuous-openapi renders the first
     type, which rejects the declared rest). A ``dict[K, V]`` becomes an object

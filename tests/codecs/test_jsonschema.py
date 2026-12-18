@@ -469,7 +469,7 @@ def test_a_non_finite_default_is_left_out() -> None:
 def test_a_declared_container_type_renders_as_declared(
     schema: object, document: dict[str, object]
 ) -> None:
-    """The schema never checks the items, but the declared type is what to send."""
+    """A parameterized container renders as the array or object it declares."""
     assert to_json_schema(Schema(schema), strict=True) == document
     to_openapi(Schema(schema), strict=True)
 

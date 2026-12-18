@@ -56,7 +56,7 @@ fits none of them is a bug in the encoder.
 - `regex-dialect`: Python's `re` reads `\d`, `\w`, `.` and `$` more broadly than ECMA-262 (`\d` takes `'٣'`, `$` a final line break); the document asks for the form senders use.
 - `parameter-hint`: The schema is a plain callable; the document renders its parameter hint, which the callable does not enforce.
 - `uncalled-factory`: A validator factory passed uncalled accepts anything; the document renders the validator it would build.
-- `declared-type`: The document renders a container type as declared; the schema does not check the items, or takes any collection.
+- `declared-type`: The document renders a container type as declared; the schema takes any collection.
 
 ## Summary
 
@@ -64,9 +64,9 @@ fits none of them is a bug in the encoder.
 
 | Outcome            | JSON Schema | OpenAPI 3.0 | OpenAPI 3.1 |
 | ------------------ | ----------- | ----------- | ----------- |
-| exact              | 168         | 163         | 175         |
+| exact              | 170         | 165         | 177         |
 | wider              | 67          | 83          | 71          |
-| narrower           | 26          | 18          | 18          |
+| narrower           | 24          | 16          | 16          |
 | narrower and wider | 7           | 7           | 7           |
 | open               | 51          | 50          | 50          |
 | open, exact        | 15          | 13          | 13          |
@@ -450,11 +450,11 @@ The field list renders 171 rows, comes back empty on 16 and raises on 147.
 | `bytes`                                                      | open; strict refuses        | open; strict refuses        | open; strict refuses        | raises `ValueError` |
 | `Thing`                                                      | open; strict refuses        | open; strict refuses        | open; strict refuses        | raises `ValueError` |
 | `dict`                                                       | exact                       | exact                       | exact                       | raises `ValueError` |
-| `dict[str, int]`                                             | narrower (`declared-type`)  | narrower (`declared-type`)  | narrower (`declared-type`)  | raises `ValueError` |
+| `dict[str, int]`                                             | exact                       | exact                       | exact                       | raises `ValueError` |
 | `float`                                                      | exact                       | exact                       | exact                       | renders             |
 | `int`                                                        | exact                       | exact                       | exact                       | renders             |
 | `list`                                                       | exact                       | exact                       | exact                       | raises `ValueError` |
-| `list[int]`                                                  | narrower (`declared-type`)  | narrower (`declared-type`)  | narrower (`declared-type`)  | raises `ValueError` |
+| `list[int]`                                                  | exact                       | exact                       | exact                       | raises `ValueError` |
 | `object`                                                     | open, exact                 | open, exact                 | open, exact                 | raises `ValueError` |
 | `set`                                                        | open; strict refuses        | wider                       | wider                       | raises `ValueError` |
 | `str`                                                        | exact                       | exact                       | exact                       | renders             |

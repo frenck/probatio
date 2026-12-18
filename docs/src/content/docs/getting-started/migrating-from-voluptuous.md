@@ -91,6 +91,12 @@ owns the complete list. The ones that bite in practice:
 - **Set schemas transform their elements.** A set schema like `{Coerce(int)}`
   runs the element schema on each item, so a `Coerce` actually coerces, where
   voluptuous returns the set untransformed.
+- **A parameterized container checks its items.** `list[int]` validates like
+  `[int]` and `dict[str, str]` like `{str: str}`, where voluptuous runs
+  `list(value)` and checks nothing, turning a string into a list of its
+  characters. A schema that leaned on that conversion, a single value where the
+  schema says `list[str]`, now gets an error; put an `EnsureList()` in front,
+  as in `All(EnsureList(), list[str])`, to take both forms.
 - **voluptuous's compile internals are not called.** A `Schema` subclass that
   overrides `_compile` or one of the `_compile_*` methods, or a validator with
   `__voluptuous_compile__`, validates as if the override were not there. Probatio

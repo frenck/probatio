@@ -107,7 +107,7 @@ REASONS = {
     "regex-dialect": "Python's `re` reads `\\d`, `\\w`, `.` and `$` more broadly than ECMA-262 (`\\d` takes `'٣'`, `$` a final line break); the document asks for the form senders use.",
     "parameter-hint": "The schema is a plain callable; the document renders its parameter hint, which the callable does not enforce.",
     "uncalled-factory": "A validator factory passed uncalled accepts anything; the document renders the validator it would build.",
-    "declared-type": "The document renders a container type as declared; the schema does not check the items, or takes any collection.",
+    "declared-type": "The document renders a container type as declared; the schema takes any collection.",
 }
 
 

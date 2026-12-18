@@ -319,6 +319,16 @@ Probatio does.
   key before an `int` key can: `{float: int, int: str}` rejects `{5: "x"}`, which
   voluptuous accepts. Put `int` first (`Any(int, float)`) to keep an `int` an
   `int`.
+- **A parameterized container as a schema (`list[int]`, `dict[str, str]`).**
+  voluptuous calls the alias like any callable, so `list[int]` runs `list(value)`:
+  it checks no item, accepts any iterable, and turns `"abc"` into
+  `["a", "b", "c"]`. Probatio validates the type arguments, the way
+  `DataclassSchema` reads the same annotation on a field: `list[int]` is `[int]`,
+  `dict[str, str]` is `{str: str}`, and `set`, `frozenset` and `tuple` follow
+  suit, the `typing.List` spellings included. A string or a tuple for a
+  `list[...]`, or a list of pairs for a `dict[...]`, is rejected instead of
+  converted. A type argument that cannot be validated, like
+  `list[Iterable[int]]`, raises `SchemaError` when the schema is built.
 - **`Extra` beside another key that matches by shape (`{Extra: int, str: str}`).**
   voluptuous tries the keys that match rather than name a key in a fixed order:
   `Remove` keys, other markers, callables, then types. Its source says `Extra`

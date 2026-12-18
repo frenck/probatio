@@ -24,7 +24,7 @@ import weakref
 from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 from probatio._engine import (
     PREVENT_EXTRA,
@@ -373,6 +373,8 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         and (direct := _compile_nested_schema(schema)) is not None
     ):
         return direct
+    if _is_parameterized_container(schema):
+        return compile_node(_container_from_annotation(schema), ctx)
     if callable(schema):
         # A combinator compiles its branches at construction with the strict
         # default extra. When this schema sets a different policy, rebind the
@@ -418,6 +420,42 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
 
     _warn_voluptuous_hook(type(schema))
     return _compile_literal(schema)
+
+
+# The built-in containers whose parameterized form (``list[int]``,
+# ``dict[str, str]``, ``typing.List[int]``) validates its type arguments.
+_PARAMETERIZED_CONTAINERS = frozenset({list, set, frozenset, dict, tuple})
+
+
+def _is_parameterized_container(schema: Any) -> bool:
+    """Report whether a schema node is a built-in container with type arguments.
+
+    ``list`` is a class and validates by ``isinstance``, but ``list[int]`` is a
+    generic alias, which is callable: compiled as a callable it would run
+    ``list(value)``, turning ``"abc"`` into ``["a", "b", "c"]`` and checking no
+    item. voluptuous does that too, but nobody writes ``list[int]`` to mean it, so
+    the type arguments are validated instead, the way ``DataclassSchema`` reads the
+    same annotation on a field. The check runs once per node while the schema is
+    built, never while it validates.
+    """
+    return get_origin(schema) in _PARAMETERIZED_CONTAINERS and bool(get_args(schema))
+
+
+def _container_from_annotation(annotation: Any) -> Any:
+    """Translate a parameterized container to the schema its annotation means.
+
+    The translation is ``DataclassSchema``'s own, so ``list[int]`` is ``[int]``,
+    ``dict[str, int]`` is ``{str: int}`` and ``tuple[int, str]`` an exact pair,
+    and a type argument that cannot be validated (``list[Iterable[int]]``) is
+    refused with a ``SchemaError`` rather than passed unchecked.
+    """
+    # ``list[...]`` names no item type, only the container: it validates as that.
+    if get_args(annotation) == (Ellipsis,):
+        return get_origin(annotation)
+
+    from probatio.dataclass_schema import _annotation_to_schema  # noqa: PLC0415
+
+    return _annotation_to_schema(annotation, {}, None)
 
 
 # The order in which the keys that match rather than name are tried against a
