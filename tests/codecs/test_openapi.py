@@ -3474,6 +3474,61 @@ def test_a_decoded_not_over_an_integer_const_stays_on_3_1() -> None:
     assert not _validates(document, "3.1.0", 0.0)
 
 
+def test_a_decoded_integer_keeps_its_type_on_3_0_under_strict() -> None:
+    """A decoded ``integer`` stays ``type: integer`` on 3.0, as ``In([2])`` does."""
+    # The decoder reads ``integer`` the JSON Schema way and takes ``2.0``; a 3.0
+    # ``integer`` does not. That is the whole-float narrowing an integer enum has
+    # on 3.0 too, which strict lets pass.
+    schema = probatio.from_openapi({"type": "integer"})
+
+    assert _accepts(schema, 2.0)
+    assert to_openapi(schema, strict=True) == {"type": "integer"}
+
+
+@pytest.mark.parametrize(
+    ("document", "opened", "reason"),
+    [
+        pytest.param({"not": {"type": "integer"}}, {}, "not whose subschema", id="not"),
+        pytest.param(
+            {"oneOf": [{"type": "integer"}, {"type": "number"}]},
+            {"anyOf": [{"type": "integer"}, {"type": "number"}]},
+            "exactly-one",
+            id="one_of",
+        ),
+    ],
+)
+def test_a_decoded_integer_under_a_negation_widens_on_3_0(
+    document: dict[str, Any], opened: dict[str, Any], reason: str
+) -> None:
+    """A ``not`` or ``oneOf`` over a decoded ``integer`` hears its 3.0 narrowing."""
+    # Kept as is, 3.0's ``integer`` would turn ``2.0`` away inside the wrapper,
+    # so the document would take the ``2.0`` the schema rejects.
+    schema = probatio.from_openapi(document)
+
+    assert not _accepts(schema, 2.0)
+    assert to_openapi(schema) == opened
+    with pytest.raises(probatio.SchemaError, match=reason):
+        to_openapi(schema, strict=True)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"not": {"type": "integer"}}, id="not"),
+        pytest.param({"oneOf": [{"type": "integer"}, {"type": "number"}]}, id="one_of"),
+    ],
+)
+def test_a_decoded_integer_under_a_negation_stays_on_3_1(
+    document: dict[str, Any],
+) -> None:
+    """3.1's ``integer`` takes ``2.0``, so the wrapper renders exactly."""
+    schema = probatio.from_openapi(document)
+    rendered = to_openapi(schema, openapi_version="3.1.0", strict=True)
+
+    assert rendered == document
+    assert not _validates(rendered, "3.1.0", 2.0)
+
+
 @pytest.mark.parametrize(
     "validator",
     [

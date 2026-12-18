@@ -114,7 +114,10 @@ widens. Strict refuses each widening below, with one exception: null.
   `0.0` where `const: 0` does, so a `not` over an integer enum would let `0.0`
   through, and widens to open instead. An exactly-one `SomeOf` over one, like
   `SomeOf([In([2]), float], min_valid=1, max_valid=1)`, renders `anyOf` for the
-  same reason. On 3.1 `integer` takes `2.0`, and both stay as they are.
+  same reason. A decoded `{"type": "integer"}` takes `2.0`, as JSON Schema reads
+  `integer`, so it narrows the same way on 3.0: it keeps `type: integer`, strict
+  included, and a `not` or `oneOf` over it widens. On 3.1 `integer` takes `2.0`,
+  and all of these stay as they are.
 - **No `contains`**, nor `minContains` and `maxContains`. A `Contains` renders as
   a plain array, and a decoded `contains` is dropped.
 - **No `prefixItems`.** An `ExactSequence` keeps only the length it pins, and a

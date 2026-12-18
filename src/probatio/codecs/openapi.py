@@ -100,6 +100,7 @@ from probatio.codecs._shared import (
     membership_normalizes_strings,
     note_cross_type_narrowing,
     note_widening,
+    number_type,
     numeric_bounds,
     only_string_members,
     ordered_values,
@@ -1836,6 +1837,11 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
     def enum(values: list[Any]) -> dict[str, Any]:
         return _integer_stamp_noted(_oa_enum(values), version)
 
+    def decoded_number_type(integer: bool) -> dict[str, Any]:  # noqa: FBT001
+        # A decoded ``integer`` takes ``2.0`` (the JSON Schema reading), which a
+        # 3.0 ``integer`` turns away, the same narrowing as an integer enum.
+        return _integer_stamp_noted(number_type(integer), version)
+
     return DecodedDialect(
         name=f"OpenAPI {version}",
         modern_keywords=version == _V3_1,
@@ -1850,6 +1856,7 @@ def _oa_dialect(custom: Any, version: str) -> DecodedDialect:
         tail=tail,
         enum=enum,
         const=partial(_oa_const, version=version),
+        number_type=decoded_number_type,
         widen=_open,
         imprecise=_imprecise,
     )
@@ -2375,13 +2382,15 @@ def _oa_scalar_type(member: Any) -> str | None:
 
 
 def _integer_stamp_noted(rendered: dict[str, Any], version: str) -> dict[str, Any]:
-    """Count an OpenAPI 3.0 ``type: integer`` beside an enum as a cross-type narrowing.
+    """Count an OpenAPI 3.0 ``type: integer`` as a cross-type narrowing.
 
-    The stamp is kept for voluptuous-openapi parity, but on 3.0 ``integer`` does
-    not take ``2.0``, which ``In([2])`` does (``2 == 2.0``). That is a narrowing
-    of every integral member, not only of ``0`` and ``1``, so it is counted
-    outright, and a ``not`` or an exactly-one around it hears it. On 3.1, which is
-    JSON Schema 2020-12, ``integer`` takes ``2.0``, so nothing is turned away.
+    The stamp beside an enum is kept for voluptuous-openapi parity, but on 3.0
+    ``integer`` does not take ``2.0``, which ``In([2])`` does (``2 == 2.0``).
+    That is a narrowing of every integral member, not only of ``0`` and ``1``, so
+    it is counted outright, and a ``not`` or an exactly-one around it hears it. A
+    decoded ``integer`` narrows the same way: it takes ``2.0``, as JSON Schema
+    reads ``integer``. On 3.1, which is JSON Schema 2020-12, ``integer`` takes
+    ``2.0``, so nothing is turned away.
     """
     if version != _V3_1 and rendered.get("type") == "integer":
         count_polarity_narrowing()
