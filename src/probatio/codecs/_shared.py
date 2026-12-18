@@ -2061,6 +2061,8 @@ class DecodedDialect:
     tail: Callable[[Any], dict[str, Any]]
     enum: Callable[[list[Any]], dict[str, Any]]
     const: Callable[[Any], dict[str, Any]]
+    # A decoded ``integer`` (``True``) or ``number`` (``False``) type.
+    number_type: Callable[[bool], dict[str, Any]]
     widen: Callable[[str], dict[str, Any]]
     imprecise: Callable[[str], None]
 
@@ -2142,9 +2144,14 @@ def _render_format(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
     return string_format(node.__probatio_json_format__)
 
 
-def _render_number_type(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:
+def _render_number_type(node: Any, dialect: DecodedDialect) -> dict[str, Any]:
     """Render a decoded JSON-strict ``integer`` or ``number`` back to its type."""
-    return {"type": "integer" if node.integer else "number"}
+    return dialect.number_type(node.integer)
+
+
+def number_type(integer: bool) -> dict[str, Any]:  # noqa: FBT001
+    """Return the JSON type of a decoded ``integer`` or ``number``."""
+    return {"type": "integer" if integer else "number"}
 
 
 def _render_multiple_of(node: Any, _dialect: DecodedDialect) -> dict[str, Any]:

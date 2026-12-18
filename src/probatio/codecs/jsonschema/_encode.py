@@ -77,6 +77,7 @@ from probatio.codecs._shared import (
     membership_normalizes_strings,
     note_cross_type_narrowing,
     note_widening,
+    number_type,
     numeric_bounds,
     only_string_members,
     ordered_values,
@@ -1628,6 +1629,7 @@ _JSON_SCHEMA_DIALECT = DecodedDialect(
     tail=lambda node: _convert_positions([node.tail])[0],
     enum=_enum,
     const=_const,
+    number_type=number_type,
     widen=_open,
     imprecise=_imprecise,
 )
