@@ -24,7 +24,7 @@ import weakref
 from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 from probatio._engine import (
     PREVENT_EXTRA,
@@ -373,6 +373,8 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
         and (direct := _compile_nested_schema(schema)) is not None
     ):
         return direct
+    if is_parameterized_container(schema):
+        return compile_node(container_from_annotation(schema, ctx.extra), ctx)
     if callable(schema):
         # A combinator compiles its branches at construction with the strict
         # default extra. When this schema sets a different policy, rebind the
@@ -418,6 +420,87 @@ def compile_node(schema: Any, ctx: CompileCtx) -> CompiledSchema:  # noqa: PLR09
 
     _warn_voluptuous_hook(type(schema))
     return _compile_literal(schema)
+
+
+# The built-in containers whose parameterized form (``list[int]``,
+# ``dict[str, str]``, ``typing.List[int]``) validates its type arguments.
+_PARAMETERIZED_CONTAINERS = frozenset({list, set, frozenset, dict, tuple})
+
+
+def is_parameterized_container(schema: Any) -> bool:
+    """Report whether a schema node is a built-in container with type arguments.
+
+    ``list`` is a class and validates by ``isinstance``, but ``list[int]`` is a
+    generic alias, which is callable: compiled as a callable it would run
+    ``list(value)``, turning ``"abc"`` into ``["a", "b", "c"]`` and checking no
+    item. voluptuous does that too, but nobody writes ``list[int]`` to mean it, so
+    the type arguments are validated instead, the way ``DataclassSchema`` reads the
+    same annotation on a field. The check runs once per node while the schema is
+    built, never while it validates.
+
+    ``tuple[()]`` counts too: its arguments are empty, but it is the empty tuple.
+    Only a bare ``typing.Tuple`` (or ``typing.List`` and friends) names no shape,
+    and only a bare one has no ``__args__`` at all.
+    """
+    origin = get_origin(schema)
+    # Only a plain class can be one of them. Asking that first keeps the set
+    # lookup from hashing an origin whose metaclass refuses to be hashed.
+    if type(origin) is not type or origin not in _PARAMETERIZED_CONTAINERS:
+        return False
+
+    return bool(get_args(schema)) or hasattr(schema, "__args__")
+
+
+def container_from_annotation(annotation: Any, extra: ExtraPolicy) -> Any:
+    """Translate a parameterized container to the schema its annotation means.
+
+    The translation is ``DataclassSchema``'s own, so ``list[int]`` is ``[int]``,
+    ``dict[str, int]`` is ``{str: int}`` and ``tuple[int, str]`` an exact pair,
+    and a type argument that cannot be validated (``list[Iterable[int]]``) is
+    refused with a ``SchemaError`` rather than passed unchecked.
+
+    ``extra`` is the enclosing schema's policy, handed to a dataclass or TypedDict
+    among the type arguments. The default policy is passed as None, which means
+    nobody chose one, so a TypedDict's own PEP 728 declaration still applies.
+
+    Only one level is translated. A parameterized container among the items or
+    values stays as written and is translated when its own turn comes, so the
+    codecs, and a custom serializer there, meet ``list[int]`` in
+    ``list[list[int]]`` as the author wrote it.
+    """
+    from probatio.dataclass_schema import (  # noqa: PLC0415
+        _annotation_to_schema,
+        _list_or_tuple,
+        exact_positions,
+    )
+
+    chosen = None if same_extra_policy(extra, PREVENT_EXTRA) else extra
+
+    def item_schema(argument: Any) -> Any:
+        if is_parameterized_container(argument):
+            return argument
+        return _annotation_to_schema(argument, {}, chosen)
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin is dict and len(args) == 2:
+        key_type, value_type = args
+        return {_annotation_to_schema(key_type, {}, chosen): item_schema(value_type)}
+    if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+        return _list_or_tuple(item_schema(args[0]))
+    # Asked by identity: ``in`` would run each argument's ``__eq__``, which a
+    # metaclass may make raise, or answer with code of its own.
+    if origin is tuple and not any(argument is Ellipsis for argument in args):
+        return exact_positions([item_schema(argument) for argument in args], chosen)
+    if origin in (list, set, frozenset) and len(args) == 1 and args[0] is not Ellipsis:
+        element = item_schema(args[0])
+        if origin is list:
+            return [element]
+        return {element} if origin is set else frozenset([element])
+
+    # ``list[...]``, which names no item type, and any shape the translator refuses.
+    return _annotation_to_schema(annotation, {}, chosen)
 
 
 # The order in which the keys that match rather than name are tried against a

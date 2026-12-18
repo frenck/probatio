@@ -1271,6 +1271,19 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
                 "cannot be validated: it has no values once its aliases are expanded.",
             )
         return In(values)
+    if origin is tuple and not args and hasattr(annotation, "__args__"):
+        # ``tuple[()]`` has empty arguments, but it is the empty tuple. A bare
+        # ``typing.Tuple`` names no shape at all, and has no ``__args__``.
+        return ExactSequence([])
+    if (
+        len(args) == 1
+        and args[0] is Ellipsis
+        and any(origin is container for container in _BUILTIN_CONTAINERS)
+    ):
+        # ``list[...]`` names the container and no item type: validate it as that.
+        # ``Sequence[...]`` is left to the refusal below: as a plain ``isinstance``
+        # check it would take a string.
+        return origin
     if not args:
         # A bare generic alias (``typing.List``, ``typing.Dict``): no element type
         # to descend into, so validate the container type itself.
@@ -1281,6 +1294,7 @@ def _type_to_schema(  # noqa: C901, PLR0911, PLR0912
         # A generic NamedTuple (``Point[int]``) has the class as its origin, so it
         # would otherwise fall through to the same fieldless ``isinstance`` check.
         raise _refuse_named_tuple(annotation)
+    _check_argument_count(annotation, origin, args)
     if origin is list:
         return [_annotation_to_schema(args[0], self_refs, extra)]
     if origin is set:
@@ -1470,7 +1484,58 @@ def _tuple_to_schema(
     """
     if len(args) == 2 and args[1] is Ellipsis:
         return _list_or_tuple(_annotation_to_schema(args[0], self_refs, extra))
-    return ExactSequence([_annotation_to_schema(a, self_refs, extra) for a in args])
+    return exact_positions(
+        [_annotation_to_schema(a, self_refs, extra) for a in args], extra
+    )
+
+
+def exact_positions(positions: list[TypingAny], extra: ExtraPolicy | None) -> TypingAny:
+    """Build the ``ExactSequence`` a fixed tuple is, under the policy around it.
+
+    ``ExactSequence`` compiles each position under the strict default, the way
+    voluptuous does. A ``tuple[dict[str, int]]`` under ``REMOVE_EXTRA`` means its
+    mapping drops unknown keys too, so with a policy chosen each position is a
+    ``Schema`` of its own that carries it.
+    """
+    if extra is None:
+        return ExactSequence(positions)
+    return ExactSequence([Schema(position, extra=extra) for position in positions])
+
+
+# The built-in containers whose ``X[...]`` names the container and no item type.
+# Matched by identity, like the ``Ellipsis``: ``==`` runs a metaclass's own code.
+_BUILTIN_CONTAINERS = (list, set, frozenset, dict, tuple)
+
+# How many type arguments each container takes; another count is a mistake that
+# would otherwise fail on a missing argument, or quietly ignore a spare one.
+_TYPE_ARGUMENT_COUNTS: dict[TypingAny, int] = {
+    list: 1,
+    set: 1,
+    frozenset: 1,
+    dict: 2,
+    Sequence: 1,
+    MutableSequence: 1,
+    AbstractSet: 1,
+    MutableSet: 1,
+    Mapping: 2,
+    MutableMapping: 2,
+}
+
+
+def _check_argument_count(
+    annotation: TypingAny, origin: TypingAny, args: tuple[TypingAny, ...]
+) -> None:
+    """Refuse a container given the wrong number of type arguments (``dict[str]``)."""
+    expected = _TYPE_ARGUMENT_COUNTS.get(origin)
+    if expected is None or len(args) == expected:
+        return
+
+    plural = "s" if expected > 1 else ""
+    raise _UnsupportedAnnotationError(
+        annotation,
+        f"cannot be validated: {origin.__name__} takes {expected} type "
+        f"argument{plural}, not {len(args)}.",
+    )
 
 
 def _list_or_tuple(element: TypingAny) -> TypingAny:

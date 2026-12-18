@@ -15,7 +15,7 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from probatio._compile import snapshot_declaration
+from probatio._compile import is_parameterized_container, snapshot_declaration
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -86,6 +86,13 @@ def _branch_holds_mapping(node: typing.Any) -> bool:
             for element in node
             if not isinstance(element, Remove)
         )
+
+    # A parameterized container (``dict[str, int]``, ``list[Row]``) compiles to
+    # the container its annotation means, under the policy it is compiled with.
+    # Whether that holds a mapping would take translating it here as well; a
+    # rebind it did not need only costs a copy while the schema is built.
+    if is_parameterized_container(node):
+        return True
 
     # A validator class used as a schema is a type check, not a validator that
     # holds branches; its hook is unbound and there is nothing behind it.

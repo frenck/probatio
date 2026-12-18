@@ -425,14 +425,19 @@ def test_the_documents_accept_what_the_schema_accepts(name: str) -> None:
             assert _document_accepts(document, value) == _accepts(schema, value), value
 
 
+def _opaque(value: Any) -> Any:
+    """Return the value: a callable with no hint, which no document can describe."""
+    return value
+
+
 @pytest.mark.parametrize("version", ["3.0", "3.1.0"])
 def test_a_not_over_a_wider_subschema_opens(version: str) -> None:
     """A negation of a widened subschema would narrow, so it opens instead."""
-    schema = Schema(_Not(frozenset[int]))
+    schema = Schema(_Not(_opaque))
 
     assert to_openapi(schema, openapi_version=version) == {}
     # Strict refuses the inner widening before the negation gets to open.
-    with pytest.raises(SchemaError, match="frozenset"):
+    with pytest.raises(SchemaError, match="_opaque"):
         to_openapi(schema, openapi_version=version, strict=True)
 
 
@@ -446,10 +451,10 @@ def test_a_not_over_null_opens_on_openapi_30() -> None:
 
 def test_a_max_contains_over_a_wider_item_is_left_out() -> None:
     """A wider item schema matches more items, so ``maxContains`` is dropped."""
-    schema = Schema(_ContainsCount(frozenset[int], 1, 1))
+    schema = Schema(_ContainsCount(_opaque, 1, 1))
 
     assert to_openapi(schema, openapi_version="3.1.0") == {"contains": {}}
-    with pytest.raises(SchemaError, match="frozenset"):
+    with pytest.raises(SchemaError, match="_opaque"):
         to_openapi(schema, openapi_version="3.1.0", strict=True)
 
 

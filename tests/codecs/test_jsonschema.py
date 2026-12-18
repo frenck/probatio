@@ -427,14 +427,32 @@ def test_a_non_finite_default_is_left_out() -> None:
         (list[int], {"type": "array", "items": {"type": "integer"}}),
         (set[str], {"type": "array", "items": {"type": "string"}}),
         (tuple[int, ...], {"type": "array", "items": {"type": "integer"}}),
-        (tuple[int, str], {"type": "array"}),
         (
-            tuple[list[int], list[int]],
-            {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+            tuple[int, str],
+            {
+                "type": "array",
+                "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                "items": False,
+                "minItems": 2,
+                "maxItems": 2,
+            },
         ),
         (
             tuple[list[int], list[str]],
-            {"type": "array"},
+            {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "array", "items": {"type": "integer"}},
+                    {"type": "array", "items": {"type": "string"}},
+                ],
+                "items": False,
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        ),
+        (
+            tuple[()],
+            {"type": "array", "items": False, "minItems": 0, "maxItems": 0},
         ),
         (list[None], {"type": "array", "items": {"type": "null"}}),
         (list[...], {"type": "array"}),
@@ -446,7 +464,10 @@ def test_a_non_finite_default_is_left_out() -> None:
                 "additionalProperties": {"type": "integer"},
             },
         ),
-        (dict[str, typing.Any], {"type": "object"}),
+        (
+            dict[str, typing.Any],
+            {"type": "object", "properties": {}, "additionalProperties": {}},
+        ),
         (
             All([str], Unique()),
             {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
@@ -456,9 +477,9 @@ def test_a_non_finite_default_is_left_out() -> None:
         "list",
         "set",
         "tuple-homogeneous",
-        "tuple-mixed",
-        "tuple-repeated-generic",
-        "tuple-mixed-generic",
+        "tuple-positional",
+        "tuple-positional-generic",
+        "tuple-empty",
         "list-of-none",
         "list-of-ellipsis",
         "dict",
@@ -466,12 +487,72 @@ def test_a_non_finite_default_is_left_out() -> None:
         "unique-strings",
     ],
 )
-def test_a_declared_container_type_renders_as_declared(
+def test_a_parameterized_container_renders_as_it_validates(
     schema: object, document: dict[str, object]
 ) -> None:
-    """The schema never checks the items, but the declared type is what to send."""
+    """A parameterized container renders as the array or object it validates."""
     assert to_json_schema(Schema(schema), strict=True) == document
-    to_openapi(Schema(schema), strict=True)
+    to_openapi(Schema(schema), openapi_version="3.1.0", strict=True)
+
+
+_ENCODERS = pytest.mark.parametrize(
+    "encode", [to_json_schema, to_openapi], ids=["json_schema", "openapi"]
+)
+
+
+@_ENCODERS
+def test_a_nested_container_alias_reaches_the_custom_serializer(
+    encode: typing.Callable[..., dict[str, object]],
+) -> None:
+    """``list[int]`` inside ``list[...]`` is offered to the hook as written."""
+    inner = list[int]
+
+    def custom(node: object) -> dict[str, str] | None:
+        return {"type": "string"} if node is inner else None
+
+    document = encode(Schema(list[inner]), custom_serializer=custom)
+
+    assert document == {"type": "array", "items": {"type": "string"}}
+
+
+@_ENCODERS
+def test_a_converter_inside_a_container_alias_ends_the_pipeline(
+    encode: typing.Callable[..., dict[str, object]],
+) -> None:
+    """``list[Annotated[int, Coerce(int)]]`` converts, so it is not intersected."""
+    schema = Schema(All([str], list[typing.Annotated[int, Coerce(int)]]))
+
+    assert schema(["1"]) == [1]
+    assert encode(schema) == {"type": "array", "items": {"type": "string"}}
+    with pytest.raises(SchemaError, match="converter"):
+        encode(schema, strict=True)
+
+
+@_ENCODERS
+def test_a_container_alias_dropping_keys_ends_the_pipeline(
+    encode: typing.Callable[..., dict[str, object]],
+) -> None:
+    """A ``dict[...]`` under ``REMOVE_EXTRA`` hands on fewer keys than it took."""
+    schema = Schema(All(dict[int, int], Length(max=0)), extra=REMOVE_EXTRA)
+
+    assert schema({"x": 1}) == {}
+    assert "maxProperties" not in encode(schema)
+
+
+def test_a_container_alias_translates_outside_an_encoder_call() -> None:
+    """With no encoder call to keep it for, the translation is built afresh."""
+    from probatio.codecs._describe import container_schema  # noqa: PLC0415
+
+    assert container_schema(list[int], PREVENT_EXTRA) == [int]
+    assert container_schema(int, PREVENT_EXTRA) is int
+
+
+def test_equal_branches_collapse_only_when_equal_as_json() -> None:
+    """``True`` and ``1`` are equal in Python, but two values on the wire."""
+    assert to_json_schema(Schema(Any(True, 1))) == {
+        "anyOf": [{"const": True}, {"const": 1}]
+    }
+    assert to_json_schema(Schema(Any(1, 1.0))) == {"const": 1}
 
 
 def test_length_bounds() -> None:

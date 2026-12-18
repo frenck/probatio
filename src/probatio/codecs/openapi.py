@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 from probatio.codecs._describe import (
     claimed_on_the_way,
+    container_schema,
     custom_field,
     describing,
     describing_chain,
@@ -56,7 +57,6 @@ from probatio.codecs._describe import (
 from probatio.codecs._mapping_keys import KeyKind, MappingKey, classify_mapping
 from probatio.codecs._shared import (
     COMPONENTS_POINTER,
-    MIXED_ITEMS,
     UNIQUE_REASON,
     UNREPRESENTABLE,
     DecodedDialect,
@@ -118,7 +118,6 @@ from probatio.codecs._shared import (
     same_up_to_references,
     self_is_document_root,
     settle_bounds,
-    single_item_type,
     some_of_as_a_pipeline,
     standalone,
     string_format,
@@ -834,9 +833,16 @@ def _oa(
             node, custom, version, required_default=required_default, extra=extra
         )
 
-    generic = _oa_generic(node, custom, version)
-    if generic is not None:
-        return generic
+    translated = container_schema(node, extra)
+    if translated is not node:
+        # ``list[int]`` validates as ``[int]``, so it renders as that too.
+        return _oa(
+            translated,
+            custom,
+            version,
+            required_default=required_default,
+            extra=extra,
+        )
 
     return _oa_leaf(node, custom, version, extra=extra)
 
@@ -874,34 +880,6 @@ def _oa_reference(node: _DeferredRef, custom: Any, version: str) -> dict[str, An
     return hoisted_reference(
         node, node.pointer, partial(_oa, node.schema, custom, version)
     )
-
-
-def _oa_generic(node: Any, custom: Any, version: str) -> dict[str, Any] | None:
-    """Render a parameterized ``list``/``set``/``tuple``/``dict``, or None.
-
-    Mirrors voluptuous-openapi: the schema calls the alias and never checks the
-    items, so the document names the type the author declared. A parameterized
-    sequence is an array of its item type; a tuple of mixed types declares no
-    single item type and is a plain array (voluptuous-openapi renders the first
-    type, which rejects the declared rest). A ``dict[K, V]`` becomes an object
-    whose ``additionalProperties`` come from the ``{K: V}`` mapping, with ``V``
-    being ``Any`` or a ``TypeVar`` meaning an open object. Anything else (a bare
-    type, ``frozenset[int]``) returns None.
-    """
-    origin = get_origin(node)
-    args = get_args(node)
-
-    if origin in (list, set, tuple) and args:
-        item_type = single_item_type(args)
-        if item_type is MIXED_ITEMS:
-            return _oa_type(list, version)
-        return _oa_sequence([item_type], custom, version)
-    if origin is dict and len(args) == 2:
-        key_type, value_type = args
-        if value_type is Any or isinstance(value_type, TypeVar):
-            return _oa_type(dict, version)
-        return _oa_mapping({key_type: value_type}, custom, version, None)
-    return None
 
 
 _NO_DEFAULT = object()
@@ -1617,8 +1595,16 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
     if hint is Any or isinstance(hint, TypeVar):
         return _open(f"the callable {node!r} (its first parameter has no type hint)")
 
-    if isinstance(hint, UnionType) or get_origin(hint) is Union:
-        members = [arg for arg in get_args(hint) if not isinstance(arg, TypeVar)]
+    is_union = isinstance(hint, UnionType) or get_origin(hint) is Union
+    members = (
+        [arg for arg in get_args(hint) if not isinstance(arg, TypeVar)]
+        if is_union
+        else [hint]
+    )
+    if not _hints_translate(members):
+        return _open(f"the callable {node!r} (its type hint cannot be validated)")
+
+    if is_union:
         if len(members) > 1:
             hint = AnyValidator(*members)
         elif len(members) == 1 and members[0] is not _NONE_TYPE:
@@ -1627,6 +1613,22 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
             return _open(f"the callable {node!r} (its only hint is None or a TypeVar)")
 
     return _oa(hint, custom, version)
+
+
+def _hints_translate(hints: list[Any]) -> bool:
+    """Whether each parameter hint has a schema to render.
+
+    A container hint renders as the schema it validates as, and a hint the
+    translator refuses (``list[Iterable[int]]``) has none. The callable only
+    takes the hint as a hint, so that opens the schema rather than failing it.
+    """
+    try:
+        for hint in hints:
+            container_schema(hint, PREVENT_EXTRA)
+    except SchemaError:
+        return False
+
+    return True
 
 
 def _oa_combinator(
@@ -1778,13 +1780,21 @@ def _oa_collection(node: Any, custom: Any, version: str) -> dict[str, Any] | Non
     if isinstance(node, ExactSequence):
         # An empty sequence has no position to describe, and ``prefixItems`` must
         # hold at least one schema. On 3.1 ``items: false`` closes the array, also
-        # when a ``Length`` beside it in an ``All`` rewrites the length keywords.
+        # when a ``Length`` beside it in an ``All`` rewrites the length keywords,
+        # and ``minItems`` demands every position: ``prefixItems`` alone lets a
+        # shorter array through.
         count = len(node.validators)
         if not count and version == _V3_1:
             return {"type": "array", "items": False, "minItems": 0, "maxItems": 0}
         if version == _V3_1:
             prefix = _oa_positions(node.validators, custom, version)
-            return {"type": "array", "prefixItems": prefix, "items": False}
+            return {
+                "type": "array",
+                "prefixItems": prefix,
+                "items": False,
+                "minItems": count,
+                "maxItems": count,
+            }
         # The per-position types need prefixItems, but the length the sequence
         # pins is plain minItems/maxItems, so that much survives.
         if count:

@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-from probatio._compile import MRO_OF, NAMESPACE_OF
+from probatio._compile import (
+    MRO_OF,
+    NAMESPACE_OF,
+    container_from_annotation,
+    is_parameterized_container,
+)
 
 
 class _Unsupported:
@@ -109,14 +114,24 @@ class _Descriptions:
     holds what ``description_of`` answered for each node, worked out once: the
     hook may be a ``property`` that is costly, or builds a new schema on every
     read. ``active`` holds the nodes whose description is being rendered
-    right now.
+    right now. ``containers`` holds the schema each parameterized container
+    translated to, per extra policy (see ``container_schema``).
 
     It is its own scope: entering it makes it the active call's record, and
     leaving restores the one before. One object, built and entered once per
     encoder call, so a small schema pays little for it.
     """
 
-    __slots__ = ("_token", "active", "answers", "carries", "classes", "custom", "read")
+    __slots__ = (
+        "_token",
+        "active",
+        "answers",
+        "carries",
+        "classes",
+        "containers",
+        "custom",
+        "read",
+    )
 
     def __init__(self, custom: Any = None) -> None:
         """Start an empty record for a call with this ``custom_serializer``."""
@@ -126,6 +141,7 @@ class _Descriptions:
         self.answers: dict[int, _Answer] = {}
         self.read: dict[int, tuple[Any, Any]] = {}
         self.active: set[int] = set()
+        self.containers: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
 
     def __enter__(self) -> None:
         """Make this the active call's record."""
@@ -207,6 +223,31 @@ def description_of(node: Any) -> Any:  # noqa: PLR0911 - fast paths first, on th
 
     state.read[key] = (node, description)
     return description
+
+
+def container_schema(node: Any, extra: Any) -> Any:
+    """Return the schema a parameterized container validates as, or ``node`` itself.
+
+    ``list[int]`` validates as ``[int]`` (see ``container_from_annotation``), so
+    the encoders render it, and the checks ahead of rendering read it, as that.
+    The translation builds new schema objects, so it is kept for the call: the
+    checks and the rendering then see the same ones, and a custom serializer is
+    asked about each of them once.
+    """
+    if not is_parameterized_container(node):
+        return node
+
+    state = _DESCRIPTIONS.get()
+    if state is None:
+        return container_from_annotation(node, extra)
+
+    key = (id(node), id(extra))
+    known = state.containers.get(key)
+    if known is None:
+        known = (node, extra, container_from_annotation(node, extra))
+        state.containers[key] = known
+
+    return known[2]
 
 
 def _carries(state: _Descriptions, node: Any) -> bool:

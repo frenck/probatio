@@ -188,10 +188,11 @@ def build(lib: Any) -> dict[str, Any]:
 # (``All(Range(min=1), Length(min=2))`` satisfies nothing, and the document says
 # so); the oracle merges the bounds raw, which constrains strings only. An ``All``
 # of two ``Range`` that conflict keeps each typed ``number`` in its ``allOf``
-# branch; the oracle leaves them bare, which lets a string through. A tuple of
-# mixed types (``tuple[int, str]``) declares no single item type and renders a plain
-# array; the oracle renders an array of its first type, rejecting the declared
-# ``str``. ``All(dict, int)`` keeps both types in an ``allOf`` nothing satisfies,
+# branch; the oracle leaves them bare, which lets a string through. A
+# parameterized container renders as the schema it validates: ``tuple[int, str]``
+# by position (the oracle renders an array of its first type, rejecting the
+# declared ``str``), and ``frozenset[int]`` as an array of integers (the oracle
+# leaves it open). ``All(dict, int)`` keeps both types in an ``allOf`` nothing satisfies,
 # as no value is both; the oracle drops the open object and renders ``integer``,
 # which accepts the ``1`` the schema rejects. They are asserted directly below,
 # and the behavioral oracle in ``test_openapi_oracle.py`` covers them
@@ -210,6 +211,7 @@ _DIVERGING = frozenset(
         "all_conflict",
         "all_fallback",
         "generic_tuple",
+        "generic_frozenset_open",
     },
 )
 _CASES = [case for case in build(voluptuous) if case not in _DIVERGING]
@@ -230,18 +232,33 @@ def test_matches_voluptuous_openapi(case: str, version: str) -> None:
     assert canonical_openapi(actual) == canonical_openapi(expected)
 
 
-@pytest.mark.parametrize("version", ["3.0", "3.1.0"])
-def test_a_tuple_of_mixed_types_renders_a_plain_array(version: str) -> None:
-    """A mixed tuple declares no single item type, so its items stay open."""
-    document = to_openapi(Schema(tuple[int, str]), openapi_version=version)
-    assert document == {"type": "array", "items": {}}
-
-
-def test_a_tuple_repeating_one_parameterized_type_keeps_its_items() -> None:
-    """Two equal ``list[int]`` are distinct objects but the same declared type."""
-    assert to_openapi(Schema(tuple[list[int], list[int]])) == {
+def test_a_fixed_tuple_renders_its_positions_on_openapi_31() -> None:
+    """``tuple[int, str]`` is an exact pair, which 3.1 spells with ``prefixItems``."""
+    document = to_openapi(Schema(tuple[int, str]), openapi_version="3.1.0")
+    assert document == {
         "type": "array",
-        "items": {"type": "array", "items": {"type": "integer"}},
+        "prefixItems": [{"type": "integer"}, {"type": "string"}],
+        "items": False,
+        "minItems": 2,
+        "maxItems": 2,
+    }
+
+
+def test_a_fixed_tuple_keeps_its_length_on_openapi_30() -> None:
+    """3.0 has no ``prefixItems``: the length stays, the positions open, strict refuses."""
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    document = to_openapi(Schema(tuple[int, str]), openapi_version="3.0")
+    assert document == {"type": "array", "minItems": 2, "maxItems": 2, "items": {}}
+    with pytest.raises(SchemaError, match="per-position types"):
+        to_openapi(Schema(tuple[int, str]), openapi_version="3.0", strict=True)
+
+
+def test_frozenset_renders_as_an_array_of_its_items() -> None:
+    """``frozenset[int]`` validates its items, so the document names them."""
+    assert to_openapi(Schema(frozenset[int])) == {
+        "type": "array",
+        "items": {"type": "integer"},
     }
 
 
@@ -618,6 +635,32 @@ def test_bare_callable_uses_first_param_hint_like_oracle(schema: Any) -> None:
     assert to_openapi(Schema(schema)) == voluptuous_openapi.convert(
         voluptuous.Schema(schema),
     )
+
+
+def _unvalidatable_hint_callable(value: list[collections.abc.Iterable[int]]) -> Any:
+    """A container hint the translator refuses: it holds an unchecked Iterable."""
+    return value
+
+
+def _unvalidatable_union_hint_callable(
+    value: list[collections.abc.Iterable[int]] | int,
+) -> Any:
+    """A union with a member the translator refuses."""
+    return value
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [_unvalidatable_hint_callable, _unvalidatable_union_hint_callable],
+    ids=["hint", "union_member"],
+)
+def test_a_callable_hint_that_cannot_be_validated_opens(schema: Any) -> None:
+    """The callable takes the hint as a hint: it opens, and only strict refuses."""
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    assert to_openapi(Schema(schema)) == {}
+    with pytest.raises(SchemaError, match="type hint cannot be validated"):
+        to_openapi(Schema(schema), strict=True)
 
 
 def test_bare_callable_with_unresolvable_annotation_is_open_schema() -> None:
@@ -1122,6 +1165,8 @@ def test_exact_sequence_uses_prefix_items_only_on_3_1() -> None:
         "type": "array",
         "prefixItems": [{"type": "integer"}, {"type": "string"}],
         "items": False,
+        "minItems": 2,
+        "maxItems": 2,
     }
     assert to_openapi(schema, openapi_version="3.0") == {
         "type": "array",
@@ -2298,8 +2343,11 @@ def test_strict_raises_on_an_unrepresentable_validator() -> None:
     """strict=True refuses a construct that would silently widen to an open schema."""
     from probatio.error import SchemaError  # noqa: PLC0415
 
+    def opaque(value: Any) -> Any:
+        return value
+
     with pytest.raises(SchemaError, match="cannot represent"):
-        to_openapi(Schema(frozenset[int]), strict=True)
+        to_openapi(Schema(opaque), strict=True)
 
 
 def test_strict_raises_on_an_unrepresentable_enum_member() -> None:
@@ -2537,7 +2585,11 @@ def test_an_open_value_under_a_variable_key_folds_to_an_open_object() -> None:
 
 def test_non_strict_still_widens_by_default() -> None:
     """Without strict, an unrepresentable construct still widens to an open schema."""
-    assert to_openapi(Schema(frozenset[int])) == {}
+
+    def opaque(value: Any) -> Any:
+        return value
+
+    assert to_openapi(Schema(opaque)) == {}
 
 
 def test_decoded_pattern_emits_an_unanchored_openapi_pattern() -> None:
@@ -4137,6 +4189,8 @@ def test_a_non_empty_exact_sequence_keeps_its_positions_on_3_1() -> None:
         "type": "array",
         "prefixItems": [{"type": "integer"}],
         "items": False,
+        "minItems": 1,
+        "maxItems": 1,
     }
 
 

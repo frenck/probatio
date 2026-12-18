@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, TypeGuard, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ from probatio.codecs._describe import (
     claimed,
     claimed_ahead,
     claimed_on_the_way,
+    container_schema,
     defined_by_probatio,
     describing,
     describing_all,
@@ -1368,6 +1369,7 @@ def drops_keys(node: Any, extra: ExtraPolicy) -> bool:  # noqa: PLR0911 - one pe
     if isinstance(node, Schema):
         return drops_keys(node.schema, node.extra)
 
+    node = container_schema(node, extra)
     if isinstance(node, dict):
         # A ``Remove`` key drops what it takes whatever the policy, so beside a
         # dropping policy it counts even when the policy itself is never asked.
@@ -1486,8 +1488,10 @@ def _contents(node: Any) -> _Contents | None:
     pipeline ``All(str, Coerce(int))`` per item. A list of several elements
     tries them in turn, the way an ``Any`` does. A mapping runs each value
     through the one value schema of the key that took its name. A key that
-    converts the name hands on another key than it took.
+    converts the name hands on another key than it took. A parameterized
+    container is the list or mapping it validates as.
     """
+    node = container_schema(node, PREVENT_EXTRA)
     if isinstance(node, list | tuple | set | frozenset):
         schemas = [
             element.schema if isinstance(element, Remove) else element
@@ -4045,49 +4049,6 @@ def ordered_values(values: Any) -> list[Any]:
     if isinstance(values, set | frozenset):
         return sorted(values, key=repr)
     return list(values)
-
-
-# What ``single_item_type`` returns for a tuple of mixed types. Not ``None``:
-# ``list[None]`` declares ``None`` as its item type.
-MIXED_ITEMS = object()
-
-
-def single_item_type(args: tuple[Any, ...]) -> Any:
-    """Return the one item type a ``list``/``set``/``tuple`` alias declares.
-
-    ``tuple[int, ...]`` and ``tuple[int, int]`` declare ``int``; ``tuple[int,
-    str]`` declares no single item type, and neither does ``list[...]``, which
-    names no type at all: both give ``MIXED_ITEMS``. Asked without ``==``, which a
-    class with its own metaclass could answer with code of its own (see
-    ``same_declared``).
-    """
-    items = [arg for arg in args if arg is not Ellipsis]
-    if not items:
-        return MIXED_ITEMS
-
-    first = items[0]
-    return first if all(same_declared(item, first) for item in items) else MIXED_ITEMS
-
-
-def same_declared(left: Any, right: Any) -> bool:
-    """Whether two type arguments name the same type, without running ``__eq__``.
-
-    Identity settles a plain class. Two parameterized types (``list[int]``, a
-    ``|`` union) are new objects each time they are written, so they match when
-    their origins are the same object and their arguments match the same way.
-    """
-    if left is right:
-        return True
-
-    origin = get_origin(left)
-    if origin is None or origin is not get_origin(right):
-        return False
-
-    left_args, right_args = get_args(left), get_args(right)
-    return len(left_args) == len(right_args) and all(
-        same_declared(left_arg, right_arg)
-        for left_arg, right_arg in zip(left_args, right_args, strict=True)
-    )
 
 
 type _Bound = int | float | None
