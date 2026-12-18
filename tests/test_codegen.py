@@ -1787,6 +1787,43 @@ def test_nested_schema_generated_along_matches_interpreted(
     assert _outcome(schema, data) == expected
 
 
+@pytest.mark.parametrize("policy", [CompilePolicy.ON, CompilePolicy.AUTO])
+def test_deep_schema_tree_validates_under_every_policy(policy: CompilePolicy) -> None:
+    """A tree deep enough to strain code generation still validates."""
+    # Generation recurses a few frames per nested level, validation fewer, so at
+    # this depth generating can run out of stack where validating does not.
+    set_compile_policy(policy)
+    inner: object = int
+    good: object = 1
+    for _ in range(110):
+        inner = Schema({"a": Maybe(Schema({"x": inner}))})
+        good = {"a": {"x": good}}
+    schema = Schema({"root": inner})
+
+    for _ in range(_AUTO_COMPILE_THRESHOLD + 1):
+        assert schema({"root": good}) == {"root": good}
+
+
+def test_schema_that_runs_out_of_stack_generating_stays_interpreted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``RecursionError`` while generating keeps the interpreted validator."""
+
+    # How deep a tree must be to exhaust the stack differs per Python version, so
+    # the fallback itself is pinned here by making generation run dry.
+    def run_dry(*_: object) -> object:
+        """Exhaust the stack, as a too-deep generation does."""
+        raise RecursionError
+
+    monkeypatch.setattr(Schema, "_compile_from", run_dry)
+    schema = Schema({"a": int}, compile=True)
+
+    assert schema({"a": 1}) == {"a": 1}
+    assert not _is_compiled(schema)
+    assert schema.compile()({"a": 2}) == {"a": 2}
+    assert not _is_compiled(schema)
+
+
 @pytest.mark.parametrize(
     ("element", "good", "bad", "bound"),
     [

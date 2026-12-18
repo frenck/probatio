@@ -670,7 +670,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         if compile_now is not None:
             compile_now()
         else:
-            self._install_validator(self._compile_from(validator))
+            self._install_validator(self._generate_from(validator))
         return self
 
     def _interpreted_validator(self) -> CompiledSchema:
@@ -791,7 +791,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
                 if flag is None and get_compile_policy() is CompilePolicy.AUTO:
                     self._install_validator(self._auto_counter(interpreted))
                 elif self._should_compile():
-                    self._install_validator(self._compile_from(interpreted))
+                    self._install_validator(self._generate_from(interpreted))
                 else:
                     self._install_validator(interpreted)
 
@@ -838,7 +838,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
             # Assigned only once the generation is done. Code generation is not
             # quick, and a caller that arrives while it runs keeps validating
             # interpreted.
-            current = self._compile_from(interpreted)
+            current = self._generate_from(interpreted)
             self._install_validator(current)
 
         def validate(data: Any) -> Any:
@@ -856,6 +856,20 @@ class Schema(_GenericToCheckers[ResultT_co]):
         # the type checkers cannot see on a ``def``.
         validate.__dict__["compile_now"] = compile_now
         return validate
+
+    def _generate_from(self, interpreted: CompiledSchema) -> CompiledSchema:
+        """Return ``_compile_from(interpreted)``, or ``interpreted`` if it runs dry.
+
+        Code generation recurses through every schema it generates along, a few
+        frames per level, so a deep enough tree can exhaust the stack while it is
+        generated, where validating it interpreted does not. Generating is an
+        optimization: it must never turn a schema that validates into one that
+        raises, so a schema too deep to generate stays interpreted.
+        """
+        try:
+            return self._compile_from(interpreted)
+        except RecursionError:
+            return interpreted
 
     def _compile_from(self, interpreted: CompiledSchema) -> CompiledSchema:
         """Return a generated validator built from ``interpreted``, or it unchanged.
