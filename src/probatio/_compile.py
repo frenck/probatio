@@ -41,6 +41,7 @@ from probatio._protocols import child_schemas
 from probatio.error import (
     EnumInvalid,
     Invalid,
+    MultipleInvalid,
     ScalarInvalid,
     SchemaError,
     TypeInvalid,
@@ -1024,7 +1025,7 @@ def _compile_literal(schema: Any) -> CompiledSchema:
 
 
 def _compile_nested_schema(schema: Any) -> CompiledSchema | None:
-    """Compile a nested ``Schema`` node to a direct engine delegation, or ``None``.
+    """Compile a nested ``Schema`` node to its interpreted engine, or ``None``.
 
     A composed schema (a prebuilt ``Schema`` reused as a mapping value or sequence
     element, the way large applications assemble config schemas) would otherwise
@@ -1033,37 +1034,116 @@ def _compile_nested_schema(schema: Any) -> CompiledSchema | None:
     is the mapping or sequence validator, the wrapping adds nothing: those engines
     raise ``MultipleInvalid`` for value failures exactly as ``__call__`` would
     surface it, and their bare wrong-type error aggregates identically because the
-    enclosing engine flattens a ``MultipleInvalid`` to the same leaves. So
-    composition costs one delegating frame instead. Reading ``_compiled`` live
-    (not capturing it) follows the inner schema's own bootstrap and compile swaps.
+    enclosing engine flattens a ``MultipleInvalid`` to the same leaves. So the
+    enclosing schema calls the engine itself, the same object an inline dict value
+    compiles to.
 
-    ``None`` means "keep the wrapper", in three cases. Inside a combinator, because
-    voluptuous resolves ``Any(Schema(int), float)`` on a miss to the branch's own
-    error ("expected int"), and the ``MultipleInvalid`` the wrapper raises is what
-    preserves that; unwrapping would turn it into the combined ``AnyInvalid``. For
-    a ``Self``-using inner, whose ``__call__`` records the active root that ``Self``
-    resolves against. And for a subclass that overrides ``__call__``, where the
-    override is the whole point of the instance.
+    That is the interpreted engine, not whatever the inner schema runs now. Calling
+    the inner schema's compiled validator from an interpreted engine is what made a
+    failure exponential: a compiled inner reruns its own interpreted engine on a
+    failure, which calls the compiled schema one level down, and so on, twice the
+    work per level. An enclosing schema that compiles generates the inner engine
+    along with itself instead, like an inline dict, so a failure reruns the
+    interpreted engine once, from the outermost schema.
+
+    Inside a combinator the engine is called the way ``Schema.__call__`` calls it,
+    behind the guard any callable gets, because voluptuous resolves
+    ``Any(Schema({...}), float)`` on a miss to the branch's own error, and the
+    ``MultipleInvalid`` that ``__call__`` raises is what preserves that; the bare
+    engine would turn it into the combined ``AnyInvalid``.
+
+    ``None`` means "keep the wrapper", in five cases. For an inner that opted out
+    with ``compile=False``, which stays interpreted in every composition. For a
+    ``Self``-using inner, whose ``__call__`` records the active root that ``Self``
+    resolves against. For a subclass that overrides ``__call__``, where the
+    override is the whole point of the instance. For an engine that is not a
+    mapping or a sequence, which never compiles, so its ``__call__`` already runs
+    it. And inside a combinator, for a schema that holds no other schema: its own
+    rerun is all a failure costs.
     """
     # A subclass that overrides ``__call__`` post-processes (or replaces) what
     # validation returns, and voluptuous runs that override in every position
     # because it compiles a nested Schema as a plain callable. Delegating to the
     # engine would skip it, silently: the data comes back unprocessed and nothing
     # says so. So keep the wrapper and call the instance (issue #350).
-    if type(schema).__call__ is not _SCHEMA_CLS.__call__:
+    # ``compile=False`` promises the schema stays interpreted whatever compiles
+    # around it; its ``__call__`` runs only the interpreted engine, so calling it
+    # cannot cascade a rerun either.
+    if (
+        type(schema).__call__ is not _SCHEMA_CLS.__call__
+        or schema._compile_requested is False  # noqa: SLF001
+    ):
         return None
 
     # A lazily-deferred inner must build now: its ``_uses_self`` and engine are read
     # here to decide the delegation, so a half-built one cannot be reasoned about.
     schema._ensure_built()  # noqa: SLF001
-    if _COMPILING_FOR_COMBINATOR.get() or schema._uses_self:  # noqa: SLF001
+    if schema._uses_self:  # noqa: SLF001
         return None
-    engine = schema._interpreted_validator()  # noqa: SLF001
+    engine = schema._nesting_engine()  # noqa: SLF001
     if not isinstance(engine, (_MappingValidator, _SequenceValidator)):
         return None
 
+    if _COMPILING_FOR_COMBINATOR.get():
+        # A schema that holds no other schema reruns only itself on a failure, so
+        # its own validator, compiled or not, is safe to call and keeps a branch
+        # like ``Any(Schema({...}), str)`` as fast as that schema is.
+        if not _holds_nested_schema(schema.schema):
+            return None
+        return _compile_callable(_called_as_schema(engine))
+    return engine
+
+
+def _holds_nested_schema(declaration: Any) -> bool:
+    """Report whether a declaration holds a ``Schema`` anywhere inside it.
+
+    The walk follows mappings, collections, and the children any wrapper exposes
+    through ``child_schemas`` (a combinator, ``Maybe``, ``Msg``). Iterative, with a
+    seen set, so a long or shared declaration costs one visit per node and never
+    the Python stack.
+    """
+    pending = [declaration]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        # A type is a leaf, and by far the most common one.
+        if isinstance(node, type) or id(node) in seen:
+            continue
+        seen.add(id(node))
+
+        if isinstance(node, _SCHEMA_CLS):
+            return True
+        if isinstance(node, dict):
+            pending.extend(node.keys())
+            pending.extend(node.values())
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            pending.extend(node)
+        else:
+            pending.extend(child_schemas(node))
+
+    return False
+
+
+def _called_as_schema(engine: CompiledSchema) -> CompiledSchema:
+    """Return a call to ``engine`` that raises what ``Schema.__call__`` raises.
+
+    That is a ``MultipleInvalid`` always: a single error, such as the one for data
+    that is not a mapping, is wrapped in one.
+    """
+
     def validate(data: Any) -> Any:
-        """Delegate to the nested schema's live engine."""
-        return schema._compiled(data)  # noqa: SLF001
+        """Run the engine, wrapping a single error the way a schema call does."""
+        try:
+            return engine(data)
+        except MultipleInvalid:
+            raise
+        except Invalid as exc:
+            error = exc
+        # Raised outside the except block, as ``Schema.__call__`` does, so the
+        # error is reported on its own rather than chained.
+        try:
+            raise MultipleInvalid([error])
+        finally:
+            del error
 
     return validate

@@ -77,8 +77,12 @@ stays interpreted: a union member (`Inner | Other`), a dict value
 (`dict[str, Inner]`), a tuple element, an optional list (`list[Inner] | None`),
 or a reference back to a dataclass that holds it (a recursive dataclass). The
 flag of the outer dataclass decides for its nested dataclasses: `compile=False`
-keeps them interpreted too. A nested TypedDict is its own schema and follows the
-process policy instead.
+keeps them interpreted too. A nested TypedDict, or any `Schema` you use as a value,
+compiles along with the schema that holds it in the same places: as the value
+itself, an optional one, or a list of them. A schema that stays interpreted runs
+a nested schema it holds as a value, or in a list, interpreted too, even one that
+compiled on its own. That keeps a failure deep in a tree from costing twice as much
+for every level above it.
 
 ```python
 from dataclasses import dataclass
@@ -96,7 +100,7 @@ POINT({"x": 1, "y": 2})  # Point(x=1, y=2)
 ```
 
 To opt a schema out, pass `compile=False`. It then stays interpreted whatever the
-process policy is.
+process policy is, and so does its use as a value inside a schema that compiles.
 
 ## The process-wide policy
 

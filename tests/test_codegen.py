@@ -35,6 +35,7 @@ from probatio import (
     Coerce,
     CompilePolicy,
     DataclassSchema,
+    DictInvalid,
     EnsureList,
     ExactSequence,
     Exclusive,
@@ -1516,6 +1517,293 @@ def test_failing_deep_dataclass_chain_reruns_the_leaf_once(depth: int) -> None:
         schema(data)
 
     assert calls == 2
+
+
+def _counting_leaf() -> tuple[Callable[[object], object], list[int]]:
+    """Return a pass-through validator and the list its call count lands in."""
+    calls = [0]
+
+    def count(value: object) -> object:
+        calls[0] += 1
+        return value
+
+    return count, calls
+
+
+@pytest.mark.parametrize(
+    ("wrap", "wrap_data", "expected"),
+    [
+        pytest.param(
+            lambda inner: Schema({"child": inner}),
+            lambda inner: {"child": inner},
+            lambda _depth: 2,
+            id="mapping",
+        ),
+        pytest.param(
+            lambda inner: Schema({"child": Schema([inner])}),
+            lambda inner: {"child": [inner]},
+            lambda _depth: 2,
+            id="sequence",
+        ),
+        pytest.param(
+            lambda inner: Schema({"child": Maybe(inner)}),
+            lambda inner: {"child": inner},
+            # ``Maybe`` validates through a ``Schema`` of its own, which compiles
+            # and reruns once per level: linear in the depth, not doubling.
+            lambda depth: depth + 1,
+            id="maybe",
+        ),
+        pytest.param(
+            lambda inner: Schema({"child": Any(inner, str)}),
+            lambda inner: {"child": inner},
+            # The innermost schema holds no other, so ``Any`` keeps calling its
+            # compiled validator, which reruns once; nothing above it does.
+            lambda _depth: 4,
+            id="any",
+        ),
+    ],
+)
+@pytest.mark.parametrize("order", ["armed", "compiled"])
+@pytest.mark.parametrize("depth", [2, 8, 32])
+def test_failing_deep_nested_schema_chain_reruns_the_leaf_once(
+    wrap: Callable[[Schema], Schema],
+    wrap_data: Callable[[object], dict[str, object]],
+    expected: Callable[[int], int],
+    depth: int,
+    order: str,
+) -> None:
+    """A failing leaf under nested ``Schema`` values never runs twice per level."""
+    # Each nested schema compiled on its own and called from the level above used
+    # to rerun its own interpreted engine on a failure, which called the compiled
+    # schema below it again: twice the work per level. ``compiled`` validates each
+    # level before the next is built around it, the order a lazily built tree of
+    # shared schemas can take.
+    set_compile_policy(CompilePolicy.ON)
+    count, calls = _counting_leaf()
+    schema = Schema({"value": All(count, int)})
+    data: dict[str, object] = {"value": "bottom"}
+    valid: dict[str, object] = {"value": 1}
+    for _ in range(1, depth):
+        if order == "compiled":
+            schema(valid)
+            assert _is_compiled(schema)
+        schema = wrap(schema)
+        data = wrap_data(data)
+        valid = wrap_data(valid)
+    calls[0] = 0
+
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        schema(data)
+
+    assert _is_compiled(schema)
+    assert calls[0] == expected(depth)
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        pytest.param(lambda inner: inner, lambda _depth: 2, id="required"),
+        # ``Inner | None`` validates through ``Maybe``, linear in the depth.
+        pytest.param(
+            lambda inner: inner | None, lambda depth: depth + 1, id="optional"
+        ),
+    ],
+)
+@pytest.mark.parametrize("depth", [2, 8, 32])
+def test_failing_deep_typeddict_chain_reruns_the_leaf_once(
+    field: Callable[[object], object], expected: Callable[[int], int], depth: int
+) -> None:
+    """A failing leaf in a chain of TypedDicts never runs twice per level."""
+    set_compile_policy(CompilePolicy.ON)
+    count, calls = _counting_leaf()
+    # The functional form, through a local name so the linter does not ask for the
+    # class form: the depth is a parameter, so the classes are made in a loop.
+    make = TypedDict
+    level = make("Level0", {"value": Annotated[int, count]})  # type: ignore[misc]
+    data: dict[str, object] = {"value": "bottom"}
+    for index in range(1, depth):
+        level = make(f"Level{index}", {"child": field(level)})  # type: ignore[misc]
+        data = {"child": data}
+
+    schema = TypedDictSchema(level)
+    with pytest.raises(MultipleInvalid, match="expected int"):
+        schema(data)
+
+    assert calls[0] == expected(depth)
+
+
+def test_nested_sequence_schema_generates_with_the_enclosing_schema() -> None:
+    """A nested sequence ``Schema`` value is generated inline, and still reports right."""
+    set_compile_policy(CompilePolicy.ON)
+    schema = Schema({"items": Schema([int])})
+
+    assert schema({"items": [1, 2]}) == {"items": [1, 2]}
+    assert _is_compiled(schema)
+    namespace = schema._compiled.__globals__
+    assert "_c0" not in namespace
+    assert "_s0" not in namespace
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"items": [1, "two"]})
+    assert caught.value.errors[0].path == ["items", 1]
+
+
+def test_nested_schema_that_compiled_on_its_own_is_still_generated_along() -> None:
+    """A nested ``Schema`` compiled before the enclosing one is generated with it."""
+    set_compile_policy(CompilePolicy.ON)
+    item = Schema({"name": str})
+    assert item({"name": "a"}) == {"name": "a"}
+    assert _is_compiled(item)
+
+    schema = Schema({"one": item, "many": [item]})
+    data = {"one": {"name": "a"}, "many": [{"name": "b"}]}
+    assert schema(data) == data
+    assert _is_compiled(schema)
+    namespace = schema._compiled.__globals__
+    assert {"_c0", "_g1s"} <= set(namespace)
+    assert namespace["_c0"] is namespace["_g1s"]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"one": {"name": "a"}, "many": [{"name": "b"}, {"name": 1}]})
+    assert caught.value.errors[0].path == ["many", 1, "name"]
+
+
+def test_nested_schema_that_opted_out_is_not_generated_along() -> None:
+    """A nested ``Schema(..., compile=False)`` stays interpreted in a compiled one."""
+    set_compile_policy(CompilePolicy.ON)
+    item = Schema({"name": str}, compile=False)
+    schema = Schema({"one": item, "many": [item], "maybe": Maybe(item)})
+    data = {"one": {"name": "a"}, "many": [{"name": "b"}], "maybe": {"name": "c"}}
+
+    assert schema(data) == data
+    assert _is_compiled(schema)
+    assert not _is_compiled(item)
+    # Nothing the generator emits for the item is a generated function.
+    namespace = schema._compiled.__globals__
+    assert not any(name.startswith("_g") for name in namespace)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({**data, "many": [{"name": 1}]})
+    assert caught.value.errors[0].path == ["many", 0, "name"]
+
+
+def test_maybe_inlines_the_schema_it_was_built_with() -> None:
+    """A compiled ``Maybe`` runs its own schema, not a reassigned ``validator``."""
+    set_compile_policy(CompilePolicy.ON)
+    maybe = Maybe(Schema({"value": int}))
+    maybe.validator = Schema({"value": str})
+    schema = Schema({"x": maybe})
+    interpreted = Schema({"x": maybe}, compile=False)
+
+    assert schema({"x": {"value": 1}}) == {"x": {"value": 1}}
+    assert _is_compiled(schema)
+    assert _outcome(schema, {"x": {"value": "text"}}) == _outcome(
+        interpreted, {"x": {"value": "text"}}
+    )
+
+
+def _refuse() -> object:
+    """Raise ``Invalid`` from a default factory."""
+    msg = "no default"
+    raise Invalid(msg)
+
+
+@pytest.mark.parametrize(
+    ("make", "data"),
+    [
+        # A nested schema that accepts ``None`` and transforms it: ``Any(X, None)``
+        # must still run ``X`` first, so ``X`` is not inlined behind a ``None`` guard.
+        pytest.param(
+            lambda flag: Schema({"k": Any(Schema(lambda _: 1), None)}, compile=flag),
+            {"k": None},
+            id="any_with_none_after_a_callable_schema",
+        ),
+        # A default factory raising inside a generated nested schema keeps its path.
+        pytest.param(
+            lambda flag: Schema(
+                [Schema({Optional("x", default=_refuse): int})], compile=flag
+            ),
+            [{}],
+            id="default_factory_in_a_list_element",
+        ),
+    ],
+)
+def test_nested_schema_generated_along_matches_interpreted(
+    make: Callable[[bool], Schema], data: object
+) -> None:
+    """A nested ``Schema`` generated along gives the interpreted outcome."""
+    schema = make(True)
+    expected = _outcome(make(False), data)
+
+    assert _outcome(schema, data) == expected
+    assert _is_compiled(schema)
+    assert _outcome(schema, data) == expected
+
+
+@pytest.mark.parametrize(
+    ("element", "good", "bad", "bound"),
+    [
+        # ``Self`` must resolve against the nested schema, so the whole list stays
+        # a call to the interpreted sequence validator.
+        pytest.param(
+            Schema({"name": str, Optional("child"): Self}),
+            {"name": "a", "child": {"name": "b"}},
+            {"name": "a", "child": {"name": 1}},
+            "_c0",
+            id="self_recursive",
+        ),
+        # A multi-element sequence does not inline, so it is called as a schema.
+        pytest.param(Schema([int, str]), [1, "a"], [1.5], "_s0s", id="multi_element"),
+        # Nor does a mapping keyed by a type.
+        pytest.param(
+            Schema({str: int}), {"a": 1}, {"a": "x"}, "_s0s", id="mapping_by_type"
+        ),
+    ],
+)
+def test_list_of_a_nested_schema_the_generator_cannot_inline_calls_it(
+    element: Schema, good: object, bad: object, bound: str
+) -> None:
+    """A list of a nested ``Schema`` the generator cannot inline keeps calling it."""
+    set_compile_policy(CompilePolicy.ON)
+    schema = Schema({"items": [element]})
+    interpreted = Schema({"items": [element]}, compile=False)
+
+    assert schema({"items": [good]}) == {"items": [good]}
+    assert _is_compiled(schema)
+    assert bound in schema._compiled.__globals__
+    assert _outcome(schema, {"items": [bad]}) == _outcome(interpreted, {"items": [bad]})
+
+
+@pytest.mark.parametrize("policy", [CompilePolicy.OFF, CompilePolicy.ON])
+@pytest.mark.parametrize(
+    ("data", "message", "path"),
+    [
+        pytest.param(
+            {"x": "text"}, "expected a mapping at 'x'", ["x"], id="not_a_mapping"
+        ),
+        pytest.param(
+            {"x": {"a": 5}}, "expected a mapping at 'x.a'", ["x", "a"], id="deeper"
+        ),
+    ],
+)
+def test_a_nesting_schema_in_a_combinator_reports_its_own_error(
+    policy: CompilePolicy, data: object, message: str, path: list[str]
+) -> None:
+    """An ``Any`` branch holding nested schemas reports the branch's own error."""
+    # The branch runs the nested schema's engine, not its ``__call__``, so this pins
+    # that a single error is still wrapped the way a schema call wraps it, which
+    # makes ``Any`` report it rather than its combined error.
+    set_compile_policy(policy)
+    inner = Schema({"a": Schema({"b": int})})
+    schema = Schema({"x": Any(inner, int)})
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    (error,) = caught.value.errors
+    assert str(caught.value) == message
+    assert type(error) is DictInvalid
+    assert error.path == path
 
 
 class _RaisingEquality:

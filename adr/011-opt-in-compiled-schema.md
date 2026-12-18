@@ -32,10 +32,11 @@ these claims below as historical:
   fast path does not settle (see the `_codegen` module docstring). Failure cost is
   not identical either. A failure deep in mappings nested inline runs the
   interpreted engine once, from the outermost schema
-  ([#577](https://github.com/frenck/probatio/pull/577)). Through a chain of
-  separately compiled `Schema` objects, each level still bails and re-validates the
-  subtree below it, so the cost doubles with every level of depth. That one is
-  open.
+  ([#577](https://github.com/frenck/probatio/pull/577)). A nested `Schema` (a
+  TypedDict field builds one) now works the same way: the schema holding it calls
+  its interpreted engine, and generates that engine along with itself, so a chain
+  of them no longer doubles its failure cost with every level. Through `Maybe` the
+  cost grows with the depth, not faster.
 - **Recursion.** A mapping that can reach a recursive `$ref` through anything it
   calls into (a nested mapping or `Schema`, a combinator, `Maybe`, `Msg`, the JSON
   Schema decoder's wrappers) stays interpreted, the same as `Self`
