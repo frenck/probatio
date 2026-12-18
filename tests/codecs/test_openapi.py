@@ -637,6 +637,32 @@ def test_bare_callable_uses_first_param_hint_like_oracle(schema: Any) -> None:
     )
 
 
+def _unvalidatable_hint_callable(value: list[collections.abc.Iterable[int]]) -> Any:
+    """A container hint the translator refuses: it holds an unchecked Iterable."""
+    return value
+
+
+def _unvalidatable_union_hint_callable(
+    value: list[collections.abc.Iterable[int]] | int,
+) -> Any:
+    """A union with a member the translator refuses."""
+    return value
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [_unvalidatable_hint_callable, _unvalidatable_union_hint_callable],
+    ids=["hint", "union_member"],
+)
+def test_a_callable_hint_that_cannot_be_validated_opens(schema: Any) -> None:
+    """The callable takes the hint as a hint: it opens, and only strict refuses."""
+    from probatio.error import SchemaError  # noqa: PLC0415
+
+    assert to_openapi(Schema(schema)) == {}
+    with pytest.raises(SchemaError, match="type hint cannot be validated"):
+        to_openapi(Schema(schema), strict=True)
+
+
 def test_bare_callable_with_unresolvable_annotation_is_open_schema() -> None:
     """A callable whose annotation cannot be resolved falls back to {} without leaking."""
 

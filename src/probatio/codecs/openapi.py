@@ -1595,8 +1595,16 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
     if hint is Any or isinstance(hint, TypeVar):
         return _open(f"the callable {node!r} (its first parameter has no type hint)")
 
-    if isinstance(hint, UnionType) or get_origin(hint) is Union:
-        members = [arg for arg in get_args(hint) if not isinstance(arg, TypeVar)]
+    is_union = isinstance(hint, UnionType) or get_origin(hint) is Union
+    members = (
+        [arg for arg in get_args(hint) if not isinstance(arg, TypeVar)]
+        if is_union
+        else [hint]
+    )
+    if not _hints_translate(members):
+        return _open(f"the callable {node!r} (its type hint cannot be validated)")
+
+    if is_union:
         if len(members) > 1:
             hint = AnyValidator(*members)
         elif len(members) == 1 and members[0] is not _NONE_TYPE:
@@ -1605,6 +1613,22 @@ def _oa_callable(node: Any, custom: Any, version: str) -> dict[str, Any]:
             return _open(f"the callable {node!r} (its only hint is None or a TypeVar)")
 
     return _oa(hint, custom, version)
+
+
+def _hints_translate(hints: list[Any]) -> bool:
+    """Whether each parameter hint has a schema to render.
+
+    A container hint renders as the schema it validates as, and a hint the
+    translator refuses (``list[Iterable[int]]``) has none. The callable only
+    takes the hint as a hint, so that opens the schema rather than failing it.
+    """
+    try:
+        for hint in hints:
+            container_schema(hint, PREVENT_EXTRA)
+    except SchemaError:
+        return False
+
+    return True
 
 
 def _oa_combinator(
