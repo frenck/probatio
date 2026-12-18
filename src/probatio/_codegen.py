@@ -59,6 +59,7 @@ import linecache
 import sys
 import threading
 import weakref
+from contextvars import ContextVar
 from enum import Enum
 from functools import lru_cache
 from math import isfinite
@@ -281,6 +282,12 @@ def define_function(
     exec(_compile_source(source), namespace)  # noqa: S102 - generated from a trusted schema
     return namespace[name]  # type: ignore[no-any-return]
 
+
+# How many list loops and ``Maybe`` guards inline code nests, one inside the other.
+# Python allows 20 statically nested blocks in a function; this leaves room for the
+# blocks around a field and the ``try`` a nested call sits in.
+_INLINE_DEPTH_LIMIT = 10
+_INLINE_DEPTH: ContextVar[int] = ContextVar("_INLINE_DEPTH", default=0)
 
 # The containers a schema declaration nests its children in. A tuple of types, not
 # ``list | tuple | ...``: building that union on every visit costs more than the
@@ -881,25 +888,59 @@ def _inline_nested_schema(
     else:
         generated = _maybe_compile_nested(engine)
         if generated is not engine:
-            # A default factory in the nested mapping can raise ``Invalid`` itself;
-            # bailing lets the interpreted engine report it with its full path.
             namespace[f"_g{tag}"] = generated
-            namespace["_Invalid"] = Invalid
-            return [
-                "        try:",
-                f"            _v = _g{tag}(_v)",
-                "        except _Invalid:",
-                "            raise _Bail",
-            ]
+            return _bailing_call(f"_g{tag}", namespace)
 
     namespace[f"_s{tag}"] = schema
+    return _bailing_call(f"_s{tag}._compiled", namespace)
+
+
+def _bailing_call(function: str, namespace: dict[str, Any]) -> list[str]:
+    """Return lines calling ``function`` on ``_v`` that bail on any failure.
+
+    A nested schema can fail with more than ``Invalid``: a default factory may raise
+    ``Invalid`` itself, or a ``ValueError`` that the interpreted path turns into an
+    error wherever a callable guard sits around it. Bailing on both lets the
+    interpreted engine decide what the failure is, with its full path.
+    """
     namespace["_Invalid"] = Invalid
     return [
         "        try:",
-        f"            _v = _s{tag}._compiled(_v)",
-        "        except _Invalid:",
+        f"            _v = {function}(_v)",
+        "        except (_Invalid, ValueError):",
         "            raise _Bail",
     ]
+
+
+def _nest_inline(
+    emit: _Emitter, schema: Any, namespace: dict[str, Any], tag: str, kind: str
+) -> list[str] | None:
+    """Run an inline emitter one block deeper, splitting into a helper at the limit.
+
+    A list loop and a ``Maybe`` guard each open a block around the lines nested in
+    them, and Python refuses a function nested more than 20 blocks deep (``too many
+    statically nested blocks``). At the limit the lines go into a helper function of
+    their own, where the count starts over. The helper raises ``_Bail`` straight up
+    to the outermost function like any inline line, so a failure still costs one
+    interpreted run, however deep the schema nests. ``kind`` keeps the helper name
+    of a list apart from that of a ``Maybe`` at the same tag.
+    """
+    depth = _INLINE_DEPTH.get()
+    split = depth >= _INLINE_DEPTH_LIMIT
+    token = _INLINE_DEPTH.set(0 if split else depth + 1)
+    try:
+        lines = emit(schema, namespace, tag)
+    finally:
+        _INLINE_DEPTH.reset(token)
+
+    if lines is None or not split:
+        return lines
+
+    # The lines sit at the field-body indent, which is a valid function body too.
+    name = f"_n{kind}{tag}"
+    source = "\n".join([f"def {name}(_v):", *lines, "        return _v", ""])
+    define_function(source, namespace, name)
+    return [f"        _v = {name}(_v)"]
 
 
 def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
@@ -917,7 +958,7 @@ def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
     wrapped = schema._schema.schema  # noqa: SLF001
     inner = _inline_twin(wrapped, namespace, tag)
     if inner is None:
-        inner = _inline_nested_schema(wrapped, namespace, tag)
+        inner = _nest_inline(_inline_nested_schema, wrapped, namespace, tag, "m")
     if inner is None:
         return None
     return ["        if _v is not None:", *["    " + line for line in inner]]
@@ -946,7 +987,7 @@ def _inline_sequence(
     """
     if len(schema) != 1:
         return None
-    element = _inline_value(schema[0], namespace, f"{tag}s")
+    element = _nest_inline(_inline_value, schema[0], namespace, f"{tag}s", "l")
     if element is None:
         return None
     src, seq = f"_src{tag}", f"_seq{tag}"

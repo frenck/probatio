@@ -1708,6 +1708,28 @@ def _refuse() -> object:
     raise Invalid(msg)
 
 
+def _break() -> object:
+    """Raise ``ValueError`` from a default factory."""
+    msg = "factory broke"
+    raise ValueError(msg)
+
+
+def _nested_lists(depth: int, *, as_schema: bool) -> object:
+    """Wrap ``[int]`` in ``depth`` more lists, each a ``Schema`` or a plain list."""
+    declaration: object = Schema([int]) if as_schema else [int]
+    for _ in range(depth):
+        declaration = Schema([declaration]) if as_schema else [declaration]
+    return declaration
+
+
+def _nested_value(depth: int, leaf: object) -> object:
+    """Wrap ``[leaf]`` in ``depth`` more lists."""
+    value: object = [leaf]
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
 @pytest.mark.parametrize(
     ("make", "data"),
     [
@@ -1725,6 +1747,31 @@ def _refuse() -> object:
             ),
             [{}],
             id="default_factory_in_a_list_element",
+        ),
+        # A ``ValueError`` from a default factory is reported, not leaked.
+        pytest.param(
+            lambda flag: Schema(
+                {"k": Any(Schema({Optional("a", default=_break): int}), None)},
+                compile=flag,
+            ),
+            {"k": {}},
+            id="value_error_from_a_default_factory_in_any",
+        ),
+        # Lists nested deeper than Python's block limit still generate and agree.
+        pytest.param(
+            lambda flag: Schema(_nested_lists(40, as_schema=True), compile=flag),
+            _nested_value(40, "x"),
+            id="forty_nested_list_schemas",
+        ),
+        pytest.param(
+            lambda flag: Schema(_nested_lists(40, as_schema=False), compile=flag),
+            _nested_value(40, 1),
+            id="forty_nested_plain_lists",
+        ),
+        pytest.param(
+            lambda flag: Schema({"k": _nested_lists(40, as_schema=True)}, compile=flag),
+            {"k": _nested_value(40, 1)},
+            id="forty_nested_list_schemas_as_a_value",
         ),
     ],
 )
