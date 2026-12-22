@@ -524,16 +524,32 @@ def test_from_json_schema_checks_every_enum_member_for_depth() -> None:
 
 @pytest.mark.parametrize("keyword", ["const", "enum"])
 @pytest.mark.parametrize("leaf", ["x", 1])
-def test_from_json_schema_walks_a_shared_literal_container_once_per_depth(
+def test_from_json_schema_refuses_a_literal_that_shares_its_way_to_a_huge_size(
     keyword: str, leaf: object
 ) -> None:
-    """A literal holding one container on many paths decodes without walking each path."""
+    """A literal holding one container on many paths is refused without walking each."""
     value: object = [leaf]
     for _ in range(60):
         value = [value, value]
 
-    # Two to the sixtieth paths lead to the leaf; walking each would never end.
-    p.from_json_schema({keyword: value if keyword == "const" else [value]})
+    # Two to the sixtieth paths lead to the leaf: walking each would never end,
+    # and so would printing the value in an error.
+    with pytest.raises(
+        SchemaError, match=f"'{keyword}' value holds the same container"
+    ):
+        p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_accepts_a_literal_with_modest_sharing(keyword: str) -> None:
+    """A literal naming one small container a few times decodes and matches as usual."""
+    shared = [1, 2]
+    value = [shared, shared, {"again": shared}]
+    schema = p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+    assert schema([[1, 2], [1, 2], {"again": [1, 2]}]) == value
+    with pytest.raises(p.MultipleInvalid):
+        schema([[1, 2], [1, 2], {"again": [1, 3]}])
 
 
 def test_from_json_schema_rejects_a_shared_container_reached_too_deep() -> None:

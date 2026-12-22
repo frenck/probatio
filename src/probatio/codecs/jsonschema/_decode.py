@@ -82,6 +82,15 @@ from probatio.validators import Any as AnyValidator
 _MAX_SCHEMA_DEPTH = 100
 
 
+# How far a ``const`` or ``enum`` value that holds one container in several
+# places may expand when written out, measured as ``_json_size`` measures. A
+# document parsed from JSON shares nothing and is never measured; one built in
+# Python, or loaded from YAML with anchors, can name a container twice at every
+# level and so stand for far more data than it holds. The checks built from the
+# value compare it and print it in full.
+_SHARED_LITERAL_SIZE_LIMIT = 100_000
+
+
 # JSON Schema "format" values that map to a built probatio string validator.
 # Email/Url are factories (like voluptuous), so they are called once here.
 _FROM_FORMATS: dict[str, Any] = {
@@ -455,7 +464,9 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
 
     The value is document data under ``keyword``, nested as deep as the document
     likes, so the walk is iterative and refuses data nested deeper than a schema
-    may be: the checks built from it compare and print it recursively.
+    may be: the checks built from it compare and print it recursively. For the
+    same reason it refuses a value whose shared containers expand past
+    ``_SHARED_LITERAL_SIZE_LIMIT``.
     """
     if isinstance(value, bool | int | float):
         return True
@@ -468,11 +479,14 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
     # walked again only when reached deeper than before, so sharing cannot
     # multiply the work and no path past the limit is missed.
     needs = False
+    shares = False
     deepest: dict[int, int] = {}
     pending: list[tuple[Any, int]] = [(value, 1)]
     while pending:
         container, depth = pending.pop()
-        if deepest.get(id(container), 0) >= depth:
+        seen_at = deepest.get(id(container), 0)
+        shares = shares or seen_at > 0
+        if seen_at >= depth:
             continue
         deepest[id(container)] = depth
 
@@ -489,6 +503,16 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
                 needs = True
             elif isinstance(member, list | dict):
                 pending.append((member, depth + 1))
+
+    if shares:
+        limit = _SHARED_LITERAL_SIZE_LIMIT
+        if _json_size(value, limit) > limit:
+            message = (
+                f"JSON Schema '{keyword}' value holds the same container in "
+                f"several places and expands past {limit} values; refusing to "
+                "decode it"
+            )
+            raise SchemaError(message)
 
     return needs
 

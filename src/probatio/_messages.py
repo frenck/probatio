@@ -310,8 +310,10 @@ def _quote_item(value: Any) -> str:
     a long list still takes one value's worth of the message, and only the
     members ``_display`` lists of it are rendered at all.
     """
-    if type(value) is list and len(value) > _MAX_LISTED_VALUES:
-        return _quoted(str(_display(value)))
+    # Measured and read through ``list`` itself, so a subclass keeps the limit
+    # and none of its own methods run.
+    if isinstance(value, list) and list.__len__(value) > _MAX_LISTED_VALUES:
+        return _quoted(str(_display(list(list.__iter__(value)))))
     return _quoted(safe_str(value))
 
 

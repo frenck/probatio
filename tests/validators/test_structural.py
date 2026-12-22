@@ -291,7 +291,14 @@ def test_unordered_quotes_an_item_whose_text_is_a_str_subclass() -> None:
     )
 
 
-def test_unordered_renders_only_the_listed_members_of_a_long_list_item() -> None:
+class _PlainListSubclass(list[Any]):
+    """A list subclass that overrides nothing."""
+
+
+@pytest.mark.parametrize("list_type", [list, _PlainListSubclass])
+def test_unordered_renders_only_the_listed_members_of_a_long_list_item(
+    list_type: type[list[Any]],
+) -> None:
     """A long list as the rejected item has only its first members rendered."""
     rendered: list[int] = []
 
@@ -300,7 +307,7 @@ def test_unordered_renders_only_the_listed_members_of_a_long_list_item() -> None
             rendered.append(1)
             return "x"
 
-    item = [_Counted() for _ in range(1000)]
+    item = list_type(_Counted() for _ in range(1000))
     with pytest.raises(MultipleInvalid) as caught:
         Schema(Unordered([int, int]))([item, 1])
 
