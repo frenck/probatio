@@ -74,24 +74,32 @@ def _check_zone_id(value: typing.Any) -> typing.Any:
     """Return what to hand ``ipaddress`` for a value, refusing a bad IPv6 zone id.
 
     The zone rides along in every form ``ipaddress`` takes one in: a string, an
-    address or network object built from one, the address half of the
-    ``(address, prefix)`` pair a network accepts, and any other object, which
+    address or network object built from one, and any other object, which
     ``ipaddress`` parses by its text. Such an object is replaced by that text
     here, so the text that was checked is the text that gets parsed.
     """
-    if isinstance(value, tuple):
-        # Only a pair a network reads is opened. ``ipaddress`` refuses any
-        # other tuple by its shape, so that one is handed on untouched.
-        if tuple.__len__(value) not in _NETWORK_TUPLE_LENGTHS:
-            return value
-
-        address = _parsed_form(tuple.__getitem__(value, 0))
-        _refuse_bad_zone_id(address)
-        return (address, *tuple.__getitem__(value, slice(1, None)))
-
     parsed = _parsed_form(value)
     _refuse_bad_zone_id(parsed)
     return parsed
+
+
+def _check_network_zone_id(value: typing.Any) -> typing.Any:
+    """Return what to hand ``ipaddress`` for a network, refusing a bad zone id.
+
+    A network also takes an ``(address, prefix)`` pair, with the zone on the
+    address half. Only the network parser opens a tuple: the address parsers
+    read one by its text, like any other object.
+    """
+    if not isinstance(value, tuple):
+        return _check_zone_id(value)
+
+    # Only a pair a network reads is opened. ``ipaddress`` refuses any other
+    # tuple by its shape, so that one is handed on untouched.
+    if tuple.__len__(value) not in _NETWORK_TUPLE_LENGTHS:
+        return value
+
+    address = _check_zone_id(tuple.__getitem__(value, 0))
+    return (address, *tuple.__getitem__(value, slice(1, None)))
 
 
 def _parsed_form(value: typing.Any) -> typing.Any:
@@ -239,7 +247,8 @@ class IPNetwork(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as a CIDR network, else raise IpInvalid."""
         try:
-            ipaddress.ip_network(_reject_bool(_check_zone_id(value)), strict=False)
+            checked = _reject_bool(_check_network_zone_id(value))
+            ipaddress.ip_network(checked, strict=False)
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_cidr") from exc
         return value

@@ -385,3 +385,19 @@ def test_ip_validators_accept_a_string_subclass_with_an_unhashable_class() -> No
     value = _Text("fe80::1%eth0")
 
     assert Schema(IPv6Address())(value) is value
+
+
+@pytest.mark.parametrize("validator", [IPv6Address(), IPAddress()])
+def test_ip_address_validators_never_open_a_tuple(validator: object) -> None:
+    """An address validator reads a tuple by its text, its members' text unasked."""
+
+    class _RefusesText:
+        def __str__(self) -> str:
+            message = "no text"
+            raise RuntimeError(message)
+
+        __repr__ = object.__repr__
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)((_RefusesText(), 128))
+    assert isinstance(caught.value.errors[0], IpInvalid)
