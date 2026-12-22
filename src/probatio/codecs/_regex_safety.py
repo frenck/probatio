@@ -126,6 +126,13 @@ _MAX_SPELLED_REPEAT = 64
 # at twenty iterations the same body takes 80ms, doubling each time.
 _FEW_ITERATIONS = 4
 
+# The allowance holds only while the ways through one iteration, to the power
+# of the iterations, stay within this. The ways are an upper bound taken from
+# the body's shape (see ``_ways``): the dotted quad's body counts four, sixty-
+# four over its three iterations.
+_MAX_FEW_PATHS = 256
+_TOO_MANY_PATHS = _MAX_FEW_PATHS + 1
+
 # The ambiguity search walks pairs of states, quadratic in a group's size, so
 # it runs on a budget proportional to the pattern; past it the pattern is
 # refused (fail closed), like one too costly to read.
@@ -139,7 +146,7 @@ _MIN_STEP_BUDGET = 1 << 16
 # each looks like a mandatory atom between two runs (``(a+(?#x))+``); refusing
 # them is simpler than reading them, and no JSON Schema consumer outside Python
 # could compile them anyway. Matched at a parenthesis that opens a group (see
-# ``_uses_unread_syntax``).
+# ``_opens_group_with``).
 _UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|[aiLmsux-]*x)")
 
 # An escape longer than its letter: a character by its number (``\xHH``,
@@ -157,9 +164,8 @@ _NUMBERED_ESCAPE = re.compile(
 )
 
 # A flag group that names ``i``, global or scoped: the pattern ignores case.
-# Searched in the whole source, a character class included: reading a pattern
-# as ignoring case when it does not only widens what its atoms may match.
-_IGNORE_CASE_FLAG = re.compile(r"\(\?[aiLmsux-]*i[aiLmsux-]*[:)]")
+# The flags before the ``i`` leave it out, so a long run of them is read once.
+_IGNORE_CASE_FLAG = re.compile(r"\(\?[aLmsux-]*i[aiLmsux-]*[:)]")
 
 # Anything ``int()`` could read: a cheap filter that turns away a brace body
 # like ``{x{y{z}`` before any slicing, so a pattern built from thousands of
@@ -425,7 +431,7 @@ class _Reader:
         # Under ``(?i)`` an ``a`` and an ``A`` are one character to the engine,
         # so ``(?i)(a|A)+`` is as ambiguous as ``(a|a)+``. Any flag group that
         # names ``i`` folds the whole pattern: wider sets are conservative.
-        self._ignore_case = _IGNORE_CASE_FLAG.search(pattern) is not None
+        self._ignore_case = _opens_group_with(pattern, _IGNORE_CASE_FLAG)
 
     def _find(self, char: str, start: int, end: int) -> int:
         """Return the first ``char`` in ``[start, end)``, or ``-1``.
@@ -789,8 +795,9 @@ class _Reader:
             variable=open_ended
             or (upper is not None and lower is not None and upper > lower),
             low=low,
-            # An upper bound that reads as no number repeats nothing, as above.
-            high=None if open_ended else max(low, _copies(upper)),
+            # An upper bound that reads as no number repeats nothing, as above;
+            # one that reads as zero is zero copies (``a{0,0}``).
+            high=None if open_ended else max(low, 1 if upper is None else upper),
         )
 
     def _int(self, start: int, end: int) -> int | None:
@@ -877,8 +884,8 @@ class _Reader:
 # The folds.
 
 
-def _uses_unread_syntax(pattern: str) -> bool:
-    """Whether the pattern opens a group with syntax the analysis does not read.
+def _opens_group_with(pattern: str, syntax: re.Pattern[str]) -> bool:
+    """Whether the pattern opens a group that starts as ``syntax`` reads.
 
     Only a parenthesis that opens a group counts: an escaped one is a literal,
     and so is one inside a character class (``[(?#)]`` matches punctuation).
@@ -891,7 +898,7 @@ def _uses_unread_syntax(pattern: str) -> bool:
             index += 2
         elif char == "[":
             index = _past_class(pattern, index)
-        elif char == "(" and _UNREAD_SYNTAX.match(pattern, index):
+        elif char == "(" and syntax.match(pattern, index):
             return True
         else:
             index += 1
@@ -927,7 +934,7 @@ def is_catastrophic(pattern: str) -> bool:
     separators they could take themselves. Syntax the analysis does not read
     (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?x)``) is refused outright.
     """
-    if _uses_unread_syntax(pattern):
+    if _opens_group_with(pattern, _UNREAD_SYNTAX):
         return True
 
     reader = _Reader(pattern)
@@ -961,13 +968,76 @@ def _check(reader: _Reader) -> bool:
     return any(
         _is_ambiguous(body)
         or (holds_repeat and _repeat_boundary_merges(body))
-        or _matches_two_ways(
-            reader,
-            body,
-            few_iterations=repeat.high is not None and repeat.high <= _FEW_ITERATIONS,
-        )
+        or _matches_two_ways(reader, body, few_iterations=_has_few_paths(body, repeat))
         for body, holds_repeat, repeat in reader.repeated_groups()
     )
+
+
+def _has_few_paths(body: _Body, repeat: _Quantifier) -> bool:
+    """Whether a repeat is small enough to let a two-way body pass.
+
+    Few iterations are not enough on their own: a body of twenty ``(a|a)`` in
+    a row has a million ways through one iteration. So the ways one iteration
+    could have, to the power of the iterations, must fit ``_MAX_FEW_PATHS``.
+    """
+    if repeat.high is None or repeat.high > _FEW_ITERATIONS:
+        return False
+
+    paths: int = _ways(body, 0) ** repeat.high
+    return paths <= _MAX_FEW_PATHS
+
+
+def _ways(body: _Body, depth: int) -> int:
+    """Return an upper bound on the ways a body can match one string.
+
+    Counted from the shape alone, as if every alternative and every optional
+    part overlapped: alternatives add up, a sequence multiplies, and a repeat
+    multiplies once per copy and adds a way per count it may stop at. Capped
+    just past ``_MAX_FEW_PATHS``, where the answer no longer matters; an
+    unbounded repeat and a body nested too deep to follow count as that many.
+    """
+    if depth >= _MAX_GROUP_DEPTH:
+        return _TOO_MANY_PATHS
+
+    total = 0
+    for sequence in body:
+        ways = 1
+        for item in sequence:
+            if isinstance(item, _Anchor) or (
+                isinstance(item, _Group) and item.lookaround
+            ):
+                continue
+
+            ways *= _item_ways(item, depth)
+            if ways >= _TOO_MANY_PATHS:
+                return _TOO_MANY_PATHS
+
+        total += ways
+        if total >= _TOO_MANY_PATHS:
+            return _TOO_MANY_PATHS
+
+    return total
+
+
+def _item_ways(item: _Atom | _Group, depth: int) -> int:
+    """Return an upper bound on the ways one quantified item can match a string."""
+    high = item.repeat.high
+    if high is None:
+        return _TOO_MANY_PATHS
+
+    # One way per copy leaves only the count to choose (``a{0,3}``, ``a{64}``).
+    counts = high - item.repeat.low + 1
+    once = _ways(item.body, depth + 1) if isinstance(item, _Group) else 1
+    if once == 1:
+        return min(counts, _TOO_MANY_PATHS)
+
+    # Two ways or more per copy double with every copy: past this many copies
+    # the answer is over the cap whatever the rest.
+    if high >= _TOO_MANY_PATHS.bit_length():
+        return _TOO_MANY_PATHS
+
+    ways: int = counts * once**high
+    return min(ways, _TOO_MANY_PATHS)
 
 
 def _scan(sequence: _Sequence, depth: int) -> tuple[bool, _CharSet]:

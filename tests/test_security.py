@@ -205,6 +205,12 @@ CATASTROPHIC = [
     r"\((?#x)(a+)+$",
     "[]](?#x)a",
     "[^]](?#x)a",
+    # Few iterations do not excuse a body with many ways through it.
+    "(" + "(a|a)" * 20 + "){4}$",
+    "((a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)){4}$",
+    "((a|a)(a+)?){2}",  # nor one holding an unbounded repeat
+    "(" + "(" * _MAX_GROUP_DEPTH + "a|a" + ")" * _MAX_GROUP_DEPTH + "){2}",
+    "(?:a{0,1}a)+",
 ]
 
 SAFE = [
@@ -310,6 +316,13 @@ SAFE = [
     r"\(?#",
     r"\(?P=n",
     "[(?#",  # a class that never closes
+    # Nor is "(?i)" a flag there: the pattern keeps telling "a" from "A".
+    "[(?i)](a|A)+$",
+    r"\(?i)(a|A)+$",
+    # A zero upper bound is no copy at all.
+    "(?:a{0,0}a)+",
+    "(?:a{,0}a)+",
+    r"^(?:[01]?[0-9][0-9]?\.){3}[01]?[0-9][0-9]?$",  # the dotted quad
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
@@ -489,6 +502,47 @@ def test_detector_charges_the_ambiguity_search_before_it_stores(lead: str) -> No
 
     # Four million state pairs took close to half a gigabyte.
     assert peak < 64_000_000
+
+
+def _few_paths(pattern: str) -> bool:
+    """Whether the outermost repeated group gets the few-iterations allowance."""
+    reader = _regex_safety._Reader(pattern)
+    body, _, repeat = list(reader.repeated_groups())[-1]
+
+    return _regex_safety._has_few_paths(body, repeat)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "few"),
+    [
+        ("(ab){4}", True),
+        ("(ab){5}", False),  # past the few iterations
+        ("(ab)+", False),
+        ("(a?b?){4}", True),  # four ways, four times over: at the cap
+        ("(a?b?c?){4}", False),
+        (r"(^a\b(?=x)b$){2}", True),  # anchors and a lookaround add no way
+        ("(a{64}b{0,3}){2}", True),  # one way per copy: only the count is open
+        ("(a+b){2}", False),  # an unbounded repeat has no count to bound
+        ("(" + "|".join("ab" for _ in range(300)) + "){2}", False),
+        ("(a(?:b|b){9}){2}", False),  # two ways a copy, nine copies
+        ("(a(?:b|b){2}){2}", True),
+        ("(" + "(?:" * _MAX_GROUP_DEPTH + "a" + ")" * _MAX_GROUP_DEPTH + "){2}", False),
+    ],
+)
+def test_few_iterations_allowance_counts_the_ways_through_one(
+    pattern: str, *, few: bool
+) -> None:
+    """The allowance for a short repeat holds only while its paths stay few."""
+    assert _few_paths(pattern) is few
+
+
+def test_detector_reads_a_long_run_of_flags_once() -> None:
+    """A long run of flag letters that never closes is read in linear time."""
+    pattern = "[(?" + "i" * 200_000 + "!]"
+
+    start = time.perf_counter()
+    assert is_catastrophic(pattern) is False
+    assert time.perf_counter() - start < 2.0
 
 
 def test_detector_reads_deep_nesting_without_recursion() -> None:
