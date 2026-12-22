@@ -634,6 +634,33 @@ def test_value_of_an_unhashable_type_is_redacted() -> None:
     assert "{'password': <redacted>, 'extra': <redacted>}" in message
 
 
+def test_a_chain_of_dataclass_instances_is_read_once_each() -> None:
+    """A chain of nested dataclass instances without a secret prints, and fast."""
+    chain: Any = 1
+    for _ in range(40):
+        chain = _Team(chain)
+    schema = Schema(All({Secret("password"): str, "chain": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "chain": chain})
+
+    assert LEAKED not in message
+    assert "'chain': _Team(logins=_Team(" in message
+
+
+def test_a_structure_with_more_paths_than_the_search_visits_still_ends() -> None:
+    """A value shared so often that reading every path would not end is cut short."""
+    shared: Any = [1]
+    for _ in range(40):
+        shared = [shared, shared]
+    schema = Schema(All({Secret("password"): str, "shared": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "shared": shared})
+
+    # The search gives up deep inside, past what the printout is cut to, so
+    # what shows is that it came back at all, with the secret masked.
+    assert "{'password': <redacted>, 'shared': [[" in message
+
+
 @pytest.mark.parametrize("shared_first", [True, False])
 def test_secret_keys_are_found_under_each_policy_a_shared_annotation_meets(
     shared_first: bool,  # noqa: FBT001 - which of the two the walk meets first

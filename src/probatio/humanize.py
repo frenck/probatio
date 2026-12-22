@@ -70,6 +70,12 @@ def _marked_items(
         return None
 
 
+# How many values one search for secrets may visit. A value shared by many
+# containers is visited through each of them, so a small crafted structure can
+# hold far more paths than values; past this the printout reads ``<redacted>``.
+# An ordinary payload of this size is cut to a few hundred characters anyway.
+_MAX_MASKED_VALUES = 100_000
+
 # The types whose values hold nothing by attribute: only what they contain.
 _PLAIN_TYPES = (dict, list, tuple, set, frozenset, str, bytes, int, float, bool)
 
@@ -85,28 +91,35 @@ def _is_plain(value: Any) -> bool:
 
 
 def _masked_repr(
-    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int] = frozenset()
+    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int], budget: list[int]
 ) -> str | None:
     """Render ``value`` with whatever sits under ``secret_keys`` as ``<redacted>``.
 
     Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
-    caller renders it with ``safe_repr`` exactly as before.
+    caller renders it with ``safe_repr`` exactly as before. ``budget`` holds the
+    values the whole search may still visit (see ``_MAX_MASKED_VALUES``): once
+    it runs out there is no telling what is left, and the answer is
+    ``<redacted>``.
     """
+    budget[0] -= 1
+    if budget[0] < 0:
+        return _REDACTED
+
     if not _is_plain(value) and not isinstance(value, type):
-        masked = _masked_object(value, secret_keys, _inside)
+        masked = _masked_object(value, secret_keys, _inside, budget)
         if masked is not None:
             return masked
 
     if isinstance(value, set | frozenset):
-        return _masked_set(value, secret_keys, _inside)
+        return _masked_set(value, secret_keys, _inside, budget)
 
     # Also for an object that is a mapping or a sequence as well: its
     # attributes held no secret, but what it contains may.
-    return _masked_container(value, secret_keys, _inside)
+    return _masked_container(value, secret_keys, _inside, budget)
 
 
 def _masked_object(
-    value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
+    value: Any, secret_keys: frozenset[Any], inside: frozenset[int], budget: list[int]
 ) -> str | None:
     """Redact an object that holds a secret by attribute, whole.
 
@@ -125,13 +138,13 @@ def _masked_object(
         if id(value) in inside:
             return None  # Its attributes are being read further up.
 
-        return _masked_attributes(value, secret_keys, inside)
+        return _masked_attributes(value, secret_keys, inside, budget)
     except Exception:  # noqa: BLE001 - a caller's attribute may raise anything
         return _REDACTED
 
 
 def _masked_attributes(
-    value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
+    value: Any, secret_keys: frozenset[Any], inside: frozenset[int], budget: list[int]
 ) -> str | None:
     """Redact an object when something it holds by attribute holds a secret.
 
@@ -139,21 +152,27 @@ def _masked_attributes(
     An attribute kept anywhere else (a slot on a class that is no dataclass, a
     property) is not found: only its name is checked, by ``_masked_object``.
     """
-    held: list[Any] = []
+    found: list[Any] = []
     if dataclasses.is_dataclass(value):
-        held.extend(getattr(value, field.name) for field in dataclasses.fields(value))
+        found.extend(getattr(value, field.name) for field in dataclasses.fields(value))
 
     namespace = getattr(value, "__dict__", None)
     if type(namespace) is dict:
-        held.extend(dict.values(namespace))
+        found.extend(dict.values(namespace))
 
+    # An ordinary dataclass keeps its fields in its ``__dict__`` too. Each is
+    # read once: read twice at every level, a chain of them doubles the work
+    # with each step down.
+    held = list({id(item): item for item in found}.values())
     if not held:
         return None
     if len(inside) >= _MAX_REBUILT_DEPTH:
         return _REDACTED
 
     within = inside | {id(value)}
-    if any(_masked_repr(item, secret_keys, within) is not None for item in held):
+    if any(
+        _masked_repr(item, secret_keys, within, budget) is not None for item in held
+    ):
         return _REDACTED
     return None
 
@@ -162,6 +181,7 @@ def _masked_set(
     value: set[Any] | frozenset[Any],
     secret_keys: frozenset[Any],
     inside: frozenset[int],
+    budget: list[int],
 ) -> str | None:
     """Redact a set that holds a secret, whole; its members have no order to keep.
 
@@ -176,13 +196,16 @@ def _masked_set(
         members = list(frozenset.__iter__(value))
 
     within = inside | {id(value)}
-    if any(_masked_repr(member, secret_keys, within) is not None for member in members):
+    if any(
+        _masked_repr(member, secret_keys, within, budget) is not None
+        for member in members
+    ):
         return _REDACTED
     return None
 
 
 def _masked_container(  # noqa: PLR0911 - one return per value shape
-    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int]
+    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int], budget: list[int]
 ) -> str | None:
     """Render a container with the values under ``secret_keys`` as ``<redacted>``.
 
@@ -213,7 +236,7 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
             return _REDACTED
 
         masked = [
-            _REDACTED if is_secret else _masked_repr(item, secret_keys, inside)
+            _REDACTED if is_secret else _masked_repr(item, secret_keys, inside, budget)
             for _, item, is_secret in items
         ]
         if all(text is None for text in masked):
@@ -230,7 +253,7 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     else:
         elements = list(tuple.__iter__(value))
 
-    masked = [_masked_repr(item, secret_keys, inside) for item in elements]
+    masked = [_masked_repr(item, secret_keys, inside, budget) for item in elements]
     if all(text is None for text in masked):
         return None
 
@@ -277,7 +300,10 @@ def humanize_error(
         # a length on the parent) is not itself secret, but printing the
         # container would print the secret with it.
         secret_keys = validation_error._secret_keys  # noqa: SLF001
-        masked = _masked_repr(value, secret_keys) if secret_keys else None
+        masked = None
+        if secret_keys:
+            budget = [_MAX_MASKED_VALUES]
+            masked = _masked_repr(value, secret_keys, frozenset(), budget)
         offending = safe_repr(value) if masked is None else masked
         if len(offending) > max_sub_error_length:
             offending = offending[: max_sub_error_length - 3] + "..."
