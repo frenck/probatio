@@ -52,17 +52,19 @@ _READ_SCOPE_ID: typing.Callable[[ipaddress.IPv6Address], str | None] = vars(
 )["scope_id"].fget
 
 
-# The forms ``ipaddress`` reads as they are: a string, a packed address or its
-# integer, and its own address and network objects. It parses anything else by
-# its text.
-_READ_AS_IS_TYPES = (
-    str,
-    int,
-    bytes,
-    ipaddress.IPv4Address,
-    ipaddress.IPv4Network,
-    ipaddress.IPv6Address,
-    ipaddress.IPv6Network,
+# The forms ``ipaddress`` reads as they are: a packed address or its integer
+# (a subclass included, it never asks those for their text), and exactly a
+# string or one of its own address and network objects. It parses anything else
+# by its text, a subclass of a string or of an address object included.
+_READ_AS_IS_SUBCLASSED = (int, bytes)
+_READ_AS_IS_EXACT = frozenset(
+    {
+        str,
+        ipaddress.IPv4Address,
+        ipaddress.IPv4Network,
+        ipaddress.IPv6Address,
+        ipaddress.IPv6Network,
+    }
 )
 
 
@@ -86,10 +88,16 @@ def _check_zone_id(value: typing.Any) -> typing.Any:
 
 
 def _parsed_form(value: typing.Any) -> typing.Any:
-    """Return the value as ``ipaddress`` reads it: itself, or its text."""
-    if isinstance(value, _READ_AS_IS_TYPES):
+    """Return the value as ``ipaddress`` reads it: itself, or its text.
+
+    The text is taken once and made a plain string, so a subclass whose
+    ``__str__`` says something other than what it holds is checked and parsed
+    as the same text.
+    """
+    if type(value) in _READ_AS_IS_EXACT or isinstance(value, _READ_AS_IS_SUBCLASSED):
         return value
-    return str(value)
+
+    return str.__str__(str(value))
 
 
 def _refuse_bad_zone_id(value: typing.Any) -> None:

@@ -269,6 +269,40 @@ def test_ip_validators_accept_the_other_forms_ipaddress_takes(
     assert Schema(validator)(value) is value
 
 
+_BAD_ZONE = "fe80::1%a b\r\nHost: x"
+
+
+class _LyingString(str):
+    """A string holding a clean zone whose text claims a hostile one."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return _BAD_ZONE
+
+
+class _LyingAddress(ipaddress.IPv6Address):
+    """An address holding a clean zone whose text claims a hostile one."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return _BAD_ZONE
+
+
+@pytest.mark.parametrize("validator", [IPv6Address(), IPAddress(), IPNetwork()])
+@pytest.mark.parametrize(
+    "value", [_LyingString("fe80::1%eth0"), _LyingAddress("fe80::1%eth0")]
+)
+def test_ip_validators_check_the_text_ipaddress_parses_of_a_subclass(
+    validator: object, value: object
+) -> None:
+    """A subclass is judged by the text ipaddress reads, not by what it holds."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
 @pytest.mark.parametrize("validator", [IPv6Address, IPAddress])
 def test_ip_validators_ignore_an_address_subclass_overriding_scope_id(
     validator: type,
