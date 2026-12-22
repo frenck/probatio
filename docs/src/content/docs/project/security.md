@@ -237,7 +237,8 @@ validator next to the mapping raised it with a path of its own. A rejected key
 that is a near miss of a secret key (`passwrd`) keeps its "did you mean" hint and
 shows `<redacted>` for its value too. That follows the hint: it applies when
 the hint names a key marked `Secret` anywhere in the schema, and only the first
-20 rejected keys of one validation get a hint. It is best
+20 errors of one validation that can carry a hint get one, a rejected value of
+`In` counted with the rejected keys. It is best
 effort for objects: one whose `repr` reaches a secret some other way (a slot on a class that is no dataclass, a property) is yours to mask. The `secret` flag stays off for such an error, since the error itself quotes
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.
