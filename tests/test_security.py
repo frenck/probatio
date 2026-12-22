@@ -22,6 +22,7 @@ from probatio.codecs._regex_safety import (
     _NO_CHAIN,
     _Body,
     _body_charset,
+    _can_take,
     _chain_group,
     _group_is_nullable,
     _leading_chars,
@@ -256,6 +257,24 @@ CATASTROPHIC = [
     r"\w{1,64}c\w{1,64}c\w{1,64}$",  # a search gets fewer than an anchored match
     r"[\D]+c[\D]+c[\D]+$",  # a class escape that is not read takes anything
     r"[a-\d]+c\w+c\w+$",
+    # A negated class leaves out only the whitespace both dialects agree on.
+    "^([^\\s]\x85|\x85)+$",
+    "^([^\\s]\x1c|\x1c)+$",
+    # A run goes on through a repeated group it could take whole.
+    r"\w+c(?:a)+b\w+c(?:a)+b\w+$",
+    r"\w+c(?:(?:a|-)x?(?=a))+b\w+c\w+$",
+    "\\w+c" + "(?:" * _MAX_GROUP_DEPTH + "-" + ")" * _MAX_GROUP_DEPTH + "+b\\w+c\\w+$",
+    # The more long runs a chain holds, the fewer short ones it has room for.
+    r"^\w+c\w+c\w+c\w{1,4}$",
+    r"^\w+c\w+c\w{1,16}c\w{1,16}$",
+    r"^\w+c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"\w+c\w+c\w{1,4}$",
+    r"\w+c\w{1,32}c\w{1,32}$",
+    r"\w+c(?:-\w{1,64}){1,2}c(?:\w+)+c\w{1,64}c\w{1,64}$",
+    # A short bounded group is a short run as well.
+    "^" + r"(?:\w)?" * 30 + "$",
+    "^" + "c".join([r"(?:\w){1,64}"] * 6) + "$",
+    "^([^\\s]a|\x85a)+$",
 ]
 
 SAFE = [
@@ -417,6 +436,15 @@ SAFE = [
     r"[\w.-]+@[\w-]+\.[a-z]{2,}$",
     r"[^\s@]+@[^\s@]+\.[^\s@]+$",
     r"[\d\-]+x[\d\-]+x[\d\-]+x\d+$",
+    "^([^\\s]\xa0|\xa0)+$",  # whitespace to both dialects, so the class leaves it out
+    # A separator a run cannot take inside a repeated group ends the run there.
+    r"\w+c\w+(?:-\w+)+c\w+$",
+    r"^\w+(?:-\w+)+c\w+c\w+$",
+    r"\w+c\w+(?:(?:-)\w)+c\w+$",  # also when the separator sits in a group of its own
+    # A chain at its limit of long runs still has room for one optional atom.
+    r".*foo.*bar.?$",
+    r"^\w+c\w+c\w{1,4}c\w{1,4}$",
+    r"\w+c\w{1,4}c\w{1,4}$",
 ]
 
 
@@ -1023,6 +1051,14 @@ def test_exposure_helpers_fail_closed_past_the_depth_cap() -> None:
     assert _leading_run(_body("a+")[0], _MAX_GROUP_DEPTH) is None
     assert _leading_chars(_body("a"), _MAX_GROUP_DEPTH) is None
     assert _body_charset(_body("a"), _MAX_GROUP_DEPTH) is None
+
+
+def test_a_run_is_assumed_to_take_a_body_past_the_depth_cap() -> None:
+    """Past the depth cap a run counts as going on through a group, not as ended."""
+    body = _Reader("-").body(0, 1)
+
+    assert _can_take(body, frozenset("a"), 0) is False
+    assert _can_take(body, frozenset("a"), _MAX_GROUP_DEPTH) is True
 
 
 def test_chain_walk_refuses_past_the_depth_cap() -> None:

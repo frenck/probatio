@@ -140,13 +140,17 @@ _MAX_ALLOWED_PATHS = 1 << 16
 
 # A short bounded run (``\w{1,8}``, ``\w?``) is no run by that count, but each
 # one in a chain still multiplies the ways to split it by its width: thirty
-# ``\w?`` in a row take minutes. The engine tries some two million splits a
-# second, so a chain gets this many, about 30ms. A search that is not anchored
-# at the start tries them again from every position, so it gets fewer: on 800
-# characters that comes to 0.4s. A phone number's handful of optional
-# separators stays below either.
-_MAX_CHAINED_SPREAD = 1 << 16
-_MAX_SEARCHED_CHAINED_SPREAD = 1 << 10
+# ``\w?`` in a row take minutes. So a chain gets a budget of ways, smaller the
+# more long runs it holds, since each of those multiplies the work by the
+# length of the input. The entry is the budget for that many long runs.
+# Measured on 800 characters, each budget stays under half a second, and a
+# search that is not anchored at the start, which tries again from every
+# position, gets the budget of one more run. At the limit of long runs a
+# single optional atom still fits (``.*a.*b.?``). A phone number's handful of
+# optional separators stays far below the first entry.
+_MAX_CHAINED_SPREAD = (1 << 16, 1 << 16, 1 << 6, 2)
+_MAX_SEARCHED_CHAINED_SPREAD = (1 << 10, 1 << 6, 2, 1)
+_TOO_WIDE = (1 << 16) + 1
 
 # How many runs one path is followed inside at once. Past it they fold into
 # one, conservatively; it takes that many optional atoms over different
@@ -326,14 +330,14 @@ def _class_set(body: str) -> _CharSet:
     collected: set[str] = set()
     index = 0
     while index < len(chars):
-        member, index = _class_member(chars, index)
+        member, index = _class_member(chars, index, negated=negated)
         if member is None:
             return None
 
         if isinstance(member, frozenset):
             collected.update(member)
         elif chars.startswith("-", index) and index + 1 < len(chars):
-            end, index = _class_member(chars, index + 1)
+            end, index = _class_member(chars, index + 1, negated=negated)
             if not isinstance(end, str):
                 return None  # A range up to an escape: not one to reason about.
 
@@ -351,19 +355,25 @@ def _class_set(body: str) -> _CharSet:
     return ("neg", frozen) if negated else frozen
 
 
-def _class_member(chars: str, index: int) -> tuple[str | frozenset[str] | None, int]:
+def _class_member(
+    chars: str, index: int, *, negated: bool
+) -> tuple[str | frozenset[str] | None, int]:
     r"""Read one member of a class body; return it and the index past it.
 
     A member is a character, the set of ``\d``, ``\w`` or ``\s``, or ``None``
     for an escape this does not read (``\D``, ``\b``, ``\n``), which makes the
     whole class ANY. The email pattern's ``[\w.-]`` is why the three are read:
-    as ANY it would take the ``@`` that pins the split.
+    as ANY it would take the ``@`` that pins the split. In a ``negated`` class
+    ``\s`` leaves out only the whitespace both dialects agree on, as ``\S``
+    does (see ``_SPACE_IN_BOTH``).
     """
     char = chars[index]
     if char != "\\":
         return char, index + 1
 
     escaped = chars[index + 1 : index + 2]
+    if escaped == "s" and negated:
+        return _SPACE_IN_BOTH, index + 2
     if escaped in _ESCAPE_SETS:
         return _ESCAPE_SETS[escaped], index + 2
     if escaped and not escaped.isalnum():
@@ -1361,7 +1371,8 @@ class _Chain(NamedTuple):
 
     live: tuple[_Run, ...]  # every run that reaches this point
     longest: int  # the longest chain met anywhere so far, lookarounds included
-    widest: int = 1  # the largest spread met anywhere so far
+    # The largest spread met anywhere so far, by the long runs in its chain.
+    widest: tuple[int, ...] = (1, 1, 1, 1)
 
 
 _NO_CHAIN = _Chain((), 0)
@@ -1380,14 +1391,13 @@ def _too_many_separated_runs(sequence: _Sequence) -> bool:
     anchored = bool(sequence) and sequence[0] == _ANCHORS["^"]
     chain = _chain(sequence, _NO_CHAIN, 0)
 
-    if anchored:
-        return (
-            chain.longest > _MAX_SEPARATED_RUNS + 1
-            or chain.widest > _MAX_CHAINED_SPREAD
-        )
-    return (
-        chain.longest > _MAX_SEPARATED_RUNS
-        or chain.widest > _MAX_SEARCHED_CHAINED_SPREAD
+    limit = _MAX_SEPARATED_RUNS + 1 if anchored else _MAX_SEPARATED_RUNS
+    if chain.longest > limit:
+        return True
+
+    budgets = _MAX_CHAINED_SPREAD if anchored else _MAX_SEARCHED_CHAINED_SPREAD
+    return any(
+        spread > budget for spread, budget in zip(chain.widest, budgets, strict=True)
     )
 
 
@@ -1434,7 +1444,7 @@ def _chain_atom(atom: _Atom, chain: _Chain) -> _Chain:
 
         # Past the cap the exact figure no longer matters, and a long chain
         # would otherwise multiply into a number of thousands of digits.
-        spread = min(run.spread * width, _MAX_CHAINED_SPREAD + 1)
+        spread = min(run.spread * width, _TOO_WIDE)
         live.append(run._replace(spread=spread))
         if is_long:
             live.append(_Run(run.runs + 1, atom.chars, spread))
@@ -1450,7 +1460,7 @@ def _chain_atom(atom: _Atom, chain: _Chain) -> _Chain:
     return _settle(live, chain.longest, chain.widest)
 
 
-def _settle(live: list[_Run], longest: int, widest: int) -> _Chain:
+def _settle(live: list[_Run], longest: int, widest: tuple[int, ...]) -> _Chain:
     """Build a chain from ``live``, keeping one run per set of characters.
 
     Runs over the same characters end at the same separators, so only the
@@ -1472,11 +1482,13 @@ def _settle(live: list[_Run], longest: int, widest: int) -> _Chain:
         count = max(run.runs for run in runs)
         runs = (_Run(count, chars, max(run.spread for run in runs)),)
 
-    return _Chain(
-        runs,
-        max([longest, *(run.runs for run in runs)]),
-        max([widest, *(run.spread for run in runs)]),
-    )
+    spreads = list(widest)
+    for run in runs:
+        # Past the last entry the run count alone refuses the pattern.
+        held = min(run.runs, len(spreads) - 1)
+        spreads[held] = max(spreads[held], run.spread)
+
+    return _Chain(runs, max([longest, *(run.runs for run in runs)]), tuple(spreads))
 
 
 def _is_long_run(repeat: _Quantifier) -> bool:
@@ -1532,10 +1544,33 @@ def _chain_group(
                 for sequence in group.body
             ]
         )
+        width = _copies(group.repeat.high) - group.repeat.low + 1
+        if width > 1:
+            passed = _spread_by_group(group, chain, passed, width, depth)
 
     if group.repeat.allows_zero:
         return _merge_chains([passed, chain])
     return passed
+
+
+def _spread_by_group(
+    group: _Group, chain: _Chain, passed: _Chain, width: int, depth: int
+) -> _Chain:
+    r"""Count a short bounded group as the short run it is (``(?:\w)?``).
+
+    ``passed`` is the chain past one walk through the body. When an iteration
+    can start on what a run before the group takes, how many iterations there
+    are is one more thing to split, so every run that comes out carries the
+    group's width in its spread. The group also starts a run of its own over
+    whatever its body takes, as a short bounded atom does.
+    """
+    leading = _leading_chars(group.body, depth + 1)
+    live = list(passed.live)
+    if any(_run_overlaps(run.chars, leading) for run in chain.live):
+        live = [run._replace(spread=min(run.spread * width, _TOO_WIDE)) for run in live]
+
+    live.append(_Run(0, _body_charset(group.body, depth + 1)))
+    return _settle(live, passed.longest, passed.widest)
 
 
 def _runs_with_group(group: _Group, chain: _Chain, depth: int) -> int:
@@ -1574,19 +1609,57 @@ def _chain_repeated_group(
         ]
     )
 
-    chars = _leading_chars(group.body, depth + 1)
+    leading = _leading_chars(group.body, depth + 1)
+    chars = leading
     for run in inner.live:
         if run.runs:
             chars = _union(chars, run.chars)
 
-    return _Chain((_Run(runs, chars),), max(inner.longest, runs), inner.widest)
+    # The group's own run inherits the spread of the chain it extends. A run
+    # that could take a whole iteration goes on through the group, as it does
+    # through an atom it could take (``\w+`` through the ``(?:a)+`` of
+    # ``\w+c(?:a)+b\w+``).
+    extended = [run.spread for run in chain.live if _run_overlaps(run.chars, leading)]
+    live = [_Run(runs, chars, max(extended, default=1))]
+    live.extend(
+        run for run in chain.live if _can_take(group.body, run.chars, depth + 1)
+    )
+    return _settle(live, max(inner.longest, runs), inner.widest)
+
+
+def _can_take(body: _Body, chars: _CharSet, depth: int) -> bool:
+    """Whether a run over ``chars`` could take one whole pass through ``body``.
+
+    It can when some alternative holds nothing it must match that the run
+    cannot: an item that may be absent, an anchor and a lookaround ask nothing.
+    """
+    if depth >= _MAX_GROUP_DEPTH:
+        return True  # Too nested to follow: assume it can, conservatively.
+
+    return any(_can_take_sequence(sequence, chars, depth) for sequence in body)
+
+
+def _can_take_sequence(sequence: _Sequence, chars: _CharSet, depth: int) -> bool:
+    """Whether a run over ``chars`` could take every item one alternative needs."""
+    for item in sequence:
+        if isinstance(item, _Anchor) or item.repeat.allows_zero:
+            continue
+
+        if isinstance(item, _Group):
+            if not item.lookaround and not _can_take(item.body, chars, depth + 1):
+                return False
+        elif not _run_overlaps(chars, item.chars):
+            return False
+
+    return True
 
 
 def _merge_chains(chains: list[_Chain]) -> _Chain:
     """Merge the chains of paths that meet: every run any of them is inside."""
     live = [run for chain in chains for run in chain.live]
     longest = max(chain.longest for chain in chains)
-    return _settle(live, longest, max(chain.widest for chain in chains))
+    widest = tuple(map(max, zip(*(chain.widest for chain in chains), strict=True)))
+    return _settle(live, longest, widest)
 
 
 def _leading_run(sequence: _Sequence, depth: int) -> _CharSet:
