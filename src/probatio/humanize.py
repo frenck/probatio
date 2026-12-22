@@ -9,7 +9,8 @@ match voluptuous, because downstream code imports and relies on both.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, ItemsView, Mapping
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
@@ -96,6 +97,9 @@ def _passes_a_secret_key(path: Sequence[Any], secret_keys: frozenset[Any]) -> bo
 
     The value at the end of such a path is the secret, or a part of it.
     """
+    if not secret_keys:
+        return False
+
     for segment in path:
         try:
             if segment in secret_keys:
@@ -104,6 +108,10 @@ def _passes_a_secret_key(path: Sequence[Any], secret_keys: frozenset[Any]) -> bo
             # A path a validator built itself may hold anything, an unhashable
             # segment included. That is no key a schema could mark.
             continue
+        except Exception:  # noqa: BLE001 - a caller's segment may raise anything
+            # Its own hash or comparison raised, so there is no telling
+            # whether it is a secret key.
+            return True
 
     return False
 
@@ -186,12 +194,20 @@ def _masked_attributes(
     if type(namespace) is dict:
         found.extend(dict.values(namespace))
 
-    # The shapes left out are entered by ``_masked_repr`` itself, which keeps
-    # what is not secret in them readable.
-    if isinstance(value, Collection) and not isinstance(
-        value, Mapping | list | tuple | set | frozenset | str | bytes | bytearray
+    members = _members(value, budget)
+    if len(members) > max(budget[0], 0):
+        # More than the search may still visit: the rest stays unread, and a
+        # secret may be in it.
+        return _REDACTED
+
+    if isinstance(value, ItemsView) and any(
+        _is_secret_pair(pair, secret_keys) for pair in members
     ):
-        found.extend(value)
+        # The pairs of a mapping: the value in one whose key is secret is the
+        # secret, though nothing about the pair itself says so.
+        return _REDACTED
+
+    found.extend(members)
 
     # An ordinary dataclass keeps its fields in its ``__dict__`` too. Each is
     # read once: read twice at every level, a chain of them doubles the work
@@ -208,6 +224,32 @@ def _masked_attributes(
     ):
         return _REDACTED
     return None
+
+
+def _members(value: Any, budget: list[int]) -> list[Any]:
+    """Return what a collection ``_masked_repr`` does not enter itself holds.
+
+    A ``deque`` or a dict view prints its members in its ``repr``. The shapes
+    left out here (mappings, lists, tuples, sets) are entered by
+    ``_masked_repr``, which keeps what is not secret in them readable, and a
+    ``range`` or a string holds nothing a schema could mark.
+
+    No more members are read than the search may still visit, and one more:
+    a collection longer than that runs the budget out, which redacts it, and
+    reading all of a huge one first would cost the memory the budget saves.
+    """
+    if not isinstance(value, Collection) or isinstance(
+        value,
+        Mapping | list | tuple | set | frozenset | str | bytes | bytearray | range,
+    ):
+        return []
+
+    return list(islice(value, max(budget[0], 0) + 1))
+
+
+def _is_secret_pair(pair: Any, secret_keys: frozenset[Any]) -> bool:
+    """Whether a mapping's ``(key, value)`` pair goes by a secret key."""
+    return type(pair) is tuple and len(pair) == 2 and pair[0] in secret_keys
 
 
 def _masked_set(
