@@ -141,13 +141,14 @@ _MIN_STEP_BUDGET = 1 << 16
 
 # Python syntax ECMA-262 does not have, and that changes how the rest of the
 # pattern reads: an inline comment ``(?#...)``, a conditional ``(?(1)a|b)``,
-# a named backreference ``(?P=name)``, and the verbose flag (``(?x)``,
-# ``(?ix:...)``), which turns whitespace and ``#`` into nothing. Read naively,
+# a named backreference ``(?P=name)``, an atomic group ``(?>...)``, and the
+# verbose flag (``(?x)``, ``(?ix:...)``), which turns whitespace and ``#`` into
+# nothing. Read naively,
 # each looks like a mandatory atom between two runs (``(a+(?#x))+``); refusing
 # them is simpler than reading them, and no JSON Schema consumer outside Python
 # could compile them anyway. Matched at a parenthesis that opens a group (see
 # ``_opens_group_with``).
-_UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|[aiLmsux-]*x)")
+_UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|>|[aiLmsux-]*x)")
 
 # An escape longer than its letter: a character by its number (``\xHH``,
 # ``\uHHHH``, ``\UHHHHHHHH``, three octal digits, or ``\0`` and up to two
@@ -164,6 +165,19 @@ _NUMBERED_ESCAPE = re.compile(
     r"|[1-9][0-9]?"
     r")"
 )
+
+# A backreference by number: one or two digits that do not spell an octal
+# character (three octal digits do).
+_BACKREFERENCE = re.compile(r"\\(?![0-7]{3})(?P<number>[1-9][0-9]?)")
+
+# A group that captures: a bare ``(`` or a named ``(?P<name>``.
+_CAPTURING_GROUP = re.compile(r"\((?!\?)|\(\?P<")
+
+# A group body that always matches exactly one character: alternatives that are
+# each one literal, one escaped punctuation mark, one of ``\d \w \s`` or one
+# class without a backslash in it.
+_ONE_CHARACTER = r"(?:[^\\\[\]()|*+?{}^$.]|\\[^0-9A-Za-z]|\\[dws]|\[\^?[^\]\\]+\])"
+_ONE_CHARACTER_BODY = re.compile(rf"{_ONE_CHARACTER}(?:\|{_ONE_CHARACTER})*")
 
 # A flag group that names ``i``, global or scoped: the pattern ignores case.
 # The flags before the ``i`` leave it out, so a long run of them is read once.
@@ -394,6 +408,13 @@ def _copies(count: int | None) -> int:
     return count if count is not None and count > 0 else 1
 
 
+class _Capture(NamedTuple):
+    """A capturing group that always matches exactly one character."""
+
+    closer: int  # where the group closes: a reference before that sees nothing
+    chars: _CharSet
+
+
 _Item = _Anchor | _Atom | _Group
 _Sequence = tuple[_Item, ...]
 _Body = tuple[_Sequence, ...]
@@ -434,6 +455,10 @@ class _Reader:
         # so ``(?i)(a|A)+`` is as ambiguous as ``(a|a)+``. Any flag group that
         # names ``i`` folds the whole pattern: wider sets are conservative.
         self._ignore_case = _opens_group_with(pattern, _IGNORE_CASE_FLAG)
+        # The capturing groups a backreference names: where each opens, found
+        # in one walk, and the ones already read as one character wide or not.
+        self._capture_opened: list[int] | None = None
+        self._captures: dict[int, _Capture | None] = {}
 
     def _find(self, char: str, start: int, end: int) -> int:
         """Return the first ``char`` in ``[start, end)``, or ``-1``.
@@ -619,6 +644,12 @@ class _Reader:
                     index += 2
                     continue
 
+            if char == "\\":
+                reference = _BACKREFERENCE.match(pattern, index, end)
+                if reference is not None:
+                    index = self._backreference(items, reference, end)
+                    continue
+
             if char in _ATOM_SYNTAX:
                 chars, index = self._atom(index, end)
             else:
@@ -635,6 +666,80 @@ class _Reader:
                 items.append(_Atom(chars, char, _INERT, quantified=False))
 
         return tuple(items)
+
+    def _backreference(
+        self, items: list[_Item], reference: re.Match[str], end: int
+    ) -> int:
+        r"""Read the backreference matched as ``reference``; return the next index.
+
+        It repeats whatever its group matched. A group that always matches one
+        character (the quote in ``(["'])\w+\1``) makes it one character from
+        that group's set. Any other may hold no character, one, or many
+        (``(ab)\1`` reads ``abab``), so it stands for a run of anything, which
+        holds every string it could take; a quantifier on it adds nothing.
+        """
+        quantifier, after = self._quantifier(reference.end(), end)
+
+        captured = self._one_character_capture(int(reference["number"]))
+        if captured is not None and captured.closer < reference.start():
+            repeat = quantifier or _INERT
+            atom = _Atom(captured.chars, "\\", repeat, quantified=bool(quantifier))
+        else:
+            atom = _Atom(None, "\\", _SYMBOL_QUANTIFIERS["*"], quantified=True)
+
+        items.append(atom)
+        return after
+
+    def _one_character_capture(self, number: int) -> _Capture | None:
+        """Return capturing group ``number`` if it always matches one character."""
+        if number not in self._captures:
+            self._captures[number] = self._read_one_character_capture(number)
+
+        return self._captures[number]
+
+    def _read_one_character_capture(self, number: int) -> _Capture | None:
+        """Read capturing group ``number``; ``None`` unless it is one character wide."""
+        opened = self._capture_openings()
+        if number > len(opened):
+            return None
+
+        closer = self._closing_paren(opened[number - 1])
+        if closer is None:
+            return None
+
+        start = self._strip_modifier(opened[number - 1] + 1, closer)
+        if not _ONE_CHARACTER_BODY.fullmatch(self.pattern, start, closer):
+            return None
+
+        chars: _CharSet = _NO_RUN
+        for sequence in self.body(start, closer):
+            for atom_chars in [
+                item.chars for item in sequence if isinstance(item, _Atom)
+            ]:
+                chars = _union(chars, atom_chars)
+
+        return _Capture(closer, chars)
+
+    def _capture_openings(self) -> list[int]:
+        """Return where each capturing group opens, in the order they are numbered."""
+        if self._capture_opened is None:
+            pattern = self.pattern
+            opened = []
+            index = 0
+            while index < len(pattern):
+                char = pattern[index]
+                if char == "\\":
+                    index += 2
+                elif char == "[":
+                    index = _past_class(pattern, index)
+                else:
+                    if char == "(" and _CAPTURING_GROUP.match(pattern, index):
+                        opened.append(index)
+                    index += 1
+
+            self._capture_opened = opened
+
+        return self._capture_opened
 
     def _group(self, opened: int, end: int) -> tuple[_Group, int]:
         """Read the group opening at ``opened``; return it and the next index."""
@@ -934,7 +1039,8 @@ def is_catastrophic(pattern: str) -> bool:
     way (nesting, a nullable body, overlapping alternatives), and unbounded
     quantifiers on overlapping character sets, adjacent or chained past the
     separators they could take themselves. Syntax the analysis does not read
-    (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?x)``) is refused outright.
+    (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?>...)``, ``(?x)``) is
+    refused outright.
     """
     if _opens_group_with(pattern, _UNREAD_SYNTAX):
         return True

@@ -197,7 +197,17 @@ CATASTROPHIC = [
     # An escape that is read as ANY takes its digits or its name along.
     r"(a|\N{LATIN SMALL LETTER A})+$",
     r"(a|\U99999999)+",
-    r"(a)(b|\1)+$",
+    # A backreference to a one-character group is that character again.
+    r"^(a|b)(\1|a)+$",
+    r"(?i)^(a)(\1|A)+$",
+    r"^[(](a)\1+a+$",  # a parenthesis in a class opens no group
+    # Any other may repeat several characters, or none: a run of anything.
+    r"^(ab)((\1c|abc))+$",
+    r"^(a)(\1+)+$",
+    r"^(a\1)+$",  # a group that refers to itself
+    # An atomic group is Python syntax the analysis does not read.
+    "(a+(?>))+$",
+    "(?>a+)+$",
     # A run that can match nothing does not end the chain before it.
     r"\w+c\w+\s*c\w+$",
     # A comment after a class, and after an escaped parenthesis, is a comment.
@@ -316,6 +326,18 @@ SAFE = [
     r"\(?#",
     r"\(?P=n",
     "[(?#",  # a class that never closes
+    # A backreference to a one-character group cannot span two branches.
+    r"(a)(b|\1)+$",
+    r"^(a)(\1b)+$",
+    r"""^(["'])[a-z]+\1$""",  # the matching quote
+    r"""^(?P<quote>["'])[a-z]+\1$""",
+    r"^(?:x)(\d)\1{3}$",
+    r"^(\w+)\s\1$",  # a repeated word
+    r"^\2(a)(b)$",  # a group that has not opened yet
+    r"^(a)\9$",  # one that does not exist
+    r"^(a\)(b)\1",  # and one that never closes
+    r"^(a)(b)\1\2\1$",  # each group is read once, however often it is named
+    r"(\1+a+",  # a group that names itself and never closes
     # Nor is "(?i)" a flag there: the pattern keeps telling "a" from "A".
     "[(?i)](a|A)+$",
     r"\(?i)(a|A)+$",
