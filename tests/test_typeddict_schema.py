@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 import typing
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Annotated, Never, NotRequired, Required, TypedDict
 
@@ -21,10 +21,13 @@ from probatio import (
     ALLOW_EXTRA,
     PREVENT_EXTRA,
     REMOVE_EXTRA,
+    Any,
     DataclassSchema,
     Key,
     Range,
+    Schema,
     TypedDictSchema,
+    Unordered,
     create_typeddict_schema,
     to_json_schema,
 )
@@ -884,3 +887,35 @@ def test_extra_items_is_described_by_json_schema() -> None:
     assert to_json_schema(TypedDictSchema(_OpenItems))["additionalProperties"] == {
         "type": "integer"
     }
+
+
+class _Login(TypedDict):
+    """A TypedDict used as a bare type where a schema is expected."""
+
+    user: str
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Schema(_Login),
+        lambda: Schema([_Login]),
+        lambda: Schema({"login": _Login}),
+        lambda: Schema(Any(int, _Login)),
+        lambda: Schema(Unordered([_Login])),
+    ],
+    ids=["root", "list element", "mapping value", "Any branch", "Unordered element"],
+)
+def test_a_bare_typeddict_class_is_refused_at_build_time(
+    build: Callable[[], Schema],
+) -> None:
+    """A TypedDict used as a type check is a build error naming TypedDictSchema."""
+    with pytest.raises(SchemaError, match=r"use TypedDictSchema\(_Login\)"):
+        build()
+
+
+def test_a_typeddict_schema_validates_where_the_bare_class_is_refused() -> None:
+    """Wrapping the TypedDict, as the build error says, validates its fields."""
+    schema = Schema(Unordered([TypedDictSchema(_Login), int]))
+
+    assert schema([1, {"user": "a"}]) == [1, {"user": "a"}]

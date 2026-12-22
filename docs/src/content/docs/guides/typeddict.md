@@ -311,3 +311,10 @@ POINT({"x": 1, "y": 2})  # {'x': 1, 'y': 2}
 
 The value is not coerced between container types: a list stays a list even where
 the annotation says `tuple`.
+
+A TypedDict class on its own is not a schema. A class in a schema means an
+instance check, and Python allows no `isinstance` on a TypedDict, so
+`Schema(Config)`, `[Config]`, or `Any(int, Config)` is refused with a `SchemaError`
+when the schema is built. Wrap it instead: `TypedDictSchema(Config)` works anywhere
+a schema does. Inside a parameterized annotation such as `list[Config]` the
+TypedDict is read for its fields, so that needs no wrapping.

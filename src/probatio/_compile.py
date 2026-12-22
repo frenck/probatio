@@ -1039,7 +1039,35 @@ def _compile_type(schema: type) -> CompiledSchema:
         return _compile_callable(protocol)
     if issubclass(schema, Enum):
         return _EnumCheck(schema)
+
+    _refuse_typeddict(schema)
+
     return _TypeCheck(schema)
+
+
+def _refuse_typeddict(schema: type) -> None:
+    """Refuse a TypedDict class used where a type means an instance check.
+
+    Python allows no ``isinstance`` on a TypedDict, so the check would raise a
+    ``TypeError`` on the first value it met, in the middle of a validation.
+    Refusing it when the schema is built names the mistake and the way out.
+    """
+    from probatio.dataclass_schema import _is_typeddict  # noqa: PLC0415
+
+    try:
+        is_typeddict = _is_typeddict(schema)
+    except Exception:  # noqa: BLE001 - a caller's metaclass may raise anything
+        # Asking reads the type's class, which a metaclass may refuse. A type
+        # that odd is no TypedDict, and it was accepted before this check.
+        return
+
+    if is_typeddict:
+        name = schema.__name__
+        message = (
+            f"{name} is a TypedDict, which cannot be checked with isinstance; "
+            f"use TypedDictSchema({name}) to validate against its fields"
+        )
+        raise SchemaError(message)
 
 
 def _compile_callable(schema: Callable[[Any], Any]) -> CompiledSchema:
