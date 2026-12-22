@@ -1324,13 +1324,13 @@ def test_humanize_redacts_a_view_that_names_no_mapping() -> None:
 def test_humanize_redacts_the_value_under_a_misspelled_secret_key() -> None:
     """A rejected key one typo from a secret key prints the hint, not the value."""
     schema = Schema({Secret("password"): str, "user": str})
-    data = {"pasword": "hunter2", "user": "bob"}
+    data = {"passwrd": "hunter2", "user": "bob"}
 
     with pytest.raises(MultipleInvalid) as caught:
         schema(data)
 
     assert humanize_error(data, caught.value) == (
-        "not a valid option, did you mean 'password'? at 'pasword'. Got <redacted>"
+        "not a valid option, did you mean 'password'? at 'passwrd'. Got <redacted>"
     )
 
 

@@ -117,7 +117,7 @@ def _passes_a_secret_key(path: Sequence[Any], secret_keys: frozenset[Any]) -> bo
 def _misspells_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool:
     """Whether a rejected key is a near miss of a key the schema marks secret.
 
-    ``pasword`` is not a key of the schema, so nothing marks the error under
+    ``passwrd`` is not a key of the schema, so nothing marks the error under
     it, yet the value there is the password. The error's own hint tells: it is
     a near miss when "did you mean ...?" would name a secret key.
     """
