@@ -388,6 +388,18 @@ def test_a_long_chain_of_enum_members_renders_without_recursion_error() -> None:
     assert rendered["context"]["value"] == "leaf"
 
 
+def test_an_enum_member_that_is_its_own_value_renders_as_a_cycle() -> None:
+    """A member whose value leads back to itself ends in the cycle marker, not a hang."""
+
+    class _Loop(Enum):
+        MEMBER = "placeholder"
+
+    _Loop.MEMBER._value_ = _Loop.MEMBER
+
+    rendered = Invalid("bad", context={"value": _Loop.MEMBER}).as_dict()
+    assert rendered["context"]["value"] == "..."
+
+
 def test_moderately_nested_value_renders_in_full() -> None:
     """A placeholder nested a few levels deep renders all the way down, as before."""
     rendered = Invalid("bad", context={"value": _nested_list(5)}).as_dict()

@@ -268,6 +268,24 @@ def _json_mapping(
     return converted
 
 
+def _enum_value(member: Enum) -> Any:
+    """Return the plain value an enum member stands for.
+
+    A member's value may be a member of another enum; the chain is followed in a
+    loop, so its length costs no call frames. A chain that comes back to a member
+    it already passed has no value at its end and reads as the recursion marker.
+    """
+    value: Any = member
+    passed: set[int] = set()
+    while isinstance(value, Enum):
+        if id(value) in passed:
+            return _JSON_RECURSION_MARKER
+        passed.add(id(value))
+        value = value.value
+
+    return value
+
+
 def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 - one return per value shape
     """Return a value as something ``json.dumps`` (and orjson) accepts.
 
@@ -282,11 +300,7 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
     if value_type is int:
         return _json_int(value)
     if isinstance(value, Enum):
-        # A member's value may be a member of another enum; the chain is
-        # followed in a loop, so its length costs no call frames.
-        while isinstance(value, Enum):
-            value = value.value
-        return _json_value(value, ancestors)
+        return _json_value(_enum_value(value), ancestors)
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, int):
