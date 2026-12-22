@@ -20,11 +20,13 @@ from probatio import (
     AtLeastOne,
     Coerce,
     DataclassSchema,
+    ExactSequence,
     Forbidden,
     In,
     Invalid,
     Key,
     Length,
+    Msg,
     MultipleInvalid,
     Object,
     Optional,
@@ -300,6 +302,12 @@ class _Stream(typing_extensions.TypedDict, extra_items=Iterable[int]):
     """A TypedDict that only translates under a policy that overrides its own."""
 
     password: Annotated[str, Key(secret=True)]
+
+
+class _Open(typing_extensions.TypedDict, extra_items=_LoginDict):
+    """A TypedDict whose extra items hold a secret, unless a policy overrides them."""
+
+    name: str
 
 
 @dataclass
@@ -632,6 +640,18 @@ def test_value_of_an_unhashable_type_is_redacted() -> None:
     message = _humanized(schema, data)
 
     assert "{'password': <redacted>, 'extra': <redacted>}" in message
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [Msg(list[_Open], "bad"), [Remove(list[_Open])], ExactSequence([list[_Open]])],
+    ids=["Msg", "Remove in a sequence", "ExactSequence"],
+)
+def test_secret_keys_are_found_under_the_default_policy_a_wrapper_compiles_with(
+    declaration: Any,
+) -> None:
+    """A wrapper compiles its children under the default policy, so that one is read too."""
+    assert secret_keys(declaration, ALLOW_EXTRA) >= {"password", "pw"}
 
 
 def test_a_chain_of_dataclass_instances_is_read_once_each() -> None:

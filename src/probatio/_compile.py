@@ -1242,8 +1242,8 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
         # is where a dataclass or TypedDict among its arguments shows the keys
         # its fields mark secret.
         translated = _translated_container(node, extra)
-        if translated is not None:
-            pending.append((translated, extra))
+        if translated:
+            pending.extend(translated)
             continue
 
         # Any other parameterized annotation is read for what it is made of:
@@ -1277,23 +1277,39 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
     return frozenset(found)
 
 
-def _translated_container(node: Any, extra: ExtraPolicy) -> Any:
-    """Return the schema a parameterized container means; ``None`` for anything else.
+def _translated_container(
+    node: Any, extra: ExtraPolicy
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the schemas a parameterized container may mean, each with its policy.
 
-    Also ``None`` when the translation fails. The container compiled, but
-    perhaps under another policy than ``extra``: a schema nested in the
-    declaration carries its own, and a TypedDict among the arguments may
-    translate under one and not the other. The walk then reads the raw type
-    arguments, which a failed search for keys to mask is no reason to raise
-    over, in the middle of reporting a validation error.
+    One under ``extra``, the policy around the node, and one under the default
+    policy when that is another: a wrapper in between (``Msg``, ``Remove`` as a
+    sequence element, an ``All`` that was not told otherwise) compiles its
+    children under the default whatever surrounds it. Which of the two applied
+    is not tracked. Reading both finds the keys of either, and a key too many
+    only masks a value too many.
+
+    Empty for anything that is no parameterized container, and when neither
+    translation succeeds: the container compiled, but a TypedDict among the
+    arguments may translate under one policy and not another. The walk then
+    reads the raw type arguments, which a failed search for keys to mask is no
+    reason to raise over, in the middle of reporting a validation error.
     """
     if not is_parameterized_container(node):
-        return None
+        return []
 
-    try:
-        return container_from_annotation(node, extra)
-    except SchemaError:
-        return None
+    policies = [extra]
+    if not same_extra_policy(extra, PREVENT_EXTRA):
+        policies.append(PREVENT_EXTRA)
+
+    translated: list[tuple[Any, ExtraPolicy]] = []
+    for policy in policies:
+        try:
+            translated.append((container_from_annotation(node, policy), policy))
+        except SchemaError:
+            continue
+
+    return translated
 
 
 def _unwrap_secret(key: Any) -> tuple[list[Any], bool]:
