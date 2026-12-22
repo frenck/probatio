@@ -654,6 +654,23 @@ def test_secret_keys_are_found_under_the_default_policy_a_wrapper_compiles_with(
     assert secret_keys(declaration, ALLOW_EXTRA) >= {"password", "pw"}
 
 
+def test_secret_held_by_a_mapping_key_is_masked() -> None:
+    """A key that is an object holding a secret is masked like a value would be."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, _fail))
+    data = {"password": "x", "extra": {_FrozenLogin(LEAKED): 1}}
+
+    message = _humanized(schema, data)
+
+    assert "{'password': <redacted>, 'extra': {<redacted>: 1}}" in message
+
+
+def test_secret_keys_are_found_in_a_schema_used_as_a_mapping_key() -> None:
+    """A key that is a schema of its own is searched for secret keys as well."""
+    declaration = {All(Object({Secret("password"): str})): int}
+
+    assert secret_keys(declaration, PREVENT_EXTRA) == frozenset({"password"})
+
+
 def test_a_chain_of_dataclass_instances_is_read_once_each() -> None:
     """A chain of nested dataclass instances without a secret prints, and fast."""
     chain: Any = 1

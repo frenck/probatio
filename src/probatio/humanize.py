@@ -77,7 +77,8 @@ def _marked_items(
 _MAX_MASKED_VALUES = 100_000
 
 # The types whose values hold nothing by attribute: only what they contain.
-_PLAIN_TYPES = (dict, list, tuple, set, frozenset, str, bytes, int, float, bool)
+_SCALAR_TYPES = (str, bytes, int, float, bool)
+_PLAIN_TYPES = (dict, list, tuple, set, frozenset, *_SCALAR_TYPES)
 
 
 def _is_plain(value: Any) -> bool:
@@ -101,6 +102,12 @@ def _masked_repr(
     it runs out there is no telling what is left, and the answer is
     ``<redacted>``.
     """
+    # A plain scalar holds nothing, whatever is left of the budget: a mapping's
+    # keys are mostly these, and are asked after its values.
+    kind = type(value)
+    if value is None or any(kind is scalar for scalar in _SCALAR_TYPES):
+        return None
+
     budget[0] -= 1
     if budget[0] < 0:
         return _REDACTED
@@ -239,12 +246,19 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
             _REDACTED if is_secret else _masked_repr(item, secret_keys, inside, budget)
             for _, item, is_secret in items
         ]
-        if all(text is None for text in masked):
+        # A key is a value too, and may be an object that holds a secret.
+        masked_keys = [
+            _masked_repr(key, secret_keys, inside, budget) for key, _, _ in items
+        ]
+        if all(text is None for text in [*masked, *masked_keys]):
             return None
 
         pairs = (
-            f"{safe_repr(key)}: {safe_repr(item) if text is None else text}"
-            for (key, item, _), text in zip(items, masked, strict=True)
+            f"{safe_repr(key) if key_text is None else key_text}: "
+            f"{safe_repr(item) if text is None else text}"
+            for (key, item, _), text, key_text in zip(
+                items, masked, masked_keys, strict=True
+            )
         )
         return "{" + ", ".join(pairs) + "}"
 

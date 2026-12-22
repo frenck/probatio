@@ -1264,6 +1264,10 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
                 names, is_secret = _unwrap_secret(key)
                 if is_secret:
                     found.update(names)
+
+                # A key may be a schema of its own, matching the data's keys
+                # (``{All(Object({Secret("password"): str})): int}``).
+                pending.append((names[-1], extra))
                 pending.append((value, extra))
         elif isinstance(node, (list, tuple, set, frozenset)):
             pending.extend((item, extra) for item in node)
