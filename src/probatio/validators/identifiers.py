@@ -57,11 +57,16 @@ class ULID(_SafeValidator):
         # Require ASCII before folding case: ``str.upper`` maps some non-ASCII
         # letters onto the alphabet (the long s, U+017F, upper-cases to ``"S"``) or
         # changes the length (``"ß".upper() == "SS"``). Both calls go through
-        # ``str`` itself, so a subclass's own overrides are never run.
-        if not str.isascii(value):
-            raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
+        # ``str`` itself, so a subclass's own overrides are never run. An object
+        # that only claims to be a string (through ``__class__``) is refused by
+        # them with a TypeError.
+        try:
+            candidate = str.upper(value) if str.isascii(value) else ""
+        except TypeError as exc:
+            raise ValueInvalid(
+                self.msg, code="ulid", translation_key="expected_ulid"
+            ) from exc
 
-        candidate = str.upper(value)
         if len(candidate) != _ULID_LENGTH or not _ULID_CHARS.issuperset(candidate):
             raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
 

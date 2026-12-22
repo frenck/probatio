@@ -251,3 +251,14 @@ def test_ulid_rejects_invalid(value: object) -> None:
     with pytest.raises(MultipleInvalid) as caught:
         Schema(ULID())(value)
     assert isinstance(caught.value.errors[0], ValueInvalid)
+
+
+def test_ulid_rejects_an_object_that_only_claims_to_be_a_string() -> None:
+    """An object spoofing ``str`` through ``__class__`` is invalid, not a TypeError."""
+
+    class _ClaimsToBeString:
+        __class__ = str  # type: ignore[assignment]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(ULID())(_ClaimsToBeString())
+    assert caught.value.errors[0].translation_key == "expected_ulid"
