@@ -45,6 +45,13 @@ _ZONE_ID_CHARS = frozenset(
 )
 
 
+# The base class's own reader for an address's zone id. Taken from the class
+# namespace, where the property object itself lives.
+_READ_SCOPE_ID: typing.Callable[[ipaddress.IPv6Address], str | None] = vars(
+    ipaddress.IPv6Address
+)["scope_id"].fget
+
+
 def _check_zone_id(value: typing.Any) -> typing.Any:
     """Raise if a value's IPv6 zone id holds anything beyond interface characters."""
     if not _ZONE_ID_CHARS.issuperset(_zone_id(value)):
@@ -73,7 +80,8 @@ def _zone_id(value: typing.Any) -> str:
     if isinstance(value, ipaddress.IPv6Network):
         value = value.network_address
     if isinstance(value, ipaddress.IPv6Address):
-        return value.scope_id or ""
+        # Read through the base class, so a subclass's own ``scope_id`` never runs.
+        return _READ_SCOPE_ID(value) or ""
 
     return ""
 

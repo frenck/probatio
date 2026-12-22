@@ -234,6 +234,24 @@ def test_ip_validators_accept_a_non_string_form(
     assert Schema(validator)(value) is value
 
 
+@pytest.mark.parametrize("validator", [IPv6Address, IPAddress])
+def test_ip_validators_ignore_an_address_subclass_overriding_scope_id(
+    validator: type,
+) -> None:
+    """A zoned address object passes without its own scope_id being run."""
+
+    class _RefusesScopeId(ipaddress.IPv6Address):
+        __slots__ = ()
+
+        @property
+        def scope_id(self) -> str:
+            message = "no zone"
+            raise RuntimeError(message)
+
+    value = _RefusesScopeId("fe80::1%eth0")
+    assert Schema(validator())(value) is value
+
+
 @pytest.mark.parametrize("validator", [IPv6Address, IPAddress, IPNetwork])
 def test_ip_validators_ignore_a_str_subclass_overriding_partition(
     validator: type,
