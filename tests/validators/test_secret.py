@@ -654,6 +654,22 @@ def test_secret_keys_are_found_under_the_default_policy_a_wrapper_compiles_with(
     assert secret_keys(declaration, ALLOW_EXTRA) >= {"password", "pw"}
 
 
+def test_search_budget_counts_scalars_and_keeps_them_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scalars run the search budget down, and past it only containers are redacted."""
+    monkeypatch.setattr("probatio.humanize._MAX_MASKED_VALUES", 10)
+    schema = Schema(All({Secret("password"): str, "wide": object}, _fail))
+    data = {"password": LEAKED, "wide": [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], [7]]}
+
+    message = _humanized(schema, data)
+
+    assert message == (
+        "bad. Got {'password': <redacted>, "
+        "'wide': [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], <redacted>]}"
+    )
+
+
 def test_secret_held_by_a_mapping_key_is_masked() -> None:
     """A key that is an object holding a secret is masked like a value would be."""
     schema = Schema(All({Secret("password"): str, "extra": object}, _fail))
@@ -754,6 +770,35 @@ def test_dataclass_instance_past_the_depth_cap_is_redacted() -> None:
 
     assert LEAKED not in message
     assert "_Team" not in message
+
+
+def _raises_a_collection_that_shares_and_holds_itself(_value: Any) -> Any:
+    """Fail with a collection whose errors are shared forty levels deep, and cyclic."""
+    shared: Invalid = Invalid("bad")
+    for _ in range(40):
+        shared = MultipleInvalid([shared, shared])
+
+    assert isinstance(shared, MultipleInvalid)
+    shared.errors.append(shared)
+    raise shared
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_secret_keys_are_stamped_once_on_a_shared_or_cyclic_collection(
+    compile: bool,  # noqa: A002, FBT001 - the Schema keyword it is passed to
+) -> None:
+    """A collection that shares its errors, or holds itself, is stamped and raised."""
+    schema = Schema(
+        All(
+            {Secret("password"): str}, _raises_a_collection_that_shares_and_holds_itself
+        ),
+        compile=compile,
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": LEAKED})
+
+    assert caught.value._secret_keys == frozenset({"password"})
 
 
 def test_secret_is_masked_in_a_container_once_generated() -> None:

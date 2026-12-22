@@ -102,13 +102,13 @@ def _masked_repr(
     it runs out there is no telling what is left, and the answer is
     ``<redacted>``.
     """
-    # A plain scalar holds nothing, whatever is left of the budget: a mapping's
-    # keys are mostly these, and are asked after its values.
+    # Every value is charged, so a wide list reached many times runs the
+    # budget down as fast as it is read. A plain scalar holds nothing whatever
+    # is left of it: a mapping's keys are mostly these, asked after its values.
+    budget[0] -= 1
     kind = type(value)
     if value is None or any(kind is scalar for scalar in _SCALAR_TYPES):
         return None
-
-    budget[0] -= 1
     if budget[0] < 0:
         return _REDACTED
 

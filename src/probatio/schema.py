@@ -914,9 +914,16 @@ class Schema(_GenericToCheckers[ResultT_co]):
 
         # Every error is stamped, at every level: a validator may raise a
         # collection that holds another, and ``humanize_error`` prints the leaves.
+        # Each once: a validator's collection may hold the same error twice, or
+        # itself, and following every path through it would not end.
         pending: list[Invalid] = [error]
+        stamped: set[int] = set()
         while pending:
             each = pending.pop()
+            if id(each) in stamped:
+                continue
+            stamped.add(id(each))
+
             # A schema nested in this one stamped its own keys already; this
             # walk found those too, so the union only ever adds.
             each._secret_keys = keys | each._secret_keys  # noqa: SLF001
