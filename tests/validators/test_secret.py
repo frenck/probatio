@@ -1319,3 +1319,29 @@ def test_humanize_redacts_a_view_that_names_no_mapping() -> None:
         "length of value must be at least 3. "
         "Got {'password': <redacted>, 'history': <redacted>}"
     )
+
+
+def test_humanize_redacts_the_value_under_a_misspelled_secret_key() -> None:
+    """A rejected key one typo from a secret key prints the hint, not the value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"pasword": "hunter2", "user": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option, did you mean 'password'? at 'pasword'. Got <redacted>"
+    )
+
+
+def test_humanize_prints_the_value_under_a_misspelled_plain_key() -> None:
+    """A rejected key close to a key that is not secret keeps its value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"password": "hunter2", "usr": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option, did you mean 'user'? at 'usr'. Got 'bob'"
+    )
