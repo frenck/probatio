@@ -1230,8 +1230,15 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
             continue
         seen.add(id(node))
 
-        # A parameterized annotation is translated to a schema only when its
-        # turn to compile comes, so the walk reads what it is made of instead:
+        # A parameterized container is translated to a schema only when its
+        # turn to compile comes, so the walk translates it the same way: that
+        # is where a dataclass or TypedDict among its arguments shows the keys
+        # its fields mark secret. It compiled, so the translation does not fail.
+        if is_parameterized_container(node):
+            pending.append(container_from_annotation(node, PREVENT_EXTRA))
+            continue
+
+        # Any other parameterized annotation is read for what it is made of:
         # the type arguments, and for an ``Annotated`` the validators with them.
         arguments = get_args(node)
         if arguments:

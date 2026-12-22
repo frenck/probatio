@@ -6,7 +6,7 @@ import pickle
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
 
@@ -236,6 +236,27 @@ def _passwords_match(value: dict[str, Any]) -> dict[str, Any]:
 _ACCOUNT = {Secret("password"): str, "confirm": str}
 
 
+@dataclass
+class _Login:
+    """A dataclass with a secret field, used as a type argument."""
+
+    password: Annotated[str, Key(secret=True)]
+
+
+class _LoginDict(TypedDict):
+    """A TypedDict with a secret field that also goes by an alias."""
+
+    password: Annotated[str, Key(secret=True, alias="pw")]
+
+
+@dataclass
+class _Branch:
+    """A dataclass with a secret field that holds more of itself."""
+
+    token: Annotated[str, Key(secret=True)]
+    branches: list[_Branch]
+
+
 def _humanized(schema: Schema, data: Any) -> str:
     """Validate data that must fail, and return the humanized error."""
     with pytest.raises(MultipleInvalid) as caught:
@@ -301,13 +322,38 @@ def _humanized(schema: Schema, data: Any) -> str:
         ),
         pytest.param(
             All(
-                dict[str, list[Annotated[dict, {Secret("password"): str}]]],
+                dict[str, list[Annotated[dict, Schema({Secret("password"): str})]]],
                 Length(min=2),
             ),
             {"accounts": [{"password": LEAKED}]},
             "length of value must be at least 2. "
             "Got {'accounts': [{'password': <redacted>}]}",
             id="in a parameterized container inside another",
+        ),
+        pytest.param(
+            All(list[_Login], Length(min=2)),
+            [{"password": LEAKED}],
+            "length of value must be at least 2. Got [{'password': <redacted>}]",
+            id="in a dataclass among the type arguments",
+        ),
+        pytest.param(
+            All(Annotated[dict, Schema({Secret("password"): str})], Length(min=2)),
+            {"password": LEAKED},
+            "length of value must be at least 2. Got {'password': <redacted>}",
+            id="in an annotation that is no container",
+        ),
+        pytest.param(
+            All(dict[str, list[_LoginDict]], Length(min=2)),
+            {"logins": [{"pw": LEAKED}]},
+            "length of value must be at least 2. Got {'logins': [{'pw': <redacted>}]}",
+            id="in a TypedDict among nested type arguments, under its alias",
+        ),
+        pytest.param(
+            All(list[_Branch], Length(min=2)),
+            [{"token": LEAKED, "branches": [{"token": LEAKED, "branches": []}]}],
+            "length of value must be at least 2. Got [{'token': <redacted>, "
+            "'branches': [{'token': <redacted>, 'branches': []}]}]",
+            id="in a dataclass that holds itself",
         ),
     ],
 )
