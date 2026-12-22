@@ -69,9 +69,9 @@ from_json_schema({"type": "string", "pattern": "(a+)+$"})
 
 The same goes for an ambiguous repeat hidden behind an inner group or an
 optional part (`((a|a))+`, `(a(?:a)?)+`), and for a chain of three or more runs
-that can each take the separator after them (`\w+c\w+c\w+$`). Python syntax
-that JSON Schema's ECMA-262 dialect does not have, and that changes how the rest
-of the pattern reads, is refused outright: an inline comment `(?#...)`, a
+that can each take the separator after them (`\w+c\w+c\w+$`; anchored with
+`^` it takes four). Python syntax that JSON Schema's ECMA-262 dialect does not
+have, and that changes how the rest of the pattern reads, is refused outright: an inline comment `(?#...)`, a
 conditional `(?(1)...)`, a named backreference `(?P=name)`, and the verbose flag
 `(?x)`. An inline `(?i)` and a named group `(?P<name>...)` still decode.
 

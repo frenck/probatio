@@ -152,13 +152,15 @@ _UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|[aiLmsux-]*x)")
 # An escape longer than its letter: a character by its number (``\xHH``,
 # ``\uHHHH``, ``\UHHHHHHHH``, three octal digits, or ``\0`` and up to two
 # more), a character by its name, or a backreference of one or two digits.
+# A name is read up to a fixed length, longer than any Unicode has, so a ``{``
+# that never closes is not searched for to the end of the pattern each time.
 _NUMBERED_ESCAPE = re.compile(
     r"\\(?:"
     r"x(?P<hex2>[0-9a-fA-F]{2})"
     r"|u(?P<hex4>[0-9a-fA-F]{4})"
     r"|U(?P<hex8>[0-9a-fA-F]{8})"
     r"|(?P<octal>[0-7]{3}|0[0-7]{0,2})"
-    r"|N\{[^}]*\}"
+    r"|N\{[^}]{0,128}\}"
     r"|[1-9][0-9]?"
     r")"
 )

@@ -536,6 +536,15 @@ def test_few_iterations_allowance_counts_the_ways_through_one(
     assert _few_paths(pattern) is few
 
 
+def test_detector_reads_unclosed_character_names_in_linear_time() -> None:
+    """A long run of named escapes that never close is not searched to the end each time."""
+    pattern = r"\N{" * 100_000
+
+    start = time.perf_counter()
+    is_catastrophic(pattern)
+    assert time.perf_counter() - start < 2.0
+
+
 def test_detector_reads_a_long_run_of_flags_once() -> None:
     """A long run of flag letters that never closes is read in linear time."""
     pattern = "[(?" + "i" * 200_000 + "!]"
