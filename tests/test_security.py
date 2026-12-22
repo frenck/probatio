@@ -208,6 +208,10 @@ CATASTROPHIC = [
     # An atomic group is Python syntax the analysis does not read.
     "(a+(?>))+$",
     "(?>a+)+$",
+    # Short repeats in a row multiply like one long repeat.
+    "((a|a)){4}" * 5 + "$",
+    # A run before a lookahead retries its body at every place it could stop.
+    r"^.*(?=\w+c\w+c\w+$)",
     # A run that can match nothing does not end the chain before it.
     r"\w+c\w+\s*c\w+$",
     # A comment after a class, and after an escaped parenthesis, is a comment.
@@ -345,6 +349,12 @@ SAFE = [
     "(?:a{0,0}a)+",
     "(?:a{,0}a)+",
     r"^(?:[01]?[0-9][0-9]?\.){3}[01]?[0-9][0-9]?$",  # the dotted quad
+    # Two of them (an address range) share the pattern's path budget and fit.
+    r"^(?:[01]?[0-9][0-9]?\.){3}[0-9]+-(?:[01]?[0-9][0-9]?\.){3}[0-9]+$",
+    "((a|a)){4}" * 4 + "$",  # as do a few short two-way repeats
+    # A lookahead with nothing before it, or a run that cannot enter it.
+    r"^(?=\w+c\w+c\w+$)",
+    r"^\s*(?=\w+c\w+c\w+$)",
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
@@ -531,7 +541,7 @@ def _few_paths(pattern: str) -> bool:
     reader = _regex_safety._Reader(pattern)
     body, _, repeat = list(reader.repeated_groups())[-1]
 
-    return _regex_safety._has_few_paths(body, repeat)
+    return _regex_safety._few_paths(body, repeat) is not None
 
 
 @pytest.mark.parametrize(

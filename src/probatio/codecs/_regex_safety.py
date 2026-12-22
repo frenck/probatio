@@ -133,6 +133,11 @@ _FEW_ITERATIONS = 4
 _MAX_FEW_PATHS = 256
 _TOO_MANY_PATHS = _MAX_FEW_PATHS + 1
 
+# Every repeat that passes on that allowance multiplies the paths of the ones
+# before it, so the pattern as a whole gets this many: two dotted quads (an
+# address range) fit with room to spare, ten ``((a|a)){4}`` in a row do not.
+_MAX_ALLOWED_PATHS = 1 << 16
+
 # The ambiguity search walks pairs of states, quadratic in a group's size, so
 # it runs on a budget proportional to the pattern; past it the pattern is
 # refused (fail closed), like one too costly to read.
@@ -1073,26 +1078,42 @@ def _check(reader: _Reader) -> bool:
     # disjoint lead-in (``(?:[._-][a-z0-9]+)*``) keeps every seam unambiguous.
     # The quick shape checks go first; the ambiguity search, which sees
     # through inner groups, optional parts and bounded repeats, runs last.
-    return any(
-        _is_ambiguous(body)
-        or (holds_repeat and _repeat_boundary_merges(body))
-        or _matches_two_ways(reader, body, few_iterations=_has_few_paths(body, repeat))
-        for body, holds_repeat, repeat in reader.repeated_groups()
-    )
+    allowed_paths = 1
+    for body, holds_repeat, repeat in reader.repeated_groups():
+        if _is_ambiguous(body) or (holds_repeat and _repeat_boundary_merges(body)):
+            return True
+
+        few_paths = _few_paths(body, repeat)
+        few_iterations = few_paths is not None
+        if _matches_two_ways(reader, body, few_iterations=few_iterations):
+            return True
+
+        # A short repeat that passed on its allowance spends from one budget
+        # for the whole pattern: ten of them in a row multiply like one long
+        # repeat (``((a|a)){4}((a|a)){4}...``).
+        if few_paths is not None and _matches_two_ways(
+            reader, body, few_iterations=False
+        ):
+            allowed_paths *= few_paths
+            if allowed_paths > _MAX_ALLOWED_PATHS:
+                return True
+
+    return False
 
 
-def _has_few_paths(body: _Body, repeat: _Quantifier) -> bool:
-    """Whether a repeat is small enough to let a two-way body pass.
+def _few_paths(body: _Body, repeat: _Quantifier) -> int | None:
+    """Return the paths a short repeat of ``body`` has, if few enough to allow.
 
     Few iterations are not enough on their own: a body of twenty ``(a|a)`` in
     a row has a million ways through one iteration. So the ways one iteration
-    could have, to the power of the iterations, must fit ``_MAX_FEW_PATHS``.
+    could have, to the power of the iterations, must fit ``_MAX_FEW_PATHS``;
+    ``None`` when they do not, or when the repeat is not a short one.
     """
     if repeat.high is None or repeat.high > _FEW_ITERATIONS:
-        return False
+        return None
 
     paths: int = _ways(body, 0) ** repeat.high
-    return paths <= _MAX_FEW_PATHS
+    return paths if paths <= _MAX_FEW_PATHS else None
 
 
 def _ways(body: _Body, depth: int) -> int:
@@ -1335,10 +1356,12 @@ def _chain_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
     if group.lookaround:
         # The engine runs the body wherever the lookaround is tried, so it
         # holds chains of its own, while the runs around it see through it.
+        # A run before it retries the body at every place it could stop, so
+        # the body's runs chain onto that one (``.*(?=\w+c\w+$)``).
         longest = chain.longest
         for sequence in group.body:
-            fresh = _NO_CHAIN._replace(longest=longest)
-            longest = _chain(sequence, fresh, depth + 1).longest
+            entering = chain._replace(longest=longest)
+            longest = _chain(sequence, entering, depth + 1).longest
         return chain._replace(longest=longest)
 
     if group.repeat.unbounded:
