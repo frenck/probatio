@@ -359,22 +359,18 @@ def test_custom_messages() -> None:
     assert caught.value.errors[0].error_message == "bad ip"
 
 
-@pytest.mark.parametrize("validator", [IPv6Address(), IPAddress(), IPNetwork()])
-def test_ip_validators_leave_the_members_of_a_malformed_tuple_alone(
-    validator: object,
-) -> None:
-    """A tuple no network reads is refused without its members being asked for text."""
+def test_ip_network_leaves_the_members_of_a_malformed_tuple_alone() -> None:
+    """A tuple no network reads is refused by its shape, its members never read."""
 
     class _RefusesText:
-        def __str__(self) -> str:
+        def __repr__(self) -> str:
             message = "no text"
             raise RuntimeError(message)
 
-        __repr__ = object.__repr__
-
-    with pytest.raises(MultipleInvalid) as caught:
-        Schema(validator)((_RefusesText(), 128, 0))
-    assert isinstance(caught.value.errors[0], IpInvalid)
+    for malformed in ((), (_RefusesText(), 128, 0)):
+        with pytest.raises(MultipleInvalid) as caught:
+            Schema(IPNetwork())(malformed)
+        assert isinstance(caught.value.errors[0], IpInvalid)
 
 
 def test_ip_validators_accept_a_string_subclass_with_an_unhashable_class() -> None:

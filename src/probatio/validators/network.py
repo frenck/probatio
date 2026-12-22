@@ -79,9 +79,12 @@ def _check_zone_id(value: typing.Any) -> typing.Any:
     ``ipaddress`` parses by its text. Such an object is replaced by that text
     here, so the text that was checked is the text that gets parsed.
     """
-    # Only a pair a network reads is opened. ``ipaddress`` refuses any other
-    # tuple without looking at its members, so they are left alone here too.
-    if isinstance(value, tuple) and tuple.__len__(value) in _NETWORK_TUPLE_LENGTHS:
+    if isinstance(value, tuple):
+        # Only a pair a network reads is opened. ``ipaddress`` refuses any
+        # other tuple by its shape, so that one is handed on untouched.
+        if tuple.__len__(value) not in _NETWORK_TUPLE_LENGTHS:
+            return value
+
         address = _parsed_form(tuple.__getitem__(value, 0))
         _refuse_bad_zone_id(address)
         return (address, *tuple.__getitem__(value, slice(1, None)))
