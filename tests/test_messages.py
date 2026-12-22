@@ -92,6 +92,23 @@ def test_render_reads_a_long_list_item_through_list_itself() -> None:
     assert "40," not in rendered
 
 
+def test_render_quotes_an_object_that_only_claims_to_be_a_list() -> None:
+    """An object spoofing ``list`` through ``__class__`` is quoted as one value."""
+
+    class _ClaimsToBeList:
+        __class__ = list  # type: ignore[assignment]
+
+        def __repr__(self) -> str:
+            return "a pretender"
+
+    for key, placeholders in (
+        ("element_not_valid", {"position": 0, "item": _ClaimsToBeList()}),
+        ("contains_duplicate_items", {"items": _ClaimsToBeList()}),
+        ("allowed_one_of", {"keys": _ClaimsToBeList()}),
+    ):
+        assert "a pretender" in render(key, placeholders), key
+
+
 def test_render_formats_placeholders() -> None:
     """render interpolates placeholders into the template."""
     assert render("length_min", {"min": 10}) == "length of value must be at least 10"

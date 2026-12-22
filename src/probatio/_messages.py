@@ -294,6 +294,15 @@ class _Rendered:
         return safe_repr(self.value)
 
 
+def _is_list(value: Any) -> bool:
+    """Whether the value really is a list, not an object that only claims to be.
+
+    ``isinstance`` also believes a ``__class__`` that says ``list``, as a mock
+    built to a list's spec has, and the base ``list`` methods refuse those.
+    """
+    return issubclass(type(value), list)
+
+
 def _display(value: Any) -> Any:
     """Cap a long list placeholder for rendering; short values pass unchanged.
 
@@ -301,7 +310,7 @@ def _display(value: Any) -> Any:
     the limit, none of its own methods run, and only the members shown are
     ever copied.
     """
-    if isinstance(value, list) and list.__len__(value) > _MAX_LISTED_VALUES:
+    if _is_list(value) and list.__len__(value) > _MAX_LISTED_VALUES:
         listed = list.__getitem__(value, slice(_MAX_LISTED_VALUES))
         shown = ", ".join(capped_repr(item) for item in listed)
         omitted = list.__len__(value) - _MAX_LISTED_VALUES
@@ -318,7 +327,7 @@ def _quote_item(value: Any) -> str:
     a long list still takes one value's worth of the message, and only the
     members ``_display`` lists of it are rendered at all.
     """
-    if isinstance(value, list) and list.__len__(value) > _MAX_LISTED_VALUES:
+    if _is_list(value) and list.__len__(value) > _MAX_LISTED_VALUES:
         return _quoted(str(_display(value)))
 
     return _quoted(safe_str(value))
