@@ -243,6 +243,19 @@ CATASTROPHIC = [
     "((a|a)(a+)?){2}",  # nor one holding an unbounded repeat
     "(" + "(" * _MAX_GROUP_DEPTH + "a|a" + ")" * _MAX_GROUP_DEPTH + "){2}",
     "(?:a{0,1}a)+",
+    # A run goes on through another one it could take, and past what ends that.
+    r"\w+ca+b\w+ca+b\w+$",
+    r"\w+a{1,65}b\w+a{1,65}b\w+a{1,65}b\w+$",
+    # A group repeated past what can be spelled out is a run as well.
+    r"^(?:\w){1,100000}c(?:\w){1,100000}c(?:\w){1,100000}c(?:\w){1,100000}$",
+    r"^(?:\w\w){1,100000}c(?:\w\w){1,100000}c(?:\w\w){1,100000}c(?:\w\w){1,100000}$",
+    # Short bounded runs multiply the ways to split a chain.
+    r"^\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"^\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}$",
+    "^" + r"\w?" * 30 + "$",
+    r"\w{1,64}c\w{1,64}c\w{1,64}$",  # a search gets fewer than an anchored match
+    r"[\D]+c[\D]+c[\D]+$",  # a class escape that is not read takes anything
+    r"[a-\d]+c\w+c\w+$",
 ]
 
 SAFE = [
@@ -386,13 +399,24 @@ SAFE = [
     "(?i)(\ufb00|f)+",
     "(?i)[^\u00df]+\u00df+$",
     # Short bounded runs chain no further than their bounds.
-    r"^\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"^\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"\w{1,16}c\w{1,16}c\w{1,16}$",
+    r"^\+?\d{1,3}[- ]?\d{1,4}[- ]?\d{1,4}[- ]?\d{1,9}$",
+    r"^\d?\d?\d?\d?$",
+    "^a?b?c?d?e?f?g?h?i?j?k?l?m?n?o?p?q?r?s?t?u?v?w?x?y?z?$",
     r"^[a-z0-9]{1,63}(?:\.[a-z0-9]{1,63})*$",
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
     r"^[\x41-\x5a]+\n$",
     r"\w+\s*-\w+$",  # a run that can vanish, then a separator neither takes
+    # A run pinned between separators it cannot take adds nothing to the chain.
+    r"[\w.]+\.[a-z]+\.\w+$",
+    r"\w+ca+b\w+$",
+    # A class reads the escapes in it, so the ``@`` of an email pins the split.
+    r"[\w.-]+@[\w-]+\.[a-z]{2,}$",
+    r"[^\s@]+@[^\s@]+\.[^\s@]+$",
+    r"[\d\-]+x[\d\-]+x[\d\-]+x\d+$",
 ]
 
 
