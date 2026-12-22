@@ -146,14 +146,16 @@ _MIN_STEP_BUDGET = 1 << 16
 
 # Python syntax ECMA-262 does not have, and that changes how the rest of the
 # pattern reads: an inline comment ``(?#...)``, a conditional ``(?(1)a|b)``,
-# a named backreference ``(?P=name)``, an atomic group ``(?>...)``, and the
-# verbose flag (``(?x)``, ``(?ix:...)``), which turns whitespace and ``#`` into
-# nothing. Read naively,
-# each looks like a mandatory atom between two runs (``(a+(?#x))+``); refusing
+# a named backreference ``(?P=name)``, an atomic group ``(?>...)``, the verbose
+# flag (``(?x)``, ``(?ix:...)``), which turns whitespace and ``#`` into nothing,
+# and the scoped Unicode flag (``(?u:...)``), under which ``\w`` and ``\d`` take
+# far more than the ASCII the decoder compiles them as. Read naively, each
+# hides what the pattern matches (``(a+(?#x))+``, ``(?u:(\w|é)+)``); refusing
 # them is simpler than reading them, and no JSON Schema consumer outside Python
 # could compile them anyway. Matched at a parenthesis that opens a group (see
-# ``_opens_group_with``).
-_UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|>|[aiLmsux-]*x)")
+# ``_opens_group_with``). A global ``(?u)`` is left to the compiler, which
+# refuses it beside the ASCII flag.
+_UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|>|[aiLmsux-]*x|[aiLmsx-]*u[aiLmsux-]*:)")
 
 # An escape longer than its letter: a character by its number (``\xHH``,
 # ``\uHHHH``, ``\UHHHHHHHH``, three octal digits, or ``\0`` and up to two
@@ -181,7 +183,7 @@ _CAPTURING_GROUP = re.compile(r"\((?!\?)|\(\?P<")
 # A group body that always matches exactly one character: alternatives that are
 # each one literal, one escaped punctuation mark, one of ``\d \w \s`` or one
 # class without a backslash in it.
-_ONE_CHARACTER = r"(?:[^\\\[\]()|*+?{}^$.]|\\[^0-9A-Za-z]|\\[dws]|\[\^?[^\]\\]+\])"
+_ONE_CHARACTER = r"(?:[^\\\[\]()|*+?{}^$.]|\\[^0-9A-Za-z]|\\[dws]|\[[^\]\\]+\])"
 _ONE_CHARACTER_BODY = re.compile(rf"{_ONE_CHARACTER}(?:\|{_ONE_CHARACTER})*")
 
 # A flag group that names ``i``, global or scoped: the pattern ignores case.
@@ -1044,7 +1046,7 @@ def is_catastrophic(pattern: str) -> bool:
     way (nesting, a nullable body, overlapping alternatives), and unbounded
     quantifiers on overlapping character sets, adjacent or chained past the
     separators they could take themselves. Syntax the analysis does not read
-    (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?>...)``, ``(?x)``) is
+    (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?>...)``, ``(?x)``, ``(?u:...)``) is
     refused outright.
     """
     if _opens_group_with(pattern, _UNREAD_SYNTAX):
@@ -1320,19 +1322,20 @@ def _too_many_separated_runs(sequence: _Sequence) -> bool:
 
 
 def _chain(
-    sequence: _Sequence, chain: _Chain, depth: int, *, repeated: bool = False
+    sequence: _Sequence, chain: _Chain, depth: int, *, enclosing: int = 0
 ) -> _Chain:
     """Follow ``chain`` through one alternative; return it past the end.
 
-    ``repeated`` says the alternative sits inside an unbounded group, which a
-    lookaround in it needs to know (see ``_chain_group``).
+    ``enclosing`` is the number of runs a repeated group around the alternative
+    already makes, itself included, which a lookaround in it needs to know (see
+    ``_chain_group``). Zero outside such a group.
     """
     for item in sequence:
         if isinstance(item, _Anchor):
             continue
 
         if isinstance(item, _Group):
-            chain = _chain_group(item, chain, depth, repeated=repeated)
+            chain = _chain_group(item, chain, depth, enclosing=enclosing)
             continue
 
         if item.repeat.unbounded:
@@ -1355,7 +1358,7 @@ def _extend_chain(chain: _Chain, chars: _CharSet) -> _Chain:
 
 
 def _chain_group(
-    group: _Group, chain: _Chain, depth: int, *, repeated: bool = False
+    group: _Group, chain: _Chain, depth: int, *, enclosing: int = 0
 ) -> _Chain:
     """Follow ``chain`` through a group; a group that can vanish lets it pass."""
     if depth + 1 >= _MAX_GROUP_DEPTH:
@@ -1365,22 +1368,29 @@ def _chain_group(
         # The engine runs the body wherever the lookaround is tried, so it
         # holds chains of its own, while the runs around it see through it.
         # A run before it retries the body at every place it could stop, so
-        # the body's runs chain onto that one (``.*(?=\w+c\w+$)``). So does
-        # an unbounded group around it, once per iteration: that group is a
-        # run of its own, over whatever its iterations take.
-        entering = _Chain(max(chain.runs, 1), None, 0) if repeated else chain
+        # the body's runs chain onto that one (``.*(?=\w+c\w+$)``). So does a
+        # repeated group around it, once per iteration: that group is a run
+        # of its own, over whatever its iterations take.
+        entering = _Chain(max(chain.runs, enclosing), None, 0) if enclosing else chain
         longest = chain.longest
         for sequence in group.body:
             entering = entering._replace(longest=longest)
-            longest = _chain(sequence, entering, depth + 1, repeated=repeated).longest
+            inner = _chain(sequence, entering, depth + 1, enclosing=enclosing)
+            longest = inner.longest
         return chain._replace(longest=longest)
 
     if group.repeat.unbounded:
         passed = _chain_repeated_group(group, chain, depth)
     else:
+        # A bounded repeat too long to count as a few iterations retries a
+        # lookaround in its body as an unbounded one does.
+        high = group.repeat.high
+        if high is not None and high > _FEW_ITERATIONS:
+            enclosing = max(enclosing, _runs_with_group(group, chain, depth))
+
         passed = _merge_chains(
             [
-                _chain(sequence, chain, depth + 1, repeated=repeated)
+                _chain(sequence, chain, depth + 1, enclosing=enclosing)
                 for sequence in group.body
             ]
         )
@@ -1388,6 +1398,16 @@ def _chain_group(
     if group.repeat.allows_zero:
         return _merge_chains([passed, chain])
     return passed
+
+
+def _runs_with_group(group: _Group, chain: _Chain, depth: int) -> int:
+    """Return the runs in ``chain`` once a repeated group joins it as one more.
+
+    The group extends the chain when an iteration can *start* on what the last
+    run takes; otherwise it starts a chain of its own.
+    """
+    leading = _leading_chars(group.body, depth + 1)
+    return chain.runs + 1 if _run_overlaps(chain.chars, leading) else 1
 
 
 def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
@@ -1401,12 +1421,12 @@ def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
     body's trailing run: ``(?:[.-][a-z0-9]+)*\.`` chains, ``a+(?:-a+)*`` does
     not.
     """
+    runs = _runs_with_group(group, chain, depth)
     fresh = _NO_CHAIN._replace(longest=chain.longest)
     inner = _merge_chains(
-        [_chain(sequence, fresh, depth + 1, repeated=True) for sequence in group.body]
+        [_chain(sequence, fresh, depth + 1, enclosing=runs) for sequence in group.body]
     )
     leading = _leading_chars(group.body, depth + 1)
-    runs = chain.runs + 1 if _run_overlaps(chain.chars, leading) else 1
     return _Chain(runs, _union(leading, inner.chars), max(inner.longest, runs))
 
 

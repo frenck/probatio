@@ -187,6 +187,12 @@ CATASTROPHIC = [
     # code points.
     "(?i:(ib|\u0130b)+)$",
     "(?iu:(ib|\u0130b)+)$",
+    # Under (?u:...) "\w" takes far more than the ASCII it is compiled as.
+    "(?u:(\\w|é)+)$",
+    "(?u:^(\\w)(\\1|é)+$)",
+    "(?u:a)",
+    # A one-character group that holds a negated class is still read.
+    r"^([^a]|b)(\1|c)+$",
     # A character spelled by its number is that character.
     r"(ab|\x61b)+$",
     r"(ab|\u0061b)+$",
@@ -214,6 +220,8 @@ CATASTROPHIC = [
     r"^.*(?=\w+c\w+c\w+$)",
     r"^(?:\w(?!\w+c\w+c\w+$))+$",  # and so does an unbounded group around it
     r"^(?:x(?:\w(?!\w+c\w+c\w+$))?)+$",  # however deep in that group it sits
+    r"^.*c(?:\w(?!\w+c\w+$))+$",  # a run before the group counts as well
+    r"^(?:\w(?!\w+c\w+c\w+$)){1,5000}$",  # a long bounded repeat retries as much
     # A run that can match nothing does not end the chain before it.
     r"\w+c\w+\s*c\w+$",
     # A comment after a class, and after an escaped parenthesis, is a comment.
@@ -362,6 +370,9 @@ SAFE = [
     r"^(?:(?!--)[a-z0-9-])+$",
     r"^(?:(?!.*bad)\w)+$",
     r"^(?:\w(?!\w+c\w+$))+$",
+    r"^(?:(?!--)[a-z0-9-]){1,63}$",  # also in a long bounded repeat
+    r"^(?:\w(?!\w+c\w+c\w+$)){1,4}$",  # a few iterations retry little
+    r"(?a:\w+)$",  # the ASCII flag is what the decoder compiles with anyway
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
@@ -584,6 +595,16 @@ def test_detector_reads_unclosed_character_names_in_linear_time() -> None:
     assert time.perf_counter() - start < 2.0
 
 
+def test_detector_reads_a_captured_group_of_negated_classes_once() -> None:
+    """A capture of many negated classes that is not one character wide reads fast."""
+    alternatives = ["[^a]"] * 20_000 + ["[^a]b"]
+    pattern = "^(" + "|".join(alternatives) + r")\1$"
+
+    start = time.perf_counter()
+    is_catastrophic(pattern)
+    assert time.perf_counter() - start < 2.0
+
+
 def test_detector_reads_a_long_run_of_flags_once() -> None:
     """A long run of flag letters that never closes is read in linear time."""
     pattern = "[(?" + "i" * 200_000 + "!]"
@@ -683,7 +704,15 @@ def test_from_json_schema_rejects_catastrophic_pattern() -> None:
 
 @pytest.mark.parametrize(
     "pattern",
-    ["(?#x)a", "(?x)a b", "(?i-x:a)", r"(a)?(?(1)b|c)", "(?P<n>a)(?P=n)"],
+    [
+        "(?#x)a",
+        "(?x)a b",
+        "(?i-x:a)",
+        r"(a)?(?(1)b|c)",
+        "(?P<n>a)(?P=n)",
+        "(?>a)",
+        r"(?u:\w)",
+    ],
 )
 def test_from_json_schema_refuses_syntax_the_guard_does_not_read(pattern: str) -> None:
     """Python-only syntax that hides what the pattern matches is refused at decode."""
