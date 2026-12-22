@@ -11,6 +11,7 @@ import sys
 import time
 import tracemalloc
 import weakref
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -27,7 +28,12 @@ from probatio.codecs._regex_safety import (
     _Reader,
     is_catastrophic,
 )
+from probatio.codecs.jsonschema import _nodes
 from probatio.error import SchemaError
+from probatio.humanize import humanize_error
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 CATASTROPHIC = [
     # ECMA's \s takes a U+FEFF, which the decoder reads its \s as, too.
@@ -447,6 +453,299 @@ def test_from_json_schema_recursive_ref_is_depth_guarded() -> None:
 
     with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
         schema(deep)
+
+
+# How many times a test lets a ``$ref`` validate before it calls the work runaway.
+# Every schema below takes a few hundred at most when each reference validates a
+# value once; doubling per level, they would take a trillion.
+_REF_CALL_LIMIT = 10_000
+
+
+@pytest.fixture
+def ref_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count ``$ref`` validations, failing fast once they run away."""
+    calls = [0]
+    validate = _nodes._DeferredRef.__call__
+
+    def counted(self: _nodes._DeferredRef, data: object) -> object:
+        """Count this validation, then run it."""
+        calls[0] += 1
+        if calls[0] > _REF_CALL_LIMIT:
+            message = "runaway $ref validation"
+            raise RuntimeError(message)
+        return validate(self, data)
+
+    monkeypatch.setattr(_nodes._DeferredRef, "__call__", counted)
+    return calls
+
+
+def _ref(index: int) -> dict:
+    """A reference to the definition ``d<index>``."""
+    return {"$ref": f"#/$defs/d{index}"}
+
+
+def _diamond(levels: int, branches: Callable[[int], dict], leaf: dict) -> p.Schema:
+    """Decode definitions that each send their value to the next one twice.
+
+    ``branches(i)`` builds definition ``i`` from references to ``i + 1``; the last
+    definition is ``leaf``. Validating naively costs two to the ``levels``.
+    """
+    defs = {f"d{index}": branches(index) for index in range(levels)}
+    defs[f"d{levels}"] = leaf
+    return p.from_json_schema({"$defs": defs, "$ref": "#/$defs/d0"})
+
+
+def _twice(keyword: str) -> Callable[[int], dict]:
+    """Branches for ``_diamond``: the next definition twice under ``keyword``.
+
+    A ``oneOf`` gets a second branch that can never match beside the first, so
+    one branch matching still means exactly one.
+    """
+    if keyword == "oneOf":
+        return lambda index: {
+            "oneOf": [
+                _ref(index + 1),
+                {"allOf": [_ref(index + 1), {"type": "null"}]},
+            ],
+        }
+    return lambda index: {keyword: [_ref(index + 1), _ref(index + 1)]}
+
+
+@pytest.mark.parametrize(("value", "accepted"), [("x", True), (1, False)])
+def test_from_json_schema_ref_loop_without_a_data_step_ends(
+    ref_calls: list[int],
+    value: object,
+    accepted: bool,  # noqa: FBT001
+) -> None:
+    """A $ref that re-enters its own value under a combinator ends cleanly."""
+    schema = p.from_json_schema(
+        {"anyOf": [{"$ref": "#"}, {"$ref": "#"}, {"type": "string"}]},
+    )
+
+    if accepted:
+        assert schema(value) == value
+    else:
+        with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+            schema(value)
+    assert ref_calls[0] < 10
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"$ref": "#"},
+        {
+            "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+            "$ref": "#/$defs/a",
+        },
+    ],
+)
+def test_from_json_schema_plain_ref_loop_ends_at_once(
+    ref_calls: list[int],
+    document: dict,
+) -> None:
+    """A $ref loop that never reaches a keyword is rejected without recursing deep."""
+    schema = p.from_json_schema(document)
+
+    with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+        schema(1)
+    assert ref_calls[0] < 10
+
+
+@pytest.mark.parametrize("keyword", ["allOf", "anyOf", "oneOf"])
+@pytest.mark.parametrize(("value", "accepted"), [(1, True), ("x", False)])
+def test_from_json_schema_ref_diamond_is_linear(
+    ref_calls: list[int],
+    keyword: str,
+    value: object,
+    accepted: bool,  # noqa: FBT001
+) -> None:
+    """Definitions naming the next one twice validate in linear, not doubling, work."""
+    schema = _diamond(40, _twice(keyword), {"type": "integer"})
+
+    if accepted:
+        assert schema(value) == value
+    else:
+        with pytest.raises(p.MultipleInvalid):
+            schema(value)
+    assert ref_calls[0] < 400
+
+
+@pytest.mark.parametrize("keyword", ["allOf", "anyOf", "oneOf"])
+def test_from_json_schema_ref_diamond_of_objects_is_linear(
+    ref_calls: list[int],
+    keyword: str,
+) -> None:
+    """An object diamond stays linear, though an allOf feeds each output onward."""
+    leaf = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    schema = _diamond(40, _twice(keyword), leaf)
+
+    assert schema({"a": 1}) == {"a": 1}
+    assert ref_calls[0] < 400
+
+
+@pytest.mark.parametrize("keyword", ["allOf", "anyOf", "oneOf"])
+def test_from_json_schema_ref_diamond_accepts_and_rejects_rightly(
+    keyword: str,
+) -> None:
+    """A diamond still accepts what its leaf accepts and rejects the rest, path and all."""
+    leaf = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+    }
+    schema = _diamond(5, _twice(keyword), leaf)
+
+    assert schema({"a": 1}) == {"a": 1}
+    with pytest.raises(p.MultipleInvalid):
+        schema({})
+    with pytest.raises(p.MultipleInvalid, match="expected integer") as excinfo:
+        schema({"a": "x"})
+    if keyword != "oneOf":
+        # A oneOf reports its own count at its own place, joining the branch texts.
+        assert excinfo.value.path == ["a"]
+
+
+def test_from_json_schema_plain_duplicate_one_of_matches_twice() -> None:
+    """A oneOf naming one definition twice still rejects a value both branches match."""
+    schema = p.from_json_schema(
+        {
+            "$defs": {"int": {"type": "integer"}},
+            "oneOf": [{"$ref": "#/$defs/int"}, {"$ref": "#/$defs/int"}],
+        },
+    )
+
+    with pytest.raises(p.MultipleInvalid, match="matched 2"):
+        schema(1)
+
+
+def _tree() -> p.Schema:
+    """A recursive tree: each node a name and a list of child nodes."""
+    return p.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {"type": "array", "items": {"$ref": "#"}},
+            },
+        },
+    )
+
+
+def test_from_json_schema_recursive_tree_validates_nested_data() -> None:
+    """A recursive $ref tree accepts nested data, repeated subtrees included."""
+    shared = {"name": "leaf", "children": []}
+    tree = {
+        "name": "root",
+        "children": [
+            {"name": "a", "children": [shared, shared]},
+            {"name": "b", "children": [{"name": "c", "children": [shared]}]},
+        ],
+    }
+
+    assert _tree()(tree) == tree
+
+
+def test_from_json_schema_recursive_tree_reports_a_deep_bad_leaf() -> None:
+    """A bad leaf deep in a recursive $ref tree is reported at its own path."""
+    tree = {
+        "name": "root",
+        "children": [
+            {"name": "a", "children": []},
+            {"name": "b", "children": [{"name": "c", "children": [{"name": 1}]}]},
+        ],
+    }
+
+    with pytest.raises(p.MultipleInvalid) as excinfo:
+        _tree()(tree)
+    assert excinfo.value.path == [
+        "children",
+        1,
+        "children",
+        0,
+        "children",
+        0,
+        "name",
+    ]
+
+
+def test_from_json_schema_repeated_ref_failure_keeps_each_path() -> None:
+    """One bad value reached twice through a $ref is reported at both of its paths."""
+    schema = p.from_json_schema(
+        {
+            "$defs": {
+                "node": {"type": "object", "properties": {"n": {"type": "integer"}}}
+            },
+            "type": "object",
+            "properties": {
+                "first": {"$ref": "#/$defs/node"},
+                "second": {"$ref": "#/$defs/node"},
+            },
+        },
+    )
+    shared = {"n": "x"}
+
+    with pytest.raises(p.MultipleInvalid) as excinfo:
+        schema({"first": shared, "second": shared})
+    assert sorted(error.path for error in excinfo.value.errors) == [
+        ["first", "n"],
+        ["second", "n"],
+    ]
+
+
+def test_from_json_schema_repeated_ref_failure_stays_secret() -> None:
+    """A writeOnly failure answered from the $ref memo is still marked secret."""
+    schema = p.from_json_schema(
+        {
+            "$defs": {
+                "login": {
+                    "type": "object",
+                    "properties": {"pw": {"type": "string", "writeOnly": True}},
+                },
+                # Under a root $ref the two logins share one validation's memo.
+                "pair": {
+                    "type": "object",
+                    "properties": {
+                        "first": {"$ref": "#/$defs/login"},
+                        "second": {"$ref": "#/$defs/login"},
+                    },
+                },
+            },
+            "$ref": "#/$defs/pair",
+        },
+    )
+    shared = {"pw": 12345}
+    data = {"first": shared, "second": shared}
+
+    with pytest.raises(p.MultipleInvalid) as excinfo:
+        schema(data)
+    errors = sorted(excinfo.value.errors, key=lambda error: error.path)
+    assert [error.path for error in errors] == [["first", "pw"], ["second", "pw"]]
+    assert all(error.secret for error in errors)
+    assert "12345" not in humanize_error(data, excinfo.value)
+
+
+class _RefusingDict(dict[str, Any]):
+    """A dict whose items() raises, as hostile data may."""
+
+    def items(self) -> Any:
+        """Refuse with an error that is not a validation failure."""
+        msg = "no items for you"
+        raise RuntimeError(msg)
+
+
+def test_from_json_schema_ref_lets_a_foreign_error_through() -> None:
+    """An error that is no validation failure leaves a $ref as itself, unremembered."""
+    schema = p.from_json_schema(
+        {
+            "$defs": {"node": {"type": "object", "properties": {"n": {}}}},
+            "$ref": "#/$defs/node",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="no items for you"):
+        schema(_RefusingDict(n=1))
+    assert schema({"n": 1}) == {"n": 1}
 
 
 def test_developer_match_is_not_restricted() -> None:

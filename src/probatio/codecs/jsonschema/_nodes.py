@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import math
+from contextvars import ContextVar
 from fractions import Fraction
 from typing import Any
 
@@ -136,6 +137,66 @@ _JSON_INTEGER = _JsonNumberType(integer=True)
 _JSON_NUMBER = _JsonNumberType(integer=False)
 
 
+# What every reference validated so far made of each value it was given, keyed by
+# the identity of both (see ``_DeferredRef``). Set by the outermost reference a
+# validation reaches and dropped when that one returns, so it never outlives one
+# validation; ``None`` outside of one.
+_REF_OUTCOMES: ContextVar[dict[tuple[int, int], Any] | None] = ContextVar(
+    "probatio_ref_outcomes",
+    default=None,
+)
+
+
+# The outcome of a reference still validating its value. Meeting it again means
+# the reference came back to the same value without taking a step into the data:
+# a loop that never ends.
+_IN_PROGRESS = object()
+
+
+# How much of a remembered failure's message a repeat of it carries. A ``oneOf``
+# joins the messages of its failing branches, so a document whose branches name
+# the same definition twice, level after level, would double the message with
+# every level if each repeat carried all of it.
+_REPEATED_MESSAGE_LIMIT = 1000
+
+
+class _RefFailure:
+    """A reference's rejection of a value, kept to answer a repeat of it.
+
+    The rejection is raised afresh for every repeat, never the original: an error
+    grows its path as it travels up the schema, and the repeat travels its own
+    way. So the path is copied while it is still relative to the reference.
+    """
+
+    __slots__ = ("data", "error", "path")
+
+    def __init__(self, data: Any, error: Invalid) -> None:
+        """Keep the value (alive, so its identity is not reused) and the error."""
+        self.data = data
+        self.error = error
+        self.path = list(error.path)
+
+    def repeat(self) -> Invalid:
+        """Build a fresh error that says what the original said, where it said it."""
+        error = self.error
+        message = error.msg
+        if len(message) > _REPEATED_MESSAGE_LIMIT:
+            message = message[: _REPEATED_MESSAGE_LIMIT - 3] + "..."
+
+        repeated = Invalid(
+            message,
+            path=self.path,
+            error_type=error.error_type,
+            code=error.code,
+            context=dict(error.context),
+            translation_key=error.translation_key,
+            placeholders=dict(error.placeholders),
+        )
+        if error.secret:
+            repeated.secret = True
+        return repeated
+
+
 class _DeferredRef:
     """A placeholder for a ``$ref``, resolved once its target schema is built.
 
@@ -167,13 +228,78 @@ class _DeferredRef:
         A recursive ``$ref`` (a linked list or tree in the schema) recurses here,
         so it shares the same depth guard as ``Self``: deep or cyclic attacker
         data raises a clean ``Invalid`` instead of a ``RecursionError``.
+
+        The guard bounds depth, not breadth. A document can send one value to one
+        definition many times over: definitions that each name the next one twice
+        under an ``allOf``, ``anyOf`` or ``oneOf`` double the work with every level.
+        So within one validation, each reference validates each value once, and a
+        repeat answers from that outcome. A repeat while the first is still running
+        is a reference that came back to its value without a step into the data,
+        which JSON Schema calls an infinite loop; it is rejected like data nested
+        too deeply, the same answer such a loop gets from the depth guard.
         """
         if self.schema is None:  # pragma: no cover - set before validation
             message = "unresolved schema reference"
             raise RuntimeError(message)
 
+        outcomes = _REF_OUTCOMES.get()
+        if outcomes is None:
+            return self._validate_outermost(data)
+
+        key = (id(self), id(data))
+        outcome = outcomes.get(key)
+        if outcome is not None:
+            return _repeat(outcome)
+
         with recursion_guard():
-            return self.schema(data)
+            outcomes[key] = _IN_PROGRESS
+            try:
+                output = self.schema(data)
+            except Invalid as error:
+                outcomes[key] = _RefFailure(data, error)
+                raise
+            except BaseException:
+                # Not an outcome of the data: whoever catches this may try again.
+                del outcomes[key]
+                raise
+
+        # An acceptance is kept as the value with its output, so the value stays
+        # alive and its identity is not reused for another one while this
+        # validation runs. The output is filed too: an ``allOf`` hands it on to its
+        # next branch, and validating it again changes nothing, since a decoded
+        # schema only checks a value and fills in defaults the output already has.
+        outcomes[key] = (data, output)
+        if output is not data:
+            outcomes.setdefault((id(self), id(output)), (output, output))
+        return output
+
+    def _validate_outermost(self, data: Any) -> Any:
+        """Validate as the first reference of a validation, which owns the outcomes.
+
+        Kept out of ``__call__`` so the recursion below runs with the outcomes
+        already set, and pays no extra frame per level.
+        """
+        outcomes: dict[tuple[int, int], Any] = {}
+        token = _REF_OUTCOMES.set(outcomes)
+        try:
+            return self(data)
+        finally:
+            _REF_OUTCOMES.reset(token)
+            # The outcomes hold the values, outputs and errors of the whole
+            # validation, and an error's traceback holds the frames that hold
+            # this dict; emptied, that cycle frees right away.
+            outcomes.clear()
+
+
+def _repeat(outcome: Any) -> Any:
+    """Answer a repeated reference from the outcome of its first run."""
+    if outcome is _IN_PROGRESS:
+        raise Invalid(translation_key="recursion_too_deep")
+
+    if type(outcome) is _RefFailure:
+        raise outcome.repeat()
+    # An acceptance: the value and the output it was accepted as.
+    return outcome[1]
 
 
 def _json_equal(a: Any, b: Any) -> bool:
