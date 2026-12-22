@@ -87,10 +87,13 @@ print(schema("hello"))  # hello
 ```
 
 :::caution[This is a heuristic, not a proof]
-The detector targets the dominant catastrophic shape, nested unbounded
-quantifiers. It does not prove a pattern is safe against every form of
-pathological backtracking. Treat it as a strong guard against the common case,
-not a guarantee.
+The detector is best effort. It targets the shapes that are known to backtrack
+badly: nested unbounded quantifiers, ambiguous repeats, and long chains of
+overlapping runs. It does not prove a pattern is safe against every form of
+pathological backtracking, and a pattern crafted to slip past it can still be
+slow to match. Treat it as a strong guard against the common case, not a
+guarantee. If you need one, cap the length of the strings you validate, or run
+the validation where you can time it out.
 :::
 
 The trust boundary is the `from_json_schema` path, and only that path. A
