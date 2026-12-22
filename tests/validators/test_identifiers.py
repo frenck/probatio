@@ -114,6 +114,38 @@ def test_uuid_rejects_a_str_subclass_whose_methods_raise() -> None:
     assert isinstance(caught.value.errors[0], UuidInvalid)
 
 
+def test_uuid_rejects_a_value_whose_class_raises() -> None:
+    """A value whose __class__ lookup raises is invalid, not a leaked ValueError."""
+
+    class _RefusesClass:
+        @property
+        def __class__(self) -> type:  # type: ignore[override]
+            message = "no class"
+            raise ValueError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(_RefusesClass())
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_ulid_ignores_a_str_subclass_overriding_its_checks() -> None:
+    """A valid ULID in a str subclass passes without its own methods being run."""
+
+    class _RefusesChecks(str):
+        __slots__ = ()
+
+        def isascii(self) -> bool:
+            message = "no checking"
+            raise TypeError(message)
+
+        def upper(self) -> str:
+            message = "no folding"
+            raise TypeError(message)
+
+    value = _RefusesChecks("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert Schema(ULID())(value) is value
+
+
 def test_uuid_version_pin() -> None:
     """A version-pinned UUID accepts the right version and rejects others."""
     v4 = str(uuid_module.uuid4())

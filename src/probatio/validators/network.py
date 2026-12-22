@@ -49,8 +49,10 @@ def _check_zone_id(value: typing.Any) -> typing.Any:
     """Raise if a string's IPv6 zone id holds anything beyond interface characters."""
     if isinstance(value, str):
         # A network carries its zone on the address part, before the prefix length.
-        address = value.partition("/")[0]
-        zone_id = address.partition("%")[2]
+        # Split through ``str`` itself, so a subclass's own ``partition`` never
+        # runs: with no ``/`` in it, the first part is the value itself.
+        address = str.partition(value, "/")[0]
+        zone_id = str.partition(address, "%")[2]
         if not _ZONE_ID_CHARS.issuperset(zone_id):
             message = "an IPv6 zone id may only hold letters, digits, and _.-"
             raise ValueError(message)

@@ -194,6 +194,23 @@ def test_ip_validators_reject_a_bad_zone_id(validator: object, value: str) -> No
     assert isinstance(caught.value.errors[0], IpInvalid)
 
 
+@pytest.mark.parametrize("validator", [IPv6Address, IPAddress, IPNetwork])
+def test_ip_validators_ignore_a_str_subclass_overriding_partition(
+    validator: type,
+) -> None:
+    """A zoned address in a str subclass passes without its partition being run."""
+
+    class _RefusesPartition(str):
+        __slots__ = ()
+
+        def partition(self, _separator: str) -> tuple[str, str, str]:
+            message = "no splitting"
+            raise RuntimeError(message)
+
+    value = _RefusesPartition("fe80::1%eth0")
+    assert Schema(validator())(value) is value
+
+
 @pytest.mark.parametrize(
     ("validator", "value"),
     [

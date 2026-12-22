@@ -56,11 +56,12 @@ class ULID(_SafeValidator):
 
         # Require ASCII before folding case: ``str.upper`` maps some non-ASCII
         # letters onto the alphabet (the long s, U+017F, upper-cases to ``"S"``) or
-        # changes the length (``"ß".upper() == "SS"``).
-        if not value.isascii():
+        # changes the length (``"ß".upper() == "SS"``). Both calls go through
+        # ``str`` itself, so a subclass's own overrides are never run.
+        if not str.isascii(value):
             raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
 
-        candidate = value.upper()
+        candidate = str.upper(value)
         if len(candidate) != _ULID_LENGTH or not _ULID_CHARS.issuperset(candidate):
             raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
 
@@ -83,19 +84,20 @@ class UUID(_SafeValidator):
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is a valid UUID, else raise UuidInvalid."""
+        # Every step that touches the value is guarded, not just ``str``: the
+        # ``isinstance`` check reads a ``__class__`` the value may define, and a
+        # ``str`` subclass can hand back itself from ``__str__``, after which
+        # ``uuid.UUID`` calls methods it may have overridden.
         parsed: uuid_module.UUID | None
-        if isinstance(value, uuid_module.UUID):
-            parsed = value
-        else:
-            # The whole parse is guarded, not just ``str``: a ``str`` subclass can
-            # hand back itself from ``__str__``, and ``uuid.UUID`` then calls
-            # methods it may have overridden.
-            try:
+        try:
+            if isinstance(value, uuid_module.UUID):
+                parsed = value
+            else:
                 text = str(value)
                 matches = _UUID_RE.fullmatch(text) is not None
                 parsed = uuid_module.UUID(text) if matches else None
-            except (ValueError, TypeError) as exc:
-                raise UuidInvalid(self.msg, translation_key="expected_uuid") from exc
+        except (ValueError, TypeError) as exc:
+            raise UuidInvalid(self.msg, translation_key="expected_uuid") from exc
 
         if parsed is None:
             raise UuidInvalid(self.msg, translation_key="expected_uuid")
