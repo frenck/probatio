@@ -295,6 +295,9 @@ _OVERFLOW_DURATIONS = [
     {"days": 10**20},
     "P999999999999999999W",  # an ISO 8601 duration past timedelta's range
     "9" * 5000 + ":00",  # decimal digits, but past int()'s string-length limit
+    # Each fits positive, but timedelta's range ends at -999999999 days exactly.
+    "-P999999999DT23H",
+    "-86399999913601",
 ]
 
 
@@ -321,6 +324,21 @@ def test_astimedelta_rejects_overflow(value: object) -> None:
 def test_duration_validates_and_returns_unchanged(value: object) -> None:
     """Duration validates a duration and returns the value as given (AsTimedelta parses)."""
     assert Schema(Duration())(value) == value
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("-P999999999D", dt.timedelta(days=-999999999)),
+        ("-86399999913600", dt.timedelta(days=-999999999)),
+        ("-PT1H", dt.timedelta(hours=-1)),
+    ],
+)
+def test_astimedelta_negates_up_to_the_range_edge(
+    value: str, expected: dt.timedelta
+) -> None:
+    """A negative duration right at timedelta.min still parses."""
+    assert Schema(AsTimedelta())(value) == expected
 
 
 def test_duration_object_via_astimedelta() -> None:

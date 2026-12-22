@@ -372,14 +372,14 @@ class AsTimedelta(_SafeValidator):
         head = text[1:] if text[:1] in ("+", "-") else text
         if head[:1] == "P":
             sign = -1 if text[:1] == "-" else 1
-            return sign * self._parse_iso8601(head)
+            return self._apply_sign(sign, self._parse_iso8601(head))
 
         sign = 1
         if text.startswith("-"):
             sign, text = -1, text[1:]
 
         if ":" not in text:
-            return sign * self._seconds(text)
+            return self._apply_sign(sign, self._seconds(text))
 
         parts = text.split(":")
         # ``isdecimal`` matches exactly what ``int`` accepts; ``isdigit`` is broader
@@ -407,12 +407,25 @@ class AsTimedelta(_SafeValidator):
             )
 
         try:
-            return sign * dt.timedelta(
-                hours=hours,
-                minutes=minutes,
-                seconds=seconds,
-            )
+            delta = dt.timedelta(hours=hours, minutes=minutes, seconds=seconds)
         except OverflowError as exc:
+            raise DurationInvalid(
+                self.msg, translation_key="expected_duration_detailed"
+            ) from exc
+
+        return self._apply_sign(sign, delta)
+
+    def _apply_sign(self, sign: int, delta: dt.timedelta) -> dt.timedelta:
+        """Return the delta, negated for a ``-`` sign, as a timedelta."""
+        if sign > 0:
+            return delta
+
+        try:
+            return -delta
+        except OverflowError as exc:
+            # The range is asymmetric: ``timedelta.max`` reaches almost a day past
+            # 999999999 days, ``timedelta.min`` stops at exactly -999999999 days. So a
+            # magnitude near the top parses fine but cannot be negated.
             raise DurationInvalid(
                 self.msg, translation_key="expected_duration_detailed"
             ) from exc

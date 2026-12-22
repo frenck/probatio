@@ -46,6 +46,56 @@ def test_uuid_rejects_a_bad_value() -> None:
     assert isinstance(caught.value.errors[0], UuidInvalid)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        _SAMPLE.upper(),
+        _SAMPLE.replace("-", ""),
+        "{" + _SAMPLE + "}",
+        "{" + _SAMPLE.replace("-", "") + "}",
+        "urn:uuid:" + _SAMPLE,
+    ],
+)
+def test_uuid_accepts_the_documented_forms(value: str) -> None:
+    """Hyphenated or bare hex of either case, in braces or with urn:uuid:, is valid."""
+    assert Schema(UUID())(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1234567812345678123456781234567\n",
+        "0x345678123456781234567812345678",
+        "123456781234567_1234567812345678",
+        "+2345678123456781234567812345678",
+        "\u0661" * 32,
+        "{{{{" + _SAMPLE + "}}",
+        "1234-5678" + _SAMPLE.replace("-", "")[8:] + "--",
+        "urn:uuid:urn:uuid:" + _SAMPLE,
+        "uuid:" + _SAMPLE,
+        "{urn:uuid:" + _SAMPLE + "}",
+        "1234567-81234-5678-1234-567812345678",
+    ],
+)
+def test_uuid_rejects_what_only_int_parsing_allows(value: str) -> None:
+    """A string uuid.UUID parses only through int() leniency raises UuidInvalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(value)
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_uuid_rejects_a_value_whose_str_raises() -> None:
+    """A value whose __str__ raises TypeError is invalid, not a leaked TypeError."""
+
+    class Unprintable:
+        def __str__(self) -> str:
+            raise TypeError
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(Unprintable())
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
 def test_uuid_version_pin() -> None:
     """A version-pinned UUID accepts the right version and rejects others."""
     v4 = str(uuid_module.uuid4())
@@ -142,10 +192,12 @@ def test_ulid_validates_and_returns_unchanged() -> None:
         5,
         # 26 code points, but ``.upper()`` expands ß to SS (27 chars): still not a ULID.
         "0123456789ABCDEFGHJKMNPQRß",
+        # The long s upper-cases to an ASCII ``S``, which is in the alphabet.
+        "\u017f" * 26,
     ],
 )
 def test_ulid_rejects_invalid(value: object) -> None:
-    """A wrong length, a bad character (I/L/O/U), or a non-string raises ValueInvalid."""
+    """A wrong length, a bad or non-ASCII character, or a non-string is invalid."""
     with pytest.raises(MultipleInvalid) as caught:
         Schema(ULID())(value)
     assert isinstance(caught.value.errors[0], ValueInvalid)

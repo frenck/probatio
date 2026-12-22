@@ -37,6 +37,26 @@ def _reject_bool(value: typing.Any) -> typing.Any:
     return value
 
 
+# The characters allowed in an IPv6 zone id (the ``eth0`` in ``fe80::1%eth0``): an
+# interface name or index. ``ipaddress`` accepts any text there, spaces and control
+# characters included, which a value handed back unchanged should not carry along.
+_ZONE_ID_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-",
+)
+
+
+def _check_zone_id(value: typing.Any) -> typing.Any:
+    """Raise if a string's IPv6 zone id holds anything beyond interface characters."""
+    if isinstance(value, str):
+        # A network carries its zone on the address part, before the prefix length.
+        address = value.partition("/")[0]
+        zone_id = address.partition("%")[2]
+        if not _ZONE_ID_CHARS.issuperset(zone_id):
+            message = "an IPv6 zone id may only hold letters, digits, and _.-"
+            raise ValueError(message)
+    return value
+
+
 # The string grammar ``ipaddress.IPv4Address`` accepts: four dot-separated octets,
 # each 0-255 in ASCII digits with no leading zero. Every alternative is bounded and
 # unambiguous, so the pattern cannot backtrack pathologically on hostile input.
@@ -96,7 +116,7 @@ class IPv6Address(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as an IPv6 address, else raise IpInvalid."""
         try:
-            ipaddress.IPv6Address(_reject_bool(value))
+            ipaddress.IPv6Address(_reject_bool(_check_zone_id(value)))
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_ipv6") from exc
         return value
@@ -116,7 +136,7 @@ class IPAddress(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as an IP address, else raise IpInvalid."""
         try:
-            ipaddress.ip_address(_reject_bool(value))
+            ipaddress.ip_address(_reject_bool(_check_zone_id(value)))
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_ip") from exc
         return value
@@ -138,7 +158,7 @@ class IPNetwork(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as a CIDR network, else raise IpInvalid."""
         try:
-            ipaddress.ip_network(_reject_bool(value), strict=False)
+            ipaddress.ip_network(_reject_bool(_check_zone_id(value)), strict=False)
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_cidr") from exc
         return value

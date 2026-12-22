@@ -178,6 +178,36 @@ def test_ip_validators_reject_a_bool(validator: object) -> None:
     assert isinstance(caught.value.errors[0], IpInvalid)
 
 
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), "fe80::1%a b\r\nHost: x"),
+        (IPAddress(), "fe80::1%"),
+        (IPv6Address(), "fe80::1%eth 0"),
+        (IPNetwork(), "fe80::1%x y/64"),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id(validator: object, value: str) -> None:
+    """An IPv6 zone id with whitespace, control characters, or nothing is invalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), "fe80::1%eth0"),
+        (IPAddress(), "fe80::1%1"),
+        (IPv6Address(), "fe80::1%en0.100"),
+        (IPNetwork(), "fe80::1%eth0/64"),
+    ],
+)
+def test_ip_validators_accept_a_zone_id(validator: object, value: str) -> None:
+    """An interface name or index as zone id stays valid and comes back unchanged."""
+    assert Schema(validator)(value) == value
+
+
 def test_custom_messages() -> None:
     """A custom message replaces the default on failure."""
     with pytest.raises(MultipleInvalid) as caught:
