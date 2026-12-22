@@ -14,7 +14,6 @@ it builds where probatio has none that fits live in ``_nodes``.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import math
 import re
 from dataclasses import dataclass, field
@@ -455,7 +454,7 @@ def _reject_unsupported(node: dict[str, Any]) -> None:
         raise SchemaError(message)
 
 
-def _needs_json_equality(value: Any, keyword: str) -> bool:
+def _needs_json_equality(value: Any, keyword: str, depth: int = 1) -> bool:
     """Whether Python ``==`` could conflate the value with a boolean or number.
 
     Only booleans and numbers (anywhere in the value) are ambiguous; strings,
@@ -467,6 +466,9 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
     may be: the checks built from it compare and print it recursively. For the
     same reason it refuses a value whose shared containers expand past
     ``_SHARED_LITERAL_SIZE_LIMIT``.
+
+    ``depth`` is the level the value itself counts as. An ``enum`` array passes
+    zero, so its options get the depth a ``const`` value does.
     """
     if isinstance(value, bool | int | float):
         return True
@@ -481,13 +483,15 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
     needs = False
     shares = False
     deepest: dict[int, int] = {}
-    pending: list[tuple[Any, int]] = [(value, 1)]
+    pending: list[tuple[Any, int]] = [(value, depth)]
     while pending:
         container, depth = pending.pop()
-        seen_at = deepest.get(id(container), 0)
-        shares = shares or seen_at > 0
-        if seen_at >= depth:
-            continue
+        seen_at = deepest.get(id(container))
+        if seen_at is not None:
+            shares = True
+            if seen_at >= depth:
+                continue
+
         deepest[id(container)] = depth
 
         if depth > _MAX_SCHEMA_DEPTH:
@@ -548,14 +552,10 @@ def _from_enum(values: Any) -> Any:
     if not isinstance(values, list):
         message = f"JSON Schema 'enum' must be an array, got {type(values).__name__}"
         raise SchemaError(message)
-    # Every member is walked, with no stop at the first that needs it: the walk
-    # is also what refuses a member nested too deep, and each one gets the same
-    # depth a ``const`` value does.
-    needs_json_equality = False
-    for value in values:
-        needs_json_equality = _needs_json_equality(value, "enum") or needs_json_equality
-
-    if needs_json_equality:
+    # The array is walked as one value, so a container shared between options
+    # is walked once and counts toward one expanded size. It starts a level up,
+    # which gives each option the depth a ``const`` value gets.
+    if _needs_json_equality(values, "enum", depth=0):
         return _JsonEnum(list(values))
     return In(list(values))
 
@@ -1692,6 +1692,10 @@ def _json_size(value: Any, limit: int) -> int:
 
     A scalar counts one, a string its characters, a container itself plus what
     it holds (keys included). Never less than one.
+
+    Whatever waits to be measured counts at least one, so a container whose
+    members no longer fit under the limit ends the walk without being queued:
+    the work list never grows past the limit either.
     """
     pending: list[Any] = [value]
     size = 0
@@ -1699,15 +1703,21 @@ def _json_size(value: Any, limit: int) -> int:
         item = pending.pop()
         if isinstance(item, str):
             size += max(len(item), 1)
-        elif isinstance(item, list):
-            size += 1
-            pending.extend(item[: limit + 1])
-        elif isinstance(item, dict):
-            size += 1
-            for key, member in itertools.islice(item.items(), limit + 1):
+            continue
+
+        size += 1
+        if not isinstance(item, list | dict):
+            continue
+
+        waiting = len(item) * 2 if isinstance(item, dict) else len(item)
+        if size + len(pending) + waiting > limit:
+            return limit + 1
+
+        if isinstance(item, dict):
+            for key, member in item.items():
                 pending.extend((key, member))
         else:
-            size += 1
+            pending.extend(item)
 
     return size
 

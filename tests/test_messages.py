@@ -69,6 +69,29 @@ def test_render_quotes_a_duplicates_placeholder_that_is_not_a_plain_list() -> No
     assert rendered == "contains duplicate items: [1, 1]"
 
 
+def test_render_reads_a_long_list_item_through_list_itself() -> None:
+    """A long list subclass quoted as one item is capped without its own methods."""
+
+    class _RefusesReading(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+        def __getitem__(self, index: object) -> NoReturn:
+            message = "no indexing"
+            raise RuntimeError(message)
+
+        def __len__(self) -> int:
+            return 0
+
+    rendered = render(
+        "element_not_valid", {"position": 0, "item": _RefusesReading(range(1000))}
+    )
+
+    assert "38, 39, ...] (960 more not shown)" in rendered
+    assert "40," not in rendered
+
+
 def test_render_formats_placeholders() -> None:
     """render interpolates placeholders into the template."""
     assert render("length_min", {"min": 10}) == "length of value must be at least 10"

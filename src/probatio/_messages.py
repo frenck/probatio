@@ -295,10 +295,18 @@ class _Rendered:
 
 
 def _display(value: Any) -> Any:
-    """Cap a long list placeholder for rendering; short values pass unchanged."""
-    if isinstance(value, list) and len(value) > _MAX_LISTED_VALUES:
-        shown = ", ".join(capped_repr(item) for item in value[:_MAX_LISTED_VALUES])
-        return f"[{shown}, ...] ({len(value) - _MAX_LISTED_VALUES} more not shown)"
+    """Cap a long list placeholder for rendering; short values pass unchanged.
+
+    The list is measured and sliced through ``list`` itself: a subclass keeps
+    the limit, none of its own methods run, and only the members shown are
+    ever copied.
+    """
+    if isinstance(value, list) and list.__len__(value) > _MAX_LISTED_VALUES:
+        listed = list.__getitem__(value, slice(_MAX_LISTED_VALUES))
+        shown = ", ".join(capped_repr(item) for item in listed)
+        omitted = list.__len__(value) - _MAX_LISTED_VALUES
+        return f"[{shown}, ...] ({omitted} more not shown)"
+
     return value
 
 
@@ -310,10 +318,9 @@ def _quote_item(value: Any) -> str:
     a long list still takes one value's worth of the message, and only the
     members ``_display`` lists of it are rendered at all.
     """
-    # Measured and read through ``list`` itself, so a subclass keeps the limit
-    # and none of its own methods run.
     if isinstance(value, list) and list.__len__(value) > _MAX_LISTED_VALUES:
-        return _quoted(str(_display(list(list.__iter__(value)))))
+        return _quoted(str(_display(value)))
+
     return _quoted(safe_str(value))
 
 

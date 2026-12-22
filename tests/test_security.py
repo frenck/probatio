@@ -27,6 +27,7 @@ from probatio.codecs._regex_safety import (
     _Reader,
     is_catastrophic,
 )
+from probatio.codecs.jsonschema._decode import _json_size
 from probatio.error import SchemaError
 
 CATASTROPHIC = [
@@ -552,10 +553,58 @@ def test_from_json_schema_accepts_a_literal_with_modest_sharing(keyword: str) ->
         schema([[1, 2], [1, 2], {"again": [1, 3]}])
 
 
-def test_from_json_schema_rejects_a_shared_container_reached_too_deep() -> None:
+def test_from_json_schema_refuses_an_enum_whose_options_share_a_container() -> None:
+    """Options sharing one container count as one expanded size, not each alone."""
+    shared = ["x"] * 1000
+
+    # No option repeats the container on its own; all of them together write it
+    # out two hundred times.
+    with pytest.raises(SchemaError, match="'enum' value holds the same container"):
+        p.from_json_schema({"enum": [[index, shared] for index in range(200)]})
+
+
+def test_from_json_schema_accepts_enum_options_with_modest_sharing() -> None:
+    """Enum options naming one small container between them decode and match."""
+    shared = [1, 2]
+    schema = p.from_json_schema({"enum": [shared, {"again": shared}]})
+
+    assert schema({"again": [1, 2]}) == {"again": [1, 2]}
+    with pytest.raises(p.MultipleInvalid):
+        schema({"again": [1, 3]})
+
+
+def test_json_size_stops_before_queueing_more_than_the_limit() -> None:
+    """A value past the limit is measured without queueing its wide levels."""
+    value: list[object] = ["x"] * 90_000
+    for _ in range(50):
+        value = ["x"] * 90_000 + [value]
+
+    tracemalloc.start()
+    try:
+        size = _json_size(value, 100_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert size > 100_000
+    # Queueing every level before counting it took tens of megabytes.
+    assert peak < 4_000_000
+
+
+def test_json_size_counts_a_value_that_fits_in_full() -> None:
+    """A value within the limit still gets its exact size, keys included."""
+    assert _json_size({"key": [1, "ab", {}]}, 100) == 9
+
+
+@pytest.mark.parametrize("shallow_first", [True, False])
+def test_from_json_schema_rejects_a_shared_container_reached_too_deep(
+    *, shallow_first: bool
+) -> None:
     """A container seen at a shallow depth is still refused where it sits too deep."""
     shared = _nested_list(60, "x")
     value = [shared, _nested_list(60, shared)]
+    if not shallow_first:
+        value.reverse()
 
     with pytest.raises(SchemaError, match="'const' value nests deeper"):
         p.from_json_schema({"const": value})
