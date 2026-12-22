@@ -57,14 +57,12 @@ _READ_SCOPE_ID: typing.Callable[[ipaddress.IPv6Address], str | None] = vars(
 # string or one of its own address and network objects. It parses anything else
 # by its text, a subclass of a string or of an address object included.
 _READ_AS_IS_SUBCLASSED = (int, bytes)
-_READ_AS_IS_EXACT = frozenset(
-    {
-        str,
-        ipaddress.IPv4Address,
-        ipaddress.IPv4Network,
-        ipaddress.IPv6Address,
-        ipaddress.IPv6Network,
-    }
+_READ_AS_IS_EXACT = (
+    str,
+    ipaddress.IPv4Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Address,
+    ipaddress.IPv6Network,
 )
 
 # The tuples ``ipaddress`` takes for a network: ``(address,)`` and
@@ -100,7 +98,13 @@ def _parsed_form(value: typing.Any) -> typing.Any:
     ``__str__`` says something other than what it holds is checked and parsed
     as the same text.
     """
-    if type(value) in _READ_AS_IS_EXACT or isinstance(value, _READ_AS_IS_SUBCLASSED):
+    # Compared by identity: a lookup would hash or compare the value's class,
+    # which a metaclass can make its own business.
+    value_type = type(value)
+    if any(value_type is exact for exact in _READ_AS_IS_EXACT):
+        return value
+
+    if isinstance(value, _READ_AS_IS_SUBCLASSED):
         return value
 
     return str.__str__(str(value))

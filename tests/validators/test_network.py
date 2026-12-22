@@ -375,3 +375,17 @@ def test_ip_validators_leave_the_members_of_a_malformed_tuple_alone(
     with pytest.raises(MultipleInvalid) as caught:
         Schema(validator)((_RefusesText(), 128, 0))
     assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+def test_ip_validators_accept_a_string_subclass_with_an_unhashable_class() -> None:
+    """A string subclass whose metaclass refuses hashing still validates."""
+
+    class _Unhashable(type):
+        __hash__ = None  # type: ignore[assignment]
+
+    class _Text(str, metaclass=_Unhashable):
+        __slots__ = ()
+
+    value = _Text("fe80::1%eth0")
+
+    assert Schema(IPv6Address())(value) is value
