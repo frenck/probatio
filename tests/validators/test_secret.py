@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pickle
-from collections import namedtuple
+from collections import deque, namedtuple
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
@@ -1118,3 +1118,65 @@ def test_secret_key_walk_survives_a_type_refusing_to_be_read() -> None:
 
     with pytest.raises(MultipleInvalid, match="expected _Unreadable"):
         schema("wrong type")
+
+
+def _reject_at(*path: Any) -> Any:
+    """Build a validator that fails with an error at ``path``, as a sibling may."""
+
+    def reject(_value: Any) -> Any:
+        msg = "must differ from the old one"
+        raise Invalid(msg, path=list(path))
+
+    return reject
+
+
+def test_humanize_redacts_a_value_whose_path_passes_a_secret_key() -> None:
+    """An error a sibling validator raises at a secret key's path prints no value."""
+    schema = Schema(All({Secret("password"): str}, _reject_at("password")))
+    data = {"password": "hunter2"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "must differ from the old one at 'password'. Got <redacted>"
+    )
+
+
+def test_humanize_reads_past_a_path_segment_that_cannot_be_a_key() -> None:
+    """An unhashable path segment is no secret key, and the masking still runs."""
+    schema = Schema(All({Secret("password"): str}, _reject_at(["unhashable"])))
+    data = {"password": "hunter2"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert "hunter2" not in humanize_error(data, caught.value)
+
+
+def test_humanize_redacts_a_collection_it_does_not_enter() -> None:
+    """A deque holding a mapping with a secret key is redacted whole."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": deque([{"password": "old-secret"}])}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': <redacted>}"
+    )
+
+
+def test_humanize_prints_a_collection_that_holds_no_secret() -> None:
+    """A deque with nothing secret in it is printed as it is."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": deque([1, 2])}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': deque([1, 2])}"
+    )
