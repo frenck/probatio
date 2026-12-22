@@ -37,6 +37,115 @@ def _reject_bool(value: typing.Any) -> typing.Any:
     return value
 
 
+# The characters allowed in an IPv6 zone id (the ``eth0`` in ``fe80::1%eth0``): an
+# interface name or index. ``ipaddress`` accepts any text there, spaces and control
+# characters included, which a value handed back unchanged should not carry along.
+_ZONE_ID_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-",
+)
+
+
+# The base class's own reader for an address's zone id. Taken from the class
+# namespace, where the property object itself lives.
+_READ_SCOPE_ID: typing.Callable[[ipaddress.IPv6Address], str | None] = vars(
+    ipaddress.IPv6Address
+)["scope_id"].fget
+
+
+# The forms ``ipaddress`` reads as they are: a packed address or its integer
+# (a subclass included, it never asks those for their text), and exactly a
+# string or one of its own address and network objects. It parses anything else
+# by its text, a subclass of a string or of an address object included.
+_READ_AS_IS_SUBCLASSED = (int, bytes)
+_READ_AS_IS_EXACT = (
+    str,
+    ipaddress.IPv4Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Address,
+    ipaddress.IPv6Network,
+)
+
+# The tuples ``ipaddress`` takes for a network: ``(address,)`` and
+# ``(address, prefix)``.
+_NETWORK_TUPLE_LENGTHS = (1, 2)
+
+
+def _check_zone_id(value: typing.Any) -> typing.Any:
+    """Return what to hand ``ipaddress`` for a value, refusing a bad IPv6 zone id.
+
+    The zone rides along in every form ``ipaddress`` takes one in: a string, an
+    address or network object built from one, and any other object, which
+    ``ipaddress`` parses by its text. Such an object is replaced by that text
+    here, so the text that was checked is the text that gets parsed.
+    """
+    parsed = _parsed_form(value)
+    _refuse_bad_zone_id(parsed)
+    return parsed
+
+
+def _check_network_zone_id(value: typing.Any) -> typing.Any:
+    """Return what to hand ``ipaddress`` for a network, refusing a bad zone id.
+
+    A network also takes an ``(address, prefix)`` pair, with the zone on the
+    address half. Only the network parser opens a tuple: the address parsers
+    read one by its text, like any other object.
+    """
+    if not isinstance(value, tuple):
+        return _check_zone_id(value)
+
+    # Only a pair a network reads is opened. ``ipaddress`` refuses any other
+    # tuple by its shape, so that one is handed on untouched.
+    if tuple.__len__(value) not in _NETWORK_TUPLE_LENGTHS:
+        return value
+
+    address = _check_zone_id(tuple.__getitem__(value, 0))
+    return (address, *tuple.__getitem__(value, slice(1, None)))
+
+
+def _parsed_form(value: typing.Any) -> typing.Any:
+    """Return the value as ``ipaddress`` reads it: itself, or its text.
+
+    The text is taken once and made a plain string, so a subclass whose
+    ``__str__`` says something other than what it holds is checked and parsed
+    as the same text.
+    """
+    # Compared by identity: a lookup would hash or compare the value's class,
+    # which a metaclass can make its own business.
+    value_type = type(value)
+    if any(value_type is exact for exact in _READ_AS_IS_EXACT):
+        return value
+
+    if isinstance(value, _READ_AS_IS_SUBCLASSED):
+        return value
+
+    return str.__str__(str(value))
+
+
+def _refuse_bad_zone_id(value: typing.Any) -> None:
+    """Raise if the zone id a value carries holds more than interface characters."""
+    if not _ZONE_ID_CHARS.issuperset(_zone_id(value)):
+        message = "an IPv6 zone id may only hold letters, digits, and _.-"
+        raise ValueError(message)
+
+
+def _zone_id(value: typing.Any) -> str:
+    """Return the IPv6 zone id a string or an address object carries, if any."""
+    if isinstance(value, str):
+        # A network carries its zone on the address part, before the prefix length.
+        # Split through ``str`` itself, so a subclass's own ``partition`` never
+        # runs: with no ``/`` in it, the first part is the value itself.
+        address = str.partition(value, "/")[0]
+        return str.partition(address, "%")[2]
+
+    if isinstance(value, ipaddress.IPv6Network):
+        value = value.network_address
+    if isinstance(value, ipaddress.IPv6Address):
+        # Read through the base class, so a subclass's own ``scope_id`` never runs.
+        return _READ_SCOPE_ID(value) or ""
+
+    return ""
+
+
 # The string grammar ``ipaddress.IPv4Address`` accepts: four dot-separated octets,
 # each 0-255 in ASCII digits with no leading zero. Every alternative is bounded and
 # unambiguous, so the pattern cannot backtrack pathologically on hostile input.
@@ -96,7 +205,7 @@ class IPv6Address(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as an IPv6 address, else raise IpInvalid."""
         try:
-            ipaddress.IPv6Address(_reject_bool(value))
+            ipaddress.IPv6Address(_reject_bool(_check_zone_id(value)))
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_ipv6") from exc
         return value
@@ -116,7 +225,7 @@ class IPAddress(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as an IP address, else raise IpInvalid."""
         try:
-            ipaddress.ip_address(_reject_bool(value))
+            ipaddress.ip_address(_reject_bool(_check_zone_id(value)))
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_ip") from exc
         return value
@@ -138,7 +247,8 @@ class IPNetwork(_SafeValidator):
     def __call__[T](self, value: T) -> T:
         """Return the value if it parses as a CIDR network, else raise IpInvalid."""
         try:
-            ipaddress.ip_network(_reject_bool(value), strict=False)
+            checked = _reject_bool(_check_network_zone_id(value))
+            ipaddress.ip_network(checked, strict=False)
         except _IP_PARSE_ERRORS as exc:
             raise IpInvalid(self.msg, translation_key="expected_cidr") from exc
         return value

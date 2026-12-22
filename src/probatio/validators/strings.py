@@ -28,7 +28,8 @@ from probatio.validators._base import _error_factory, _ErrorFactory, _SafeValida
 # word separators. A frozenset test is linear, so no input can make it backtrack.
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_")
 # A hex color: a leading hash and 3 or 6 hex digits. Fixed counts, so no backtrack.
-_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+# Used with ``fullmatch``: a ``$`` anchor would also match before a trailing newline.
+_HEX_COLOR = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
 
 
 def _is_ascii_alpha(value: str) -> bool:
@@ -223,7 +224,7 @@ class HexColor(_SafeValidator):
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is a valid hex color, else raise MatchInvalid."""
-        if isinstance(value, str) and _HEX_COLOR.match(value):
+        if isinstance(value, str) and _HEX_COLOR.fullmatch(value):
             return value
         raise MatchInvalid(self.msg, translation_key="expected_hex_color")
 
@@ -488,7 +489,9 @@ class IsRegex(_SafeValidator):
         pattern: typing.Any = value
         try:
             re.compile(pattern)
-        except (re.error, TypeError) as exc:
+        except (re.error, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            # Not every bad pattern is an ``re.error``: deep nesting exhausts the
+            # recursion limit and a huge repeat count overflows the compiler.
             raise MatchInvalid(
                 self.msg, translation_key="expected_valid_regex"
             ) from exc

@@ -1,7 +1,7 @@
 """Identifier validators: UUID, ULID, and MAC address.
 
 Every validator here checks its value and returns it unchanged (``UUID`` accepts the
-forms ``uuid.UUID`` parses, ``ULID`` a Crockford base32 string, ``MacAddress`` the
+common textual UUID forms, ``ULID`` a Crockford base32 string, ``MacAddress`` the
 common MAC forms). Use ``Coerce(uuid.UUID)`` for the parsed ``uuid.UUID`` object,
 ``NormalizeMacAddress`` for a canonical MAC string, and ``Upper``/``Lower`` to fold a
 ULID's or any string's case.
@@ -29,6 +29,12 @@ _MAC_RE = re.compile(
 # Crockford base32, the ULID alphabet (excludes I, L, O, U).
 _ULID_CHARS = frozenset("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 _ULID_LENGTH = 26
+# The textual UUID forms accepted: 32 hex digits, bare or in the canonical 8-4-4-4-12
+# hyphenated grouping, optionally wrapped in one pair of braces or prefixed with one
+# ``urn:uuid:``. ``uuid.UUID`` alone is far looser, since it strips every brace,
+# hyphen, and prefix it finds and then hands the rest to ``int(..., 16)``.
+_UUID_HEX = r"(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})"
+_UUID_RE = re.compile(rf"(?:urn:uuid:)?{_UUID_HEX}|\{{{_UUID_HEX}\}}")
 
 
 class ULID(_SafeValidator):
@@ -48,10 +54,19 @@ class ULID(_SafeValidator):
         if not isinstance(value, str):
             raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
 
-        # Check the length of the upper-cased form, not the input: ``str.upper`` can
-        # change length for some Unicode (``"ß".upper() == "SS"``), so measuring the
-        # input would let a 26-code-point string expand past 26 valid characters.
-        candidate = value.upper()
+        # Require ASCII before folding case: ``str.upper`` maps some non-ASCII
+        # letters onto the alphabet (the long s, U+017F, upper-cases to ``"S"``) or
+        # changes the length (``"ß".upper() == "SS"``). Both calls go through
+        # ``str`` itself, so a subclass's own overrides are never run. An object
+        # that only claims to be a string (through ``__class__``) is refused by
+        # them with a TypeError.
+        try:
+            candidate = str.upper(value) if str.isascii(value) else ""
+        except TypeError as exc:
+            raise ValueInvalid(
+                self.msg, code="ulid", translation_key="expected_ulid"
+            ) from exc
+
         if len(candidate) != _ULID_LENGTH or not _ULID_CHARS.issuperset(candidate):
             raise ValueInvalid(self.msg, code="ulid", translation_key="expected_ulid")
 
@@ -61,10 +76,10 @@ class ULID(_SafeValidator):
 class UUID(_SafeValidator):
     """Validate a UUID, returning the value unchanged.
 
-    Accepts any form ``uuid.UUID`` parses (hyphenated, bare hex, urn, braces) and an
-    existing ``uuid.UUID``. With ``version`` set, the value must be that version. The
-    value is returned as given; use ``Coerce(uuid.UUID)`` for the parsed ``uuid.UUID``
-    object instead.
+    Accepts 32 hex digits, hyphenated (8-4-4-4-12) or bare, optionally wrapped in
+    braces or prefixed with ``urn:uuid:``, and an existing ``uuid.UUID``. With
+    ``version`` set, the value must be that version. The value is returned as given;
+    use ``Coerce(uuid.UUID)`` for the parsed ``uuid.UUID`` object instead.
     """
 
     def __init__(self, msg: str | None = None, version: int | None = None) -> None:
@@ -74,14 +89,23 @@ class UUID(_SafeValidator):
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is a valid UUID, else raise UuidInvalid."""
+        # Every step that touches the value is guarded, not just ``str``: the
+        # ``isinstance`` check reads a ``__class__`` the value may define, and a
+        # ``str`` subclass can hand back itself from ``__str__``, after which
+        # ``uuid.UUID`` calls methods it may have overridden.
+        parsed: uuid_module.UUID | None
         try:
-            parsed = (
-                value
-                if isinstance(value, uuid_module.UUID)
-                else uuid_module.UUID(str(value))
-            )
+            if isinstance(value, uuid_module.UUID):
+                parsed = value
+            else:
+                text = str(value)
+                matches = _UUID_RE.fullmatch(text) is not None
+                parsed = uuid_module.UUID(text) if matches else None
         except (ValueError, TypeError) as exc:
             raise UuidInvalid(self.msg, translation_key="expected_uuid") from exc
+
+        if parsed is None:
+            raise UuidInvalid(self.msg, translation_key="expected_uuid")
 
         if self.version is not None and parsed.version != self.version:
             raise UuidInvalid(

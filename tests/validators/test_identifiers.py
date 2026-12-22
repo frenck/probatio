@@ -46,6 +46,106 @@ def test_uuid_rejects_a_bad_value() -> None:
     assert isinstance(caught.value.errors[0], UuidInvalid)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        _SAMPLE.upper(),
+        _SAMPLE.replace("-", ""),
+        "{" + _SAMPLE + "}",
+        "{" + _SAMPLE.replace("-", "") + "}",
+        "urn:uuid:" + _SAMPLE,
+    ],
+)
+def test_uuid_accepts_the_documented_forms(value: str) -> None:
+    """Hyphenated or bare hex of either case, in braces or with urn:uuid:, is valid."""
+    assert Schema(UUID())(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1234567812345678123456781234567\n",
+        "0x345678123456781234567812345678",
+        "123456781234567_1234567812345678",
+        "+2345678123456781234567812345678",
+        "\u0661" * 32,
+        "{{{{" + _SAMPLE + "}}",
+        "1234-5678" + _SAMPLE.replace("-", "")[8:] + "--",
+        "urn:uuid:urn:uuid:" + _SAMPLE,
+        "uuid:" + _SAMPLE,
+        "{urn:uuid:" + _SAMPLE + "}",
+        "1234567-81234-5678-1234-567812345678",
+    ],
+)
+def test_uuid_rejects_what_only_int_parsing_allows(value: str) -> None:
+    """A string uuid.UUID parses only through int() leniency raises UuidInvalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(value)
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_uuid_rejects_a_value_whose_str_raises() -> None:
+    """A value whose __str__ raises TypeError is invalid, not a leaked TypeError."""
+
+    class Unprintable:
+        def __str__(self) -> str:
+            raise TypeError
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(Unprintable())
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_uuid_rejects_a_str_subclass_whose_methods_raise() -> None:
+    """A str subclass that stays itself and raises mid-parse is invalid, not a leak."""
+
+    class _RefusesReplace(str):
+        __slots__ = ()
+
+        def __str__(self) -> str:
+            return self
+
+        def replace(self, *_args: object) -> str:
+            message = "no replacing"
+            raise ValueError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(_RefusesReplace("12345678-1234-5678-1234-567812345678"))
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_uuid_rejects_a_value_whose_class_raises() -> None:
+    """A value whose __class__ lookup raises is invalid, not a leaked ValueError."""
+
+    class _RefusesClass:
+        @property
+        def __class__(self) -> type:  # type: ignore[override]
+            message = "no class"
+            raise ValueError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(_RefusesClass())
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
+def test_ulid_ignores_a_str_subclass_overriding_its_checks() -> None:
+    """A valid ULID in a str subclass passes without its own methods being run."""
+
+    class _RefusesChecks(str):
+        __slots__ = ()
+
+        def isascii(self) -> bool:
+            message = "no checking"
+            raise TypeError(message)
+
+        def upper(self) -> str:
+            message = "no folding"
+            raise TypeError(message)
+
+    value = _RefusesChecks("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert Schema(ULID())(value) is value
+
+
 def test_uuid_version_pin() -> None:
     """A version-pinned UUID accepts the right version and rejects others."""
     v4 = str(uuid_module.uuid4())
@@ -142,10 +242,23 @@ def test_ulid_validates_and_returns_unchanged() -> None:
         5,
         # 26 code points, but ``.upper()`` expands ß to SS (27 chars): still not a ULID.
         "0123456789ABCDEFGHJKMNPQRß",
+        # The long s upper-cases to an ASCII ``S``, which is in the alphabet.
+        "\u017f" * 26,
     ],
 )
 def test_ulid_rejects_invalid(value: object) -> None:
-    """A wrong length, a bad character (I/L/O/U), or a non-string raises ValueInvalid."""
+    """A wrong length, a bad or non-ASCII character, or a non-string is invalid."""
     with pytest.raises(MultipleInvalid) as caught:
         Schema(ULID())(value)
     assert isinstance(caught.value.errors[0], ValueInvalid)
+
+
+def test_ulid_rejects_an_object_that_only_claims_to_be_a_string() -> None:
+    """An object spoofing ``str`` through ``__class__`` is invalid, not a TypeError."""
+
+    class _ClaimsToBeString:
+        __class__ = str  # type: ignore[assignment]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(ULID())(_ClaimsToBeString())
+    assert caught.value.errors[0].translation_key == "expected_ulid"

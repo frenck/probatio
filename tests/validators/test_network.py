@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import ipaddress
 
 import pytest
@@ -178,8 +179,225 @@ def test_ip_validators_reject_a_bool(validator: object) -> None:
     assert isinstance(caught.value.errors[0], IpInvalid)
 
 
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), "fe80::1%a b\r\nHost: x"),
+        (IPAddress(), "fe80::1%"),
+        (IPv6Address(), "fe80::1%eth 0"),
+        (IPNetwork(), "fe80::1%x y/64"),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id(validator: object, value: str) -> None:
+    """An IPv6 zone id with whitespace, control characters, or nothing is invalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+_BAD_ZONE = "fe80::1%a b\r\nHost: x"
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), ipaddress.IPv6Address(_BAD_ZONE)),
+        (IPv6Address(), ipaddress.IPv6Address(_BAD_ZONE)),
+        (IPNetwork(), (_BAD_ZONE, 128)),
+        (IPNetwork(), (ipaddress.IPv6Address(_BAD_ZONE), 128)),
+        (IPNetwork(), ipaddress.IPv6Network(f"{_BAD_ZONE}/128")),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id_in_a_non_string_form(
+    validator: object, value: object
+) -> None:
+    """A bad zone id on an address object, a network object, or a pair is invalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), ipaddress.IPv6Address("fe80::1%eth0")),
+        (IPAddress(), ipaddress.IPv6Address("fe80::1")),
+        (IPAddress(), ipaddress.IPv4Address("192.0.2.1")),
+        (IPNetwork(), ("fe80::1%eth0", 128)),
+        (IPNetwork(), ipaddress.IPv6Network("fe80::/64")),
+        (IPNetwork(), ("192.0.2.0", 24)),
+    ],
+)
+def test_ip_validators_accept_a_non_string_form(
+    validator: object, value: object
+) -> None:
+    """An address object, a network object, or a pair with a sane zone stays valid."""
+    assert Schema(validator)(value) is value
+
+
+@pytest.mark.parametrize(
+    ("validator", "text"),
+    [
+        (IPv6Address(), _BAD_ZONE),
+        (IPAddress(), _BAD_ZONE),
+        (IPNetwork(), f"{_BAD_ZONE}/128"),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id_in_a_string_like_object(
+    validator: object, text: str
+) -> None:
+    """An object ipaddress parses by its text has the zone in that text checked."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(collections.UserString(text))
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPv6Address(), collections.UserString("fe80::1%eth0")),
+        (IPAddress(), collections.UserString("192.0.2.1")),
+        (IPAddress(), int(ipaddress.IPv4Address("192.0.2.1"))),
+        (IPAddress(), ipaddress.IPv4Address("192.0.2.1").packed),
+        (IPNetwork(), collections.UserString("fe80::/64")),
+    ],
+)
+def test_ip_validators_accept_the_other_forms_ipaddress_takes(
+    validator: object, value: object
+) -> None:
+    """A string-like object, an integer, and packed bytes stay valid."""
+    assert Schema(validator)(value) is value
+
+
+_BAD_ZONE = "fe80::1%a b\r\nHost: x"
+
+
+class _LyingString(str):
+    """A string holding a clean zone whose text claims a hostile one."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return _BAD_ZONE
+
+
+class _LyingAddress(ipaddress.IPv6Address):
+    """An address holding a clean zone whose text claims a hostile one."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return _BAD_ZONE
+
+
+@pytest.mark.parametrize("validator", [IPv6Address(), IPAddress(), IPNetwork()])
+@pytest.mark.parametrize(
+    "value", [_LyingString("fe80::1%eth0"), _LyingAddress("fe80::1%eth0")]
+)
+def test_ip_validators_check_the_text_ipaddress_parses_of_a_subclass(
+    validator: object, value: object
+) -> None:
+    """A subclass is judged by the text ipaddress reads, not by what it holds."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize("validator", [IPv6Address, IPAddress])
+def test_ip_validators_ignore_an_address_subclass_overriding_scope_id(
+    validator: type,
+) -> None:
+    """A zoned address object passes without its own scope_id being run."""
+
+    class _RefusesScopeId(ipaddress.IPv6Address):
+        __slots__ = ()
+
+        @property
+        def scope_id(self) -> str:
+            message = "no zone"
+            raise RuntimeError(message)
+
+    value = _RefusesScopeId("fe80::1%eth0")
+    assert Schema(validator())(value) is value
+
+
+@pytest.mark.parametrize("validator", [IPv6Address, IPAddress, IPNetwork])
+def test_ip_validators_ignore_a_str_subclass_overriding_partition(
+    validator: type,
+) -> None:
+    """A zoned address in a str subclass passes without its partition being run."""
+
+    class _RefusesPartition(str):
+        __slots__ = ()
+
+        def partition(self, _separator: str) -> tuple[str, str, str]:
+            message = "no splitting"
+            raise RuntimeError(message)
+
+    value = _RefusesPartition("fe80::1%eth0")
+    assert Schema(validator())(value) is value
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), "fe80::1%eth0"),
+        (IPAddress(), "fe80::1%1"),
+        (IPv6Address(), "fe80::1%en0.100"),
+        (IPNetwork(), "fe80::1%eth0/64"),
+    ],
+)
+def test_ip_validators_accept_a_zone_id(validator: object, value: str) -> None:
+    """An interface name or index as zone id stays valid and comes back unchanged."""
+    assert Schema(validator)(value) == value
+
+
 def test_custom_messages() -> None:
     """A custom message replaces the default on failure."""
     with pytest.raises(MultipleInvalid) as caught:
         Schema(IPv4Address(msg="bad ip"))("x")
     assert caught.value.errors[0].error_message == "bad ip"
+
+
+def test_ip_network_leaves_the_members_of_a_malformed_tuple_alone() -> None:
+    """A tuple no network reads is refused by its shape, its members never read."""
+
+    class _RefusesText:
+        def __repr__(self) -> str:
+            message = "no text"
+            raise RuntimeError(message)
+
+    for malformed in ((), (_RefusesText(), 128, 0)):
+        with pytest.raises(MultipleInvalid) as caught:
+            Schema(IPNetwork())(malformed)
+        assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+def test_ip_validators_accept_a_string_subclass_with_an_unhashable_class() -> None:
+    """A string subclass whose metaclass refuses hashing still validates."""
+
+    class _Unhashable(type):
+        __hash__ = None  # type: ignore[assignment]
+
+    class _Text(str, metaclass=_Unhashable):
+        __slots__ = ()
+
+    value = _Text("fe80::1%eth0")
+
+    assert Schema(IPv6Address())(value) is value
+
+
+@pytest.mark.parametrize("validator", [IPv6Address(), IPAddress()])
+def test_ip_address_validators_never_open_a_tuple(validator: object) -> None:
+    """An address validator reads a tuple by its text, its members' text unasked."""
+
+    class _RefusesText:
+        def __str__(self) -> str:
+            message = "no text"
+            raise RuntimeError(message)
+
+        __repr__ = object.__repr__
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)((_RefusesText(), 128))
+    assert isinstance(caught.value.errors[0], IpInvalid)

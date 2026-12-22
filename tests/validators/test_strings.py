@@ -311,6 +311,14 @@ def test_is_regex_rejects_an_invalid_pattern(value: object) -> None:
     assert isinstance(caught.value.errors[0], MatchInvalid)
 
 
+@pytest.mark.parametrize("value", ["(" * 3000, "a{99999999999}"])
+def test_is_regex_rejects_a_pattern_the_compiler_cannot_handle(value: str) -> None:
+    """A too-deep pattern (RecursionError) or huge repeat (OverflowError) is invalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(IsRegex())(value)
+    assert isinstance(caught.value.errors[0], MatchInvalid)
+
+
 @pytest.mark.parametrize(
     ("validator", "ok", "bad"),
     [
@@ -390,7 +398,7 @@ def test_hex_color_returns_the_value_unchanged() -> None:
     assert Schema(All(HexColor(), Lower))("#FF8800") == "#ff8800"
 
 
-@pytest.mark.parametrize("value", ["red", "#xyz", "ff8800", 5])
+@pytest.mark.parametrize("value", ["red", "#xyz", "ff8800", 5, "#fff\n", "#ff8800\n"])
 def test_hex_color_rejects(value: object) -> None:
     """A non-hex-color value raises MatchInvalid."""
     with pytest.raises(MultipleInvalid) as caught:
