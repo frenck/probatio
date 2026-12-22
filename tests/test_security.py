@@ -183,6 +183,28 @@ CATASTROPHIC = [
     # whole-pattern scan; the repeated group is still judged on its own.
     "x{(a+a+b)+}",
     "x{" + "(" * (_MAX_GROUP_DEPTH + 1) + "a" + ")" * _MAX_GROUP_DEPTH + ")+}",
+    # Under (?i) the dotted capital I matches "i", though it lower-cases to two
+    # code points.
+    "(?i:(ib|\u0130b)+)$",
+    "(?iu:(ib|\u0130b)+)$",
+    # A character spelled by its number is that character.
+    r"(ab|\x61b)+$",
+    r"(ab|\u0061b)+$",
+    r"(ab|\U00000061b)+$",
+    r"(ab|\141b)+$",
+    r"(a\0|a\00)+$",
+    r"(?i)(ab|\u0041b)+$",
+    # An escape that is read as ANY takes its digits or its name along.
+    r"(a|\N{LATIN SMALL LETTER A})+$",
+    r"(a|\U99999999)+",
+    r"(a)(b|\1)+$",
+    # A run that can match nothing does not end the chain before it.
+    r"\w+c\w+\s*c\w+$",
+    # A comment after a class, and after an escaped parenthesis, is a comment.
+    "[a](?#x)(a+)+$",
+    r"\((?#x)(a+)+$",
+    "[]](?#x)a",
+    "[^]](?#x)a",
 ]
 
 SAFE = [
@@ -279,6 +301,20 @@ SAFE = [
     "((?=a)a)+",  # and one inside a repeated group consumes nothing
     # A bound too large to spell out reads as unbounded; the b still closes it.
     "(a{1,100}b)+",
+    # Inside a character class, and after a backslash, "(?#" is punctuation.
+    "^[(?#)]+$",
+    "^[(?x)]+$",
+    "^[](?#]+$",
+    "^[^](?(]+$",
+    r"^[\](?#]+$",
+    r"\(?#",
+    r"\(?P=n",
+    "[(?#",  # a class that never closes
+    # A numbered character that differs from its neighbour stays distinct.
+    r"(ab|\x62b)+$",
+    r"^\x41+$",
+    r"^[\x41-\x5a]+\n$",
+    r"\w+\s*-\w+$",  # a run that can vanish, then a separator neither takes
 ]
 
 
@@ -437,6 +473,22 @@ def test_detector_refuses_patterns_too_costly_to_read() -> None:
         tracemalloc.stop()
 
     assert peak < 32_000_000
+
+
+@pytest.mark.parametrize("lead", ["", "x"])
+def test_detector_charges_the_ambiguity_search_before_it_stores(lead: str) -> None:
+    """A body with thousands of optional atoms is refused without queueing their pairs."""
+    pattern = "(" + lead + "a?" * 2000 + "z){5}"
+
+    tracemalloc.start()
+    try:
+        assert is_catastrophic(pattern) is True
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    # Four million state pairs took close to half a gigabyte.
+    assert peak < 64_000_000
 
 
 def test_detector_reads_deep_nesting_without_recursion() -> None:

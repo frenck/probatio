@@ -56,6 +56,7 @@ not checked, matching voluptuous; only the untrusted decode path uses this.
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_left
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -137,11 +138,27 @@ _MIN_STEP_BUDGET = 1 << 16
 # ``(?ix:...)``), which turns whitespace and ``#`` into nothing. Read naively,
 # each looks like a mandatory atom between two runs (``(a+(?#x))+``); refusing
 # them is simpler than reading them, and no JSON Schema consumer outside Python
-# could compile them anyway. The leading run of backslash pairs keeps an
-# escaped ``\(`` from matching.
-_UNREAD_SYNTAX = re.compile(r"(?<!\\)(?:\\\\)*\(\?(?:#|\(|P=|[aiLmsux-]*x)")
+# could compile them anyway. Matched at a parenthesis that opens a group (see
+# ``_uses_unread_syntax``).
+_UNREAD_SYNTAX = re.compile(r"\(\?(?:#|\(|P=|[aiLmsux-]*x)")
+
+# An escape longer than its letter: a character by its number (``\xHH``,
+# ``\uHHHH``, ``\UHHHHHHHH``, three octal digits, or ``\0`` and up to two
+# more), a character by its name, or a backreference of one or two digits.
+_NUMBERED_ESCAPE = re.compile(
+    r"\\(?:"
+    r"x(?P<hex2>[0-9a-fA-F]{2})"
+    r"|u(?P<hex4>[0-9a-fA-F]{4})"
+    r"|U(?P<hex8>[0-9a-fA-F]{8})"
+    r"|(?P<octal>[0-7]{3}|0[0-7]{0,2})"
+    r"|N\{[^}]*\}"
+    r"|[1-9][0-9]?"
+    r")"
+)
 
 # A flag group that names ``i``, global or scoped: the pattern ignores case.
+# Searched in the whole source, a character class included: reading a pattern
+# as ignoring case when it does not only widens what its atoms may match.
 _IGNORE_CASE_FLAG = re.compile(r"\(\?[aiLmsux-]*i[aiLmsux-]*[:)]")
 
 # Anything ``int()`` could read: a cheap filter that turns away a brace body
@@ -643,7 +660,7 @@ class _Reader:
             if escaped in _NEGATED_ESCAPE_SETS:
                 return _NEGATED_ESCAPE_SETS[escaped], index + 2
             if escaped.isalnum():
-                return None, index + 2
+                return self._long_escape(index, end)
             # An escaped literal like \. or \+.
             return self._cased(frozenset({escaped})), index + 2
 
@@ -666,22 +683,47 @@ class _Reader:
         chars = self._classes[body] = self._cased(chars)
         return chars
 
+    def _long_escape(self, index: int, end: int) -> tuple[_CharSet, int]:
+        r"""Read the letter or digit escape at ``index``, whole.
+
+        An escape that spells one character by its number (``\x61``, ``\u0061``,
+        ``\141``) is that character, so ``(ab|\x61b)+`` reads as the two equal
+        alternatives it is. Any other one is ANY, and takes the digits or the
+        ``{...}`` that belong to it along, so they are not read as atoms.
+        """
+        pattern = self.pattern
+        match = _NUMBERED_ESCAPE.match(pattern, index, end)
+        if match is None:
+            return None, index + 2
+
+        hexadecimal = match["hex2"] or match["hex4"] or match["hex8"]
+        octal = match["octal"]
+        if hexadecimal is None and octal is None:
+            return None, match.end()
+
+        number = int(hexadecimal, 16) if hexadecimal else int(octal, 8)
+        if number > sys.maxunicode:
+            return None, match.end()
+
+        return self._cased(frozenset(chr(number))), match.end()
+
     def _cased(self, chars: _CharSet) -> _CharSet:
         """Widen a positive set by the other case of each member, under ``(?i)``.
 
         A negated set is left as it is: under ``(?i)`` it would leave out the
         other case too, so as written it matches more, which is conservative.
+
+        ``re`` pairs characters by its own tables, which ``str.lower`` and
+        ``str.upper`` do not spell out one to one: the dotted capital I
+        lower-cases to two code points and still matches ``i``. Taking every
+        code point of both cases, twice over, gives any two characters ``re``
+        treats as equal a member in common. It also adds a few it does not,
+        which only errs toward refusing.
         """
         if not self._ignore_case or not isinstance(chars, frozenset):
             return chars
 
-        cased = {
-            other
-            for char in chars
-            for other in (char.lower(), char.upper())
-            if len(other) == 1
-        }
-        return chars | cased
+        return _other_cases(_other_cases(chars))
 
     def _quantifier(self, index: int, end: int) -> tuple[_Quantifier | None, int]:
         """Read the quantifier at ``index`` (with any lazy or possessive suffix).
@@ -835,6 +877,47 @@ class _Reader:
 # The folds.
 
 
+def _uses_unread_syntax(pattern: str) -> bool:
+    """Whether the pattern opens a group with syntax the analysis does not read.
+
+    Only a parenthesis that opens a group counts: an escaped one is a literal,
+    and so is one inside a character class (``[(?#)]`` matches punctuation).
+    """
+    index = 0
+    end = len(pattern)
+    while index < end:
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+        elif char == "[":
+            index = _past_class(pattern, index)
+        elif char == "(" and _UNREAD_SYNTAX.match(pattern, index):
+            return True
+        else:
+            index += 1
+
+    return False
+
+
+def _past_class(pattern: str, opened: int) -> int:
+    """Return the index past the character class that opens at ``opened``.
+
+    A ``]`` right after the opening (or after its ``^``) is a member, not the
+    end. An unterminated class runs to the end of the pattern.
+    """
+    index = opened + 1
+    if pattern.startswith("^", index):
+        index += 1
+    if pattern.startswith("]", index):
+        index += 1
+
+    end = len(pattern)
+    while index < end and pattern[index] != "]":
+        index += 2 if pattern[index] == "\\" else 1
+
+    return index + 1
+
+
 def is_catastrophic(pattern: str) -> bool:
     """Return whether ``pattern`` has a known catastrophic-backtracking shape.
 
@@ -844,7 +927,7 @@ def is_catastrophic(pattern: str) -> bool:
     separators they could take themselves. Syntax the analysis does not read
     (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?x)``) is refused outright.
     """
-    if _UNREAD_SYNTAX.search(pattern):
+    if _uses_unread_syntax(pattern):
         return True
 
     reader = _Reader(pattern)
@@ -1005,6 +1088,15 @@ def _plain_group_outcome(
     return False, exposure if transparent else _NO_RUN
 
 
+def _other_cases(chars: frozenset[str]) -> frozenset[str]:
+    """Add every code point of each member's lower and upper case."""
+    cased = set(chars)
+    for char in chars:
+        cased.update(char.lower(), char.upper())
+
+    return frozenset(cased)
+
+
 class _Chain(NamedTuple):
     """Overlapping unbounded runs on one path, separated only by shared atoms."""
 
@@ -1039,7 +1131,11 @@ def _chain(sequence: _Sequence, chain: _Chain, depth: int) -> _Chain:
             continue
 
         if item.repeat.unbounded:
-            chain = _extend_chain(chain, item.chars)
+            extended = _extend_chain(chain, item.chars)
+            # A run that can match nothing may also not be there at all, and
+            # then the chain before it runs on (``\w+c\w+\s*c\w+``).
+            vanishes = item.repeat.allows_zero
+            chain = _merge_chains([extended, chain]) if vanishes else extended
         elif not item.repeat.allows_zero and not _run_overlaps(chain.chars, item.chars):
             # A separator the run cannot take pins the split: the chain ends.
             chain = _Chain(0, _NO_RUN, chain.longest)
@@ -1510,15 +1606,21 @@ def _matches_two_ways(reader: _Reader, body: _Body, *, few_iterations: bool) -> 
         for chars, _ in automaton.moves[state]:
             leading = _union(leading, chars)
 
+    # Every pair is charged before it is stored, a repeated one included, so
+    # the budget bounds the memory of the search as well as its time.
     starts = automaton.live(initial)
-    pending = [(left, right, left != right) for left in starts for right in starts]
+    pending: list[_Pair] = []
+    for left in starts:
+        for right in starts:
+            reader.spend()
+            pending.append((left, right, left != right))
+
     seen = set(pending)
     while pending:
         if automaton.skips_twice and not few_iterations:
             return True
 
         pair = pending.pop()
-        reader.spend()
         if pair[0] == accept:
             if _finishes_two_ways(
                 automaton, pair, leading, few_iterations=few_iterations
@@ -1529,6 +1631,7 @@ def _matches_two_ways(reader: _Reader, body: _Body, *, few_iterations: bool) -> 
             continue  # The mirrored pair, also pending, asks the same.
 
         for following in automaton.steps(pair):
+            reader.spend()
             if following not in seen:
                 seen.add(following)
                 pending.append(following)
