@@ -79,7 +79,12 @@ def _masked_repr(
     caller renders it with ``safe_repr`` exactly as before.
     """
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _masked_dataclass(value, secret_keys, _inside)
+        masked = _masked_dataclass(value, secret_keys, _inside)
+        if masked is not None:
+            return masked
+
+    # Also for a dataclass that is a mapping or a sequence as well: its fields
+    # held no secret, but what it contains may.
     return _masked_container(value, secret_keys, _inside)
 
 

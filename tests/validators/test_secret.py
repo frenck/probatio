@@ -13,6 +13,7 @@ import typing_extensions
 
 from probatio import (
     ALLOW_EXTRA,
+    PREVENT_EXTRA,
     Alias,
     All,
     AtLeastOne,
@@ -33,6 +34,7 @@ from probatio import (
     Secret,
     Unique,
 )
+from probatio._compile import secret_keys
 from probatio._messages import _MAX_REBUILT_DEPTH
 from probatio.humanize import humanize_error
 
@@ -461,14 +463,39 @@ def test_secret_keys_are_found_under_the_policy_the_schema_compiled_with() -> No
     assert caught.value.errors[0].secret is True
 
 
-def test_secret_key_search_does_not_raise_over_a_nested_policy() -> None:
-    """A nested schema under another policy fails validation as usual, not the search."""
+def test_secret_keys_are_found_under_a_nested_schema_s_own_policy() -> None:
+    """A nested schema is read under its own policy, so its secret is masked."""
     inner = Schema(list[_Stream], extra=ALLOW_EXTRA)
     schema = Schema(All(inner, Length(min=2)))
 
-    assert "length of value must be at least 2" in _humanized(
-        schema, [{"password": "x"}]
+    message = _humanized(schema, [{"password": LEAKED}])
+
+    assert (
+        message == "length of value must be at least 2. Got [{'password': <redacted>}]"
     )
+
+
+def test_secret_key_search_does_not_raise_when_a_translation_fails() -> None:
+    """A container that does not translate under the policy given is read raw."""
+    assert secret_keys(list[_Stream], PREVENT_EXTRA) == frozenset()
+
+
+@dataclass
+class _Bag(dict[str, Any]):
+    """A dataclass that is a mapping as well, with a field that is no secret."""
+
+    label: str = "bag"
+
+
+def test_dataclass_that_is_a_mapping_is_masked_as_one() -> None:
+    """A dataclass instance that is also a mapping has its secret key masked."""
+    bag = _Bag()
+    bag["password"] = LEAKED
+    schema = Schema(All({Secret("password"): str, "bag": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "bag": bag})
+
+    assert "'bag': {'password': <redacted>}" in message
 
 
 def test_dataclass_instance_without_a_secret_prints_as_before() -> None:

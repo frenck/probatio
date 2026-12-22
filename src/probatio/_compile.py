@@ -1220,15 +1220,16 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
     of a parameterized annotation (``list[Annotated[dict, account]]``), and the
     children any wrapper exposes through ``child_schemas``. Iterative, with the
     nodes it has seen, like ``_holds_nested_schema``. ``extra`` is the policy of
-    the schema the declaration belongs to, which a translation needs.
+    the schema the declaration belongs to, which a translation needs; a schema
+    nested in it is read under its own.
     """
     found: set[Any] = set()
-    pending = [declaration]
+    pending = [(declaration, extra)]
     # The nodes themselves are kept, not only their ids: a translation below is
     # a temporary, and the id of one that was freed could be handed to the next.
     seen: dict[int, Any] = {}
     while pending:
-        node = pending.pop()
+        node, extra = pending.pop()
         if id(node) in seen:
             continue
         seen[id(node)] = node
@@ -1239,35 +1240,36 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
         # its fields mark secret.
         translated = _translated_container(node, extra)
         if translated is not None:
-            pending.append(translated)
+            pending.append((translated, extra))
             continue
 
         # Any other parameterized annotation is read for what it is made of:
         # the type arguments, and for an ``Annotated`` the validators with them.
         arguments = get_args(node)
         if arguments:
-            pending.extend(arguments)
+            pending.extend((argument, extra) for argument in arguments)
             continue
 
         if isinstance(node, type):
             continue
 
         if isinstance(node, _SCHEMA_CLS):
-            pending.append(node.schema)
+            # A nested schema compiled under its own policy, not the one around it.
+            pending.append((node.schema, node.extra))
         elif isinstance(node, dict):
             for key, value in node.items():
                 names, is_secret = _unwrap_secret(key)
                 if is_secret:
                     found.update(names)
-                pending.append(value)
+                pending.append((value, extra))
         elif isinstance(node, (list, tuple, set, frozenset)):
-            pending.extend(node)
+            pending.extend((item, extra) for item in node)
         elif isinstance(node, Marker):
             # A marker outside a mapping key: ``Remove`` as a sequence element,
             # whose schema matches the items it drops.
-            pending.append(node.schema)
+            pending.append((node.schema, extra))
         else:
-            pending.extend(child_schemas(node))
+            pending.extend((child, extra) for child in child_schemas(node))
 
     return frozenset(found)
 
