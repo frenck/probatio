@@ -27,6 +27,7 @@ from probatio.codecs._regex_safety import (
     _Reader,
     is_catastrophic,
 )
+from probatio.codecs.jsonschema._decode import _json_size
 from probatio.error import SchemaError
 
 CATASTROPHIC = [
@@ -480,6 +481,144 @@ def test_from_json_schema_rejects_a_deep_contains_chain() -> None:
 
     with pytest.raises(SchemaError, match="nests deeper"):
         p.from_json_schema(node)
+
+
+def _nested_list(depth: int, leaf: object) -> object:
+    """Wrap ``leaf`` in ``depth`` single-item lists."""
+    value = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("leaf", ["x", 1])
+def test_from_json_schema_rejects_a_deep_literal(keyword: str, leaf: object) -> None:
+    """A const or enum value nested past the depth cap is refused, not a RecursionError."""
+    value = _nested_list(700, leaf)
+    document = {keyword: value if keyword == "const" else [value]}
+
+    with pytest.raises(SchemaError, match=f"'{keyword}' value nests deeper"):
+        p.from_json_schema(document)
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_literal_depth_cap_is_the_same_for_const_and_enum(
+    keyword: str,
+) -> None:
+    """A literal nested exactly to the cap decodes under both keywords; one deeper does not."""
+    at_the_cap = _nested_list(100, "x")
+    p.from_json_schema({keyword: at_the_cap if keyword == "const" else [at_the_cap]})
+
+    past_the_cap = _nested_list(101, "x")
+    with pytest.raises(SchemaError, match=f"'{keyword}' value nests deeper"):
+        p.from_json_schema(
+            {keyword: past_the_cap if keyword == "const" else [past_the_cap]}
+        )
+
+
+def test_from_json_schema_checks_every_enum_member_for_depth() -> None:
+    """A too-deep enum member is refused even after one that needs JSON equality."""
+    with pytest.raises(SchemaError, match="'enum' value nests deeper"):
+        p.from_json_schema({"enum": [1, _nested_list(700, "x")]})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("leaf", ["x", 1])
+def test_from_json_schema_refuses_a_literal_that_shares_its_way_to_a_huge_size(
+    keyword: str, leaf: object
+) -> None:
+    """A literal holding one container on many paths is refused without walking each."""
+    value: object = [leaf]
+    for _ in range(60):
+        value = [value, value]
+
+    # Two to the sixtieth paths lead to the leaf: walking each would never end,
+    # and so would printing the value in an error.
+    with pytest.raises(
+        SchemaError, match=f"'{keyword}' value holds the same container"
+    ):
+        p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_accepts_a_literal_with_modest_sharing(keyword: str) -> None:
+    """A literal naming one small container a few times decodes and matches as usual."""
+    shared = [1, 2]
+    value = [shared, shared, {"again": shared}]
+    schema = p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+    assert schema([[1, 2], [1, 2], {"again": [1, 2]}]) == value
+    with pytest.raises(p.MultipleInvalid):
+        schema([[1, 2], [1, 2], {"again": [1, 3]}])
+
+
+def test_from_json_schema_refuses_an_enum_whose_options_share_a_container() -> None:
+    """Options sharing one container count as one expanded size, not each alone."""
+    shared = ["x"] * 1000
+
+    # No option repeats the container on its own; all of them together write it
+    # out two hundred times.
+    with pytest.raises(SchemaError, match="'enum' value holds the same container"):
+        p.from_json_schema({"enum": [[index, shared] for index in range(200)]})
+
+
+def test_from_json_schema_accepts_enum_options_with_modest_sharing() -> None:
+    """Enum options naming one small container between them decode and match."""
+    shared = [1, 2]
+    schema = p.from_json_schema({"enum": [shared, {"again": shared}]})
+
+    assert schema({"again": [1, 2]}) == {"again": [1, 2]}
+    with pytest.raises(p.MultipleInvalid):
+        schema({"again": [1, 3]})
+
+
+def test_json_size_stops_before_queueing_more_than_the_limit() -> None:
+    """A value past the limit is measured without queueing its wide levels."""
+    value: list[object] = ["x"] * 90_000
+    for _ in range(50):
+        value = ["x"] * 90_000 + [value]
+
+    tracemalloc.start()
+    try:
+        size = _json_size(value, 100_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert size > 100_000
+    # Queueing every level before counting it took tens of megabytes.
+    assert peak < 4_000_000
+
+
+def test_json_size_counts_a_value_that_fits_in_full() -> None:
+    """A value within the limit still gets its exact size, keys included."""
+    assert _json_size({"key": [1, "ab", {}]}, 100) == 9
+
+
+@pytest.mark.parametrize("shallow_first", [True, False])
+def test_from_json_schema_rejects_a_shared_container_reached_too_deep(
+    *, shallow_first: bool
+) -> None:
+    """A container seen at a shallow depth is still refused where it sits too deep."""
+    shared = _nested_list(60, "x")
+    value = [shared, _nested_list(60, shared)]
+    if not shallow_first:
+        value.reverse()
+
+    with pytest.raises(SchemaError, match="'const' value nests deeper"):
+        p.from_json_schema({"const": value})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_accepts_a_shallow_nested_literal(keyword: str) -> None:
+    """A const or enum value nested a few levels deep still decodes and matches."""
+    value = _nested_list(5, 1)
+    schema = p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+    assert schema(value) == value
+    with pytest.raises(p.MultipleInvalid):
+        schema(_nested_list(5, True))
 
 
 @pytest.mark.parametrize("element", [["x"], {"a": 1}])

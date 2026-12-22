@@ -5,7 +5,15 @@ from __future__ import annotations
 from collections import namedtuple
 from collections.abc import Callable, Collection, Iterable, Iterator
 from decimal import Decimal
-from typing import Any, Self, get_args, get_origin, get_overloads, get_type_hints
+from typing import (
+    Any,
+    NoReturn,
+    Self,
+    get_args,
+    get_origin,
+    get_overloads,
+    get_type_hints,
+)
 
 import pytest
 
@@ -131,6 +139,18 @@ def test_unique_lists_the_duplicates() -> None:
     assert caught.value.errors[0].error_message == "contains duplicate items: [1]"
 
 
+def test_unique_caps_a_huge_duplicate_in_the_message() -> None:
+    """A multi-megabyte duplicate is cut short in the message, but kept whole in placeholders."""
+    huge = "x" * 2_000_000
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unique())([huge, huge])
+
+    error = caught.value.errors[0]
+    assert len(error.error_message) < 600
+    assert error.error_message.endswith("...]")
+    assert error.placeholders == {"items": [huge]}
+
+
 def test_unique_reports_unhashable_as_type_error() -> None:
     """An unhashable element is a TypeInvalid, not a leaked TypeError."""
     with pytest.raises(MultipleInvalid) as caught:
@@ -178,6 +198,133 @@ def test_unordered_reports_one_unmatched_element() -> None:
         "item 1 (2) does not match any validator"
         in caught.value.errors[0].error_message
     )
+
+
+def test_unordered_quotes_an_ordinary_string_item_bare() -> None:
+    """An ordinary string item is quoted as is, without repr quotes."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))(["abc", 1])
+    assert caught.value.errors[0].error_message == (
+        "item 0 (abc) does not match any validator"
+    )
+
+
+def test_unordered_escapes_control_characters_in_an_item() -> None:
+    """A newline, an ESC, or a bidi override in an item is escaped in the message."""
+    item = "a\nb\x1b[31m\u202e"
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([item, 1])
+
+    error = caught.value.errors[0]
+    assert error.error_message == (
+        "item 0 (a\\nb\\x1b[31m\\u202e) does not match any validator"
+    )
+    assert error.placeholders["item"] == item
+
+
+def test_unordered_caps_a_list_item_as_one_value() -> None:
+    """An item that is a list of long strings takes one value's worth of the message."""
+    item = ["x" * 400] * 30
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([item, 1])
+
+    assert len(caught.value.errors[0].error_message) < 600
+
+
+def test_unordered_quotes_a_list_subclass_item_without_iterating_it() -> None:
+    """An item whose own __iter__ and __repr__ raise still renders, read as a list."""
+
+    class _RefusesIteration(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+        def __repr__(self) -> NoReturn:
+            message = "no printing"
+            raise RuntimeError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([_RefusesIteration(), 1])
+    assert caught.value.errors[0].error_message == (
+        "item 0 ([]) does not match any validator"
+    )
+
+
+def test_unique_escapes_what_a_duplicate_repr_hands_back() -> None:
+    """Control characters from a duplicate's own __repr__ are escaped in the message."""
+
+    class _LoudRepr:
+        def __repr__(self) -> str:
+            return "a\nb\x1b[31m"
+
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _LoudRepr)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unique())([_LoudRepr(), _LoudRepr()])
+    assert caught.value.errors[0].error_message == (
+        "contains duplicate items: [a\\nb\\x1b[31m]"
+    )
+
+
+def test_unordered_quotes_an_item_whose_text_is_a_str_subclass() -> None:
+    """Text handed back as a str subclass is quoted without running its methods."""
+
+    class _RefusesLen(str):
+        __slots__ = ()
+
+        def __len__(self) -> NoReturn:
+            message = "no measuring"
+            raise RuntimeError(message)
+
+    class _Item:
+        def __str__(self) -> str:
+            return _RefusesLen("abc")
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([_Item(), 1])
+    assert caught.value.errors[0].error_message == (
+        "item 0 (abc) does not match any validator"
+    )
+
+
+class _PlainListSubclass(list[Any]):
+    """A list subclass that overrides nothing."""
+
+
+@pytest.mark.parametrize("list_type", [list, _PlainListSubclass])
+def test_unordered_renders_only_the_listed_members_of_a_long_list_item(
+    list_type: type[list[Any]],
+) -> None:
+    """A long list as the rejected item has only its first members rendered."""
+    rendered: list[int] = []
+
+    class _Counted:
+        def __repr__(self) -> str:
+            rendered.append(1)
+            return "x"
+
+    item = list_type(_Counted() for _ in range(1000))
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([item, 1])
+
+    message = caught.value.errors[0].error_message
+    assert message.startswith("item 0 ([x, x, ")
+    assert len(rendered) < 100
+
+
+def test_unordered_caps_a_huge_item_in_the_message() -> None:
+    """A multi-megabyte item is cut short in the message, but kept whole in placeholders."""
+    huge = "x" * 2_000_000
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([huge, 1])
+
+    error = caught.value.errors[0]
+    assert len(error.error_message) < 600
+    assert error.placeholders["item"] == huge
 
 
 def test_unordered_reports_several_unmatched_elements() -> None:

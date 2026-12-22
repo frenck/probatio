@@ -56,6 +56,59 @@ def test_keys_are_snake_case() -> None:
         assert re.fullmatch(r"[a-z][a-z0-9_]*", key), key
 
 
+def test_render_quotes_a_duplicates_placeholder_that_is_not_a_plain_list() -> None:
+    """A duplicates placeholder other than a plain list is quoted as one value."""
+
+    class _RefusesIteration(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+    rendered = render("contains_duplicate_items", {"items": _RefusesIteration([1, 1])})
+
+    assert rendered == "contains duplicate items: [1, 1]"
+
+
+def test_render_reads_a_long_list_item_through_list_itself() -> None:
+    """A long list subclass quoted as one item is capped without its own methods."""
+
+    class _RefusesReading(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+        def __getitem__(self, index: object) -> NoReturn:
+            message = "no indexing"
+            raise RuntimeError(message)
+
+        def __len__(self) -> int:
+            return 0
+
+    rendered = render(
+        "element_not_valid", {"position": 0, "item": _RefusesReading(range(1000))}
+    )
+
+    assert "38, 39, ...] (960 more not shown)" in rendered
+    assert "40," not in rendered
+
+
+def test_render_quotes_an_object_that_only_claims_to_be_a_list() -> None:
+    """An object spoofing ``list`` through ``__class__`` is quoted as one value."""
+
+    class _ClaimsToBeList:
+        __class__ = list  # type: ignore[assignment]
+
+        def __repr__(self) -> str:
+            return "a pretender"
+
+    for key, placeholders in (
+        ("element_not_valid", {"position": 0, "item": _ClaimsToBeList()}),
+        ("contains_duplicate_items", {"items": _ClaimsToBeList()}),
+        ("allowed_one_of", {"keys": _ClaimsToBeList()}),
+    ):
+        assert "a pretender" in render(key, placeholders), key
+
+
 def test_render_formats_placeholders() -> None:
     """render interpolates placeholders into the template."""
     assert render("length_min", {"min": 10}) == "length of value must be at least 10"
@@ -196,7 +249,10 @@ _HUGE_HEX = hex(_HUGE)
 @pytest.mark.parametrize(
     ("schema", "data", "shown"),
     [
-        pytest.param(Schema(Unique()), [_HUGE, _HUGE], f"[{_HUGE_HEX}]", id="list"),
+        # The duplicate quotes the input, so its hex is capped like a path segment.
+        pytest.param(
+            Schema(Unique()), [_HUGE, _HUGE], f"[{_HUGE_HEX[:100]}", id="list"
+        ),
         pytest.param(Schema(Range(max=_HUGE)), _HUGE * 10, _HUGE_HEX, id="bound"),
         pytest.param(Schema({int: str}), {_HUGE: 1}, f"[{_HUGE_HEX[:100]}", id="path"),
     ],
@@ -425,5 +481,5 @@ def test_a_repr_placeholder_too_long_to_print_renders_in_hex() -> None:
 def test_a_long_list_placeholder_with_a_huge_integer_is_capped_and_safe() -> None:
     """A capped list placeholder writes a too-long integer in hex."""
     rendered = render("contains_duplicate_items", {"items": [_HUGE, *range(50)]})
-    assert rendered.startswith(f"contains duplicate items: [{_HUGE_HEX}, 0, 1")
+    assert rendered.startswith(f"contains duplicate items: [{_HUGE_HEX[:497]}..., 0, 1")
     assert rendered.endswith("(11 more not shown)")

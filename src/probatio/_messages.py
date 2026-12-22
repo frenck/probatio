@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 # One entry per distinct sentence. Where several validators share a sentence
 # (like "expected a mapping" from the dict engine and the key groups), they
@@ -161,6 +161,12 @@ CATALOG: dict[str, str] = {
 _MAX_LISTED_VALUES = 40
 
 
+# How much of one value quoted from the input a message shows, the same cap a
+# rendered path segment has. Far longer than any real value, so normal output is
+# untouched, but a multi-megabyte string cannot become a multi-megabyte message.
+_MAX_QUOTED_LENGTH = 500
+
+
 # How deep ``safe_repr`` rebuilds nested containers before it gives up on one.
 # Each level costs a Python call frame (and a ``repr`` of what is below it), so
 # an input nested thousands deep would otherwise hit the recursion limit.
@@ -215,6 +221,48 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     return f"<{type(value).__name__}>"
 
 
+def capped_repr(value: Any) -> str:
+    """Return ``safe_repr(value)``, escaped and cut to ``_MAX_QUOTED_LENGTH``.
+
+    ``repr`` escapes what a string holds, but an object's own ``__repr__`` may
+    hand back anything, so the text is escaped here as well.
+    """
+    return _quoted(safe_repr(value))
+
+
+def _quoted(text: str) -> str:
+    """Escape and cap text taken from the input, for quoting in a message.
+
+    Capped before escaping too, so a huge input is not walked character by
+    character; escaping only ever lengthens the text. A ``__str__`` or
+    ``__repr__`` may hand back a ``str`` subclass, so the text is taken as a
+    plain ``str`` first and none of that subclass's own methods run here.
+    """
+    return _capped(_escaped(_capped(str.__str__(text))))
+
+
+def _escaped(text: str) -> str:
+    """Write the characters that are not printable the way ``repr`` writes them.
+
+    A newline, an ``ESC``, or a bidi override in the input can then not reshape
+    the message or the log line it lands in.
+    """
+    if text.isprintable():
+        return text
+
+    return "".join(
+        character if character.isprintable() else repr(character)[1:-1]
+        for character in text
+    )
+
+
+def _capped(text: str) -> str:
+    """Truncate text quoted from the input to ``_MAX_QUOTED_LENGTH`` characters."""
+    if len(text) > _MAX_QUOTED_LENGTH:
+        return text[: _MAX_QUOTED_LENGTH - 3] + "..."
+    return text
+
+
 def safe_str(value: Any) -> str:
     """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
     try:
@@ -246,12 +294,65 @@ class _Rendered:
         return safe_repr(self.value)
 
 
+def _is_list(value: Any) -> bool:
+    """Whether the value really is a list, not an object that only claims to be.
+
+    ``isinstance`` also believes a ``__class__`` that says ``list``, as a mock
+    built to a list's spec has, and the base ``list`` methods refuse those.
+    """
+    return issubclass(type(value), list)
+
+
 def _display(value: Any) -> Any:
-    """Cap a long list placeholder for rendering; short values pass unchanged."""
-    if isinstance(value, list) and len(value) > _MAX_LISTED_VALUES:
-        shown = ", ".join(safe_repr(item) for item in value[:_MAX_LISTED_VALUES])
-        return f"[{shown}, ...] ({len(value) - _MAX_LISTED_VALUES} more not shown)"
+    """Cap a long list placeholder for rendering; short values pass unchanged.
+
+    The list is measured and sliced through ``list`` itself: a subclass keeps
+    the limit, none of its own methods run, and only the members shown are
+    ever copied.
+    """
+    if _is_list(value) and list.__len__(value) > _MAX_LISTED_VALUES:
+        listed = list.__getitem__(value, slice(_MAX_LISTED_VALUES))
+        shown = ", ".join(capped_repr(item) for item in listed)
+        omitted = list.__len__(value) - _MAX_LISTED_VALUES
+        return f"[{shown}, ...] ({omitted} more not shown)"
+
     return value
+
+
+def _quote_item(value: Any) -> str:
+    """Render one value quoted from the input, escaped and capped as a whole.
+
+    It renders like ``str(value)``, which keeps an ordinary string bare
+    (``item 0 (abc)``). The cap covers the whole text, so an item that is itself
+    a long list still takes one value's worth of the message, and only the
+    members ``_display`` lists of it are rendered at all.
+    """
+    if _is_list(value) and list.__len__(value) > _MAX_LISTED_VALUES:
+        return _quoted(str(_display(value)))
+
+    return _quoted(safe_str(value))
+
+
+def _quote_items(values: Any) -> str:
+    """Render a list of values quoted from the input, each escaped and capped.
+
+    The list is one a validator built, so it is read as it is. Anything else,
+    a subclass with its own ``__iter__`` included, is quoted as one value.
+    """
+    if type(values) is not list:
+        return _quote_item(values)
+    if len(values) > _MAX_LISTED_VALUES:
+        return str(_display(values))
+    return "[" + ", ".join(capped_repr(item) for item in values) + "]"
+
+
+# The placeholder in each message that quotes a piece of the input itself, which
+# is untrusted, and the function that renders it. The structured ``placeholders``
+# on the error keep the raw value.
+_INPUT_PLACEHOLDERS: dict[str, tuple[str, Callable[[Any], str]]] = {
+    "contains_duplicate_items": ("items", _quote_items),
+    "element_not_valid": ("item", _quote_item),
+}
 
 
 def plain_strings(values: Iterable[Any]) -> list[Any]:
@@ -290,7 +391,11 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     if not placeholders:
         return template
 
-    shown = {name: _display(value) for name, value in placeholders.items()}
+    quoted, quote = _INPUT_PLACEHOLDERS.get(key, (None, _display))
+    shown = {
+        name: quote(value) if name == quoted else _display(value)
+        for name, value in placeholders.items()
+    }
     try:
         return template.format(**shown)
     except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything

@@ -14,7 +14,6 @@ it builds where probatio has none that fits live in ``_nodes``.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import math
 import re
 from dataclasses import dataclass, field
@@ -80,6 +79,15 @@ from probatio.validators import Any as AnyValidator
 # frames per level) stays well under Python's recursion limit rather than leaking
 # a RecursionError before this guard fires.
 _MAX_SCHEMA_DEPTH = 100
+
+
+# How far a ``const`` or ``enum`` value that holds one container in several
+# places may expand when written out, measured as ``_json_size`` measures. A
+# document parsed from JSON shares nothing and is never measured; one built in
+# Python, or loaded from YAML with anchors, can name a container twice at every
+# level and so stand for far more data than it holds. The checks built from the
+# value compare it and print it in full.
+_SHARED_LITERAL_SIZE_LIMIT = 100_000
 
 
 # JSON Schema "format" values that map to a built probatio string validator.
@@ -446,20 +454,71 @@ def _reject_unsupported(node: dict[str, Any]) -> None:
         raise SchemaError(message)
 
 
-def _needs_json_equality(value: Any) -> bool:
+def _needs_json_equality(value: Any, keyword: str, depth: int = 1) -> bool:
     """Whether Python ``==`` could conflate the value with a boolean or number.
 
     Only booleans and numbers (anywhere in the value) are ambiguous; strings,
     null, and containers of them compare identically under both models, so those
     keep the plain validators and their round-trip shape.
+
+    The value is document data under ``keyword``, nested as deep as the document
+    likes, so the walk is iterative and refuses data nested deeper than a schema
+    may be: the checks built from it compare and print it recursively. For the
+    same reason it refuses a value whose shared containers expand past
+    ``_SHARED_LITERAL_SIZE_LIMIT``.
+
+    ``depth`` is the level the value itself counts as. An ``enum`` array passes
+    zero, so its options get the depth a ``const`` value does.
     """
     if isinstance(value, bool | int | float):
         return True
-    if isinstance(value, list):
-        return any(_needs_json_equality(item) for item in value)
-    if isinstance(value, dict):
-        return any(_needs_json_equality(item) for item in value.values())
-    return False
+    if not isinstance(value, list | dict):
+        return False
+
+    # Only containers wait on the stack, so a wide, flat value costs no more
+    # than the walk over its members. A document built in Python (or loaded
+    # from YAML with anchors) can hold one container in many places; it is
+    # walked again only when reached deeper than before, so sharing cannot
+    # multiply the work and no path past the limit is missed.
+    needs = False
+    shares = False
+    deepest: dict[int, int] = {}
+    pending: list[tuple[Any, int]] = [(value, depth)]
+    while pending:
+        container, depth = pending.pop()
+        seen_at = deepest.get(id(container))
+        if seen_at is not None:
+            shares = True
+            if seen_at >= depth:
+                continue
+
+        deepest[id(container)] = depth
+
+        if depth > _MAX_SCHEMA_DEPTH:
+            message = (
+                f"JSON Schema '{keyword}' value nests deeper than "
+                f"{_MAX_SCHEMA_DEPTH} levels; refusing to decode it"
+            )
+            raise SchemaError(message)
+
+        members = container.values() if isinstance(container, dict) else container
+        for member in members:
+            if isinstance(member, bool | int | float):
+                needs = True
+            elif isinstance(member, list | dict):
+                pending.append((member, depth + 1))
+
+    if shares:
+        limit = _SHARED_LITERAL_SIZE_LIMIT
+        if _json_size(value, limit) > limit:
+            message = (
+                f"JSON Schema '{keyword}' value holds the same container in "
+                f"several places and expands past {limit} values; refusing to "
+                "decode it"
+            )
+            raise SchemaError(message)
+
+    return needs
 
 
 def _from_const(value: Any) -> Any:
@@ -474,7 +533,7 @@ def _from_const(value: Any) -> Any:
     schema is also the "no facet" sentinel, so returned here it would read as an
     absent subschema (``additionalProperties: {"const": null}`` closed the object).
     """
-    if _needs_json_equality(value):
+    if _needs_json_equality(value, "const"):
         return _JsonConst(value)
     if isinstance(value, list | dict):
         return Equal(value)
@@ -493,7 +552,10 @@ def _from_enum(values: Any) -> Any:
     if not isinstance(values, list):
         message = f"JSON Schema 'enum' must be an array, got {type(values).__name__}"
         raise SchemaError(message)
-    if any(_needs_json_equality(value) for value in values):
+    # The array is walked as one value, so a container shared between options
+    # is walked once and counts toward one expanded size. It starts a level up,
+    # which gives each option the depth a ``const`` value gets.
+    if _needs_json_equality(values, "enum", depth=0):
         return _JsonEnum(list(values))
     return In(list(values))
 
@@ -1630,6 +1692,10 @@ def _json_size(value: Any, limit: int) -> int:
 
     A scalar counts one, a string its characters, a container itself plus what
     it holds (keys included). Never less than one.
+
+    Whatever waits to be measured counts at least one, so a container whose
+    members no longer fit under the limit ends the walk without being queued:
+    the work list never grows past the limit either.
     """
     pending: list[Any] = [value]
     size = 0
@@ -1637,15 +1703,21 @@ def _json_size(value: Any, limit: int) -> int:
         item = pending.pop()
         if isinstance(item, str):
             size += max(len(item), 1)
-        elif isinstance(item, list):
-            size += 1
-            pending.extend(item[: limit + 1])
-        elif isinstance(item, dict):
-            size += 1
-            for key, member in itertools.islice(item.items(), limit + 1):
+            continue
+
+        size += 1
+        if not isinstance(item, list | dict):
+            continue
+
+        waiting = len(item) * 2 if isinstance(item, dict) else len(item)
+        if size + len(pending) + waiting > limit:
+            return limit + 1
+
+        if isinstance(item, dict):
+            for key, member in item.items():
                 pending.extend((key, member))
         else:
-            size += 1
+            pending.extend(item)
 
     return size
 

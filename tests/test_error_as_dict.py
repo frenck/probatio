@@ -32,6 +32,7 @@ from probatio import (
     Required,
     Schema,
     Secret,
+    Unordered,
     Url,
 )
 from probatio import (
@@ -351,6 +352,58 @@ def test_shared_container_is_not_a_cycle() -> None:
     shared = [1, 2]
     rendered = Invalid("bad", context={"pair": [shared, shared]}).as_dict()
     assert rendered["context"]["pair"] == [[1, 2], [1, 2]]
+
+
+def _nested_list(depth: int) -> list[Any]:
+    """Return an empty list wrapped in ``depth`` more single-item lists."""
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_deeply_nested_offending_value_renders_without_recursion_error() -> None:
+    """A placeholder nested past the depth cap ends in a type name, not a RecursionError."""
+    (error,) = _errors(
+        Schema({"a": Unordered([int, int])}), {"a": [_nested_list(1500), 1]}
+    )
+    rendered = _roundtrip(error.as_dict())
+
+    depth = 0
+    item = rendered["placeholders"]["item"]
+    while isinstance(item, list):
+        (item,) = item
+        depth += 1
+    assert item == "<list>"
+    assert depth < 100
+
+
+def test_a_long_chain_of_enum_members_renders_without_recursion_error() -> None:
+    """An enum member whose value is a member, a thousand times over, still renders."""
+    value: Any = "leaf"
+    for index in range(1100):
+        value = Enum(f"Link{index}", {"MEMBER": value}).MEMBER  # type: ignore[misc]
+
+    rendered = Invalid("bad", context={"value": value}).as_dict()
+    assert rendered["context"]["value"] == "leaf"
+
+
+def test_an_enum_member_that_is_its_own_value_renders_as_a_cycle() -> None:
+    """A member whose value leads back to itself ends in the cycle marker, not a hang."""
+
+    class _Loop(Enum):
+        MEMBER = "placeholder"
+
+    _Loop.MEMBER._value_ = _Loop.MEMBER
+
+    rendered = Invalid("bad", context={"value": _Loop.MEMBER}).as_dict()
+    assert rendered["context"]["value"] == "..."
+
+
+def test_moderately_nested_value_renders_in_full() -> None:
+    """A placeholder nested a few levels deep renders all the way down, as before."""
+    rendered = Invalid("bad", context={"value": _nested_list(5)}).as_dict()
+    assert rendered["context"]["value"] == [[[[[[]]]]]]
 
 
 _EXCLUSIVE = {Exclusive("a", "g"): int, Exclusive("b", "g"): int}
