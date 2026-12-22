@@ -1276,9 +1276,22 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
             # whose schema matches the items it drops.
             pending.append((node.schema, extra))
         else:
-            pending.extend((child, extra) for child in child_schemas(node))
+            pending.extend((child, extra) for child in _children(node))
 
     return frozenset(found)
+
+
+def _children(node: Any) -> tuple[Any, ...]:
+    """Return the schemas ``node`` wraps, or none when asking it raises.
+
+    The walk runs while a validation is failing, and a caller's object may
+    raise anything when it is asked for an attribute. The error on its way out
+    is the one the caller gets, so such a node counts as wrapping nothing.
+    """
+    try:
+        return child_schemas(node)
+    except Exception:  # noqa: BLE001 - a caller's object may raise anything
+        return ()
 
 
 def _translated_container(

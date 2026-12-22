@@ -372,9 +372,11 @@ you log yourself elsewhere. A missing required secret key keeps `required key no
 provided` (or the marker's own `msg`), since neither quotes a value. An error on a
 container that holds a secret key (a check across fields, say) keeps its own
 message, and `humanize_error` prints that container with `<redacted>` for the
-secret value. The `secret` flag rides on each redacted error
+secret value. The `secret` flag rides on each error under a secret key
 (`err.errors[0].secret`, and in `as_dict()`), so a consumer building its own output
-from the input data can redact the same values.
+from the input data can redact those values. An error on the container does not
+carry the flag: a consumer printing that container has to mask the secret in it
+itself.
 The [security guide](/project/security/) covers the threat model.
 
 ## Type and callable keys

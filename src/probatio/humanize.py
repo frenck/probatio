@@ -317,7 +317,12 @@ def humanize_error(
         masked = None
         if secret_keys:
             budget = [_MAX_MASKED_VALUES]
-            masked = _masked_repr(value, secret_keys, frozenset(), budget)
+            try:
+                masked = _masked_repr(value, secret_keys, frozenset(), budget)
+            except Exception:  # noqa: BLE001 - a caller's object may raise anything
+                # Reading a value means asking it what it is, and an object
+                # may refuse even that. Unread, it may hold the secret.
+                masked = _REDACTED
         offending = safe_repr(value) if masked is None else masked
         if len(offending) > max_sub_error_length:
             offending = offending[: max_sub_error_length - 3] + "..."

@@ -1048,3 +1048,50 @@ def test_key_secret_redacts_a_dataclass_field_message() -> None:
     for surface in _surfaces(error):
         assert LEAKED not in surface
     assert error.secret is True
+
+
+class _RefusesItsHook:
+    """A validator that raises when it is asked for its child schemas."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "__probatio_child_schemas__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        raise AttributeError(name)
+
+    def __call__(self, _value: Any) -> Any:
+        msg = "bad"
+        raise Invalid(msg)
+
+
+def test_secret_key_walk_survives_a_validator_refusing_its_hook() -> None:
+    """A validator raising on the child-schema hook still fails with its own error."""
+    schema = Schema(_RefusesItsHook())
+
+    with pytest.raises(MultipleInvalid, match="bad"):
+        schema({"password": "hunter2"})
+
+
+class _RefusesItsClass:
+    """A value that raises when it is asked what class it is."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "__class__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        return object.__getattribute__(self, name)
+
+
+def test_humanize_redacts_a_container_holding_a_value_it_cannot_read() -> None:
+    """A value that raises when classified redacts the container around it."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": "hunter2", "extra": _RefusesItsClass()}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. Got <redacted>"
+    )
