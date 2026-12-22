@@ -224,7 +224,7 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     """
     try:
         is_container = isinstance(value, Mapping | list | tuple)
-    except TypeError:
+    except Exception:  # noqa: BLE001 - a caller's metaclass may raise anything
         # Asking an abstract class hashes the value's type, which a metaclass
         # may refuse. There is then no telling what the value is.
         return _REDACTED

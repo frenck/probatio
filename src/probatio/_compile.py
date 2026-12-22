@@ -1310,7 +1310,7 @@ def _translated_container(
     for policy in policies:
         try:
             translated.append((container_from_annotation(node, policy), policy))
-        except SchemaError:
+        except Exception:  # noqa: BLE001, S112 - whatever the translation raises
             continue
 
     return translated
