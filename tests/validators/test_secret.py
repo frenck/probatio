@@ -1372,3 +1372,16 @@ def test_humanize_reads_a_secret_key_by_its_text_for_a_misspelling() -> None:
     assert humanize_error(data, rejected) == (
         "not a valid option, did you mean 'password'? at 'passwrd'. Got <redacted>"
     )
+
+
+def test_humanize_prints_the_value_under_a_rejected_key_without_a_hint() -> None:
+    """A rejected key close to no key of the schema gets no hint and keeps its value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"password": "hunter2", "user": "bob", "zzz": "plain"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option at 'zzz'. Got 'plain'"
+    )

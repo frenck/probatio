@@ -128,10 +128,16 @@ def _misspells_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool
     if not secret_keys or not isinstance(error, ExtraKeysInvalid):
         return False
 
+    # Asked first: most rejected keys have no hint, one past the hint limit
+    # among them, and then the secret keys need no reading at all.
+    candidates = error.candidates
+    if not candidates:
+        return False
+
     secret_names = {
         str.__str__(key) for key in secret_keys if issubclass(type(key), str)
     }
-    return any(candidate in secret_names for candidate in error.candidates)
+    return any(candidate in secret_names for candidate in candidates)
 
 
 def _masked_repr(
