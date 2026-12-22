@@ -289,6 +289,13 @@ def define_function(
 _INLINE_DEPTH_LIMIT = 10
 _INLINE_DEPTH: ContextVar[int] = ContextVar("_INLINE_DEPTH", default=0)
 
+# The widest ``int`` a numeric bound is written into generated source as. Python
+# refuses to convert an ``int`` of more than 4300 digits to text or back
+# (``sys.set_int_max_str_digits``), so ``repr`` of such a bound raises a
+# ``ValueError`` in the middle of generation. Far below that limit, and far above
+# any bound that is a real length or range; a wider one is bound by name instead.
+_MAX_LITERAL_BITS = 128
+
 # The containers a schema declaration nests its children in. A tuple of types, not
 # ``list | tuple | ...``: building that union on every visit costs more than the
 # rest of the visit put together.
@@ -488,14 +495,16 @@ def _emit_bound_check(
     ``repr``, so it is emitted as a constant and the comparison cannot raise.
 
     Anything else has no literal spelling: an infinity or NaN (``inf`` and ``nan``
-    are not names), or an ``int``/``float`` subclass such as an ``IntEnum`` member
-    (``<Level.LOW: 1>`` is not even valid syntax). Those are bound into the namespace
+    are not names), an ``int``/``float`` subclass such as an ``IntEnum`` member
+    (``<Level.LOW: 1>`` is not even valid syntax), or an ``int`` too long to write
+    out (see ``_MAX_LITERAL_BITS``). Those are bound into the namespace
     under ``name``, which keeps the comparison on the bound's own type, exactly as the
     interpreted validator compares it. A subclass may override that comparison and
     raise; the interpreted validator reports that as invalid, so the check bails on
     any exception rather than leak it.
     """
-    if type(bound) is int or (type(bound) is float and isfinite(bound)):
+    is_literal_int = type(bound) is int and bound.bit_length() <= _MAX_LITERAL_BITS
+    if is_literal_int or (type(bound) is float and isfinite(bound)):
         return [
             f"        if {fails.format(bound=repr(bound))}:",
             "            raise _Bail",

@@ -186,6 +186,10 @@ _BUILDERS = {
     "length_int_enum": lambda **k: Schema(
         {"x": Length(min=_Level.LOW, max=_Level.HIGH)}, **k
     ),
+    # A bound past Python's limit for writing an int out as text: its ``repr``
+    # raises, so it cannot be emitted as a constant.
+    "range_huge_int": lambda **k: Schema({"x": All(int, Range(max=10**5000))}, **k),
+    "length_huge_int": lambda **k: Schema({"x": Length(max=10**5000)}, **k),
     # A bound whose own comparison raises: the interpreted validator reports it as
     # invalid, so the compiled check must bail there rather than leak the TypeError.
     "range_refusing_bound": lambda **k: Schema({"x": Range(min=_RefusingInt(1))}, **k),
@@ -1055,6 +1059,24 @@ def test_auto_compiles_a_schema_once_it_is_hot() -> None:
         assert schema({"a": 0}) == {"a": 0}  # crosses the threshold
         assert _is_compiled(schema)
         assert schema({"a": 7}) == {"a": 7}  # now via the compiled validator
+    finally:
+        set_compile_policy(CompilePolicy.OFF)
+
+
+def test_auto_compiles_a_bound_too_long_to_write_out() -> None:
+    """Going hot under AUTO with a 5000-digit bound compiles and raises nothing.
+
+    ``repr`` of an int past 4300 digits raises ``ValueError``. The generator wrote
+    every int bound into the source, so the call that crossed the threshold raised
+    that error instead of returning the validated value.
+    """
+    set_compile_policy(CompilePolicy.AUTO)
+    try:
+        schema = Schema({"name": Length(max=10**5000)})
+        for _ in range(_AUTO_COMPILE_THRESHOLD):
+            assert schema({"name": "a"}) == {"name": "a"}
+
+        assert _is_compiled(schema)
     finally:
         set_compile_policy(CompilePolicy.OFF)
 
