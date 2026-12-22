@@ -1095,3 +1095,26 @@ def test_humanize_redacts_a_container_holding_a_value_it_cannot_read() -> None:
     assert humanize_error(data, caught.value) == (
         "length of value must be at least 3. Got <redacted>"
     )
+
+
+class _RefusesToBeRead(type):
+    """A metaclass that raises when its class is asked what class it is."""
+
+    def __getattribute__(cls, name: str) -> Any:
+        if name == "__class__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        return super().__getattribute__(name)
+
+
+class _Unreadable(metaclass=_RefusesToBeRead):
+    """A type the secret-key walk cannot ask for its type arguments."""
+
+
+def test_secret_key_walk_survives_a_type_refusing_to_be_read() -> None:
+    """A type raising when introspected still fails with the validation error."""
+    schema = Schema(_Unreadable)
+
+    with pytest.raises(MultipleInvalid, match="expected _Unreadable"):
+        schema("wrong type")

@@ -1237,61 +1237,76 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
             continue
         seen[met] = (node, extra)
 
-        # A parameterized container is translated to a schema only when its
-        # turn to compile comes, so the walk translates it the same way: that
-        # is where a dataclass or TypedDict among its arguments shows the keys
-        # its fields mark secret.
-        translated = _translated_container(node, extra)
-        if translated:
-            pending.extend(translated)
+        # The walk runs while a validation is failing, and a caller's object
+        # may raise anything when it is asked what it is. The error on its way
+        # out is the one the caller gets, so such a node counts as holding
+        # nothing.
+        try:
+            pending.extend(_held_by(node, extra, found))
+        except Exception:  # noqa: BLE001, S112 - a caller's object may raise anything
             continue
-
-        # Any other parameterized annotation is read for what it is made of:
-        # the type arguments, and for an ``Annotated`` the validators with them.
-        arguments = get_args(node)
-        if arguments:
-            pending.extend((argument, extra) for argument in arguments)
-            continue
-
-        if isinstance(node, type):
-            continue
-
-        if isinstance(node, _SCHEMA_CLS):
-            # A nested schema compiled under its own policy, not the one around it.
-            pending.append((node.schema, node.extra))
-        elif isinstance(node, dict):
-            for key, value in node.items():
-                names, is_secret = _unwrap_secret(key)
-                if is_secret:
-                    found.update(names)
-
-                # A key may be a schema of its own, matching the data's keys
-                # (``{All(Object({Secret("password"): str})): int}``).
-                pending.append((names[-1], extra))
-                pending.append((value, extra))
-        elif isinstance(node, (list, tuple, set, frozenset)):
-            pending.extend((item, extra) for item in node)
-        elif isinstance(node, Marker):
-            # A marker outside a mapping key: ``Remove`` as a sequence element,
-            # whose schema matches the items it drops.
-            pending.append((node.schema, extra))
-        else:
-            pending.extend((child, extra) for child in _children(node))
 
     return frozenset(found)
 
 
-def _children(node: Any) -> tuple[Any, ...]:
-    """Return the schemas ``node`` wraps, or none when asking it raises.
+def _held_by(
+    node: Any, extra: ExtraPolicy, found: set[Any]
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the nodes ``node`` holds, each with its policy, for ``secret_keys``.
 
-    The walk runs while a validation is failing, and a caller's object may
-    raise anything when it is asked for an attribute. The error on its way out
-    is the one the caller gets, so such a node counts as wrapping nothing.
+    The keys a mapping marks ``Secret`` are added to ``found`` on the way.
     """
-    try:
-        return child_schemas(node)
-    except Exception:  # noqa: BLE001 - a caller's object may raise anything
-        return ()
+    # A parameterized container is translated to a schema only when its
+    # turn to compile comes, so the walk translates it the same way: that
+    # is where a dataclass or TypedDict among its arguments shows the keys
+    # its fields mark secret.
+    translated = _translated_container(node, extra)
+    if translated:
+        return translated
+
+    # Any other parameterized annotation is read for what it is made of:
+    # the type arguments, and for an ``Annotated`` the validators with them.
+    arguments = get_args(node)
+    if arguments:
+        return [(argument, extra) for argument in arguments]
+
+    if isinstance(node, type):
+        return []
+
+    return _held_by_schema(node, extra, found)
+
+
+def _held_by_schema(
+    node: Any, extra: ExtraPolicy, found: set[Any]
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the nodes a schema node that is no annotation holds, as ``_held_by``."""
+    if isinstance(node, _SCHEMA_CLS):
+        # A nested schema compiled under its own policy, not the one around it.
+        return [(node.schema, node.extra)]
+
+    if isinstance(node, dict):
+        held = []
+        for key, value in node.items():
+            names, is_secret = _unwrap_secret(key)
+            if is_secret:
+                found.update(names)
+
+            # A key may be a schema of its own, matching the data's keys
+            # (``{All(Object({Secret("password"): str})): int}``).
+            held.append((names[-1], extra))
+            held.append((value, extra))
+
+        return held
+
+    if isinstance(node, (list, tuple, set, frozenset)):
+        return [(item, extra) for item in node]
+
+    if isinstance(node, Marker):
+        # A marker outside a mapping key: ``Remove`` as a sequence element,
+        # whose schema matches the items it drops.
+        return [(node.schema, extra)]
+
+    return [(child, extra) for child in child_schemas(node)]
 
 
 def _translated_container(
