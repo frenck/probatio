@@ -19,11 +19,15 @@ from probatio.codecs import _regex_safety
 from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
     _MAX_NULLABLE_DEPTH,
+    _NO_CHAIN,
     _Body,
     _body_charset,
+    _can_take,
+    _chain_group,
     _group_is_nullable,
     _leading_chars,
     _leading_run,
+    _PatternTooComplexError,
     _Reader,
     is_catastrophic,
 )
@@ -125,9 +129,9 @@ CATASTROPHIC = [
     "(a+|bc)a+",
     # Nesting past the analysis depth cap fails closed.
     "(" * 25 + "a+" + ")" * 25,
-    # The whole-pattern scan skips a lookaround, so a repeated one is scanned
-    # for the first time by the repeat-boundary check.
+    # A lookaround consumes nothing, but the engine backtracks through its body.
     "(?=(a+a+))+",
+    "x(?=a+a+$)",
     # A stray ")" takes the depth below zero; a "(" brings it back, and the
     # "|" inside that group then splits the top level.
     "a)(b|c+c+",
@@ -138,6 +142,139 @@ CATASTROPHIC = [
     # An escaped "]" ends the class for the atom reader, so the "(" after it
     # opens a group there, while the structural walk still sees one class.
     r"[\](](b+)+",
+    # An ambiguity behind an inner group, an optional part or a bounded repeat,
+    # which the shape checks read past.
+    "((a|a))+$",
+    "((a|a)b)+$",
+    "((a{1,30})){1,30}$",
+    "((a|ab)(c|bc))+$",
+    "(?:a(?:|b)(?:|b))+$",
+    "(a(?:a)?)+$",
+    "(ba?a?)+$",  # one iteration matches "ba" two ways
+    r"(\w+c)+$",  # an iteration ends where a longer one could go on
+    "((a|a)){5}",  # just past the few iterations a two-way body may take
+    # A zero-width assertion separates nothing.
+    r"(a+(?:\B))+$",
+    r"a+\Ba+$",
+    # Syntax ECMA-262 does not have and the analysis does not read is refused.
+    "(a+(?#x))+$",
+    "(?#x)a",
+    "(?x)(a+ )+$",
+    "(?x)(a| a)+$",
+    "(?ix:a)",
+    "(?-x:a)",
+    r"(\d)(?(1)a|b)",
+    r"^(?P<n>a)(?P=n)+a+(?P=n)+a+$",  # a named backreference hides a run
+    # Under (?i) "a" and "A" are one character to the engine.
+    "(?i)(a|A)+$",
+    "(?i:a+A+)$",
+    # Too many runs, each able to take the separator after it: n^k work.
+    r"\w+c\w+c\w+$",
+    r"\w+c\w+c\w+c\w+c\w+c\w+$",
+    ".*a.*a.*a.*a.*a.*a$",
+    r"^\w+c\w+c\w+c\w+$",  # an anchored start buys one run, not two
+    r"(\w+c)(\w+c)(\w+)$",  # the chain runs through group boundaries
+    r"(?=\w+c\w+c\w+$)",  # and through a lookaround's own body
+    # A backreference is read as any character, which overlaps every run.
+    r"(a)\1+a+",
+    # A body that is empty or matches nothing two ways, seen only once spelled out.
+    "((?=a))+",  # a lookaround consumes nothing, so the body is nullable
+    "((a?)?b)+",  # the outer and the inner group both skip the a
+    # A brace the atom reader takes as a quantifier hides groups from the
+    # whole-pattern scan; the repeated group is still judged on its own.
+    "x{(a+a+b)+}",
+    "x{" + "(" * (_MAX_GROUP_DEPTH + 1) + "a" + ")" * _MAX_GROUP_DEPTH + ")+}",
+    # Under (?i) the dotted capital I matches "i", though it lower-cases to two
+    # code points.
+    "(?i:(ib|\u0130b)+)$",
+    "(?iu:(ib|\u0130b)+)$",
+    "(?i)(\ufb05|\ufb06)+$",  # two ligatures that upper-case to the same "ST"
+    "(?i)(k|\u212a)+$",  # the Kelvin sign
+    # Under (?u:...) "\w" takes far more than the ASCII it is compiled as.
+    "(?u:(\\w|é)+)$",
+    "(?u:^(\\w)(\\1|é)+$)",
+    "(?u:a)",
+    # A one-character group that holds a negated class is still read.
+    r"^([^a]|b)(\1|c)+$",
+    # A character spelled by its number is that character.
+    r"(ab|\x61b)+$",
+    r"(ab|\u0061b)+$",
+    r"(ab|\U00000061b)+$",
+    r"(ab|\141b)+$",
+    r"(a\0|a\00)+$",
+    r"(?i)(ab|\u0041b)+$",
+    # An escape that is read as ANY takes its digits or its name along.
+    r"(a|\N{LATIN SMALL LETTER A})+$",
+    r"(a|\U99999999)+",
+    # A backreference to a one-character group is that character again.
+    r"^(a|b)(\1|a)+$",
+    r"(?i)^(a)(\1|A)+$",
+    r"^[(](a)\1+a+$",  # a parenthesis in a class opens no group
+    # Any other may repeat several characters, or none: a run of anything.
+    r"^(ab)((\1c|abc))+$",
+    r"^(a)(\1+)+$",
+    r"^(a\1)+$",  # a group that refers to itself
+    # An atomic group is Python syntax the analysis does not read.
+    "(a+(?>))+$",
+    "(?>a+)+$",
+    # Short repeats in a row multiply like one long repeat.
+    "((a|a)){4}" * 5 + "$",
+    # A run before a lookahead retries its body at every place it could stop.
+    r"^.*(?=\w+c\w+c\w+$)",
+    r"^(?:\w(?!\w+c\w+c\w+$))+$",  # and so does an unbounded group around it
+    r"^(?:x(?:\w(?!\w+c\w+c\w+$))?)+$",  # however deep in that group it sits
+    r"^.*c(?:\w(?!\w+c\w+$))+$",  # a run before the group counts as well
+    r"^(?:\w(?!\w+c\w+c\w+$)){1,5000}$",  # a bounded repeat retries as much
+    r"^(?:(?:(?:\w(?!\w+c\w+c\w+$)){4}){4}){4}$",  # also when short ones nest
+    r"^.*c(?:-(?:\w(?!\w+c\w+$))+)+$",  # the run before an outer group counts
+    r"^.*c(?:-(?:\w(?!\w+c\w+$))+){1,5000}$",
+    # A bound too large to spell out is a run like an unbounded one.
+    r"^\w{1,100000}(?=\w+c\w+c\w+$)",
+    r"\w{1,100000}c\w{1,100000}c\w{1,100000}$",
+    # A run that can match nothing does not end the chain before it.
+    r"\w+c\w+\s*c\w+$",
+    # A comment after a class, and after an escaped parenthesis, is a comment.
+    "[a](?#x)(a+)+$",
+    r"\((?#x)(a+)+$",
+    "[]](?#x)a",
+    "[^]](?#x)a",
+    # Few iterations do not excuse a body with many ways through it.
+    "(" + "(a|a)" * 20 + "){4}$",
+    "((a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)){4}$",
+    "((a|a)(a+)?){2}",  # nor one holding an unbounded repeat
+    "(" + "(" * _MAX_GROUP_DEPTH + "a|a" + ")" * _MAX_GROUP_DEPTH + "){2}",
+    "(?:a{0,1}a)+",
+    # A run goes on through another one it could take, and past what ends that.
+    r"\w+ca+b\w+ca+b\w+$",
+    r"\w+a{1,65}b\w+a{1,65}b\w+a{1,65}b\w+$",
+    # A group repeated past what can be spelled out is a run as well.
+    r"^(?:\w){1,100000}c(?:\w){1,100000}c(?:\w){1,100000}c(?:\w){1,100000}$",
+    r"^(?:\w\w){1,100000}c(?:\w\w){1,100000}c(?:\w\w){1,100000}c(?:\w\w){1,100000}$",
+    # Short bounded runs multiply the ways to split a chain.
+    r"^\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"^\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}-?\w{1,64}$",
+    "^" + r"\w?" * 30 + "$",
+    r"\w{1,64}c\w{1,64}c\w{1,64}$",  # a search gets fewer than an anchored match
+    r"[\D]+c[\D]+c[\D]+$",  # a class escape that is not read takes anything
+    r"[a-\d]+c\w+c\w+$",
+    # A negated class leaves out only the whitespace both dialects agree on.
+    "^([^\\s]\x85|\x85)+$",
+    "^([^\\s]\x1c|\x1c)+$",
+    # A run goes on through a repeated group it could take whole.
+    r"\w+c(?:a)+b\w+c(?:a)+b\w+$",
+    r"\w+c(?:(?:a|-)x?(?=a))+b\w+c\w+$",
+    "\\w+c" + "(?:" * _MAX_GROUP_DEPTH + "-" + ")" * _MAX_GROUP_DEPTH + "+b\\w+c\\w+$",
+    # The more long runs a chain holds, the fewer short ones it has room for.
+    r"^\w+c\w+c\w+c\w{1,4}$",
+    r"^\w+c\w+c\w{1,16}c\w{1,16}$",
+    r"^\w+c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"\w+c\w+c\w{1,4}$",
+    r"\w+c\w{1,32}c\w{1,32}$",
+    r"\w+c(?:-\w{1,64}){1,2}c(?:\w+)+c\w{1,64}c\w{1,64}$",
+    # A short bounded group is a short run as well.
+    "^" + r"(?:\w)?" * 30 + "$",
+    "^" + "c".join([r"(?:\w){1,64}"] * 6) + "$",
+    "^([^\\s]a|\x85a)+$",
 ]
 
 SAFE = [
@@ -169,7 +306,7 @@ SAFE = [
     r"https?://\w+",
     r"a+\d+",
     # Odd-but-parseable shapes the scanner must walk without tripping.
-    r"\bword",  # a zero-width escape, treated as matching anything
+    r"\bword",  # a zero-width escape, read as an anchor
     "x[abc",  # an unterminated class
     "(abc",  # an unterminated group
     "b\\",  # a trailing backslash
@@ -186,7 +323,7 @@ SAFE = [
     "(ab{1,3})+",  # the variable run of b is anchored by the leading a
     "(a{1,3}x)+",  # the variable run of a is closed by a mandatory x
     "(a{3})+",  # a fixed count is one length, so no ambiguous split
-    "(a{1,3}(b))+",  # a nested group in the body is left to the other checks
+    "(a{1,3}(b))+",  # the nested group is seen through, and its b closes the run
     "(a{x,y})+",  # a non-numeric brace is a literal, not a variable repeat
     "(a{1-2})+",  # a brace int() cannot read is no repeat
     "(a{.})+",  # nor is one that does not even look like a number
@@ -203,9 +340,111 @@ SAFE = [
     "(ba+)+",  # the mandatory disjoint lead opens each iteration
     r"(\w+\s)+$",  # words separated by mandatory whitespace
     "^([a-z]+[0-9]+)+$",  # two disjoint runs per iteration, seam still guarded
-    # The separated overlap X+cX+ is quadratic, not exponential, and it is the
-    # shape of the canonical email pattern; it deliberately passes.
+    # The separated overlap X+cX+ is polynomial, not exponential, and it is the
+    # shape of the canonical email pattern; two such runs pass, three when the
+    # pattern is anchored at the start.
     r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$",
+    r"\w+c\w+$",
+    r"^\S+@\S+\.\S+$",
+    r"^\w+c\w+c\w+$",
+    r"^[a-z0-9]+(?:[.-][a-z0-9]+)*\.[a-z]{2,}$",  # the group is one run, not two
+    # Near neighbors of the ambiguity bypasses that match each input one way.
+    "(a|b)+$",
+    "((a|b))+$",  # an inner group of disjoint alternatives
+    "((a|b)c)+$",
+    "(a(?:bc)?)+$",  # "a" ends an iteration, but "b" cannot start one
+    r"^\s*\w+\s*$",
+    r"^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$",
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12},?)+$",
+    r"^#(?:[0-9a-fA-F]{3}){1,2}$",
+    # Two ways through one iteration cost ways^n; a few iterations stay cheap.
+    r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}[0-9]+$",
+    "((a|a)){4}",
+    # A word boundary pins the split between two runs; (?i) alone is harmless.
+    r"^\w+\b.*$",
+    r"a+(\ba+)",  # and at the start of a group, too
+    "(?i)^(foo|bar)+$",
+    "(?i:a+)b+",
+    # A lookaround's body is scanned, and a clean one passes.
+    r"^(?=.*\d)(?=.*[a-z])(?=.*[A-Z]).{8,}$",
+    "((?=a)a)+",  # and one inside a repeated group consumes nothing
+    # A bound too large to spell out reads as unbounded; the b still closes it.
+    "(a{1,100}b)+",
+    # Inside a character class, and after a backslash, "(?#" is punctuation.
+    "^[(?#)]+$",
+    "^[(?x)]+$",
+    "^[](?#]+$",
+    "^[^](?(]+$",
+    r"^[\](?#]+$",
+    r"\(?#",
+    r"\(?P=n",
+    "[(?#",  # a class that never closes
+    # A backreference to a one-character group cannot span two branches.
+    r"(a)(b|\1)+$",
+    r"^(a)(\1b)+$",
+    r"""^(["'])[a-z]+\1$""",  # the matching quote
+    r"""^(?P<quote>["'])[a-z]+\1$""",
+    r"^(?:x)(\d)\1{3}$",
+    r"^(\w+)\s\1$",  # a repeated word
+    r"^\2(a)(b)$",  # a group that has not opened yet
+    r"^(a)\9$",  # one that does not exist
+    r"^(a\)(b)\1",  # and one that never closes
+    r"^(a)(b)\1\2\1$",  # each group is read once, however often it is named
+    r"(\1+a+",  # a group that names itself and never closes
+    # Nor is "(?i)" a flag there: the pattern keeps telling "a" from "A".
+    "[(?i)](a|A)+$",
+    r"\(?i)(a|A)+$",
+    # A zero upper bound is no copy at all.
+    "(?:a{0,0}a)+",
+    "(?:a{,0}a)+",
+    r"^(?:[01]?[0-9][0-9]?\.){3}[01]?[0-9][0-9]?$",  # the dotted quad
+    # Two of them (an address range) share the pattern's path budget and fit.
+    r"^(?:[01]?[0-9][0-9]?\.){3}[0-9]+-(?:[01]?[0-9][0-9]?\.){3}[0-9]+$",
+    "((a|a)){4}" * 4 + "$",  # as do a few short two-way repeats
+    # A lookahead with nothing before it, or a run that cannot enter it.
+    r"^(?=\w+c\w+c\w+$)",
+    r"^\s*(?=\w+c\w+c\w+$)",
+    r"^\w+(?=-\w+c\w+c\w+$)",  # or one that must first pass a separator
+    # A lookahead in an unbounded group may hold the runs that still fit.
+    r"^(?:(?!--)[a-z0-9-])+$",
+    r"^(?:(?!.*bad)\w)+$",
+    r"^(?:\w(?!\w+c\w+$))+$",
+    r"^(?:(?!--)[a-z0-9-]){1,63}$",  # also in a bounded repeat
+    r"^(?:[a-z](?![a-z]*--)){2}$",
+    r"(?a:\w+)$",  # the ASCII flag is what the decoder compiles with anyway
+    # Under (?i) a character whose upper case is several stays apart from them.
+    "(?i)(\u00df|s)+",
+    "(?i)(\ufb00|f)+",
+    "(?i)[^\u00df]+\u00df+$",
+    # Short bounded runs chain no further than their bounds.
+    r"^\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"\w{1,16}c\w{1,16}c\w{1,16}$",
+    r"^\+?\d{1,3}[- ]?\d{1,4}[- ]?\d{1,4}[- ]?\d{1,9}$",
+    r"^\d?\d?\d?\d?$",
+    "^a?b?c?d?e?f?g?h?i?j?k?l?m?n?o?p?q?r?s?t?u?v?w?x?y?z?$",
+    r"^[a-z0-9]{1,63}(?:\.[a-z0-9]{1,63})*$",
+    # A numbered character that differs from its neighbour stays distinct.
+    r"(ab|\x62b)+$",
+    r"^\x41+$",
+    r"^[\x41-\x5a]+\n$",
+    r"\w+\s*-\w+$",  # a run that can vanish, then a separator neither takes
+    # A run pinned between separators it cannot take adds nothing to the chain.
+    r"[\w.]+\.[a-z]+\.\w+$",
+    r"\w+ca+b\w+$",
+    # A class reads the escapes in it, so the ``@`` of an email pins the split.
+    r"[\w.-]+@[\w-]+\.[a-z]{2,}$",
+    r"[^\s@]+@[^\s@]+\.[^\s@]+$",
+    r"[\d\-]+x[\d\-]+x[\d\-]+x\d+$",
+    "^([^\\s]\xa0|\xa0)+$",  # whitespace to both dialects, so the class leaves it out
+    # A separator a run cannot take inside a repeated group ends the run there.
+    r"\w+c\w+(?:-\w+)+c\w+$",
+    r"^\w+(?:-\w+)+c\w+c\w+$",
+    r"\w+c\w+(?:(?:-)\w)+c\w+$",  # also when the separator sits in a group of its own
+    # A chain at its limit of long runs still has room for one optional atom.
+    r".*foo.*bar.?$",
+    r"^\w+c\w+c\w{1,4}c\w{1,4}$",
+    r"\w+c\w{1,4}c\w{1,4}$",
 ]
 
 
@@ -366,6 +605,82 @@ def test_detector_refuses_patterns_too_costly_to_read() -> None:
     assert peak < 32_000_000
 
 
+@pytest.mark.parametrize("lead", ["", "x"])
+def test_detector_charges_the_ambiguity_search_before_it_stores(lead: str) -> None:
+    """A body with thousands of optional atoms is refused without queueing their pairs."""
+    pattern = "(" + lead + "a?" * 2000 + "z){5}"
+
+    tracemalloc.start()
+    try:
+        assert is_catastrophic(pattern) is True
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    # Four million state pairs took close to half a gigabyte.
+    assert peak < 64_000_000
+
+
+def _few_paths(pattern: str) -> bool:
+    """Whether the outermost repeated group gets the few-iterations allowance."""
+    reader = _regex_safety._Reader(pattern)
+    body, _, repeat = list(reader.repeated_groups())[-1]
+
+    return _regex_safety._few_paths(body, repeat) is not None
+
+
+@pytest.mark.parametrize(
+    ("pattern", "few"),
+    [
+        ("(ab){4}", True),
+        ("(ab){5}", False),  # past the few iterations
+        ("(ab)+", False),
+        ("(a?b?){4}", True),  # four ways, four times over: at the cap
+        ("(a?b?c?){4}", False),
+        (r"(^a\b(?=x)b$){2}", True),  # anchors and a lookaround add no way
+        ("(a{64}b{0,3}){2}", True),  # one way per copy: only the count is open
+        ("(a+b){2}", False),  # an unbounded repeat has no count to bound
+        ("(" + "|".join("ab" for _ in range(300)) + "){2}", False),
+        ("(a(?:b|b){9}){2}", False),  # two ways a copy, nine copies
+        ("(a(?:b|b){2}){2}", True),
+        ("(" + "(?:" * _MAX_GROUP_DEPTH + "a" + ")" * _MAX_GROUP_DEPTH + "){2}", False),
+    ],
+)
+def test_few_iterations_allowance_counts_the_ways_through_one(
+    pattern: str, *, few: bool
+) -> None:
+    """The allowance for a short repeat holds only while its paths stay few."""
+    assert _few_paths(pattern) is few
+
+
+def test_detector_reads_unclosed_character_names_in_linear_time() -> None:
+    """A long run of named escapes that never close is not searched to the end each time."""
+    pattern = r"\N{" * 100_000
+
+    start = time.perf_counter()
+    is_catastrophic(pattern)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_detector_reads_a_captured_group_of_negated_classes_once() -> None:
+    """A capture of many negated classes that is not one character wide reads fast."""
+    alternatives = ["[^a]"] * 20_000 + ["[^a]b"]
+    pattern = "^(" + "|".join(alternatives) + r")\1$"
+
+    start = time.perf_counter()
+    is_catastrophic(pattern)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_detector_reads_a_long_run_of_flags_once() -> None:
+    """A long run of flag letters that never closes is read in linear time."""
+    pattern = "[(?" + "i" * 200_000 + "!]"
+
+    start = time.perf_counter()
+    assert is_catastrophic(pattern) is False
+    assert time.perf_counter() - start < 2.0
+
+
 def test_detector_reads_deep_nesting_without_recursion() -> None:
     """A hundred thousand open groups are refused fast, not with a RecursionError."""
     start = time.perf_counter()
@@ -386,6 +701,48 @@ def test_detector_indexes_long_patterns() -> None:
     padding = "x" * 1000
     assert is_catastrophic(padding + "[ab]+[ab]+") is True
     assert is_catastrophic(padding + "[ab") is False
+
+
+@pytest.mark.parametrize(
+    ("quantifier", "low", "high"),
+    [
+        ("", 1, 1),
+        ("*", 0, None),
+        ("+", 1, None),
+        ("?", 0, 1),
+        ("{3}", 3, 3),
+        ("{0}", 0, 0),
+        ("{1,3}", 1, 3),
+        ("{,3}", 0, 3),
+        ("{2,}", 2, None),
+        ("{x}", 1, 1),  # a brace int() cannot read repeats nothing
+    ],
+)
+def test_quantifier_reads_its_bounds(
+    quantifier: str, low: int, high: int | None
+) -> None:
+    """A quantifier carries the fewest and most copies the ambiguity search spells out."""
+    repeat = _body("a" + quantifier)[0][0].repeat
+
+    assert (repeat.low, repeat.high) == (low, high)
+
+
+def test_detector_caps_run_exposure_over_many_distinct_runs() -> None:
+    """Thousands of distinct ``x*`` runs are judged fast, not one growing set per atom."""
+    pattern = "".join(chr(0x100 + index) + "*" for index in range(4000))
+
+    start = time.perf_counter()
+    assert is_catastrophic(pattern) is True  # the capped exposure overlaps all
+    assert time.perf_counter() - start < 1.0
+
+
+def test_detector_refuses_patterns_too_costly_to_spell_out() -> None:
+    """A tower of bounded repeats past the search budget is refused fast."""
+    pattern = "(" * 18 + "ab" + "){2}" * 18
+
+    start = time.perf_counter()
+    assert is_catastrophic(pattern) is True
+    assert time.perf_counter() - start < 2.0
 
 
 @pytest.mark.parametrize(
@@ -410,6 +767,31 @@ def test_from_json_schema_rejects_catastrophic_pattern() -> None:
     """An untrusted schema with a catastrophic pattern is refused at decode time."""
     with pytest.raises(SchemaError, match="catastrophic"):
         p.from_json_schema({"type": "string", "pattern": "(a+)+$"})
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?#x)a",
+        "(?x)a b",
+        "(?i-x:a)",
+        r"(a)?(?(1)b|c)",
+        "(?P<n>a)(?P=n)",
+        "(?>a)",
+        r"(?u:\w)",
+    ],
+)
+def test_from_json_schema_refuses_syntax_the_guard_does_not_read(pattern: str) -> None:
+    """Python-only syntax that hides what the pattern matches is refused at decode."""
+    with pytest.raises(SchemaError, match="catastrophic"):
+        p.from_json_schema({"type": "string", "pattern": pattern})
+
+
+def test_from_json_schema_still_reads_an_ignore_case_flag() -> None:
+    """``(?i)`` stays decodable, read with both cases folded together."""
+    schema = p.from_json_schema({"type": "string", "pattern": "(?i)^[a-z]+$"})
+
+    assert schema("AbC") == "AbC"
 
 
 def test_from_json_schema_accepts_a_safe_pattern() -> None:
@@ -669,6 +1051,23 @@ def test_exposure_helpers_fail_closed_past_the_depth_cap() -> None:
     assert _leading_run(_body("a+")[0], _MAX_GROUP_DEPTH) is None
     assert _leading_chars(_body("a"), _MAX_GROUP_DEPTH) is None
     assert _body_charset(_body("a"), _MAX_GROUP_DEPTH) is None
+
+
+def test_a_run_is_assumed_to_take_a_body_past_the_depth_cap() -> None:
+    """Past the depth cap a run counts as going on through a group, not as ended."""
+    body = _Reader("-").body(0, 1)
+
+    assert _can_take(body, frozenset("a"), 0) is False
+    assert _can_take(body, frozenset("a"), _MAX_GROUP_DEPTH) is True
+
+
+def test_chain_walk_refuses_past_the_depth_cap() -> None:
+    """The separated-runs walk refuses a group past its cap instead of guessing."""
+    # The whole-pattern scan fails closed at the same depth first, so only a
+    # direct call reaches this guard; it keeps the walk sound on its own.
+    group = _body("(a+)")[0][0]
+    with pytest.raises(_PatternTooComplexError):
+        _chain_group(group, _NO_CHAIN, _MAX_GROUP_DEPTH)
 
 
 def test_group_nullability_assumes_nullable_past_the_depth_cap() -> None:
