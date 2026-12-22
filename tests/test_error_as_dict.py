@@ -32,6 +32,7 @@ from probatio import (
     Required,
     Schema,
     Secret,
+    Unordered,
     Url,
 )
 from probatio import (
@@ -351,6 +352,36 @@ def test_shared_container_is_not_a_cycle() -> None:
     shared = [1, 2]
     rendered = Invalid("bad", context={"pair": [shared, shared]}).as_dict()
     assert rendered["context"]["pair"] == [[1, 2], [1, 2]]
+
+
+def _nested_list(depth: int) -> list[Any]:
+    """Return an empty list wrapped in ``depth`` more single-item lists."""
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_deeply_nested_offending_value_renders_without_recursion_error() -> None:
+    """A placeholder nested past the depth cap ends in a type name, not a RecursionError."""
+    (error,) = _errors(
+        Schema({"a": Unordered([int, int])}), {"a": [_nested_list(1500), 1]}
+    )
+    rendered = _roundtrip(error.as_dict())
+
+    depth = 0
+    item = rendered["placeholders"]["item"]
+    while isinstance(item, list):
+        (item,) = item
+        depth += 1
+    assert item == "<list>"
+    assert depth < 100
+
+
+def test_moderately_nested_value_renders_in_full() -> None:
+    """A placeholder nested a few levels deep renders all the way down, as before."""
+    rendered = Invalid("bad", context={"value": _nested_list(5)}).as_dict()
+    assert rendered["context"]["value"] == [[[[[[]]]]]]
 
 
 _EXCLUSIVE = {Exclusive("a", "g"): int, Exclusive("b", "g"): int}

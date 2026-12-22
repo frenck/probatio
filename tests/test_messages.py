@@ -196,7 +196,10 @@ _HUGE_HEX = hex(_HUGE)
 @pytest.mark.parametrize(
     ("schema", "data", "shown"),
     [
-        pytest.param(Schema(Unique()), [_HUGE, _HUGE], f"[{_HUGE_HEX}]", id="list"),
+        # The duplicate quotes the input, so its hex is capped like a path segment.
+        pytest.param(
+            Schema(Unique()), [_HUGE, _HUGE], f"[{_HUGE_HEX[:100]}", id="list"
+        ),
         pytest.param(Schema(Range(max=_HUGE)), _HUGE * 10, _HUGE_HEX, id="bound"),
         pytest.param(Schema({int: str}), {_HUGE: 1}, f"[{_HUGE_HEX[:100]}", id="path"),
     ],
@@ -425,5 +428,5 @@ def test_a_repr_placeholder_too_long_to_print_renders_in_hex() -> None:
 def test_a_long_list_placeholder_with_a_huge_integer_is_capped_and_safe() -> None:
     """A capped list placeholder writes a too-long integer in hex."""
     rendered = render("contains_duplicate_items", {"items": [_HUGE, *range(50)]})
-    assert rendered.startswith(f"contains duplicate items: [{_HUGE_HEX}, 0, 1")
+    assert rendered.startswith(f"contains duplicate items: [{_HUGE_HEX[:497]}..., 0, 1")
     assert rendered.endswith("(11 more not shown)")

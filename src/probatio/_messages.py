@@ -161,6 +161,12 @@ CATALOG: dict[str, str] = {
 _MAX_LISTED_VALUES = 40
 
 
+# How much of one value quoted from the input a message shows, the same cap a
+# rendered path segment has. Far longer than any real value, so normal output is
+# untouched, but a multi-megabyte string cannot become a multi-megabyte message.
+_MAX_QUOTED_LENGTH = 500
+
+
 # How deep ``safe_repr`` rebuilds nested containers before it gives up on one.
 # Each level costs a Python call frame (and a ``repr`` of what is below it), so
 # an input nested thousands deep would otherwise hit the recursion limit.
@@ -215,6 +221,18 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
     return f"<{type(value).__name__}>"
 
 
+def capped_repr(value: Any) -> str:
+    """Return ``safe_repr(value)``, cut to ``_MAX_QUOTED_LENGTH`` characters."""
+    return _capped(safe_repr(value))
+
+
+def _capped(text: str) -> str:
+    """Truncate text quoted from the input to ``_MAX_QUOTED_LENGTH`` characters."""
+    if len(text) > _MAX_QUOTED_LENGTH:
+        return text[: _MAX_QUOTED_LENGTH - 3] + "..."
+    return text
+
+
 def safe_str(value: Any) -> str:
     """Return ``str(value)``, falling back like ``safe_repr`` when it refuses."""
     try:
@@ -249,9 +267,45 @@ class _Rendered:
 def _display(value: Any) -> Any:
     """Cap a long list placeholder for rendering; short values pass unchanged."""
     if isinstance(value, list) and len(value) > _MAX_LISTED_VALUES:
-        shown = ", ".join(safe_repr(item) for item in value[:_MAX_LISTED_VALUES])
+        shown = ", ".join(capped_repr(item) for item in value[:_MAX_LISTED_VALUES])
         return f"[{shown}, ...] ({len(value) - _MAX_LISTED_VALUES} more not shown)"
     return value
+
+
+def _display_input(value: Any) -> Any:
+    """Render a placeholder that quotes the input itself, escaped and capped.
+
+    A list renders like ``str(list)`` does, each item through ``capped_repr``.
+    Anything else renders like ``str(value)``, which keeps an ordinary string
+    bare (``item 0 (abc)``), with the characters that are not printable escaped
+    the way ``repr`` writes them, so a newline, an ``ESC``, or a bidi override in
+    the input cannot reshape the message or the log line it lands in.
+    """
+    if isinstance(value, list):
+        if len(value) > _MAX_LISTED_VALUES:
+            return _display(value)
+        return "[" + ", ".join(capped_repr(item) for item in value) + "]"
+
+    # Capped before escaping too, so a huge input is not walked character by
+    # character; escaping only ever lengthens the text.
+    text = _capped(safe_str(value))
+    if not text.isprintable():
+        text = _capped(
+            "".join(
+                character if character.isprintable() else repr(character)[1:-1]
+                for character in text
+            )
+        )
+    return text
+
+
+# The placeholder in each message that quotes a piece of the input itself, which
+# is untrusted, and so renders through ``_display_input``. The structured
+# ``placeholders`` on the error keep the raw value.
+_INPUT_PLACEHOLDERS: dict[str, str] = {
+    "contains_duplicate_items": "items",
+    "element_not_valid": "item",
+}
 
 
 def plain_strings(values: Iterable[Any]) -> list[Any]:
@@ -290,7 +344,11 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     if not placeholders:
         return template
 
-    shown = {name: _display(value) for name, value in placeholders.items()}
+    quoted = _INPUT_PLACEHOLDERS.get(key)
+    shown = {
+        name: _display_input(value) if name == quoted else _display(value)
+        for name, value in placeholders.items()
+    }
     try:
         return template.format(**shown)
     except Exception:  # noqa: BLE001 - a caller's __str__ or __repr__ may raise anything

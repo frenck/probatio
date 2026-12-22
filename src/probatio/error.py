@@ -31,7 +31,7 @@ from difflib import get_close_matches
 from enum import Enum
 from typing import Any, cast
 
-from probatio._messages import render, safe_repr
+from probatio._messages import _MAX_REBUILT_DEPTH, render, safe_repr
 
 # A single rendered path segment is capped at this length, so an error string
 # cannot be blown up by a huge attacker-controlled mapping key. Far longer than
@@ -273,7 +273,8 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
 
     ``ancestors`` holds the ids of the containers being converted around this
     value, so a container found inside itself renders as a marker instead of
-    recursing forever.
+    recursing forever, and one nested past ``_MAX_REBUILT_DEPTH`` renders as its
+    type's name instead of recursing that deep.
     """
     value_type = type(value)
     if value is None or value_type is str or value_type is bool:
@@ -298,6 +299,11 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
 
     if id(value) in ancestors:
         return _JSON_RECURSION_MARKER
+    if len(ancestors) >= _MAX_REBUILT_DEPTH:
+        # Each level is a call frame, so a value nested deep enough would end in
+        # a ``RecursionError``; past the depth ``safe_repr`` rebuilds to, the
+        # container reads as its type's name, as it does there.
+        return f"<{value_type.__name__}>"
     ancestors = ancestors | {id(value)}
 
     if isinstance(value, Mapping):

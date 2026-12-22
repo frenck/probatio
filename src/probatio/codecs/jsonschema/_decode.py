@@ -446,20 +446,35 @@ def _reject_unsupported(node: dict[str, Any]) -> None:
         raise SchemaError(message)
 
 
-def _needs_json_equality(value: Any) -> bool:
+def _needs_json_equality(value: Any, keyword: str) -> bool:
     """Whether Python ``==`` could conflate the value with a boolean or number.
 
     Only booleans and numbers (anywhere in the value) are ambiguous; strings,
     null, and containers of them compare identically under both models, so those
     keep the plain validators and their round-trip shape.
+
+    The value is document data under ``keyword``, nested as deep as the document
+    likes, so the walk is iterative and refuses data nested deeper than a schema
+    may be: the checks built from it compare and print it recursively.
     """
-    if isinstance(value, bool | int | float):
-        return True
-    if isinstance(value, list):
-        return any(_needs_json_equality(item) for item in value)
-    if isinstance(value, dict):
-        return any(_needs_json_equality(item) for item in value.values())
-    return False
+    needs = False
+    pending: list[tuple[Any, int]] = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, bool | int | float):
+            needs = True
+        elif isinstance(item, list | dict):
+            if depth > _MAX_SCHEMA_DEPTH:
+                message = (
+                    f"JSON Schema '{keyword}' value nests deeper than "
+                    f"{_MAX_SCHEMA_DEPTH} levels; refusing to decode it"
+                )
+                raise SchemaError(message)
+
+            members = item.values() if isinstance(item, dict) else item
+            pending.extend((member, depth + 1) for member in members)
+
+    return needs
 
 
 def _from_const(value: Any) -> Any:
@@ -474,7 +489,7 @@ def _from_const(value: Any) -> Any:
     schema is also the "no facet" sentinel, so returned here it would read as an
     absent subschema (``additionalProperties: {"const": null}`` closed the object).
     """
-    if _needs_json_equality(value):
+    if _needs_json_equality(value, "const"):
         return _JsonConst(value)
     if isinstance(value, list | dict):
         return Equal(value)
@@ -493,7 +508,7 @@ def _from_enum(values: Any) -> Any:
     if not isinstance(values, list):
         message = f"JSON Schema 'enum' must be an array, got {type(values).__name__}"
         raise SchemaError(message)
-    if any(_needs_json_equality(value) for value in values):
+    if _needs_json_equality(values, "enum"):
         return _JsonEnum(list(values))
     return In(list(values))
 

@@ -482,6 +482,36 @@ def test_from_json_schema_rejects_a_deep_contains_chain() -> None:
         p.from_json_schema(node)
 
 
+def _nested_list(depth: int, leaf: object) -> object:
+    """Wrap ``leaf`` in ``depth`` single-item lists."""
+    value = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("leaf", ["x", 1])
+def test_from_json_schema_rejects_a_deep_literal(keyword: str, leaf: object) -> None:
+    """A const or enum value nested past the depth cap is refused, not a RecursionError."""
+    value = _nested_list(700, leaf)
+    document = {keyword: value if keyword == "const" else [value]}
+
+    with pytest.raises(SchemaError, match=f"'{keyword}' value nests deeper"):
+        p.from_json_schema(document)
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_accepts_a_shallow_nested_literal(keyword: str) -> None:
+    """A const or enum value nested a few levels deep still decodes and matches."""
+    value = _nested_list(5, 1)
+    schema = p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+    assert schema(value) == value
+    with pytest.raises(p.MultipleInvalid):
+        schema(_nested_list(5, True))
+
+
 @pytest.mark.parametrize("element", [["x"], {"a": 1}])
 def test_from_json_schema_rejects_unhashable_required(element: object) -> None:
     """A non-string 'required' entry is refused with a clean SchemaError, not a TypeError."""
