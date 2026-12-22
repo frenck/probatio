@@ -291,6 +291,24 @@ def _humanized(schema: Schema, data: Any) -> str:
             "length of value must be at least 1. Got [{'password': <redacted>}]",
             id="in a removed sequence element",
         ),
+        pytest.param(
+            All(
+                list[Annotated[dict, Schema({Secret("password"): str})]], Length(min=2)
+            ),
+            [{"password": LEAKED}],
+            "length of value must be at least 2. Got [{'password': <redacted>}]",
+            id="in the arguments of a parameterized container",
+        ),
+        pytest.param(
+            All(
+                dict[str, list[Annotated[dict, {Secret("password"): str}]]],
+                Length(min=2),
+            ),
+            {"accounts": [{"password": LEAKED}]},
+            "length of value must be at least 2. "
+            "Got {'accounts': [{'password': <redacted>}]}",
+            id="in a parameterized container inside another",
+        ),
     ],
 )
 @pytest.mark.parametrize("compile", [False, True])
@@ -322,6 +340,28 @@ def test_secret_is_masked_under_a_collection_inside_a_collection(
 
     assert LEAKED not in message
     assert "{'password': <redacted>}" in message
+
+
+class _CollidingKey:
+    """A key that hashes like ``"password"`` and refuses to be compared."""
+
+    def __hash__(self) -> int:
+        return hash("password")
+
+    def __eq__(self, other: object) -> bool:
+        message = "no comparing"
+        raise RuntimeError(message)
+
+
+def test_secret_masking_redacts_a_mapping_whose_key_refuses_to_compare() -> None:
+    """A key whose comparison raises gets its whole mapping redacted, not an error."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": LEAKED, "extra": {_CollidingKey(): 1}}
+
+    message = _humanized(schema, data)
+
+    assert LEAKED not in message
+    assert "Got {'password': <redacted>, 'extra': <redacted>}" in message
 
 
 def test_secret_is_masked_in_a_container_once_generated() -> None:

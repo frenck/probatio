@@ -47,6 +47,28 @@ def _nested_getitem(data: Any, path: list[Any]) -> Any:
     return data
 
 
+def _marked_items(
+    value: Mapping[Any, Any], secret_keys: frozenset[Any]
+) -> list[tuple[Any, Any, bool]] | None:
+    """Return a mapping's items, each with whether its key is a secret one.
+
+    A plain dict is read through its own method, as ``safe_repr`` does; any other
+    mapping only has its own ``items`` to offer. Asking whether a key is secret
+    runs that key's ``__hash__`` and ``__eq__``. When any of it raises there is
+    no telling which values are secret, and the answer is ``None``: the caller
+    shows none of the mapping.
+    """
+    try:
+        if isinstance(value, dict):
+            items = list(dict.items(value))
+        else:
+            items = list(value.items())
+
+        return [(key, item, key in secret_keys) for key, item in items]
+    except Exception:  # noqa: BLE001 - a caller's items() or key may raise anything
+        return None
+
+
 def _masked_repr(  # noqa: PLR0911 - one return per value shape
     value: Any, secret_keys: frozenset[Any], _inside: frozenset[int] = frozenset()
 ) -> str | None:
@@ -69,27 +91,20 @@ def _masked_repr(  # noqa: PLR0911 - one return per value shape
 
     inside = _inside | {id(value)}
     if isinstance(value, Mapping):
-        # A plain dict is read through its own method, as ``safe_repr`` does; any
-        # other mapping only has its own ``items`` to offer, and if that refuses,
-        # nothing in it can be shown safely.
-        try:
-            if isinstance(value, dict):
-                items = list(dict.items(value))
-            else:
-                items = list(value.items())
-        except Exception:  # noqa: BLE001 - a caller's items() may raise anything
+        items = _marked_items(value, secret_keys)
+        if items is None:
             return _REDACTED
 
         masked = [
-            _REDACTED if key in secret_keys else _masked_repr(item, secret_keys, inside)
-            for key, item in items
+            _REDACTED if is_secret else _masked_repr(item, secret_keys, inside)
+            for _, item, is_secret in items
         ]
         if all(text is None for text in masked):
             return None
 
         pairs = (
             f"{safe_repr(key)}: {safe_repr(item) if text is None else text}"
-            for (key, item), text in zip(items, masked, strict=True)
+            for (key, item, _), text in zip(items, masked, strict=True)
         )
         return "{" + ", ".join(pairs) + "}"
 

@@ -1216,18 +1216,30 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
     that container. It reads these keys to mask their values in it, so a secret
     key counts under every name the input may spell it with, its aliases
     included. The walk follows mappings, collections, nested ``Schema``
-    instances, a marker used as a sequence element (``Remove``), and the children
-    any wrapper exposes through ``child_schemas``. Iterative, with a seen set,
-    like ``_holds_nested_schema``.
+    instances, a marker used as a sequence element (``Remove``), the arguments
+    of a parameterized annotation (``list[Annotated[dict, account]]``), and the
+    children any wrapper exposes through ``child_schemas``. Iterative, with a
+    seen set, like ``_holds_nested_schema``.
     """
     found: set[Any] = set()
     pending = [declaration]
     seen: set[int] = set()
     while pending:
         node = pending.pop()
-        if isinstance(node, type) or id(node) in seen:
+        if id(node) in seen:
             continue
         seen.add(id(node))
+
+        # A parameterized annotation is translated to a schema only when its
+        # turn to compile comes, so the walk reads what it is made of instead:
+        # the type arguments, and for an ``Annotated`` the validators with them.
+        arguments = get_args(node)
+        if arguments:
+            pending.extend(arguments)
+            continue
+
+        if isinstance(node, type):
+            continue
 
         if isinstance(node, _SCHEMA_CLS):
             pending.append(node.schema)

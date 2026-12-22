@@ -214,7 +214,9 @@ stays as written. When `humanize_error` prints that container as the offending
 value, it shows `<redacted>` for the value of every key the schema marks `Secret`,
 at any depth. It matches by key, across the whole schema: a plain key that shares
 its name with a secret key elsewhere in the same schema is masked in that printout
-too. The `secret` flag stays off for such an error, since the error itself quotes
+too. The keys are read from the schema's `schema` attribute on the first failed
+validation, so a subclass that replaces that attribute after the schema is built
+loses the masking with it. The `secret` flag stays off for such an error, since the error itself quotes
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.
 
