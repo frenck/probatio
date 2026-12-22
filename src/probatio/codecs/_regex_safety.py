@@ -1319,14 +1319,20 @@ def _too_many_separated_runs(sequence: _Sequence) -> bool:
     return _chain(sequence, _NO_CHAIN, 0).longest > limit
 
 
-def _chain(sequence: _Sequence, chain: _Chain, depth: int) -> _Chain:
-    """Follow ``chain`` through one alternative; return it past the end."""
+def _chain(
+    sequence: _Sequence, chain: _Chain, depth: int, *, repeated: bool = False
+) -> _Chain:
+    """Follow ``chain`` through one alternative; return it past the end.
+
+    ``repeated`` says the alternative sits inside an unbounded group, which a
+    lookaround in it needs to know (see ``_chain_group``).
+    """
     for item in sequence:
         if isinstance(item, _Anchor):
             continue
 
         if isinstance(item, _Group):
-            chain = _chain_group(item, chain, depth)
+            chain = _chain_group(item, chain, depth, repeated=repeated)
             continue
 
         if item.repeat.unbounded:
@@ -1348,7 +1354,9 @@ def _extend_chain(chain: _Chain, chars: _CharSet) -> _Chain:
     return _Chain(runs, chars, max(chain.longest, runs))
 
 
-def _chain_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
+def _chain_group(
+    group: _Group, chain: _Chain, depth: int, *, repeated: bool = False
+) -> _Chain:
     """Follow ``chain`` through a group; a group that can vanish lets it pass."""
     if depth + 1 >= _MAX_GROUP_DEPTH:
         raise _PatternTooComplexError  # Too nested to follow: fail closed.
@@ -1357,18 +1365,24 @@ def _chain_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
         # The engine runs the body wherever the lookaround is tried, so it
         # holds chains of its own, while the runs around it see through it.
         # A run before it retries the body at every place it could stop, so
-        # the body's runs chain onto that one (``.*(?=\w+c\w+$)``).
+        # the body's runs chain onto that one (``.*(?=\w+c\w+$)``). So does
+        # an unbounded group around it, once per iteration: that group is a
+        # run of its own, over whatever its iterations take.
+        entering = _Chain(max(chain.runs, 1), None, 0) if repeated else chain
         longest = chain.longest
         for sequence in group.body:
-            entering = chain._replace(longest=longest)
-            longest = _chain(sequence, entering, depth + 1).longest
+            entering = entering._replace(longest=longest)
+            longest = _chain(sequence, entering, depth + 1, repeated=repeated).longest
         return chain._replace(longest=longest)
 
     if group.repeat.unbounded:
         passed = _chain_repeated_group(group, chain, depth)
     else:
         passed = _merge_chains(
-            [_chain(sequence, chain, depth + 1) for sequence in group.body]
+            [
+                _chain(sequence, chain, depth + 1, repeated=repeated)
+                for sequence in group.body
+            ]
         )
 
     if group.repeat.allows_zero:
@@ -1389,7 +1403,7 @@ def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
     """
     fresh = _NO_CHAIN._replace(longest=chain.longest)
     inner = _merge_chains(
-        [_chain(sequence, fresh, depth + 1) for sequence in group.body]
+        [_chain(sequence, fresh, depth + 1, repeated=True) for sequence in group.body]
     )
     leading = _leading_chars(group.body, depth + 1)
     runs = chain.runs + 1 if _run_overlaps(chain.chars, leading) else 1

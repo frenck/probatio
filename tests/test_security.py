@@ -212,6 +212,8 @@ CATASTROPHIC = [
     "((a|a)){4}" * 5 + "$",
     # A run before a lookahead retries its body at every place it could stop.
     r"^.*(?=\w+c\w+c\w+$)",
+    r"^(?:\w(?!\w+c\w+c\w+$))+$",  # and so does an unbounded group around it
+    r"^(?:x(?:\w(?!\w+c\w+c\w+$))?)+$",  # however deep in that group it sits
     # A run that can match nothing does not end the chain before it.
     r"\w+c\w+\s*c\w+$",
     # A comment after a class, and after an escaped parenthesis, is a comment.
@@ -355,6 +357,11 @@ SAFE = [
     # A lookahead with nothing before it, or a run that cannot enter it.
     r"^(?=\w+c\w+c\w+$)",
     r"^\s*(?=\w+c\w+c\w+$)",
+    r"^\w+(?=-\w+c\w+c\w+$)",  # or one that must first pass a separator
+    # A lookahead in an unbounded group may hold the runs that still fit.
+    r"^(?:(?!--)[a-z0-9-])+$",
+    r"^(?:(?!.*bad)\w)+$",
+    r"^(?:\w(?!\w+c\w+$))+$",
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
