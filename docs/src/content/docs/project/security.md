@@ -208,6 +208,16 @@ sibling field's value still renders. Each redacted error also carries a `secret`
 flag (on the error and in `as_dict()`), so a consumer building its own output from
 the input data can redact the same values.
 
+An error on a container that holds a secret key (a check across fields in an
+`All`, a `Length` on the parent mapping) is not under that key, so its message
+stays as written. When `humanize_error` prints that container as the offending
+value, it shows `<redacted>` for the value of every key the schema marks `Secret`,
+at any depth. It matches by key, across the whole schema: a plain key that shares
+its name with a secret key elsewhere in the same schema is masked in that printout
+too. The `secret` flag stays off for such an error, since the error itself quotes
+nothing; a consumer printing the container from the input data needs to mask it
+on its own.
+
 The threat model is deliberately narrow: `Secret` covers validation error output,
 the place a schema library controls. It does not reach values you log yourself
 elsewhere, and it does not encrypt or mask data at rest. The validated value

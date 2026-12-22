@@ -1207,6 +1207,55 @@ def _holds_nested_schema(declaration: Any) -> bool:
     return False
 
 
+def secret_keys(declaration: Any) -> frozenset[Any]:
+    """Return every mapping key a declaration marks ``Secret``, at any depth.
+
+    An error the mapping engine raises under a secret key is scrubbed there, but
+    an error on a container that holds one (a cross-field check in an ``All``, a
+    ``Length`` on the parent) carries no such mark, and ``humanize_error`` prints
+    that container. It reads these keys to mask their values in it. The walk
+    follows mappings, collections, nested ``Schema`` instances, and the children
+    any wrapper exposes through ``child_schemas``. Iterative, with a seen set,
+    like ``_holds_nested_schema``.
+    """
+    found: set[Any] = set()
+    pending = [declaration]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, type) or id(node) in seen:
+            continue
+        seen.add(id(node))
+
+        if isinstance(node, _SCHEMA_CLS):
+            pending.append(node.schema)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                bare_key, is_secret = _unwrap_secret(key)
+                if is_secret:
+                    found.add(bare_key)
+                pending.append(value)
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            pending.extend(node)
+        else:
+            pending.extend(child_schemas(node))
+
+    return frozenset(found)
+
+
+def _unwrap_secret(key: Any) -> tuple[Any, bool]:
+    """Walk a key's marker chain down to the bare key, noting any ``Secret`` layer.
+
+    Not ``resolve_key``: the declaration compiled already, so its chains are
+    valid, and this walk has no use for the other facets.
+    """
+    is_secret = False
+    while isinstance(key, Marker):
+        is_secret = is_secret or isinstance(key, Secret)
+        key = key.schema
+    return key, is_secret
+
+
 def _called_as_schema(engine: CompiledSchema) -> CompiledSchema:
     """Return a call to ``engine`` that raises what ``Schema.__call__`` raises.
 

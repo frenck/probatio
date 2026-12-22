@@ -8,9 +8,10 @@ match voluptuous, because downstream code imports and relies on both.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from probatio._messages import safe_repr
+from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
 from probatio.error import Error, Invalid, MultipleInvalid
 from probatio.markers import VirtualPathComponent
 
@@ -46,6 +47,70 @@ def _nested_getitem(data: Any, path: list[Any]) -> Any:
     return data
 
 
+def _masked_repr(  # noqa: PLR0911 - one return per value shape
+    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int] = frozenset()
+) -> str | None:
+    """Render a container with the values under ``secret_keys`` as ``<redacted>``.
+
+    Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
+    caller renders it with ``safe_repr`` exactly as before. Only mappings, lists,
+    and tuples are entered, the shapes a schema's data takes. Like ``safe_repr``,
+    a container holding itself reads ``...`` and one nested past
+    ``_MAX_REBUILT_DEPTH`` reads as its type's name. Neither is handed back to
+    ``safe_repr``: a cycle leads back to the container holding the secret, and
+    past the cap there is no telling whether one is down there.
+    """
+    if not isinstance(value, Mapping | list | tuple):
+        return None
+    if id(value) in _inside:
+        return "..."
+    if len(_inside) >= _MAX_REBUILT_DEPTH:
+        return f"<{type(value).__name__}>"
+
+    inside = _inside | {id(value)}
+    if isinstance(value, Mapping):
+        # A plain dict is read through its own method, as ``safe_repr`` does; any
+        # other mapping only has its own ``items`` to offer, and if that refuses,
+        # nothing in it can be shown safely.
+        try:
+            if isinstance(value, dict):
+                items = list(dict.items(value))
+            else:
+                items = list(value.items())
+        except Exception:  # noqa: BLE001 - a caller's items() may raise anything
+            return _REDACTED
+
+        masked = [
+            _REDACTED if key in secret_keys else _masked_repr(item, secret_keys, inside)
+            for key, item in items
+        ]
+        if all(text is None for text in masked):
+            return None
+
+        pairs = (
+            f"{safe_repr(key)}: {safe_repr(item) if text is None else text}"
+            for (key, item), text in zip(items, masked, strict=True)
+        )
+        return "{" + ", ".join(pairs) + "}"
+
+    if isinstance(value, list):
+        elements = list(list.__iter__(value))
+    else:
+        elements = list(tuple.__iter__(value))
+
+    masked = [_masked_repr(item, secret_keys, inside) for item in elements]
+    if all(text is None for text in masked):
+        return None
+
+    rendered = [
+        safe_repr(item) if text is None else text
+        for item, text in zip(elements, masked, strict=True)
+    ]
+    if isinstance(value, list):
+        return "[" + ", ".join(rendered) + "]"
+    return "(" + ", ".join(rendered) + ("," if len(rendered) == 1 else "") + ")"
+
+
 def humanize_error(
     data: Any,
     validation_error: Invalid,
@@ -75,7 +140,13 @@ def humanize_error(
         # is read from ``data`` here, so it is left unread and redacted instead.
         offending = _REDACTED
     else:
-        offending = safe_repr(_nested_getitem(data, validation_error.path))
+        value = _nested_getitem(data, validation_error.path)
+        # An error on a container that holds a secret key (a cross-field check,
+        # a length on the parent) is not itself secret, but printing the
+        # container would print the secret with it.
+        secret_keys = validation_error._secret_keys  # noqa: SLF001
+        masked = _masked_repr(value, secret_keys) if secret_keys else None
+        offending = safe_repr(value) if masked is None else masked
         if len(offending) > max_sub_error_length:
             offending = offending[: max_sub_error_length - 3] + "..."
 

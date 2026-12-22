@@ -39,6 +39,7 @@ from probatio._compile import (
     VOLUPTUOUS_HOOK_WARNING,
     CompileCtx,
     compile_node,
+    secret_keys,
 )
 from probatio._compile_policy import CompilePolicy, get_compile_policy
 from probatio._engine import (
@@ -393,6 +394,9 @@ class Schema(_GenericToCheckers[ResultT_co]):
     # The interpreted engine, parked here only while the schema is ARMED; absent
     # from the instance dict in every other state, which is how ARMED is told apart.
     _interpreted: CompiledSchema
+    # The keys a ``Secret`` marks anywhere in the declaration, found on the first
+    # failed validation (``None`` until then); see ``_mark_secret_keys``.
+    _secret_keys: frozenset[Any] | None = None
 
     def __class_getitem__(cls, item: Any) -> GenericAlias:
         """Subscribe at runtime the way ``list[int]`` does, with no ``Generic`` base.
@@ -601,9 +605,11 @@ class Schema(_GenericToCheckers[ResultT_co]):
 
         try:
             return self._compiled(data)  # type: ignore[no-any-return]
-        except MultipleInvalid:
+        except MultipleInvalid as exc:
+            self._mark_secret_keys(exc)
             raise
         except Invalid as exc:
+            self._mark_secret_keys(exc)
             error = exc
         # Raised outside the except block so the single error is reported on its
         # own, not chained as "during handling of the above exception".
@@ -890,6 +896,28 @@ class Schema(_GenericToCheckers[ResultT_co]):
 
         return generated if generated is not None else interpreted
 
+    def _mark_secret_keys(self, error: Invalid) -> None:
+        """Stamp this schema's ``Secret`` keys on the errors of a failed validation.
+
+        An error raised on a container that holds a secret key (a cross-field
+        check in an ``All``, say) is not under that key, so the mapping engine
+        does not scrub it, and ``humanize_error`` prints the container. The
+        stamped keys tell it which values in there to mask. They are found on the
+        first failure, not at build time, so a schema that never fails never
+        walks its declaration for them.
+        """
+        keys = self._secret_keys
+        if keys is None:
+            keys = self._secret_keys = secret_keys(self.schema)
+        if not keys:
+            return
+
+        errors = error.errors if isinstance(error, MultipleInvalid) else [error]
+        for each in errors:
+            # A schema nested in this one stamped its own keys already; this
+            # walk found those too, so the union only ever adds.
+            each._secret_keys = keys | each._secret_keys  # noqa: SLF001
+
     def _call_with_context(self, data: Any, context: Any) -> Any:
         """Set the call context, then validate through the common path.
 
@@ -913,9 +941,11 @@ class Schema(_GenericToCheckers[ResultT_co]):
         token = _ACTIVE_ROOT.set(self)
         try:
             return self._compiled(data)
-        except MultipleInvalid:
+        except MultipleInvalid as exc:
+            self._mark_secret_keys(exc)
             raise
         except Invalid as exc:
+            self._mark_secret_keys(exc)
             error = exc
         finally:
             _ACTIVE_ROOT.reset(token)
