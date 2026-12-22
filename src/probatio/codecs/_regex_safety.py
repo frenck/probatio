@@ -12,23 +12,32 @@ group that can match the same input more than one way:
 - nested quantifiers: ``(a+)+``, ``(a*)*``;
 - a nullable body or alternative: ``(a?)+``, ``(a|a?)+``;
 - overlapping alternatives where one is a prefix of another: ``(a|aa)+``;
-- a variable-length run of one character: ``(a{1,3})+``, ``([a-z]{1,5})+``.
+- a variable-length run of one character: ``(a{1,3})+``, ``([a-z]{1,5})+``;
+- the same, hidden behind an inner group, an optional part or a bounded
+  repeat: ``((a|a))+``, ``(a(?:a)?)+``, ``((a{1,30})){1,30}``. A small
+  automaton of the body catches these (see ``_matches_two_ways``).
 
 The other family is two adjacent unbounded quantifiers on atoms whose character
 sets overlap, where the engine can split the input between them many ways:
 
 - ``a+a+``, ``\d+\d+``, ``.*.*``, ``[a-z]+[a-z]*``;
 - the same pair seen through anything transparent between the runs: a group
-  boundary (``(a+)a+``, ``(?:a+a+)``), an optional atom (``a+b?a+``), or a
-  zero-matching run (``a*b*a*``).
+  boundary (``(a+)a+``, ``(?:a+a+)``), an optional atom (``a+b?a+``), a
+  zero-matching run (``a*b*a*``), or a zero-width assertion (``a+\Ba+``).
 
 Disjoint adjacent quantifiers (``\w+\s+``, ``\d+\D+``) do not backtrack and are
 left alone. So is a repeated group whose iterations cannot merge because a
 mandatory disjoint atom guards the seam: ``(?:[._-][a-z0-9]+)*`` (the slug
 idiom) and ``(a+b)+`` are linear and pass. The *separated* overlap ``X+cX+``
-with ``c`` in ``X`` also passes: it is quadratic rather than exponential, and it
-is the shape of the canonical email pattern; refusing it would push users to
-disable the guard entirely.
+with ``c`` in ``X`` also passes: it is polynomial rather than exponential, and
+it is the shape of the canonical email pattern; refusing it would push users to
+disable the guard entirely. Each further run the separators cannot pin raises
+the degree, though, so a chain of them is capped (``_MAX_SEPARATED_RUNS``).
+
+Syntax ECMA-262 does not have and that would change how the rest reads (an
+inline comment, a conditional, the verbose flag) is refused outright. Python
+compiles it, but no JSON Schema consumer elsewhere would. ``(?i)`` stays: the
+pattern is read with both cases of every letter.
 
 The pattern is read once into a small tree: a body is a tuple of alternatives,
 an alternative a tuple of items (an anchor, an atom with its character set, or
@@ -94,6 +103,45 @@ _LOOKAROUND_PREFIXES = ("?=", "?!", "?<=", "?<!")
 # Up to this length a pattern is searched directly; past it the positions of a
 # searched character are indexed once, so repeated searches stay logarithmic.
 _DIRECT_SEARCH_LIMIT = 512
+
+# How many alternating runs one path may hold, each separated from the last
+# only by atoms it could have taken itself (``X+cX+``, ``.*a.*a``). Each such
+# run lets the engine try every split point, so k runs cost n^k, and a search
+# that is not anchored at the start adds one more factor. On 800 characters
+# ``\w+c\w+$`` (two runs, searched) and ``^\S+@\S+\.\S+$`` (three, anchored)
+# take some 0.1s and grow with the cube; one more run takes seconds. So two
+# runs pass, three when the alternative starts with ``^``.
+_MAX_SEPARATED_RUNS = 2
+
+# A bounded repeat inside a repeated group is spelled out copy by copy for the
+# ambiguity search, up to this many copies: enough for the common shapes (a
+# hostname label's ``{0,61}``, a SHA-256's ``{64}``). A larger bound reads as
+# unbounded, which only adds matches, so it errs toward refusing.
+_MAX_SPELLED_REPEAT = 64
+
+# A body that matches one string two ways costs ways^n over n iterations. A
+# repeat bounded to this many stays small (a two-way body gives 16 paths), and
+# the common dotted-quad ``(?:[01]?[0-9][0-9]?\.){3}`` is exactly that shape;
+# at twenty iterations the same body takes 80ms, doubling each time.
+_FEW_ITERATIONS = 4
+
+# The ambiguity search walks pairs of states, quadratic in a group's size, so
+# it runs on a budget proportional to the pattern; past it the pattern is
+# refused (fail closed), like one too costly to read.
+_STEPS_PER_CHAR = 64
+_MIN_STEP_BUDGET = 1 << 16
+
+# Python syntax ECMA-262 does not have, and that changes how the rest of the
+# pattern reads: an inline comment ``(?#...)``, a conditional ``(?(1)a|b)``,
+# and the verbose flag (``(?x)``, ``(?ix:...)``), which turns whitespace and
+# ``#`` into nothing. Read naively, each looks like a mandatory atom between
+# two runs (``(a+(?#x))+``); refusing them is simpler than reading them, and no
+# JSON Schema consumer outside Python could compile them anyway. The leading
+# run of backslash pairs keeps an escaped ``\(`` from matching.
+_UNREAD_SYNTAX = re.compile(r"(?<!\\)(?:\\\\)*\(\?(?:#|\(|[aiLmsux-]*x)")
+
+# A flag group that names ``i``, global or scoped: the pattern ignores case.
+_IGNORE_CASE_FLAG = re.compile(r"\(\?[aiLmsux-]*i[aiLmsux-]*[:)]")
 
 # Anything ``int()`` could read: a cheap filter that turns away a brace body
 # like ``{x{y{z}`` before any slicing, so a pattern built from thousands of
@@ -161,7 +209,11 @@ def _union(left: _CharSet, right: _CharSet) -> _CharSet:
         return None
     if isinstance(right, tuple | str):
         return None
-    return left | right
+
+    # Capped like a class, so a pattern of thousands of distinct ``x*`` atoms
+    # cannot make every step copy an ever larger exposure.
+    union = left | right
+    return union if len(union) < _MAX_CLASS_SIZE else None
 
 
 def _run_overlaps(exposure: _CharSet, chars: _CharSet) -> bool:
@@ -240,15 +292,23 @@ class _Quantifier(NamedTuple):
     unbounded: bool  # no upper bound (``*``, ``+``, ``{2,}``)
     repeats: bool  # can repeat two or more times (``+``, ``{2}``, ``{1,3}``)
     variable: bool  # spans more than one count (``?``, ``{1,3}``, not ``{3}``)
+    low: int = 1  # the fewest copies
+    high: int | None = 1  # the most copies, ``None`` when unbounded
 
 
 # A quantifier that changes nothing: what an item without one carries, and
 # what a brace that never closes (``a{``) reads as.
 _INERT = _Quantifier(allows_zero=False, unbounded=False, repeats=False, variable=False)
 _SYMBOL_QUANTIFIERS = {
-    "*": _Quantifier(allows_zero=True, unbounded=True, repeats=True, variable=True),
-    "+": _Quantifier(allows_zero=False, unbounded=True, repeats=True, variable=True),
-    "?": _Quantifier(allows_zero=True, unbounded=False, repeats=False, variable=True),
+    "*": _Quantifier(
+        allows_zero=True, unbounded=True, repeats=True, variable=True, low=0, high=None
+    ),
+    "+": _Quantifier(
+        allows_zero=False, unbounded=True, repeats=True, variable=True, high=None
+    ),
+    "?": _Quantifier(
+        allows_zero=True, unbounded=False, repeats=False, variable=True, low=0
+    ),
 }
 _QUANTIFIER_LEADS = frozenset("*+?{")
 
@@ -257,12 +317,24 @@ _ATOM_SYNTAX = frozenset("\\[.")
 
 
 class _Anchor(NamedTuple):
-    """A zero-width ``^`` or ``$``: transparent to every run."""
+    r"""A zero-width ``^``, ``$`` or escape like ``\b``: transparent to every run."""
 
     char: str
 
 
 _ANCHORS = {"^": _Anchor("^"), "$": _Anchor("$")}
+
+# The escapes that assert rather than consume. Read as characters, they would
+# look like a mandatory atom that breaks a run, so ``(a+\B)+`` would pass.
+# ``\A`` and ``\Z`` are Python spellings, but Python compiles them all the same.
+_ZERO_WIDTH_ESCAPES = {
+    escaped: _Anchor("\\" + escaped) for escaped in ("b", "B", "A", "Z")
+}
+
+# A word boundary holds at one place in a run of word characters (its end), so
+# between two runs it pins the split as a mandatory atom would: ``^\w+\b.*$``
+# is linear. ``\B`` holds everywhere inside such a run, so it pins nothing.
+_WORD_BOUNDARY = _ZERO_WIDTH_ESCAPES["b"]
 
 
 class _Atom(NamedTuple):
@@ -289,6 +361,11 @@ class _Group(NamedTuple):
     def body(self) -> _Body:
         """The group's alternatives."""
         return self.reader.body(self.start, self.end)
+
+
+def _copies(count: int | None) -> int:
+    """Return how many copies a brace bound asks for; one when it reads as none."""
+    return count if count is not None and count > 0 else 1
 
 
 _Item = _Anchor | _Atom | _Group
@@ -326,6 +403,11 @@ class _Reader:
         self._classes: dict[str, _CharSet] = {}
         self._expansion_left = _MAX_EXPANDED_CHARS
         self._items_left = max(_ITEMS_PER_CHAR * len(pattern), _MIN_ITEM_BUDGET)
+        self._steps_left = max(_STEPS_PER_CHAR * len(pattern), _MIN_STEP_BUDGET)
+        # Under ``(?i)`` an ``a`` and an ``A`` are one character to the engine,
+        # so ``(?i)(a|A)+`` is as ambiguous as ``(a|a)+``. Any flag group that
+        # names ``i`` folds the whole pattern: wider sets are conservative.
+        self._ignore_case = _IGNORE_CASE_FLAG.search(pattern) is not None
 
     def _find(self, char: str, start: int, end: int) -> int:
         """Return the first ``char`` in ``[start, end)``, or ``-1``.
@@ -365,6 +447,12 @@ class _Reader:
                 sequences.append(sequence)
             body = self._bodies[key] = tuple(sequences)
         return body
+
+    def spend(self) -> None:
+        """Charge the ambiguity search a step; past its budget the pattern is refused."""
+        self._steps_left -= 1
+        if self._steps_left < 0:
+            raise _PatternTooComplexError
 
     def forget(self) -> None:
         """Drop the parsed bodies, which hold groups pointing back at this reader."""
@@ -498,13 +586,20 @@ class _Reader:
                 items.append(group)
                 continue
 
+            if char == "\\" and index + 1 < end:
+                anchor = _ZERO_WIDTH_ESCAPES.get(pattern[index + 1])
+                if anchor is not None:
+                    items.append(anchor)
+                    index += 2
+                    continue
+
             if char in _ATOM_SYNTAX:
                 chars, index = self._atom(index, end)
             else:
                 # A plain literal, by far the most common atom, read inline.
                 chars = literals.get(char)
                 if chars is None:
-                    chars = literals[char] = frozenset(char)
+                    chars = literals[char] = self._cased(frozenset(char))
                 index += 1
 
             if index < end and pattern[index] in _QUANTIFIER_LEADS:
@@ -530,8 +625,9 @@ class _Reader:
     def _atom(self, index: int, end: int) -> tuple[_CharSet, int]:  # noqa: PLR0911
         r"""Read the escape, class or ``.`` at ``index``; return its set and the next index.
 
-        ``None`` (ANY) stands for an atom this heuristic does not analyze (``\b``,
-        ``\A``, an unknown escape), which is conservative: ANY overlaps everything.
+        ``None`` (ANY) stands for an atom this heuristic does not analyze (a
+        backreference, an unknown escape), which is conservative: ANY overlaps
+        everything. The zero-width escapes never get here (see ``_sequence``).
         A class ends at its first ``]``, escaped or not; a class holding a
         backslash is ANY anyway, and the rest of it reads as literal atoms.
         """
@@ -547,7 +643,8 @@ class _Reader:
                 return _NEGATED_ESCAPE_SETS[escaped], index + 2
             if escaped.isalnum():
                 return None, index + 2
-            return frozenset({escaped}), index + 2  # An escaped literal like \. or \+.
+            # An escaped literal like \. or \+.
+            return self._cased(frozenset({escaped})), index + 2
 
         if char == "[":
             close = self._find("]", index + 1, end)
@@ -565,8 +662,25 @@ class _Reader:
         chars = _class_set(body) if self._expansion_left > 0 else None
         if chars is not None:
             self._expansion_left -= len(chars[1] if isinstance(chars, tuple) else chars)
-        self._classes[body] = chars
+        chars = self._classes[body] = self._cased(chars)
         return chars
+
+    def _cased(self, chars: _CharSet) -> _CharSet:
+        """Widen a positive set by the other case of each member, under ``(?i)``.
+
+        A negated set is left as it is: under ``(?i)`` it would leave out the
+        other case too, so as written it matches more, which is conservative.
+        """
+        if not self._ignore_case or not isinstance(chars, frozenset):
+            return chars
+
+        cased = {
+            other
+            for char in chars
+            for other in (char.lower(), char.upper())
+            if len(other) == 1
+        }
+        return chars | cased
 
     def _quantifier(self, index: int, end: int) -> tuple[_Quantifier | None, int]:
         """Read the quantifier at ``index`` (with any lazy or possessive suffix).
@@ -606,11 +720,15 @@ class _Reader:
         first_comma = self._find(",", start, end)
         if first_comma == -1:
             count = self._int(start, end)
+            allows_zero = self._is_zero(start, end)
+            copies = 0 if allows_zero else _copies(count)
             return _Quantifier(
-                allows_zero=self._is_zero(start, end),
+                allows_zero=allows_zero,
                 unbounded=False,
                 repeats=count is not None and count >= _MIN_DANGEROUS_REPEAT,
                 variable=False,
+                low=copies,
+                high=copies,
             )
 
         second_comma = self._find(",", first_comma + 1, end)
@@ -618,13 +736,18 @@ class _Reader:
         lower = self._int(start, first_comma) if first_comma > start else 0
         upper = self._int(first_comma + 1, upper_end)
         open_ended = first_comma + 1 == upper_end
+        allows_zero = self._is_zero(start, first_comma)
+        low = 0 if allows_zero else _copies(lower)
         return _Quantifier(
-            allows_zero=self._is_zero(start, first_comma),
+            allows_zero=allows_zero,
             unbounded=first_comma == end - 1,
             repeats=open_ended
             or (upper is not None and upper >= _MIN_DANGEROUS_REPEAT),
             variable=open_ended
             or (upper is not None and lower is not None and upper > lower),
+            low=low,
+            # An upper bound that reads as no number repeats nothing, as above.
+            high=None if open_ended else max(low, _copies(upper)),
         )
 
     def _int(self, start: int, end: int) -> int | None:
@@ -658,8 +781,8 @@ class _Reader:
         close = self._find("}", opened, len(self.pattern))
         return close != -1 and self._find(",", opened + 1, close) == close - 1
 
-    def repeated_groups(self) -> Iterator[tuple[_Body, bool]]:
-        """Yield every group quantified to repeat, with whether it holds a repeat.
+    def repeated_groups(self) -> Iterator[tuple[_Body, bool, _Quantifier]]:
+        """Yield every group quantified to repeat, whether it holds a repeat, and how.
 
         This walks the pattern's structure (not the atoms), matching each ``)``
         to its ``(``. A group "holds a repeat" when its body has an unbounded
@@ -690,11 +813,12 @@ class _Reader:
                 else:
                     opened, holds_repeat = index, False
 
-                quantifier, _ = self._quantifier(index + 1, length)
-                repeats = quantifier is not None and quantifier.repeats
+                read, _ = self._quantifier(index + 1, length)
+                quantifier = read or _INERT
+                repeats = quantifier.repeats
                 if repeats:
                     body_start = self._strip_modifier(opened + 1, index)
-                    yield self.body(body_start, index), holds_repeat
+                    yield self.body(body_start, index), holds_repeat, quantifier
                 if stack:
                     stack[-1][1] = stack[-1][1] or repeats or holds_repeat
             elif stack and not stack[-1][1]:
@@ -713,10 +837,15 @@ class _Reader:
 def is_catastrophic(pattern: str) -> bool:
     """Return whether ``pattern`` has a known catastrophic-backtracking shape.
 
-    Two families: an unbounded quantifier on an ambiguous group (nesting, a
-    nullable body, or overlapping alternatives), and two adjacent unbounded
-    quantifiers on overlapping character sets.
+    Two families: a repeated group that can match the same input more than one
+    way (nesting, a nullable body, overlapping alternatives), and unbounded
+    quantifiers on overlapping character sets, adjacent or chained past the
+    separators they could take themselves. Syntax the analysis does not read
+    (``(?#...)``, ``(?(1)...)``, ``(?x)``) is refused outright.
     """
+    if _UNREAD_SYNTAX.search(pattern):
+        return True
+
     reader = _Reader(pattern)
     try:
         return _check(reader)
@@ -731,7 +860,11 @@ def is_catastrophic(pattern: str) -> bool:
 def _check(reader: _Reader) -> bool:
     """Run both families of checks over a pattern's tree."""
     pattern = reader.pattern
-    if any(_scan(sequence, 0)[0] for sequence in reader.body(0, len(pattern))):
+    alternatives = reader.body(0, len(pattern))
+    if any(_scan(sequence, 0)[0] for sequence in alternatives):
+        return True
+
+    if any(_too_many_separated_runs(sequence) for sequence in alternatives):
         return True
 
     # A repeat of 2+ (``+``, ``*``, ``{2,}``, ``{2}``, ``{,3}`` ...) drives
@@ -739,9 +872,17 @@ def _check(reader: _Reader) -> bool:
     # exponential as ``+``, so it counts too. A repeat inside the body only
     # blows up when a run can span the iteration seam (``(a+)+``); a mandatory
     # disjoint lead-in (``(?:[._-][a-z0-9]+)*``) keeps every seam unambiguous.
+    # The quick shape checks go first; the ambiguity search, which sees
+    # through inner groups, optional parts and bounded repeats, runs last.
     return any(
-        _is_ambiguous(body) or (holds_repeat and _repeat_boundary_merges(body))
-        for body, holds_repeat in reader.repeated_groups()
+        _is_ambiguous(body)
+        or (holds_repeat and _repeat_boundary_merges(body))
+        or _matches_two_ways(
+            reader,
+            body,
+            few_iterations=repeat.high is not None and repeat.high <= _FEW_ITERATIONS,
+        )
+        for body, holds_repeat, repeat in reader.repeated_groups()
     )
 
 
@@ -765,7 +906,11 @@ def _scan(sequence: _Sequence, depth: int) -> tuple[bool, _CharSet]:
             continue
 
         if isinstance(item, _Anchor):
-            continue  # Zero-width anchors are transparent to a run.
+            # Zero-width anchors are transparent to a run, but a word
+            # boundary pins it (see ``_WORD_BOUNDARY``).
+            if item == _WORD_BOUNDARY:
+                exposure = _NO_RUN
+            continue
 
         repeat = item.repeat
         if repeat.unbounded:
@@ -777,12 +922,12 @@ def _scan(sequence: _Sequence, depth: int) -> tuple[bool, _CharSet]:
                 _union(exposure, item.chars) if repeat.allows_zero else item.chars
             )
         elif not repeat.allows_zero:
-            # A mandatory atom breaks the run, even one drawn from the same
-            # set: ``X+cX+`` with ``c`` in ``X`` is quadratic, not exponential,
+            # A mandatory atom breaks adjacency, even one drawn from the same
+            # set: ``X+cX+`` with ``c`` in ``X`` is polynomial, not exponential,
             # and it is the shape of the canonical email pattern
-            # (``[\w.-]+\.[a-z]{2,}``). Refusing that would push users to turn
-            # the guard off, so the separated form is deliberately left alone.
-            # An optional atom, by contrast, is transparent.
+            # (``[\w.-]+\.[a-z]{2,}``). How many such runs may chain is
+            # ``_too_many_separated_runs``'s call, not this one. An optional
+            # atom, by contrast, is transparent.
             exposure = _NO_RUN
 
     return False, exposure
@@ -794,11 +939,14 @@ def _scan_group(group: _Group, exposure: _CharSet, depth: int) -> tuple[bool, _C
     The body is scanned for internal overlaps, then the group is treated as
     one item whose leading and trailing runs meet the surrounding runs.
     """
-    if group.lookaround:
-        return False, exposure  # It consumes nothing, so it is transparent.
-
     if depth + 1 >= _MAX_GROUP_DEPTH:
         return True, None  # Too nested to analyze: fail closed.
+
+    if group.lookaround:
+        # It consumes nothing, so it is transparent to the runs around it, but
+        # the engine still backtracks through its body: ``(?=a+a+$)``.
+        caught = any(_scan(sequence, depth + 1)[0] for sequence in group.body)
+        return caught, exposure
 
     trailing: _CharSet = _NO_RUN
     for sequence in group.body:
@@ -856,6 +1004,110 @@ def _plain_group_outcome(
     return False, exposure if transparent else _NO_RUN
 
 
+class _Chain(NamedTuple):
+    """Overlapping unbounded runs on one path, separated only by shared atoms."""
+
+    runs: int  # runs in the chain that reaches this point
+    chars: _CharSet  # what the last of them takes; ``_NO_RUN`` when none
+    longest: int  # the longest chain met anywhere so far, lookarounds included
+
+
+_NO_CHAIN = _Chain(0, _NO_RUN, 0)
+
+
+def _too_many_separated_runs(sequence: _Sequence) -> bool:
+    r"""Whether one alternative chains more overlapping runs than is affordable.
+
+    ``\w+c\w+c\w+$`` has no two runs side by side, so ``_scan`` lets it pass,
+    but every ``c`` is one ``\w+`` could take, so the engine tries every way to
+    place each separator: n^k work for k runs. See ``_MAX_SEPARATED_RUNS``.
+    """
+    anchored = bool(sequence) and sequence[0] == _ANCHORS["^"]
+    limit = _MAX_SEPARATED_RUNS + 1 if anchored else _MAX_SEPARATED_RUNS
+    return _chain(sequence, _NO_CHAIN, 0).longest > limit
+
+
+def _chain(sequence: _Sequence, chain: _Chain, depth: int) -> _Chain:
+    """Follow ``chain`` through one alternative; return it past the end."""
+    for item in sequence:
+        if isinstance(item, _Anchor):
+            continue
+
+        if isinstance(item, _Group):
+            chain = _chain_group(item, chain, depth)
+            continue
+
+        if item.repeat.unbounded:
+            chain = _extend_chain(chain, item.chars)
+        elif not item.repeat.allows_zero and not _run_overlaps(chain.chars, item.chars):
+            # A separator the run cannot take pins the split: the chain ends.
+            chain = _Chain(0, _NO_RUN, chain.longest)
+
+    return chain
+
+
+def _extend_chain(chain: _Chain, chars: _CharSet) -> _Chain:
+    """Add an unbounded run over ``chars``; it extends the chain if it overlaps."""
+    runs = chain.runs + 1 if _run_overlaps(chain.chars, chars) else 1
+    return _Chain(runs, chars, max(chain.longest, runs))
+
+
+def _chain_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
+    """Follow ``chain`` through a group; a group that can vanish lets it pass."""
+    if depth + 1 >= _MAX_GROUP_DEPTH:
+        raise _PatternTooComplexError  # Too nested to follow: fail closed.
+
+    if group.lookaround:
+        # The engine runs the body wherever the lookaround is tried, so it
+        # holds chains of its own, while the runs around it see through it.
+        longest = chain.longest
+        for sequence in group.body:
+            fresh = _NO_CHAIN._replace(longest=longest)
+            longest = _chain(sequence, fresh, depth + 1).longest
+        return chain._replace(longest=longest)
+
+    if group.repeat.unbounded:
+        passed = _chain_repeated_group(group, chain, depth)
+    else:
+        passed = _merge_chains(
+            [_chain(sequence, chain, depth + 1) for sequence in group.body]
+        )
+
+    if group.repeat.allows_zero:
+        return _merge_chains([passed, chain])
+    return passed
+
+
+def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
+    r"""Follow ``chain`` through an unbounded group, which is one run of its own.
+
+    It can stop after any iteration, which is one split point however many
+    runs its body holds; a body whose iterations chain into each other is
+    ambiguous, and the ambiguity search refuses that. So the group extends the
+    chain when an iteration can *start* on what the last run takes, and past it
+    a separator chains on when it could start another iteration or extend the
+    body's trailing run: ``(?:[.-][a-z0-9]+)*\.`` chains, ``a+(?:-a+)*`` does
+    not.
+    """
+    fresh = _NO_CHAIN._replace(longest=chain.longest)
+    inner = _merge_chains(
+        [_chain(sequence, fresh, depth + 1) for sequence in group.body]
+    )
+    leading = _leading_chars(group.body, depth + 1)
+    runs = chain.runs + 1 if _run_overlaps(chain.chars, leading) else 1
+    return _Chain(runs, _union(leading, inner.chars), max(inner.longest, runs))
+
+
+def _merge_chains(chains: list[_Chain]) -> _Chain:
+    """Merge the chains of paths that meet: the worst of each, conservatively."""
+    runs = max(chain.runs for chain in chains)
+    longest = max(chain.longest for chain in chains)
+    chars: _CharSet = _NO_RUN
+    for chain in chains:
+        chars = _union(chars, chain.chars)
+    return _Chain(runs, chars, longest)
+
+
 def _leading_run(sequence: _Sequence, depth: int) -> _CharSet:
     """Return the set of an unbounded run reachable at the alternative's start.
 
@@ -868,6 +1120,8 @@ def _leading_run(sequence: _Sequence, depth: int) -> _CharSet:
     exposure: _CharSet = _NO_RUN
     for item in sequence:
         if isinstance(item, _Anchor):
+            if item == _WORD_BOUNDARY:
+                break  # It pins the split, as a mandatory atom would.
             continue
 
         if isinstance(item, _Group):
@@ -1001,12 +1255,14 @@ def _atom_sets(sequence: _Sequence) -> list[_CharSet] | None:
     A quantifier or a group inside the alternative makes precise comparison
     hard, so it returns None and the caller treats the pair as overlapping
     (conservative). A stray quantifier character read as a literal bails the
-    same way. Here an anchor counts as the literal character it is spelled with.
+    same way. Here ``^`` and ``$`` count as the literal characters they are
+    spelled with.
     """
     sets: list[_CharSet] = []
     for item in sequence:
         if isinstance(item, _Anchor):
-            sets.append(frozenset(item.char))
+            # ``\b`` and its kin compare as matching anything: conservative.
+            sets.append(frozenset(item.char) if item.char in _ANCHORS else None)
             continue
         if isinstance(item, _Group) or item.quantified:
             return None
@@ -1072,12 +1328,218 @@ def _repeat_boundary_merges(body: _Body) -> bool:
     for sequence in body:
         caught, exposure = _scan(sequence, 0)
         if caught:
-            # Usually the whole-pattern scan refused this body already, but it
-            # does not look inside a lookaround, and a repeated lookaround's
-            # body is scanned here for the first time: ``(?=(a+a+))+``.
+            # Usually the whole-pattern scan refused this body already; this
+            # keeps the check sound on its own.
             return True
         trailing = _union(trailing, exposure)
 
     if trailing == _NO_RUN:
         return False
     return _run_overlaps(trailing, _leading_chars(body, 0))
+
+
+# The ambiguity search.
+#
+# The shape checks above read a repeated group's body as written, so an inner
+# group, an optional part or a bounded repeat hides an ambiguity from them:
+# ``((a|a))+``, ``(a(?:a)?)+``, ``((a|ab)(c|bc))+``. The search spells the body
+# out as a small automaton instead and asks the two questions that decide
+# whether repeating it backtracks exponentially. Can one string take two paths
+# through one iteration? Can one iteration end where a longer path through it
+# could go on with a character that starts the next one?
+
+
+# Two paths walking in step: where each stands, and whether they ever parted.
+_Pair = tuple[int, int, bool]
+
+
+class _Automaton:
+    """A group body spelled out as states, with moves on a set and skips."""
+
+    def __init__(self, reader: _Reader) -> None:
+        """Start an empty automaton that spends ``reader``'s step budget."""
+        self.reader = reader
+        self.moves: list[list[tuple[_CharSet, int]]] = []
+        self.skips: list[list[int]] = []
+        self.accept = -1  # where a path has matched one iteration, once spelled
+        # Set once two skip paths reach one state: they match the same (empty)
+        # input two ways, and a skip cycle is a nullable loop.
+        self.skips_twice = False
+        self._closures: dict[int, tuple[int, ...]] = {}
+
+    def state(self) -> int:
+        """Add a state and return it."""
+        self.reader.spend()
+        self.moves.append([])
+        self.skips.append([])
+        return len(self.moves) - 1
+
+    def body(self, body: _Body, entry: int, depth: int) -> int:
+        """Spell out ``body`` from ``entry``; return the state it ends in."""
+        if depth >= _MAX_GROUP_DEPTH:
+            raise _PatternTooComplexError  # Too nested to spell out: fail closed.
+
+        if len(body) == 1:
+            return self._sequence(body[0], entry, depth)
+
+        end = self.state()
+        for sequence in body:
+            start = self.state()
+            self.skips[entry].append(start)
+            self.skips[self._sequence(sequence, start, depth)].append(end)
+        return end
+
+    def _sequence(self, sequence: _Sequence, entry: int, depth: int) -> int:
+        """Spell out one alternative; zero-width items consume nothing."""
+        state = entry
+        for item in sequence:
+            if isinstance(item, _Anchor):
+                continue
+            if isinstance(item, _Group) and item.lookaround:
+                continue
+            state = self._repeat(item, state, depth)
+        return state
+
+    def _repeat(self, item: _Atom | _Group, entry: int, depth: int) -> int:
+        """Spell out an item under its quantifier, copy by copy.
+
+        The optional copies nest (each one skips straight to the end), so a
+        bounded repeat has one path per count, exactly as the engine reads
+        ``a{0,3}``; a nested optional ``a?a?`` would have two for ``a``.
+        """
+        low = min(item.repeat.low, _MAX_SPELLED_REPEAT)
+        high = item.repeat.high
+        if high is not None and high > _MAX_SPELLED_REPEAT:
+            high = None
+
+        state = entry
+        for _ in range(low):
+            state = self._once(item, state, depth)
+
+        if high is None:
+            loop = self.state()
+            end = self.state()
+            self.skips[state].append(loop)
+            self.skips[self._once(item, loop, depth)].append(loop)
+            self.skips[loop].append(end)
+            return end
+
+        if high <= low:
+            return state
+
+        end = self.state()
+        for _ in range(high - low):
+            self.skips[state].append(end)
+            state = self._once(item, state, depth)
+        self.skips[state].append(end)
+        return end
+
+    def _once(self, item: _Atom | _Group, entry: int, depth: int) -> int:
+        """Spell out one copy of an item from ``entry``; return where it ends."""
+        if isinstance(item, _Group):
+            return self.body(item.body, entry, depth + 1)
+
+        target = self.state()
+        self.moves[entry].append((item.chars, target))
+        return target
+
+    def closure(self, state: int) -> tuple[int, ...]:
+        """Return the states skips reach from ``state`` (see ``skips_twice``)."""
+        cached = self._closures.get(state)
+        if cached is not None:
+            return cached
+
+        reached = []
+        seen = {state}
+        pending = [state]
+        while pending:
+            current = pending.pop()
+            self.reader.spend()
+            reached.append(current)
+            for target in self.skips[current]:
+                if target in seen:
+                    self.skips_twice = True
+                    continue
+                seen.add(target)
+                pending.append(target)
+
+        result = self._closures[state] = tuple(reached)
+        return result
+
+    def live(self, states: tuple[int, ...]) -> list[int]:
+        """Keep the states a path can stand in: ones with a move, or the end."""
+        return [state for state in states if state == self.accept or self.moves[state]]
+
+    def steps(self, pair: _Pair) -> Iterator[_Pair]:
+        """Yield where two paths go on one shared character, and whether they parted."""
+        left, right, parted = pair
+        for left_chars, left_target in self.moves[left]:
+            for right_chars, right_target in self.moves[right]:
+                if not _overlaps(left_chars, right_chars):
+                    continue
+
+                apart = parted or left_target != right_target
+                right_states = self.live(self.closure(right_target))
+                for left_next in self.live(self.closure(left_target)):
+                    for right_next in right_states:
+                        yield left_next, right_next, apart or left_next != right_next
+
+
+def _matches_two_ways(reader: _Reader, body: _Body, *, few_iterations: bool) -> bool:
+    """Whether repeating ``body`` lets the engine match one input two ways.
+
+    Two paths walk the automaton in step on the same input. They give the
+    repeat two ways to match when both finish an iteration after having parted
+    somewhere (``((a|a))+``), or when one finishes while the other could go on
+    with a character an iteration can start with (``(a(?:a)?)+``, where ``aa``
+    is one iteration or two). Paths that part and die (a hostname label's
+    ``[a-z0-9-]{0,61}[a-z0-9]``) are fine, and so are two ways through one
+    iteration under ``few_iterations`` (see ``_FEW_ITERATIONS``).
+    """
+    automaton = _Automaton(reader)
+    start = automaton.state()
+    accept = automaton.accept = automaton.body(body, start, 0)
+
+    initial = automaton.closure(start)
+    if accept in initial:
+        return True  # A nullable body: the repeat can spin on nothing.
+
+    leading: _CharSet = _NO_RUN
+    for state in initial:
+        for chars, _ in automaton.moves[state]:
+            leading = _union(leading, chars)
+
+    starts = automaton.live(initial)
+    pending = [(left, right, left != right) for left in starts for right in starts]
+    seen = set(pending)
+    while pending:
+        if automaton.skips_twice and not few_iterations:
+            return True
+
+        pair = pending.pop()
+        reader.spend()
+        if pair[0] == accept:
+            if _finishes_two_ways(
+                automaton, pair, leading, few_iterations=few_iterations
+            ):
+                return True
+            continue
+        if pair[1] == accept:
+            continue  # The mirrored pair, also pending, asks the same.
+
+        for following in automaton.steps(pair):
+            if following not in seen:
+                seen.add(following)
+                pending.append(following)
+
+    return automaton.skips_twice and not few_iterations
+
+
+def _finishes_two_ways(
+    automaton: _Automaton, pair: _Pair, leading: _CharSet, *, few_iterations: bool
+) -> bool:
+    """Judge a pair whose first path has just finished an iteration."""
+    _, other, parted = pair
+    if other == automaton.accept:
+        return parted and not few_iterations
+    return any(_run_overlaps(leading, chars) for chars, _ in automaton.moves[other])
