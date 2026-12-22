@@ -1207,6 +1207,163 @@ def _holds_nested_schema(declaration: Any) -> bool:
     return False
 
 
+def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
+    """Return every mapping key a declaration marks ``Secret``, at any depth.
+
+    An error the mapping engine raises under a secret key is scrubbed there, but
+    an error on a container that holds one (a cross-field check in an ``All``, a
+    ``Length`` on the parent) carries no such mark, and ``humanize_error`` prints
+    that container. It reads these keys to mask their values in it, so a secret
+    key counts under every name the input may spell it with, its aliases
+    included. The walk follows mappings, collections, nested ``Schema``
+    instances, a marker used as a sequence element (``Remove``), the arguments
+    of a parameterized annotation (``list[Annotated[dict, account]]``), and the
+    children any wrapper exposes through ``child_schemas``. Iterative, with the
+    nodes it has seen, like ``_holds_nested_schema``. ``extra`` is the policy of
+    the schema the declaration belongs to, which a translation needs; a schema
+    nested in it is read under its own.
+    """
+    found: set[Any] = set()
+    pending = [(declaration, extra)]
+    # The nodes themselves are kept, not only their ids: a translation below is
+    # a temporary, and the id of one that was freed could be handed to the next.
+    # A node counts once per policy it is met under: an annotation shared by
+    # two schemas may translate under one policy and not under the other.
+    seen: dict[tuple[int, int], tuple[Any, Any]] = {}
+    while pending:
+        node, extra = pending.pop()
+        met = (id(node), id(extra))
+        if met in seen:
+            continue
+        seen[met] = (node, extra)
+
+        # The walk runs while a validation is failing, and a caller's object
+        # may raise anything when it is asked what it is. The error on its way
+        # out is the one the caller gets, so such a node counts as holding
+        # nothing.
+        try:
+            pending.extend(_held_by(node, extra, found))
+        except Exception:  # noqa: BLE001, S112 - a caller's object may raise anything
+            continue
+
+    return frozenset(found)
+
+
+def _held_by(
+    node: Any, extra: ExtraPolicy, found: set[Any]
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the nodes ``node`` holds, each with its policy, for ``secret_keys``.
+
+    The keys a mapping marks ``Secret`` are added to ``found`` on the way.
+    """
+    # A parameterized container is translated to a schema only when its
+    # turn to compile comes, so the walk translates it the same way: that
+    # is where a dataclass or TypedDict among its arguments shows the keys
+    # its fields mark secret.
+    translated = _translated_container(node, extra)
+    if translated:
+        return translated
+
+    # Any other parameterized annotation is read for what it is made of:
+    # the type arguments, and for an ``Annotated`` the validators with them.
+    arguments = get_args(node)
+    if arguments:
+        return [(argument, extra) for argument in arguments]
+
+    if isinstance(node, type):
+        return []
+
+    return _held_by_schema(node, extra, found)
+
+
+def _held_by_schema(
+    node: Any, extra: ExtraPolicy, found: set[Any]
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the nodes a schema node that is no annotation holds, as ``_held_by``."""
+    if isinstance(node, _SCHEMA_CLS):
+        # A nested schema compiled under its own policy, not the one around it.
+        return [(node.schema, node.extra)]
+
+    if isinstance(node, dict):
+        held = []
+        for key, value in node.items():
+            names, is_secret = _unwrap_secret(key)
+            if is_secret:
+                found.update(names)
+
+            # A key may be a schema of its own, matching the data's keys
+            # (``{All(Object({Secret("password"): str})): int}``).
+            held.append((names[-1], extra))
+            held.append((value, extra))
+
+        return held
+
+    if isinstance(node, (list, tuple, set, frozenset)):
+        return [(item, extra) for item in node]
+
+    if isinstance(node, Marker):
+        # A marker outside a mapping key: ``Remove`` as a sequence element,
+        # whose schema matches the items it drops.
+        return [(node.schema, extra)]
+
+    return [(child, extra) for child in child_schemas(node)]
+
+
+def _translated_container(
+    node: Any, extra: ExtraPolicy
+) -> list[tuple[Any, ExtraPolicy]]:
+    """Return the schemas a parameterized container may mean, each with its policy.
+
+    One under ``extra``, the policy around the node, and one under the default
+    policy when that is another: a wrapper in between (``Msg``, ``Remove`` as a
+    sequence element, an ``All`` that was not told otherwise) compiles its
+    children under the default whatever surrounds it. Which of the two applied
+    is not tracked. Reading both finds the keys of either, and a key too many
+    only masks a value too many.
+
+    Empty for anything that is no parameterized container, and when neither
+    translation succeeds: the container compiled, but a TypedDict among the
+    arguments may translate under one policy and not another. The walk then
+    reads the raw type arguments, which a failed search for keys to mask is no
+    reason to raise over, in the middle of reporting a validation error.
+    """
+    if not is_parameterized_container(node):
+        return []
+
+    policies = [extra]
+    if not same_extra_policy(extra, PREVENT_EXTRA):
+        policies.append(PREVENT_EXTRA)
+
+    translated: list[tuple[Any, ExtraPolicy]] = []
+    for policy in policies:
+        try:
+            translated.append((container_from_annotation(node, policy), policy))
+        except Exception:  # noqa: BLE001, S112 - whatever the translation raises
+            continue
+
+    return translated
+
+
+def _unwrap_secret(key: Any) -> tuple[list[Any], bool]:
+    """Walk a key's marker chain, collecting its names and noting any ``Secret`` layer.
+
+    The names are the bare key and every alias on the chain, in whichever order
+    the markers nest: the input may carry the value under any of them. Not
+    ``resolve_key``: the declaration compiled already, so its chains are valid,
+    and this walk has no use for the other facets.
+    """
+    names: list[Any] = []
+    is_secret = False
+    while isinstance(key, Marker):
+        is_secret = is_secret or isinstance(key, Secret)
+        if isinstance(key, Alias):
+            names.extend(key.aliases)
+        key = key.schema
+
+    names.append(key)
+    return names, is_secret
+
+
 def _called_as_schema(engine: CompiledSchema) -> CompiledSchema:
     """Return a call to ``engine`` that raises what ``Schema.__call__`` raises.
 

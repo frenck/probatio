@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import pickle
+from collections import namedtuple
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any
+from types import MappingProxyType, SimpleNamespace
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
+import typing_extensions
 
 from probatio import (
+    ALLOW_EXTRA,
+    PREVENT_EXTRA,
     Alias,
     All,
     AtLeastOne,
     Coerce,
     DataclassSchema,
+    ExactSequence,
     Forbidden,
     In,
     Invalid,
     Key,
+    Length,
+    Msg,
     MultipleInvalid,
+    Object,
     Optional,
     Remove,
     Required,
@@ -28,6 +38,8 @@ from probatio import (
     Secret,
     Unique,
 )
+from probatio._compile import secret_keys
+from probatio._messages import _MAX_REBUILT_DEPTH
 from probatio.humanize import humanize_error
 
 if TYPE_CHECKING:
@@ -221,6 +233,694 @@ def test_secret_redacts_a_collection_a_validator_nests() -> None:
     assert caught.value.secret is True
 
 
+def _passwords_match(value: dict[str, Any]) -> dict[str, Any]:
+    """Reject a mapping whose password and confirmation differ."""
+    if value["password"] != value["confirm"]:
+        msg = "passwords do not match"
+        raise Invalid(msg)
+    return value
+
+
+_ACCOUNT = {Secret("password"): str, "confirm": str}
+
+
+@dataclass
+class _Login:
+    """A dataclass with a secret field, used as a type argument."""
+
+    password: Annotated[str, Key(secret=True)]
+
+
+@dataclass(frozen=True)
+class _FrozenLogin:
+    """A hashable dataclass with a secret field, used as a set member."""
+
+    password: Annotated[str, Key(secret=True)]
+
+
+_Pair = namedtuple("_Pair", "password confirm")  # noqa: PYI024 - the untyped kind
+
+
+class _Plain:
+    """An ordinary instance that holds a password by attribute."""
+
+    def __init__(self, password: str) -> None:
+        self.password = password
+
+    def __repr__(self) -> str:
+        return f"_Plain({self.password!r})"
+
+
+class _Slotted:
+    """A slotted instance that holds a password by attribute."""
+
+    __slots__ = ("password",)
+
+    def __init__(self, password: str) -> None:
+        self.password = password
+
+    def __repr__(self) -> str:
+        return f"_Slotted({self.password!r})"
+
+
+class _Refusing:
+    """An instance whose password attribute raises when it is read."""
+
+    @property
+    def password(self) -> str:
+        message = "no reading"
+        raise RuntimeError(message)
+
+
+class _LoginDict(TypedDict):
+    """A TypedDict with a secret field that also goes by an alias."""
+
+    password: Annotated[str, Key(secret=True, alias="pw")]
+
+
+class _Stream(typing_extensions.TypedDict, extra_items=Iterable[int]):
+    """A TypedDict that only translates under a policy that overrides its own."""
+
+    password: Annotated[str, Key(secret=True)]
+
+
+class _Open(typing_extensions.TypedDict, extra_items=_LoginDict):
+    """A TypedDict whose extra items hold a secret, unless a policy overrides them."""
+
+    name: str
+
+
+@dataclass
+class _Team:
+    """A dataclass with no secret field of its own that holds one that has."""
+
+    logins: list[Any]
+
+
+@dataclass
+class _Branch:
+    """A dataclass with a secret field that holds more of itself."""
+
+    token: Annotated[str, Key(secret=True)]
+    branches: list[_Branch]
+
+
+def _humanized(schema: Schema, data: Any) -> str:
+    """Validate data that must fail, and return the humanized error."""
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+    return humanize_error(data, caught.value)
+
+
+@pytest.mark.parametrize(
+    ("schema", "data", "expected"),
+    [
+        pytest.param(
+            All(_ACCOUNT, _passwords_match),
+            {"password": LEAKED, "confirm": "x"},
+            "passwords do not match. Got {'password': <redacted>, 'confirm': 'x'}",
+            id="cross-field check",
+        ),
+        pytest.param(
+            {"account": All({Secret("password"): str}, Length(min=2))},
+            {"account": {"password": LEAKED}},
+            "length of value must be at least 2 at 'account'. "
+            "Got {'password': <redacted>}",
+            id="parent key",
+        ),
+        pytest.param(
+            [All(_ACCOUNT, _passwords_match)],
+            [{"password": LEAKED, "confirm": "x"}],
+            "passwords do not match at '[0]'. "
+            "Got {'password': <redacted>, 'confirm': 'x'}",
+            id="list of mappings",
+        ),
+        pytest.param(
+            All({"inner": [{Secret("password"): str}]}, Length(min=2)),
+            {"inner": [{"password": LEAKED}]},
+            "length of value must be at least 2. "
+            "Got {'inner': [{'password': <redacted>}]}",
+            id="nested deeper",
+        ),
+        pytest.param(
+            All({Alias(Secret("password"), "passwd"): str}, Length(min=2)),
+            {"passwd": LEAKED},
+            "length of value must be at least 2. Got {'passwd': <redacted>}",
+            id="under an alias",
+        ),
+        pytest.param(
+            All({Secret(Alias("password", "passwd")): str}, Length(min=2)),
+            {"passwd": LEAKED},
+            "length of value must be at least 2. Got {'passwd': <redacted>}",
+            id="under an alias, markers the other way round",
+        ),
+        pytest.param(
+            All([Remove({Secret("password"): str})], Length(min=1)),
+            [{"password": LEAKED}],
+            "length of value must be at least 1. Got [{'password': <redacted>}]",
+            id="in a removed sequence element",
+        ),
+        pytest.param(
+            All(
+                list[Annotated[dict, Schema({Secret("password"): str})]], Length(min=2)
+            ),
+            [{"password": LEAKED}],
+            "length of value must be at least 2. Got [{'password': <redacted>}]",
+            id="in the arguments of a parameterized container",
+        ),
+        pytest.param(
+            All(
+                dict[str, list[Annotated[dict, Schema({Secret("password"): str})]]],
+                Length(min=2),
+            ),
+            {"accounts": [{"password": LEAKED}]},
+            "length of value must be at least 2. "
+            "Got {'accounts': [{'password': <redacted>}]}",
+            id="in a parameterized container inside another",
+        ),
+        pytest.param(
+            All(list[_Login], Length(min=2)),
+            [{"password": LEAKED}],
+            "length of value must be at least 2. Got [{'password': <redacted>}]",
+            id="in a dataclass among the type arguments",
+        ),
+        pytest.param(
+            All(Annotated[dict, Schema({Secret("password"): str})], Length(min=2)),
+            {"password": LEAKED},
+            "length of value must be at least 2. Got {'password': <redacted>}",
+            id="in an annotation that is no container",
+        ),
+        pytest.param(
+            All(dict[str, list[_LoginDict]], Length(min=2)),
+            {"logins": [{"pw": LEAKED}]},
+            "length of value must be at least 2. Got {'logins': [{'pw': <redacted>}]}",
+            id="in a TypedDict among nested type arguments, under its alias",
+        ),
+        pytest.param(
+            All(list[_Branch], Length(min=2)),
+            [{"token": LEAKED, "branches": [{"token": LEAKED, "branches": []}]}],
+            "length of value must be at least 2. Got [{'token': <redacted>, "
+            "'branches': [{'token': <redacted>, 'branches': []}]}]",
+            id="in a dataclass that holds itself",
+        ),
+        pytest.param(
+            All({"a": list[_Login], "b": list[_LoginDict]}, Length(min=3)),
+            {"a": [{"password": LEAKED}], "b": [{"pw": LEAKED}]},
+            "length of value must be at least 3. "
+            "Got {'a': [{'password': <redacted>}], 'b': [{'pw': <redacted>}]}",
+            id="in two parameterized containers side by side",
+        ),
+        pytest.param(
+            All(list[_Login], Length(min=2)),
+            [_Login(LEAKED)],
+            "length of value must be at least 2. Got [<redacted>]",
+            id="in a dataclass instance that was built already",
+        ),
+        pytest.param(
+            All({Secret("password"): str, "team": object}, Length(min=3)),
+            {"password": LEAKED, "team": _Team([_Login(LEAKED)])},
+            "length of value must be at least 3. "
+            "Got {'password': <redacted>, 'team': <redacted>}",
+            id="in a dataclass instance inside another",
+        ),
+    ],
+)
+@pytest.mark.parametrize("compile", [False, True])
+def test_secret_is_masked_in_a_container_an_error_prints(
+    schema: Any,
+    data: Any,
+    expected: str,
+    compile: bool,  # noqa: A002, FBT001 - the Schema keyword it is passed to
+) -> None:
+    """An error on a container holding a secret key masks that key's value."""
+    assert _humanized(Schema(schema, compile=compile), data) == expected
+
+
+def _raises_a_nested_collection(_value: Any) -> Any:
+    """Fail the way a validator that gathers its own errors in groups does."""
+    raise MultipleInvalid([MultipleInvalid([Invalid("bad")])])
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_secret_is_masked_under_a_collection_inside_a_collection(
+    compile: bool,  # noqa: A002, FBT001 - the Schema keyword it is passed to
+) -> None:
+    """An error nested in a collection inside a collection still masks the secret."""
+    schema = Schema(
+        All({Secret("password"): str}, _raises_a_nested_collection), compile=compile
+    )
+
+    message = _humanized(schema, {"password": LEAKED})
+
+    assert LEAKED not in message
+    assert "{'password': <redacted>}" in message
+
+
+class _CollidingKey:
+    """A key that hashes like ``"password"`` and refuses to be compared."""
+
+    def __hash__(self) -> int:
+        return hash("password")
+
+    def __eq__(self, other: object) -> bool:
+        message = "no comparing"
+        raise RuntimeError(message)
+
+
+def test_secret_masking_redacts_a_mapping_whose_key_refuses_to_compare() -> None:
+    """A key whose comparison raises gets its whole mapping redacted, not an error."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": LEAKED, "extra": {_CollidingKey(): 1}}
+
+    message = _humanized(schema, data)
+
+    assert LEAKED not in message
+    assert "Got {'password': <redacted>, 'extra': <redacted>}" in message
+
+
+def _fail(_value: Any) -> Any:
+    """Fail on any value, so the error prints the container it was given."""
+    msg = "bad"
+    raise Invalid(msg)
+
+
+def test_secret_keys_are_found_under_the_policy_the_schema_compiled_with() -> None:
+    """A container that only translates under the schema's own policy is still read."""
+    schema = Schema(list[_Stream], extra=ALLOW_EXTRA)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": 5}])
+
+    assert caught.value.errors[0].secret is True
+
+
+def test_secret_keys_are_found_under_a_nested_schema_s_own_policy() -> None:
+    """A nested schema is read under its own policy, so its secret is masked."""
+    inner = Schema(list[_Stream], extra=ALLOW_EXTRA)
+    schema = Schema(All(inner, Length(min=2)))
+
+    message = _humanized(schema, [{"password": LEAKED}])
+
+    assert (
+        message == "length of value must be at least 2. Got [{'password': <redacted>}]"
+    )
+
+
+def test_secret_key_search_does_not_raise_when_a_translation_fails() -> None:
+    """A container that does not translate under the policy given is read raw."""
+    assert secret_keys(list[_Stream], PREVENT_EXTRA) == frozenset()
+
+
+@dataclass
+class _Bag(dict[str, Any]):
+    """A dataclass that is a mapping as well, with a field that is no secret."""
+
+    label: str = "bag"
+
+
+def test_dataclass_that_is_a_mapping_is_masked_as_one() -> None:
+    """A dataclass instance that is also a mapping has its secret key masked."""
+    bag = _Bag()
+    bag["password"] = LEAKED
+    schema = Schema(All({Secret("password"): str, "bag": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "bag": bag})
+
+    assert "'bag': {'password': <redacted>}" in message
+
+
+@pytest.mark.parametrize("container", [set, frozenset])
+def test_secret_in_a_set_member_redacts_the_set(container: Any) -> None:
+    """A set or frozenset holding a dataclass with a secret reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "logins": object}, _fail))
+    data = {"password": "x", "logins": container([_FrozenLogin(LEAKED)])}
+
+    assert "'logins': <redacted>" in _humanized(schema, data)
+
+
+def test_set_without_a_secret_prints_as_before() -> None:
+    """A set that holds no secret is printed as it was."""
+    schema = Schema(All({Secret("password"): str, "tags": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "tags": {1}})
+
+    assert "{'password': <redacted>, 'tags': {1}}" in message
+
+
+def test_set_past_the_depth_cap_is_redacted() -> None:
+    """Past the depth cap a set is redacted, since it may hold a secret."""
+    nested: Any = frozenset({1})
+    for _ in range(_MAX_REBUILT_DEPTH - 1):
+        nested = [nested]
+    schema = Schema(All({Secret("password"): str, "deep": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "deep": nested})
+
+    assert LEAKED not in message
+    assert "frozenset" not in message
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_Pair(LEAKED, "x"), _Plain(LEAKED), _Slotted(LEAKED), _Refusing()],
+    ids=["namedtuple", "instance", "slotted instance", "unreadable attribute"],
+)
+def test_secret_held_by_attribute_redacts_the_object(value: Any) -> None:
+    """An object holding a secret under an attribute of that name reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "held": object}, _fail))
+
+    message = _humanized(schema, {"password": "x", "held": value})
+
+    assert "'held': <redacted>" in message
+
+
+def test_secret_is_masked_in_an_object_schema_value() -> None:
+    """An Object schema's secret attribute does not reach the printed value."""
+    schema = Schema(All(Object({Secret("password"): str, "confirm": str}), _fail))
+    data = _Pair(LEAKED, "x")
+
+    assert _humanized(schema, data) == "bad. Got <redacted>"
+
+
+def test_secret_is_masked_in_an_object_inside_an_object() -> None:
+    """An object holding another object with a secret attribute reads as redacted."""
+    account = Object({Secret("password"): str})
+    schema = Schema(All(Object({"account": account}), _fail))
+    data = SimpleNamespace(account=SimpleNamespace(password=LEAKED))
+
+    assert _humanized(schema, data) == "bad. Got <redacted>"
+
+
+def test_object_holding_a_mapping_with_a_secret_key_is_redacted() -> None:
+    """An object holding a mapping with a secret key reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "held": object}, _fail))
+    data = {"password": "x", "held": SimpleNamespace(login={"password": LEAKED})}
+
+    assert "'held': <redacted>" in _humanized(schema, data)
+
+
+class _Unhashable(type):
+    """A metaclass whose classes refuse to be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _OfUnhashableType(metaclass=_Unhashable):
+    """An instance of a class that cannot be looked up in a set."""
+
+    def __repr__(self) -> str:
+        return "<odd>"
+
+
+def test_value_of_an_unhashable_type_is_redacted() -> None:
+    """A value whose type refuses to be hashed is redacted, not raised over."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": LEAKED, "extra": _OfUnhashableType()}
+
+    message = _humanized(schema, data)
+
+    assert "{'password': <redacted>, 'extra': <redacted>}" in message
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [Msg(list[_Open], "bad"), [Remove(list[_Open])], ExactSequence([list[_Open]])],
+    ids=["Msg", "Remove in a sequence", "ExactSequence"],
+)
+def test_secret_keys_are_found_under_the_default_policy_a_wrapper_compiles_with(
+    declaration: Any,
+) -> None:
+    """A wrapper compiles its children under the default policy, so that one is read too."""
+    assert secret_keys(declaration, ALLOW_EXTRA) >= {"password", "pw"}
+
+
+def test_search_budget_counts_scalars_and_keeps_them_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scalars run the search budget down, and past it only containers are redacted."""
+    monkeypatch.setattr("probatio.humanize._MAX_MASKED_VALUES", 10)
+    schema = Schema(All({Secret("password"): str, "wide": object}, _fail))
+    data = {"password": LEAKED, "wide": [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], [7]]}
+
+    message = _humanized(schema, data)
+
+    assert message == (
+        "bad. Got {'password': <redacted>, "
+        "'wide': [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], <redacted>]}"
+    )
+
+
+def test_secret_held_by_a_mapping_key_is_masked() -> None:
+    """A key that is an object holding a secret is masked like a value would be."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, _fail))
+    data = {"password": "x", "extra": {_FrozenLogin(LEAKED): 1}}
+
+    message = _humanized(schema, data)
+
+    assert "{'password': <redacted>, 'extra': {<redacted>: 1}}" in message
+
+
+def test_secret_keys_are_found_in_a_schema_used_as_a_mapping_key() -> None:
+    """A key that is a schema of its own is searched for secret keys as well."""
+    declaration = {All(Object({Secret("password"): str})): int}
+
+    assert secret_keys(declaration, PREVENT_EXTRA) == frozenset({"password"})
+
+
+def test_a_chain_of_dataclass_instances_is_read_once_each() -> None:
+    """A chain of nested dataclass instances without a secret prints, and fast."""
+    chain: Any = 1
+    for _ in range(40):
+        chain = _Team(chain)
+    schema = Schema(All({Secret("password"): str, "chain": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "chain": chain})
+
+    assert LEAKED not in message
+    assert "'chain': _Team(logins=_Team(" in message
+
+
+def test_a_structure_with_more_paths_than_the_search_visits_still_ends() -> None:
+    """A value shared so often that reading every path would not end is cut short."""
+    shared: Any = [1]
+    for _ in range(40):
+        shared = [shared, shared]
+    schema = Schema(All({Secret("password"): str, "shared": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "shared": shared})
+
+    # The search gives up deep inside, past what the printout is cut to, so
+    # what shows is that it came back at all, with the secret masked.
+    assert "{'password': <redacted>, 'shared': [[" in message
+
+
+@pytest.mark.parametrize("shared_first", [True, False])
+def test_secret_keys_are_found_under_each_policy_a_shared_annotation_meets(
+    shared_first: bool,  # noqa: FBT001 - which of the two the walk meets first
+) -> None:
+    """An annotation that failed to translate under one policy is read under another."""
+    rows = list[_Stream]
+    nested = Schema(rows, extra=ALLOW_EXTRA)
+    declaration = [nested, rows] if shared_first else [rows, nested]
+
+    assert secret_keys(declaration, PREVENT_EXTRA) == frozenset({"password"})
+
+
+def test_dataclass_instance_without_a_secret_prints_as_before() -> None:
+    """A dataclass instance holding no secret is printed by its own repr."""
+    schema = Schema(All({Secret("password"): str, "team": object}, _fail))
+    data = {"password": LEAKED, "team": _Team([1])}
+
+    message = _humanized(schema, data)
+
+    assert "{'password': <redacted>, 'team': _Team(logins=[1])}" in message
+
+
+def test_dataclass_instance_that_cannot_be_read_is_redacted() -> None:
+    """A dataclass instance missing a field reads as redacted, not as an error."""
+    team = _Team([1])
+    del team.logins
+    schema = Schema(All({Secret("password"): str, "team": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "team": team})
+
+    assert "'team': <redacted>" in message
+
+
+def test_dataclass_instance_holding_itself_is_read_once() -> None:
+    """A dataclass instance that holds itself does not send the masking in circles."""
+    team = _Team([])
+    team.logins.append(team)
+    schema = Schema(All({Secret("password"): str, "team": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "team": team})
+
+    assert LEAKED not in message
+    assert "'team': _Team(logins=[...])" in message
+
+
+def test_dataclass_instance_past_the_depth_cap_is_redacted() -> None:
+    """Past the depth cap a dataclass instance is redacted, since it may hold a secret."""
+    nested: Any = _Team([1])
+    for _ in range(_MAX_REBUILT_DEPTH - 1):
+        nested = [nested]
+    schema = Schema(All({Secret("password"): str, "deep": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "deep": nested})
+
+    assert LEAKED not in message
+    assert "_Team" not in message
+
+
+def _raises_a_collection_that_shares_and_holds_itself(_value: Any) -> Any:
+    """Fail with a collection whose errors are shared forty levels deep, and cyclic."""
+    shared: Invalid = Invalid("bad")
+    for _ in range(40):
+        shared = MultipleInvalid([shared, shared])
+
+    assert isinstance(shared, MultipleInvalid)
+    shared.errors.append(shared)
+    raise shared
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_secret_keys_are_stamped_once_on_a_shared_or_cyclic_collection(
+    compile: bool,  # noqa: A002, FBT001 - the Schema keyword it is passed to
+) -> None:
+    """A collection that shares its errors, or holds itself, is stamped and raised."""
+    schema = Schema(
+        All(
+            {Secret("password"): str}, _raises_a_collection_that_shares_and_holds_itself
+        ),
+        compile=compile,
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": LEAKED})
+
+    assert caught.value._secret_keys == frozenset({"password"})
+
+
+def test_secret_is_masked_in_a_container_once_generated() -> None:
+    """A generated validator masks a secret in a printed container like the interpreter."""
+    value_schema = {"account": All(_ACCOUNT, _passwords_match)}
+    interpreted = Schema(value_schema, compile=False)
+    compiled = Schema(value_schema, compile=True).compile()
+    assert getattr(compiled._compiled, "__name__", "") == "_validate"
+    data = {"account": {"password": LEAKED, "confirm": "x"}}
+
+    message = _humanized(compiled, data)
+    assert message == _humanized(interpreted, data)
+    assert LEAKED not in message
+    assert "<redacted>" in message
+
+
+def test_secret_is_masked_in_a_container_of_a_nested_schema() -> None:
+    """A Secret inside a nested Schema is masked when the outer error prints it."""
+    inner = Schema(_ACCOUNT)
+    schema = Schema({"account": All(inner, _passwords_match)})
+    data = {"account": {"password": LEAKED, "confirm": "x"}}
+    assert LEAKED not in _humanized(schema, data)
+
+
+def test_secret_masking_survives_a_cycle_in_the_data() -> None:
+    """A container holding itself renders a marker, and its secret stays masked."""
+    schema = Schema(All({Secret("password"): str, "loop": object}, Length(min=3)))
+    data: dict[str, Any] = {"password": LEAKED}
+    data["loop"] = data
+
+    message = _humanized(schema, data)
+    assert LEAKED not in message
+    assert message.endswith("Got {'password': <redacted>, 'loop': ...}")
+
+
+class _RefusingMapping(Mapping[str, Any]):
+    """A mapping that holds a secret but refuses to hand out its items."""
+
+    def __getitem__(self, key: str) -> Any:
+        """Return the secret for its one key."""
+        if key != "password":
+            raise KeyError(key)
+        return LEAKED
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate the one key."""
+        return iter(["password"])
+
+    def __len__(self) -> int:
+        """Hold one key."""
+        return 1
+
+    def items(self) -> Any:
+        """Refuse, as a caller's mapping may."""
+        msg = "no items for you"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        pytest.param({"a": 1}, "{'a': 1}", id="mapping without a secret"),
+        pytest.param(["a"], "['a']", id="list without a secret"),
+        pytest.param(
+            ({"password": LEAKED}, 1),
+            "({'password': <redacted>}, 1)",
+            id="tuple",
+        ),
+        pytest.param(
+            ({"password": LEAKED},),
+            "({'password': <redacted>},)",
+            id="one-tuple",
+        ),
+        pytest.param(
+            MappingProxyType({"password": LEAKED}),
+            "{'password': <redacted>}",
+            id="mapping that is not a dict",
+        ),
+        pytest.param(_RefusingMapping(), "<redacted>", id="mapping refusing items"),
+    ],
+)
+def test_secret_is_masked_in_every_container_shape(extra: Any, expected: str) -> None:
+    """Each container shape a printed value holds masks the secret inside it."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": LEAKED, "extra": extra}
+    assert _humanized(schema, data) == (
+        "length of value must be at least 3. "
+        f"Got {{'password': <redacted>, 'extra': {expected}}}"
+    )
+
+
+def test_secret_masking_gives_up_past_the_depth_cap() -> None:
+    """A secret nested past the rendering cap is hidden behind the type's name."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    deep: Any = {"password": LEAKED}
+    for _ in range(_MAX_REBUILT_DEPTH):
+        deep = [deep]
+    data = {"password": "x", "extra": deep}
+
+    message = _humanized(schema, data)
+    assert LEAKED not in message
+    assert "<list>" in message
+
+
+def test_container_without_secret_keys_prints_as_before() -> None:
+    """Without a Secret in the schema, the printed container is unchanged."""
+    schema = Schema(All({"password": str, "confirm": str}, _passwords_match))
+    data = {"password": "hunter2", "confirm": "x"}
+    assert _humanized(schema, data) == (
+        "passwords do not match. Got {'password': 'hunter2', 'confirm': 'x'}"
+    )
+
+
+def test_container_without_the_secret_key_prints_as_before() -> None:
+    """A printed container that holds none of the schema's secret keys is unchanged."""
+    schema = Schema({Secret("password"): str, "tags": All([str], Length(min=2))})
+    data = {"password": "fine", "tags": ["a"]}
+    assert _humanized(schema, data) == (
+        "length of value must be at least 2 at 'tags'. Got ['a']"
+    )
+
+
 def test_secret_missing_required_key_keeps_its_message() -> None:
     """A missing required secret keeps its message, and is still flagged secret."""
     schema = Schema({Required(Secret("pw")): str})
@@ -348,3 +1048,73 @@ def test_key_secret_redacts_a_dataclass_field_message() -> None:
     for surface in _surfaces(error):
         assert LEAKED not in surface
     assert error.secret is True
+
+
+class _RefusesItsHook:
+    """A validator that raises when it is asked for its child schemas."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "__probatio_child_schemas__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        raise AttributeError(name)
+
+    def __call__(self, _value: Any) -> Any:
+        msg = "bad"
+        raise Invalid(msg)
+
+
+def test_secret_key_walk_survives_a_validator_refusing_its_hook() -> None:
+    """A validator raising on the child-schema hook still fails with its own error."""
+    schema = Schema(_RefusesItsHook())
+
+    with pytest.raises(MultipleInvalid, match="bad"):
+        schema({"password": "hunter2"})
+
+
+class _RefusesItsClass:
+    """A value that raises when it is asked what class it is."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "__class__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        return object.__getattribute__(self, name)
+
+
+def test_humanize_redacts_a_container_holding_a_value_it_cannot_read() -> None:
+    """A value that raises when classified redacts the container around it."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": "hunter2", "extra": _RefusesItsClass()}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. Got <redacted>"
+    )
+
+
+class _RefusesToBeRead(type):
+    """A metaclass that raises when its class is asked what class it is."""
+
+    def __getattribute__(cls, name: str) -> Any:
+        if name == "__class__":
+            msg = "not telling"
+            raise RuntimeError(msg)
+
+        return super().__getattribute__(name)
+
+
+class _Unreadable(metaclass=_RefusesToBeRead):
+    """A type the secret-key walk cannot ask for its type arguments."""
+
+
+def test_secret_key_walk_survives_a_type_refusing_to_be_read() -> None:
+    """A type raising when introspected still fails with the validation error."""
+    schema = Schema(_Unreadable)
+
+    with pytest.raises(MultipleInvalid, match="expected _Unreadable"):
+        schema("wrong type")

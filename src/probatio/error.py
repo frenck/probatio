@@ -378,6 +378,10 @@ class Invalid(Error):
     # ``_path`` stays per-instance: it is exposed as a mutable list.
     _error_type: str | None = None
     _secret = False
+    # The keys a ``Secret`` marks anywhere in the schema that raised this error,
+    # set by ``Schema`` on the way out. ``humanize_error`` masks their values when
+    # the offending value it prints is a container that holds one.
+    _secret_keys: frozenset[Any] = frozenset()
     _code: str | None = None
     _context: dict[str, Any] | None = None
     _translation_key: str | None = None
