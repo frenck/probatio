@@ -187,6 +187,8 @@ CATASTROPHIC = [
     # code points.
     "(?i:(ib|\u0130b)+)$",
     "(?iu:(ib|\u0130b)+)$",
+    "(?i)(\ufb05|\ufb06)+$",  # two ligatures that upper-case to the same "ST"
+    "(?i)(k|\u212a)+$",  # the Kelvin sign
     # Under (?u:...) "\w" takes far more than the ASCII it is compiled as.
     "(?u:(\\w|é)+)$",
     "(?u:^(\\w)(\\1|é)+$)",
@@ -221,7 +223,13 @@ CATASTROPHIC = [
     r"^(?:\w(?!\w+c\w+c\w+$))+$",  # and so does an unbounded group around it
     r"^(?:x(?:\w(?!\w+c\w+c\w+$))?)+$",  # however deep in that group it sits
     r"^.*c(?:\w(?!\w+c\w+$))+$",  # a run before the group counts as well
-    r"^(?:\w(?!\w+c\w+c\w+$)){1,5000}$",  # a long bounded repeat retries as much
+    r"^(?:\w(?!\w+c\w+c\w+$)){1,5000}$",  # a bounded repeat retries as much
+    r"^(?:(?:(?:\w(?!\w+c\w+c\w+$)){4}){4}){4}$",  # also when short ones nest
+    r"^.*c(?:-(?:\w(?!\w+c\w+$))+)+$",  # the run before an outer group counts
+    r"^.*c(?:-(?:\w(?!\w+c\w+$))+){1,5000}$",
+    # A bound too large to spell out is a run like an unbounded one.
+    r"^\w{1,100000}(?=\w+c\w+c\w+$)",
+    r"\w{1,100000}c\w{1,100000}c\w{1,100000}$",
     # A run that can match nothing does not end the chain before it.
     r"\w+c\w+\s*c\w+$",
     # A comment after a class, and after an escaped parenthesis, is a comment.
@@ -370,9 +378,16 @@ SAFE = [
     r"^(?:(?!--)[a-z0-9-])+$",
     r"^(?:(?!.*bad)\w)+$",
     r"^(?:\w(?!\w+c\w+$))+$",
-    r"^(?:(?!--)[a-z0-9-]){1,63}$",  # also in a long bounded repeat
-    r"^(?:\w(?!\w+c\w+c\w+$)){1,4}$",  # a few iterations retry little
+    r"^(?:(?!--)[a-z0-9-]){1,63}$",  # also in a bounded repeat
+    r"^(?:[a-z](?![a-z]*--)){2}$",
     r"(?a:\w+)$",  # the ASCII flag is what the decoder compiles with anyway
+    # Under (?i) a character whose upper case is several stays apart from them.
+    "(?i)(\u00df|s)+",
+    "(?i)(\ufb00|f)+",
+    "(?i)[^\u00df]+\u00df+$",
+    # Short bounded runs chain no further than their bounds.
+    r"^\w{1,64}c\w{1,64}c\w{1,64}c\w{1,64}$",
+    r"^[a-z0-9]{1,63}(?:\.[a-z0-9]{1,63})*$",
     # A numbered character that differs from its neighbour stays distinct.
     r"(ab|\x62b)+$",
     r"^\x41+$",
@@ -987,11 +1002,9 @@ def test_exposure_helpers_fail_closed_past_the_depth_cap() -> None:
 
 
 def test_chain_walk_refuses_past_the_depth_cap() -> None:
-    """The separated-runs walk refuses a group past its cap instead of guessing.
-
-    The whole-pattern scan fails closed at the same depth first, so only a
-    direct call reaches this guard; it keeps the walk sound on its own.
-    """
+    """The separated-runs walk refuses a group past its cap instead of guessing."""
+    # The whole-pattern scan fails closed at the same depth first, so only a
+    # direct call reaches this guard; it keeps the walk sound on its own.
     group = _body("(a+)")[0][0]
     with pytest.raises(_PatternTooComplexError):
         _chain_group(group, _NO_CHAIN, _MAX_GROUP_DEPTH)

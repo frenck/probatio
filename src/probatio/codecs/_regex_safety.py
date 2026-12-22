@@ -243,7 +243,9 @@ def _overlaps(left: _CharSet, right: _CharSet) -> bool:
         # Two complements over a large alphabet always share characters.
         return True
     positive, negated = (right_set, left_set) if left_neg else (left_set, right_set)
-    return bool(positive - negated)
+    # A member longer than one character is an upper-case spelling kept as a
+    # token (see ``_other_cases``): no character, so nothing a complement takes.
+    return any(len(char) == 1 for char in positive - negated)
 
 
 def _union(left: _CharSet, right: _CharSet) -> _CharSet:
@@ -835,10 +837,9 @@ class _Reader:
 
         ``re`` pairs characters by its own tables, which ``str.lower`` and
         ``str.upper`` do not spell out one to one: the dotted capital I
-        lower-cases to two code points and still matches ``i``. Taking every
-        code point of both cases, twice over, gives any two characters ``re``
-        treats as equal a member in common. It also adds a few it does not,
-        which only errs toward refusing.
+        lower-cases to two code points and still matches ``i``. Applied twice
+        over, ``_other_cases`` gives any two characters ``re`` treats as equal
+        a member in common, and no two it keeps apart (``ß`` and ``s``).
         """
         if not self._ignore_case or not isinstance(chars, frozenset):
             return chars
@@ -1290,10 +1291,18 @@ def _plain_group_outcome(
 
 
 def _other_cases(chars: frozenset[str]) -> frozenset[str]:
-    """Add every code point of each member's lower and upper case."""
+    """Add what ``re`` compares each member by when it ignores case.
+
+    Two characters are equal to it when they lower-case to the same character
+    or upper-case to the same text. The upper case of some is several
+    characters (``ß`` gives ``SS``): that text joins the set whole, as a token
+    two such characters share, and is no character anything else could match.
+    """
     cased = set(chars)
     for char in chars:
-        cased.update(char.lower(), char.upper())
+        if len(char) == 1:
+            cased.add(char.lower()[0])
+            cased.add(char.upper())
 
     return frozenset(cased)
 
@@ -1338,7 +1347,7 @@ def _chain(
             chain = _chain_group(item, chain, depth, enclosing=enclosing)
             continue
 
-        if item.repeat.unbounded:
+        if _is_long_run(item.repeat):
             extended = _extend_chain(chain, item.chars)
             # A run that can match nothing may also not be there at all, and
             # then the chain before it runs on (``\w+c\w+\s*c\w+``).
@@ -1349,6 +1358,15 @@ def _chain(
             chain = _Chain(0, _NO_RUN, chain.longest)
 
     return chain
+
+
+def _is_long_run(repeat: _Quantifier) -> bool:
+    r"""Whether a quantifier makes a run long enough to chain: unbounded or nearly.
+
+    A bound too large to spell out gives the engine as many places to split as
+    no bound does, on any input shorter than it (``\w{1,100000}``).
+    """
+    return repeat.high is None or repeat.high > _MAX_SPELLED_REPEAT
 
 
 def _extend_chain(chain: _Chain, chars: _CharSet) -> _Chain:
@@ -1380,12 +1398,12 @@ def _chain_group(
         return chain._replace(longest=longest)
 
     if group.repeat.unbounded:
-        passed = _chain_repeated_group(group, chain, depth)
+        passed = _chain_repeated_group(group, chain, depth, enclosing)
     else:
-        # A bounded repeat too long to count as a few iterations retries a
-        # lookaround in its body as an unbounded one does.
-        high = group.repeat.high
-        if high is not None and high > _FEW_ITERATIONS:
+        # A bounded repeat retries a lookaround in its body as an unbounded
+        # one does. Even a short one counts: nested, a few short repeats
+        # multiply into a long one (``(?:(?:...){4}){4}``).
+        if group.repeat.repeats:
             enclosing = max(enclosing, _runs_with_group(group, chain, depth))
 
         passed = _merge_chains(
@@ -1410,7 +1428,9 @@ def _runs_with_group(group: _Group, chain: _Chain, depth: int) -> int:
     return chain.runs + 1 if _run_overlaps(chain.chars, leading) else 1
 
 
-def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
+def _chain_repeated_group(
+    group: _Group, chain: _Chain, depth: int, enclosing: int = 0
+) -> _Chain:
     r"""Follow ``chain`` through an unbounded group, which is one run of its own.
 
     It can stop after any iteration, which is one split point however many
@@ -1423,8 +1443,14 @@ def _chain_repeated_group(group: _Group, chain: _Chain, depth: int) -> _Chain:
     """
     runs = _runs_with_group(group, chain, depth)
     fresh = _NO_CHAIN._replace(longest=chain.longest)
+    # A lookaround in the body is retried by this group and by whatever
+    # repeated group holds it in turn, so the larger count carries on.
+    within = max(enclosing, runs)
     inner = _merge_chains(
-        [_chain(sequence, fresh, depth + 1, enclosing=runs) for sequence in group.body]
+        [
+            _chain(sequence, fresh, depth + 1, enclosing=within)
+            for sequence in group.body
+        ]
     )
     leading = _leading_chars(group.body, depth + 1)
     return _Chain(runs, _union(leading, inner.chars), max(inner.longest, runs))
