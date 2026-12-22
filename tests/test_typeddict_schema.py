@@ -906,6 +906,9 @@ class _Login(TypedDict):
     ],
     ids=["root", "list element", "mapping value", "Any branch", "Unordered element"],
 )
+@pytest.mark.eager_interpreted(
+    reason="a lazy schema reports a definition error on first use"
+)
 def test_a_bare_typeddict_class_is_refused_at_build_time(
     build: Callable[[], Schema],
 ) -> None:
