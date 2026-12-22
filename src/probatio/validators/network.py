@@ -52,24 +52,55 @@ _READ_SCOPE_ID: typing.Callable[[ipaddress.IPv6Address], str | None] = vars(
 )["scope_id"].fget
 
 
+# The forms ``ipaddress`` reads as they are: a string, a packed address or its
+# integer, and its own address and network objects. It parses anything else by
+# its text.
+_READ_AS_IS_TYPES = (
+    str,
+    int,
+    bytes,
+    ipaddress.IPv4Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Address,
+    ipaddress.IPv6Network,
+)
+
+
 def _check_zone_id(value: typing.Any) -> typing.Any:
-    """Raise if a value's IPv6 zone id holds anything beyond interface characters."""
+    """Return what to hand ``ipaddress`` for a value, refusing a bad IPv6 zone id.
+
+    The zone rides along in every form ``ipaddress`` takes one in: a string, an
+    address or network object built from one, the address half of the
+    ``(address, prefix)`` pair a network accepts, and any other object, which
+    ``ipaddress`` parses by its text. Such an object is replaced by that text
+    here, so the text that was checked is the text that gets parsed.
+    """
+    if isinstance(value, tuple) and tuple.__len__(value):
+        address = _parsed_form(tuple.__getitem__(value, 0))
+        _refuse_bad_zone_id(address)
+        return (address, *tuple.__getitem__(value, slice(1, None)))
+
+    parsed = _parsed_form(value)
+    _refuse_bad_zone_id(parsed)
+    return parsed
+
+
+def _parsed_form(value: typing.Any) -> typing.Any:
+    """Return the value as ``ipaddress`` reads it: itself, or its text."""
+    if isinstance(value, _READ_AS_IS_TYPES):
+        return value
+    return str(value)
+
+
+def _refuse_bad_zone_id(value: typing.Any) -> None:
+    """Raise if the zone id a value carries holds more than interface characters."""
     if not _ZONE_ID_CHARS.issuperset(_zone_id(value)):
         message = "an IPv6 zone id may only hold letters, digits, and _.-"
         raise ValueError(message)
-    return value
 
 
 def _zone_id(value: typing.Any) -> str:
-    """Return the IPv6 zone id a value carries, or ``""`` when it has none.
-
-    The zone rides along in every form ``ipaddress`` takes one in: a string, an
-    address or network object built from one, and the address half of the
-    ``(address, prefix)`` pair a network accepts.
-    """
-    if isinstance(value, tuple) and tuple.__len__(value):
-        value = tuple.__getitem__(value, 0)
-
+    """Return the IPv6 zone id a string or an address object carries, if any."""
     if isinstance(value, str):
         # A network carries its zone on the address part, before the prefix length.
         # Split through ``str`` itself, so a subclass's own ``partition`` never

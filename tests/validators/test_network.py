@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import ipaddress
 
 import pytest
@@ -231,6 +232,40 @@ def test_ip_validators_accept_a_non_string_form(
     validator: object, value: object
 ) -> None:
     """An address object, a network object, or a pair with a sane zone stays valid."""
+    assert Schema(validator)(value) is value
+
+
+@pytest.mark.parametrize(
+    ("validator", "text"),
+    [
+        (IPv6Address(), _BAD_ZONE),
+        (IPAddress(), _BAD_ZONE),
+        (IPNetwork(), f"{_BAD_ZONE}/128"),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id_in_a_string_like_object(
+    validator: object, text: str
+) -> None:
+    """An object ipaddress parses by its text has the zone in that text checked."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(collections.UserString(text))
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPv6Address(), collections.UserString("fe80::1%eth0")),
+        (IPAddress(), collections.UserString("192.0.2.1")),
+        (IPAddress(), int(ipaddress.IPv4Address("192.0.2.1"))),
+        (IPAddress(), ipaddress.IPv4Address("192.0.2.1").packed),
+        (IPNetwork(), collections.UserString("fe80::/64")),
+    ],
+)
+def test_ip_validators_accept_the_other_forms_ipaddress_takes(
+    validator: object, value: object
+) -> None:
+    """A string-like object, an integer, and packed bytes stay valid."""
     assert Schema(validator)(value) is value
 
 
