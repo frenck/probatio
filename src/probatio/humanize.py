@@ -70,6 +70,12 @@ def _marked_items(
         return None
 
 
+# The types whose values hold nothing by attribute: only what they contain.
+_PLAIN_TYPES = frozenset(
+    {dict, list, tuple, set, frozenset, str, bytes, int, float, bool, type(None)}
+)
+
+
 def _masked_repr(
     value: Any, secret_keys: frozenset[Any], _inside: frozenset[int] = frozenset()
 ) -> str | None:
@@ -78,45 +84,80 @@ def _masked_repr(
     Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
     caller renders it with ``safe_repr`` exactly as before.
     """
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        masked = _masked_dataclass(value, secret_keys, _inside)
+    if type(value) not in _PLAIN_TYPES and not isinstance(value, type):
+        masked = _masked_object(value, secret_keys, _inside)
         if masked is not None:
             return masked
 
-    # Also for a dataclass that is a mapping or a sequence as well: its fields
-    # held no secret, but what it contains may.
+    if isinstance(value, set | frozenset):
+        return _masked_set(value, secret_keys, _inside)
+
+    # Also for an object that is a mapping or a sequence as well: its
+    # attributes held no secret, but what it contains may.
     return _masked_container(value, secret_keys, _inside)
 
 
-def _masked_dataclass(
+def _masked_object(
     value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
 ) -> str | None:
-    """Redact a dataclass instance that holds a secret, whole.
+    """Redact an object that holds a secret by attribute, whole.
 
-    A dataclass schema passes an instance that was built already, and its
-    ``repr`` prints every field. The instance holds a secret when a field goes
-    by a secret key, or holds something that does. It is not rendered field by
-    field: its ``repr`` is its own, so the whole of it reads ``<redacted>``. So
-    does one that cannot be read, or that sits past the depth cap, where there
-    is no telling.
+    ``Object`` validates attributes and a dataclass schema passes an instance
+    that was built already, and the ``repr`` of either prints what it holds.
+    The object holds a secret when an attribute goes by a secret key, or when
+    it is a dataclass with a field that holds one further down. Its ``repr`` is
+    its own, so it is not rendered piece by piece: the whole of it reads
+    ``<redacted>``. So does one that cannot be read, or a dataclass past the
+    depth cap, where there is no telling.
     """
-    if id(value) in inside:
-        return None  # Its fields are being read further up.
+    try:
+        if any(isinstance(key, str) and hasattr(value, key) for key in secret_keys):
+            return _REDACTED
+
+        if dataclasses.is_dataclass(value) and id(value) not in inside:
+            return _masked_fields(value, secret_keys, inside)
+    except Exception:  # noqa: BLE001 - a caller's attribute may raise anything
+        return _REDACTED
+
+    return None
+
+
+def _masked_fields(
+    value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
+) -> str | None:
+    """Redact a dataclass instance when a field of it holds a secret further down."""
     if len(inside) >= _MAX_REBUILT_DEPTH:
         return _REDACTED
 
     within = inside | {id(value)}
-    try:
-        for field in dataclasses.fields(value):
-            if field.name in secret_keys:
-                return _REDACTED
+    for field in dataclasses.fields(value):
+        held = getattr(value, field.name)
+        if _masked_repr(held, secret_keys, within) is not None:
+            return _REDACTED
 
-            held = getattr(value, field.name)
-            if _masked_repr(held, secret_keys, within) is not None:
-                return _REDACTED
-    except Exception:  # noqa: BLE001 - a caller's attribute may raise anything
+    return None
+
+
+def _masked_set(
+    value: set[Any] | frozenset[Any],
+    secret_keys: frozenset[Any],
+    inside: frozenset[int],
+) -> str | None:
+    """Redact a set that holds a secret, whole; its members have no order to keep.
+
+    Like a dataclass past the depth cap, one nested too deep to read is redacted.
+    """
+    if len(inside) >= _MAX_REBUILT_DEPTH:
         return _REDACTED
 
+    if isinstance(value, set):
+        members = list(set.__iter__(value))
+    else:
+        members = list(frozenset.__iter__(value))
+
+    within = inside | {id(value)}
+    if any(_masked_repr(member, secret_keys, within) is not None for member in members):
+        return _REDACTED
     return None
 
 

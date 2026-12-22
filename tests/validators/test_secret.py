@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+from collections import namedtuple
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -25,6 +26,7 @@ from probatio import (
     Key,
     Length,
     MultipleInvalid,
+    Object,
     Optional,
     Remove,
     Required,
@@ -245,6 +247,47 @@ class _Login:
     """A dataclass with a secret field, used as a type argument."""
 
     password: Annotated[str, Key(secret=True)]
+
+
+@dataclass(frozen=True)
+class _FrozenLogin:
+    """A hashable dataclass with a secret field, used as a set member."""
+
+    password: Annotated[str, Key(secret=True)]
+
+
+_Pair = namedtuple("_Pair", "password confirm")  # noqa: PYI024 - the untyped kind
+
+
+class _Plain:
+    """An ordinary instance that holds a password by attribute."""
+
+    def __init__(self, password: str) -> None:
+        self.password = password
+
+    def __repr__(self) -> str:
+        return f"_Plain({self.password!r})"
+
+
+class _Slotted:
+    """A slotted instance that holds a password by attribute."""
+
+    __slots__ = ("password",)
+
+    def __init__(self, password: str) -> None:
+        self.password = password
+
+    def __repr__(self) -> str:
+        return f"_Slotted({self.password!r})"
+
+
+class _Refusing:
+    """An instance whose password attribute raises when it is read."""
+
+    @property
+    def password(self) -> str:
+        message = "no reading"
+        raise RuntimeError(message)
 
 
 class _LoginDict(TypedDict):
@@ -496,6 +539,71 @@ def test_dataclass_that_is_a_mapping_is_masked_as_one() -> None:
     message = _humanized(schema, {"password": LEAKED, "bag": bag})
 
     assert "'bag': {'password': <redacted>}" in message
+
+
+@pytest.mark.parametrize("container", [set, frozenset])
+def test_secret_in_a_set_member_redacts_the_set(container: Any) -> None:
+    """A set or frozenset holding a dataclass with a secret reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "logins": object}, _fail))
+    data = {"password": "x", "logins": container([_FrozenLogin(LEAKED)])}
+
+    assert "'logins': <redacted>" in _humanized(schema, data)
+
+
+def test_set_without_a_secret_prints_as_before() -> None:
+    """A set that holds no secret is printed as it was."""
+    schema = Schema(All({Secret("password"): str, "tags": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "tags": {1}})
+
+    assert "{'password': <redacted>, 'tags': {1}}" in message
+
+
+def test_set_past_the_depth_cap_is_redacted() -> None:
+    """Past the depth cap a set is redacted, since it may hold a secret."""
+    nested: Any = frozenset({1})
+    for _ in range(_MAX_REBUILT_DEPTH - 1):
+        nested = [nested]
+    schema = Schema(All({Secret("password"): str, "deep": object}, _fail))
+
+    message = _humanized(schema, {"password": LEAKED, "deep": nested})
+
+    assert LEAKED not in message
+    assert "frozenset" not in message
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_Pair(LEAKED, "x"), _Plain(LEAKED), _Slotted(LEAKED), _Refusing()],
+    ids=["namedtuple", "instance", "slotted instance", "unreadable attribute"],
+)
+def test_secret_held_by_attribute_redacts_the_object(value: Any) -> None:
+    """An object holding a secret under an attribute of that name reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "held": object}, _fail))
+
+    message = _humanized(schema, {"password": "x", "held": value})
+
+    assert "'held': <redacted>" in message
+
+
+def test_secret_is_masked_in_an_object_schema_value() -> None:
+    """An Object schema's secret attribute does not reach the printed value."""
+    schema = Schema(All(Object({Secret("password"): str, "confirm": str}), _fail))
+    data = _Pair(LEAKED, "x")
+
+    assert _humanized(schema, data) == "bad. Got <redacted>"
+
+
+@pytest.mark.parametrize("shared_first", [True, False])
+def test_secret_keys_are_found_under_each_policy_a_shared_annotation_meets(
+    shared_first: bool,  # noqa: FBT001 - which of the two the walk meets first
+) -> None:
+    """An annotation that failed to translate under one policy is read under another."""
+    rows = list[_Stream]
+    nested = Schema(rows, extra=ALLOW_EXTRA)
+    declaration = [nested, rows] if shared_first else [rows, nested]
+
+    assert secret_keys(declaration, PREVENT_EXTRA) == frozenset({"password"})
 
 
 def test_dataclass_instance_without_a_secret_prints_as_before() -> None:

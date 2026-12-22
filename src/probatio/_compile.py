@@ -1227,12 +1227,15 @@ def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
     pending = [(declaration, extra)]
     # The nodes themselves are kept, not only their ids: a translation below is
     # a temporary, and the id of one that was freed could be handed to the next.
-    seen: dict[int, Any] = {}
+    # A node counts once per policy it is met under: an annotation shared by
+    # two schemas may translate under one policy and not under the other.
+    seen: dict[tuple[int, int], tuple[Any, Any]] = {}
     while pending:
         node, extra = pending.pop()
-        if id(node) in seen:
+        met = (id(node), id(extra))
+        if met in seen:
             continue
-        seen[id(node)] = node
+        seen[met] = (node, extra)
 
         # A parameterized container is translated to a schema only when its
         # turn to compile comes, so the walk translates it the same way: that
