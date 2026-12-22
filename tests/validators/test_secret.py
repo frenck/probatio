@@ -6,7 +6,7 @@ import pickle
 from collections import namedtuple
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
@@ -592,6 +592,46 @@ def test_secret_is_masked_in_an_object_schema_value() -> None:
     data = _Pair(LEAKED, "x")
 
     assert _humanized(schema, data) == "bad. Got <redacted>"
+
+
+def test_secret_is_masked_in_an_object_inside_an_object() -> None:
+    """An object holding another object with a secret attribute reads as redacted."""
+    account = Object({Secret("password"): str})
+    schema = Schema(All(Object({"account": account}), _fail))
+    data = SimpleNamespace(account=SimpleNamespace(password=LEAKED))
+
+    assert _humanized(schema, data) == "bad. Got <redacted>"
+
+
+def test_object_holding_a_mapping_with_a_secret_key_is_redacted() -> None:
+    """An object holding a mapping with a secret key reads as redacted."""
+    schema = Schema(All({Secret("password"): str, "held": object}, _fail))
+    data = {"password": "x", "held": SimpleNamespace(login={"password": LEAKED})}
+
+    assert "'held': <redacted>" in _humanized(schema, data)
+
+
+class _Unhashable(type):
+    """A metaclass whose classes refuse to be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _OfUnhashableType(metaclass=_Unhashable):
+    """An instance of a class that cannot be looked up in a set."""
+
+    def __repr__(self) -> str:
+        return "<odd>"
+
+
+def test_value_of_an_unhashable_type_is_redacted() -> None:
+    """A value whose type refuses to be hashed is redacted, not raised over."""
+    schema = Schema(All({Secret("password"): str, "extra": object}, Length(min=3)))
+    data = {"password": LEAKED, "extra": _OfUnhashableType()}
+
+    message = _humanized(schema, data)
+
+    assert "{'password': <redacted>, 'extra': <redacted>}" in message
 
 
 @pytest.mark.parametrize("shared_first", [True, False])

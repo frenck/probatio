@@ -71,9 +71,17 @@ def _marked_items(
 
 
 # The types whose values hold nothing by attribute: only what they contain.
-_PLAIN_TYPES = frozenset(
-    {dict, list, tuple, set, frozenset, str, bytes, int, float, bool, type(None)}
-)
+_PLAIN_TYPES = (dict, list, tuple, set, frozenset, str, bytes, int, float, bool)
+
+
+def _is_plain(value: Any) -> bool:
+    """Whether ``value`` is of a builtin type that holds nothing by attribute.
+
+    Asked by identity: looking the type up in a set would hash it, and a
+    metaclass may refuse that, or answer with code of its own.
+    """
+    kind = type(value)
+    return value is None or any(kind is plain for plain in _PLAIN_TYPES)
 
 
 def _masked_repr(
@@ -84,7 +92,7 @@ def _masked_repr(
     Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
     caller renders it with ``safe_repr`` exactly as before.
     """
-    if type(value) not in _PLAIN_TYPES and not isinstance(value, type):
+    if not _is_plain(value) and not isinstance(value, type):
         masked = _masked_object(value, secret_keys, _inside)
         if masked is not None:
             return masked
@@ -105,36 +113,48 @@ def _masked_object(
     ``Object`` validates attributes and a dataclass schema passes an instance
     that was built already, and the ``repr`` of either prints what it holds.
     The object holds a secret when an attribute goes by a secret key, or when
-    it is a dataclass with a field that holds one further down. Its ``repr`` is
-    its own, so it is not rendered piece by piece: the whole of it reads
-    ``<redacted>``. So does one that cannot be read, or a dataclass past the
-    depth cap, where there is no telling.
+    one of its attributes holds a secret further down. Its ``repr`` is its own,
+    so it is not rendered piece by piece: the whole of it reads ``<redacted>``.
+    So does one that cannot be read, or one past the depth cap, where there is
+    no telling.
     """
     try:
         if any(isinstance(key, str) and hasattr(value, key) for key in secret_keys):
             return _REDACTED
 
-        if dataclasses.is_dataclass(value) and id(value) not in inside:
-            return _masked_fields(value, secret_keys, inside)
+        if id(value) in inside:
+            return None  # Its attributes are being read further up.
+
+        return _masked_attributes(value, secret_keys, inside)
     except Exception:  # noqa: BLE001 - a caller's attribute may raise anything
         return _REDACTED
 
-    return None
 
-
-def _masked_fields(
+def _masked_attributes(
     value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
 ) -> str | None:
-    """Redact a dataclass instance when a field of it holds a secret further down."""
+    """Redact an object when something it holds by attribute holds a secret.
+
+    What it holds is read from its dataclass fields and its instance ``__dict__``.
+    An attribute kept anywhere else (a slot on a class that is no dataclass, a
+    property) is not found: only its name is checked, by ``_masked_object``.
+    """
+    held: list[Any] = []
+    if dataclasses.is_dataclass(value):
+        held.extend(getattr(value, field.name) for field in dataclasses.fields(value))
+
+    namespace = getattr(value, "__dict__", None)
+    if type(namespace) is dict:
+        held.extend(dict.values(namespace))
+
+    if not held:
+        return None
     if len(inside) >= _MAX_REBUILT_DEPTH:
         return _REDACTED
 
     within = inside | {id(value)}
-    for field in dataclasses.fields(value):
-        held = getattr(value, field.name)
-        if _masked_repr(held, secret_keys, within) is not None:
-            return _REDACTED
-
+    if any(_masked_repr(item, secret_keys, within) is not None for item in held):
+        return _REDACTED
     return None
 
 
@@ -172,7 +192,14 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     handed back to ``safe_repr``: a cycle leads back to the container holding
     the secret, and past the cap there is no telling whether one is down there.
     """
-    if not isinstance(value, Mapping | list | tuple):
+    try:
+        is_container = isinstance(value, Mapping | list | tuple)
+    except TypeError:
+        # Asking an abstract class hashes the value's type, which a metaclass
+        # may refuse. There is then no telling what the value is.
+        return _REDACTED
+
+    if not is_container:
         return None
     if id(value) in _inside:
         return "..."
