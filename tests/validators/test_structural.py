@@ -270,6 +270,45 @@ def test_unique_escapes_what_a_duplicate_repr_hands_back() -> None:
     )
 
 
+def test_unordered_quotes_an_item_whose_text_is_a_str_subclass() -> None:
+    """Text handed back as a str subclass is quoted without running its methods."""
+
+    class _RefusesLen(str):
+        __slots__ = ()
+
+        def __len__(self) -> NoReturn:
+            message = "no measuring"
+            raise RuntimeError(message)
+
+    class _Item:
+        def __str__(self) -> str:
+            return _RefusesLen("abc")
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([_Item(), 1])
+    assert caught.value.errors[0].error_message == (
+        "item 0 (abc) does not match any validator"
+    )
+
+
+def test_unordered_renders_only_the_listed_members_of_a_long_list_item() -> None:
+    """A long list as the rejected item has only its first members rendered."""
+    rendered: list[int] = []
+
+    class _Counted:
+        def __repr__(self) -> str:
+            rendered.append(1)
+            return "x"
+
+    item = [_Counted() for _ in range(1000)]
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([item, 1])
+
+    message = caught.value.errors[0].error_message
+    assert message.startswith("item 0 ([x, x, ")
+    assert len(rendered) < 100
+
+
 def test_unordered_caps_a_huge_item_in_the_message() -> None:
     """A multi-megabyte item is cut short in the message, but kept whole in placeholders."""
     huge = "x" * 2_000_000

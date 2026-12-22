@@ -378,6 +378,16 @@ def test_deeply_nested_offending_value_renders_without_recursion_error() -> None
     assert depth < 100
 
 
+def test_a_long_chain_of_enum_members_renders_without_recursion_error() -> None:
+    """An enum member whose value is a member, a thousand times over, still renders."""
+    value: Any = "leaf"
+    for index in range(1100):
+        value = Enum(f"Link{index}", {"MEMBER": value}).MEMBER  # type: ignore[misc]
+
+    rendered = Invalid("bad", context={"value": value}).as_dict()
+    assert rendered["context"]["value"] == "leaf"
+
+
 def test_moderately_nested_value_renders_in_full() -> None:
     """A placeholder nested a few levels deep renders all the way down, as before."""
     rendered = Invalid("bad", context={"value": _nested_list(5)}).as_dict()

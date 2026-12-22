@@ -523,6 +523,29 @@ def test_from_json_schema_checks_every_enum_member_for_depth() -> None:
 
 
 @pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("leaf", ["x", 1])
+def test_from_json_schema_walks_a_shared_literal_container_once_per_depth(
+    keyword: str, leaf: object
+) -> None:
+    """A literal holding one container on many paths decodes without walking each path."""
+    value: object = [leaf]
+    for _ in range(60):
+        value = [value, value]
+
+    # Two to the sixtieth paths lead to the leaf; walking each would never end.
+    p.from_json_schema({keyword: value if keyword == "const" else [value]})
+
+
+def test_from_json_schema_rejects_a_shared_container_reached_too_deep() -> None:
+    """A container seen at a shallow depth is still refused where it sits too deep."""
+    shared = _nested_list(60, "x")
+    value = [shared, _nested_list(60, shared)]
+
+    with pytest.raises(SchemaError, match="'const' value nests deeper"):
+        p.from_json_schema({"const": value})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
 def test_from_json_schema_accepts_a_shallow_nested_literal(keyword: str) -> None:
     """A const or enum value nested a few levels deep still decodes and matches."""
     value = _nested_list(5, 1)

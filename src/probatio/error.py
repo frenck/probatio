@@ -282,7 +282,11 @@ def _json_value(value: Any, ancestors: frozenset[int]) -> Any:  # noqa: PLR0911 
     if value_type is int:
         return _json_int(value)
     if isinstance(value, Enum):
-        return _json_value(value.value, ancestors)
+        # A member's value may be a member of another enum; the chain is
+        # followed in a loop, so its length costs no call frames.
+        while isinstance(value, Enum):
+            value = value.value
+        return _json_value(value, ancestors)
     if isinstance(value, str):
         return str.__str__(value)
     if isinstance(value, int):

@@ -463,11 +463,19 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
         return False
 
     # Only containers wait on the stack, so a wide, flat value costs no more
-    # than the walk over its members.
+    # than the walk over its members. A document built in Python (or loaded
+    # from YAML with anchors) can hold one container in many places; it is
+    # walked again only when reached deeper than before, so sharing cannot
+    # multiply the work and no path past the limit is missed.
     needs = False
+    deepest: dict[int, int] = {}
     pending: list[tuple[Any, int]] = [(value, 1)]
     while pending:
         container, depth = pending.pop()
+        if deepest.get(id(container), 0) >= depth:
+            continue
+        deepest[id(container)] = depth
+
         if depth > _MAX_SCHEMA_DEPTH:
             message = (
                 f"JSON Schema '{keyword}' value nests deeper than "

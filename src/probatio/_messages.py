@@ -234,9 +234,11 @@ def _quoted(text: str) -> str:
     """Escape and cap text taken from the input, for quoting in a message.
 
     Capped before escaping too, so a huge input is not walked character by
-    character; escaping only ever lengthens the text.
+    character; escaping only ever lengthens the text. A ``__str__`` or
+    ``__repr__`` may hand back a ``str`` subclass, so the text is taken as a
+    plain ``str`` first and none of that subclass's own methods run here.
     """
-    return _capped(_escaped(_capped(text)))
+    return _capped(_escaped(_capped(str.__str__(text))))
 
 
 def _escaped(text: str) -> str:
@@ -305,8 +307,11 @@ def _quote_item(value: Any) -> str:
 
     It renders like ``str(value)``, which keeps an ordinary string bare
     (``item 0 (abc)``). The cap covers the whole text, so an item that is itself
-    a long list still takes one value's worth of the message.
+    a long list still takes one value's worth of the message, and only the
+    members ``_display`` lists of it are rendered at all.
     """
+    if type(value) is list and len(value) > _MAX_LISTED_VALUES:
+        return _quoted(str(_display(value)))
     return _quoted(safe_str(value))
 
 
