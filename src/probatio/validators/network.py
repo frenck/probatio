@@ -46,17 +46,36 @@ _ZONE_ID_CHARS = frozenset(
 
 
 def _check_zone_id(value: typing.Any) -> typing.Any:
-    """Raise if a string's IPv6 zone id holds anything beyond interface characters."""
+    """Raise if a value's IPv6 zone id holds anything beyond interface characters."""
+    if not _ZONE_ID_CHARS.issuperset(_zone_id(value)):
+        message = "an IPv6 zone id may only hold letters, digits, and _.-"
+        raise ValueError(message)
+    return value
+
+
+def _zone_id(value: typing.Any) -> str:
+    """Return the IPv6 zone id a value carries, or ``""`` when it has none.
+
+    The zone rides along in every form ``ipaddress`` takes one in: a string, an
+    address or network object built from one, and the address half of the
+    ``(address, prefix)`` pair a network accepts.
+    """
+    if isinstance(value, tuple) and tuple.__len__(value):
+        value = tuple.__getitem__(value, 0)
+
     if isinstance(value, str):
         # A network carries its zone on the address part, before the prefix length.
         # Split through ``str`` itself, so a subclass's own ``partition`` never
         # runs: with no ``/`` in it, the first part is the value itself.
         address = str.partition(value, "/")[0]
-        zone_id = str.partition(address, "%")[2]
-        if not _ZONE_ID_CHARS.issuperset(zone_id):
-            message = "an IPv6 zone id may only hold letters, digits, and _.-"
-            raise ValueError(message)
-    return value
+        return str.partition(address, "%")[2]
+
+    if isinstance(value, ipaddress.IPv6Network):
+        value = value.network_address
+    if isinstance(value, ipaddress.IPv6Address):
+        return value.scope_id or ""
+
+    return ""
 
 
 # The string grammar ``ipaddress.IPv4Address`` accepts: four dot-separated octets,

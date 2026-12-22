@@ -194,6 +194,46 @@ def test_ip_validators_reject_a_bad_zone_id(validator: object, value: str) -> No
     assert isinstance(caught.value.errors[0], IpInvalid)
 
 
+_BAD_ZONE = "fe80::1%a b\r\nHost: x"
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), ipaddress.IPv6Address(_BAD_ZONE)),
+        (IPv6Address(), ipaddress.IPv6Address(_BAD_ZONE)),
+        (IPNetwork(), (_BAD_ZONE, 128)),
+        (IPNetwork(), (ipaddress.IPv6Address(_BAD_ZONE), 128)),
+        (IPNetwork(), ipaddress.IPv6Network(f"{_BAD_ZONE}/128")),
+    ],
+)
+def test_ip_validators_reject_a_bad_zone_id_in_a_non_string_form(
+    validator: object, value: object
+) -> None:
+    """A bad zone id on an address object, a network object, or a pair is invalid."""
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(validator)(value)
+    assert isinstance(caught.value.errors[0], IpInvalid)
+
+
+@pytest.mark.parametrize(
+    ("validator", "value"),
+    [
+        (IPAddress(), ipaddress.IPv6Address("fe80::1%eth0")),
+        (IPAddress(), ipaddress.IPv6Address("fe80::1")),
+        (IPAddress(), ipaddress.IPv4Address("192.0.2.1")),
+        (IPNetwork(), ("fe80::1%eth0", 128)),
+        (IPNetwork(), ipaddress.IPv6Network("fe80::/64")),
+        (IPNetwork(), ("192.0.2.0", 24)),
+    ],
+)
+def test_ip_validators_accept_a_non_string_form(
+    validator: object, value: object
+) -> None:
+    """An address object, a network object, or a pair with a sane zone stays valid."""
+    assert Schema(validator)(value) is value
+
+
 @pytest.mark.parametrize("validator", [IPv6Address, IPAddress, IPNetwork])
 def test_ip_validators_ignore_a_str_subclass_overriding_partition(
     validator: type,
