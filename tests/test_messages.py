@@ -56,6 +56,19 @@ def test_keys_are_snake_case() -> None:
         assert re.fullmatch(r"[a-z][a-z0-9_]*", key), key
 
 
+def test_render_quotes_a_duplicates_placeholder_that_is_not_a_plain_list() -> None:
+    """A duplicates placeholder other than a plain list is quoted as one value."""
+
+    class _RefusesIteration(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+    rendered = render("contains_duplicate_items", {"items": _RefusesIteration([1, 1])})
+
+    assert rendered == "contains duplicate items: [1, 1]"
+
+
 def test_render_formats_placeholders() -> None:
     """render interpolates placeholders into the template."""
     assert render("length_min", {"min": 10}) == "length of value must be at least 10"

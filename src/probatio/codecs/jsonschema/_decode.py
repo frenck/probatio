@@ -457,22 +457,30 @@ def _needs_json_equality(value: Any, keyword: str) -> bool:
     likes, so the walk is iterative and refuses data nested deeper than a schema
     may be: the checks built from it compare and print it recursively.
     """
+    if isinstance(value, bool | int | float):
+        return True
+    if not isinstance(value, list | dict):
+        return False
+
+    # Only containers wait on the stack, so a wide, flat value costs no more
+    # than the walk over its members.
     needs = False
     pending: list[tuple[Any, int]] = [(value, 1)]
     while pending:
-        item, depth = pending.pop()
-        if isinstance(item, bool | int | float):
-            needs = True
-        elif isinstance(item, list | dict):
-            if depth > _MAX_SCHEMA_DEPTH:
-                message = (
-                    f"JSON Schema '{keyword}' value nests deeper than "
-                    f"{_MAX_SCHEMA_DEPTH} levels; refusing to decode it"
-                )
-                raise SchemaError(message)
+        container, depth = pending.pop()
+        if depth > _MAX_SCHEMA_DEPTH:
+            message = (
+                f"JSON Schema '{keyword}' value nests deeper than "
+                f"{_MAX_SCHEMA_DEPTH} levels; refusing to decode it"
+            )
+            raise SchemaError(message)
 
-            members = item.values() if isinstance(item, dict) else item
-            pending.extend((member, depth + 1) for member in members)
+        members = container.values() if isinstance(container, dict) else container
+        for member in members:
+            if isinstance(member, bool | int | float):
+                needs = True
+            elif isinstance(member, list | dict):
+                pending.append((member, depth + 1))
 
     return needs
 
@@ -508,7 +516,14 @@ def _from_enum(values: Any) -> Any:
     if not isinstance(values, list):
         message = f"JSON Schema 'enum' must be an array, got {type(values).__name__}"
         raise SchemaError(message)
-    if _needs_json_equality(values, "enum"):
+    # Every member is walked, with no stop at the first that needs it: the walk
+    # is also what refuses a member nested too deep, and each one gets the same
+    # depth a ``const`` value does.
+    needs_json_equality = False
+    for value in values:
+        needs_json_equality = _needs_json_equality(value, "enum") or needs_json_equality
+
+    if needs_json_equality:
         return _JsonEnum(list(values))
     return In(list(values))
 

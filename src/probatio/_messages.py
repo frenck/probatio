@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 # One entry per distinct sentence. Where several validators share a sentence
 # (like "expected a mapping" from the dict engine and the key groups), they
@@ -222,8 +222,36 @@ def safe_repr(value: Any, _inside: frozenset[int] = frozenset()) -> str:  # noqa
 
 
 def capped_repr(value: Any) -> str:
-    """Return ``safe_repr(value)``, cut to ``_MAX_QUOTED_LENGTH`` characters."""
-    return _capped(safe_repr(value))
+    """Return ``safe_repr(value)``, escaped and cut to ``_MAX_QUOTED_LENGTH``.
+
+    ``repr`` escapes what a string holds, but an object's own ``__repr__`` may
+    hand back anything, so the text is escaped here as well.
+    """
+    return _quoted(safe_repr(value))
+
+
+def _quoted(text: str) -> str:
+    """Escape and cap text taken from the input, for quoting in a message.
+
+    Capped before escaping too, so a huge input is not walked character by
+    character; escaping only ever lengthens the text.
+    """
+    return _capped(_escaped(_capped(text)))
+
+
+def _escaped(text: str) -> str:
+    """Write the characters that are not printable the way ``repr`` writes them.
+
+    A newline, an ``ESC``, or a bidi override in the input can then not reshape
+    the message or the log line it lands in.
+    """
+    if text.isprintable():
+        return text
+
+    return "".join(
+        character if character.isprintable() else repr(character)[1:-1]
+        for character in text
+    )
 
 
 def _capped(text: str) -> str:
@@ -272,39 +300,35 @@ def _display(value: Any) -> Any:
     return value
 
 
-def _display_input(value: Any) -> Any:
-    """Render a placeholder that quotes the input itself, escaped and capped.
+def _quote_item(value: Any) -> str:
+    """Render one value quoted from the input, escaped and capped as a whole.
 
-    A list renders like ``str(list)`` does, each item through ``capped_repr``.
-    Anything else renders like ``str(value)``, which keeps an ordinary string
-    bare (``item 0 (abc)``), with the characters that are not printable escaped
-    the way ``repr`` writes them, so a newline, an ``ESC``, or a bidi override in
-    the input cannot reshape the message or the log line it lands in.
+    It renders like ``str(value)``, which keeps an ordinary string bare
+    (``item 0 (abc)``). The cap covers the whole text, so an item that is itself
+    a long list still takes one value's worth of the message.
     """
-    if isinstance(value, list):
-        if len(value) > _MAX_LISTED_VALUES:
-            return _display(value)
-        return "[" + ", ".join(capped_repr(item) for item in value) + "]"
+    return _quoted(safe_str(value))
 
-    # Capped before escaping too, so a huge input is not walked character by
-    # character; escaping only ever lengthens the text.
-    text = _capped(safe_str(value))
-    if not text.isprintable():
-        text = _capped(
-            "".join(
-                character if character.isprintable() else repr(character)[1:-1]
-                for character in text
-            )
-        )
-    return text
+
+def _quote_items(values: Any) -> str:
+    """Render a list of values quoted from the input, each escaped and capped.
+
+    The list is one a validator built, so it is read as it is. Anything else,
+    a subclass with its own ``__iter__`` included, is quoted as one value.
+    """
+    if type(values) is not list:
+        return _quote_item(values)
+    if len(values) > _MAX_LISTED_VALUES:
+        return str(_display(values))
+    return "[" + ", ".join(capped_repr(item) for item in values) + "]"
 
 
 # The placeholder in each message that quotes a piece of the input itself, which
-# is untrusted, and so renders through ``_display_input``. The structured
-# ``placeholders`` on the error keep the raw value.
-_INPUT_PLACEHOLDERS: dict[str, str] = {
-    "contains_duplicate_items": "items",
-    "element_not_valid": "item",
+# is untrusted, and the function that renders it. The structured ``placeholders``
+# on the error keep the raw value.
+_INPUT_PLACEHOLDERS: dict[str, tuple[str, Callable[[Any], str]]] = {
+    "contains_duplicate_items": ("items", _quote_items),
+    "element_not_valid": ("item", _quote_item),
 }
 
 
@@ -344,9 +368,9 @@ def render(key: str, placeholders: dict[str, Any] | None) -> str:
     if not placeholders:
         return template
 
-    quoted = _INPUT_PLACEHOLDERS.get(key)
+    quoted, quote = _INPUT_PLACEHOLDERS.get(key, (None, _display))
     shown = {
-        name: _display_input(value) if name == quoted else _display(value)
+        name: quote(value) if name == quoted else _display(value)
         for name, value in placeholders.items()
     }
     try:

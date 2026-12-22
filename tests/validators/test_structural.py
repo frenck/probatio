@@ -5,7 +5,15 @@ from __future__ import annotations
 from collections import namedtuple
 from collections.abc import Callable, Collection, Iterable, Iterator
 from decimal import Decimal
-from typing import Any, Self, get_args, get_origin, get_overloads, get_type_hints
+from typing import (
+    Any,
+    NoReturn,
+    Self,
+    get_args,
+    get_origin,
+    get_overloads,
+    get_type_hints,
+)
 
 import pytest
 
@@ -212,6 +220,54 @@ def test_unordered_escapes_control_characters_in_an_item() -> None:
         "item 0 (a\\nb\\x1b[31m\\u202e) does not match any validator"
     )
     assert error.placeholders["item"] == item
+
+
+def test_unordered_caps_a_list_item_as_one_value() -> None:
+    """An item that is a list of long strings takes one value's worth of the message."""
+    item = ["x" * 400] * 30
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([item, 1])
+
+    assert len(caught.value.errors[0].error_message) < 600
+
+
+def test_unordered_quotes_a_list_subclass_item_without_iterating_it() -> None:
+    """An item whose own __iter__ and __repr__ raise still renders, read as a list."""
+
+    class _RefusesIteration(list[int]):
+        def __iter__(self) -> NoReturn:
+            message = "no iterating"
+            raise RuntimeError(message)
+
+        def __repr__(self) -> NoReturn:
+            message = "no printing"
+            raise RuntimeError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unordered([int, int]))([_RefusesIteration(), 1])
+    assert caught.value.errors[0].error_message == (
+        "item 0 ([]) does not match any validator"
+    )
+
+
+def test_unique_escapes_what_a_duplicate_repr_hands_back() -> None:
+    """Control characters from a duplicate's own __repr__ are escaped in the message."""
+
+    class _LoudRepr:
+        def __repr__(self) -> str:
+            return "a\nb\x1b[31m"
+
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _LoudRepr)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(Unique())([_LoudRepr(), _LoudRepr()])
+    assert caught.value.errors[0].error_message == (
+        "contains duplicate items: [a\\nb\\x1b[31m]"
+    )
 
 
 def test_unordered_caps_a_huge_item_in_the_message() -> None:

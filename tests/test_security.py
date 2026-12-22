@@ -502,6 +502,27 @@ def test_from_json_schema_rejects_a_deep_literal(keyword: str, leaf: object) -> 
 
 
 @pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_from_json_schema_literal_depth_cap_is_the_same_for_const_and_enum(
+    keyword: str,
+) -> None:
+    """A literal nested exactly to the cap decodes under both keywords; one deeper does not."""
+    at_the_cap = _nested_list(100, "x")
+    p.from_json_schema({keyword: at_the_cap if keyword == "const" else [at_the_cap]})
+
+    past_the_cap = _nested_list(101, "x")
+    with pytest.raises(SchemaError, match=f"'{keyword}' value nests deeper"):
+        p.from_json_schema(
+            {keyword: past_the_cap if keyword == "const" else [past_the_cap]}
+        )
+
+
+def test_from_json_schema_checks_every_enum_member_for_depth() -> None:
+    """A too-deep enum member is refused even after one that needs JSON equality."""
+    with pytest.raises(SchemaError, match="'enum' value nests deeper"):
+        p.from_json_schema({"enum": [1, _nested_list(700, "x")]})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
 def test_from_json_schema_accepts_a_shallow_nested_literal(keyword: str) -> None:
     """A const or enum value nested a few levels deep still decodes and matches."""
     value = _nested_list(5, 1)
