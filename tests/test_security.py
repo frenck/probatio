@@ -163,6 +163,7 @@ CATASTROPHIC = [
     "(?ix:a)",
     "(?-x:a)",
     r"(\d)(?(1)a|b)",
+    r"^(?P<n>a)(?P=n)+a+(?P=n)+a+$",  # a named backreference hides a run
     # Under (?i) "a" and "A" are one character to the engine.
     "(?i)(a|A)+$",
     "(?i:a+A+)$",
@@ -526,9 +527,12 @@ def test_from_json_schema_rejects_catastrophic_pattern() -> None:
         p.from_json_schema({"type": "string", "pattern": "(a+)+$"})
 
 
-@pytest.mark.parametrize("pattern", ["(?#x)a", "(?x)a b", "(?i-x:a)", r"(a)?(?(1)b|c)"])
+@pytest.mark.parametrize(
+    "pattern",
+    ["(?#x)a", "(?x)a b", "(?i-x:a)", r"(a)?(?(1)b|c)", "(?P<n>a)(?P=n)"],
+)
 def test_from_json_schema_refuses_syntax_the_guard_does_not_read(pattern: str) -> None:
-    """A comment, a conditional or the verbose flag is not ECMA-262: refused at decode."""
+    """Python-only syntax that hides what the pattern matches is refused at decode."""
     with pytest.raises(SchemaError, match="catastrophic"):
         p.from_json_schema({"type": "string", "pattern": pattern})
 

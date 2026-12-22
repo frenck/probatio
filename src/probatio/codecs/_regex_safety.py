@@ -133,12 +133,13 @@ _MIN_STEP_BUDGET = 1 << 16
 
 # Python syntax ECMA-262 does not have, and that changes how the rest of the
 # pattern reads: an inline comment ``(?#...)``, a conditional ``(?(1)a|b)``,
-# and the verbose flag (``(?x)``, ``(?ix:...)``), which turns whitespace and
-# ``#`` into nothing. Read naively, each looks like a mandatory atom between
-# two runs (``(a+(?#x))+``); refusing them is simpler than reading them, and no
-# JSON Schema consumer outside Python could compile them anyway. The leading
-# run of backslash pairs keeps an escaped ``\(`` from matching.
-_UNREAD_SYNTAX = re.compile(r"(?<!\\)(?:\\\\)*\(\?(?:#|\(|[aiLmsux-]*x)")
+# a named backreference ``(?P=name)``, and the verbose flag (``(?x)``,
+# ``(?ix:...)``), which turns whitespace and ``#`` into nothing. Read naively,
+# each looks like a mandatory atom between two runs (``(a+(?#x))+``); refusing
+# them is simpler than reading them, and no JSON Schema consumer outside Python
+# could compile them anyway. The leading run of backslash pairs keeps an
+# escaped ``\(`` from matching.
+_UNREAD_SYNTAX = re.compile(r"(?<!\\)(?:\\\\)*\(\?(?:#|\(|P=|[aiLmsux-]*x)")
 
 # A flag group that names ``i``, global or scoped: the pattern ignores case.
 _IGNORE_CASE_FLAG = re.compile(r"\(\?[aiLmsux-]*i[aiLmsux-]*[:)]")
@@ -841,7 +842,7 @@ def is_catastrophic(pattern: str) -> bool:
     way (nesting, a nullable body, overlapping alternatives), and unbounded
     quantifiers on overlapping character sets, adjacent or chained past the
     separators they could take themselves. Syntax the analysis does not read
-    (``(?#...)``, ``(?(1)...)``, ``(?x)``) is refused outright.
+    (``(?#...)``, ``(?(1)...)``, ``(?P=name)``, ``(?x)``) is refused outright.
     """
     if _UNREAD_SYNTAX.search(pattern):
         return True
