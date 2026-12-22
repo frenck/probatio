@@ -9,7 +9,8 @@ match voluptuous, because downstream code imports and relies on both.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, MappingView
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
@@ -91,6 +92,28 @@ def _is_plain(value: Any) -> bool:
     return value is None or any(kind is plain for plain in _PLAIN_TYPES)
 
 
+def _passes_a_secret_key(path: Sequence[Any], secret_keys: frozenset[Any]) -> bool:
+    """Whether an error's path goes through a key the schema marks secret.
+
+    The value at the end of such a path is the secret, or a part of it.
+    """
+    if not secret_keys:
+        return False
+
+    for segment in path:
+        try:
+            if segment in secret_keys:
+                return True
+        except Exception:  # noqa: BLE001 - a caller's segment may raise anything
+            # A path a validator built itself may hold anything. One that is
+            # unhashable, or whose own hash or comparison raises, cannot be
+            # told from a secret key, and a mapping of the caller's may still
+            # look it up.
+            return True
+
+    return False
+
+
 def _masked_repr(
     value: Any, secret_keys: frozenset[Any], _inside: frozenset[int], budget: list[int]
 ) -> str | None:
@@ -158,6 +181,9 @@ def _masked_attributes(
     What it holds is read from its dataclass fields and its instance ``__dict__``.
     An attribute kept anywhere else (a slot on a class that is no dataclass, a
     property) is not found: only its name is checked, by ``_masked_object``.
+    A collection that is no mapping, list, tuple, or set (a ``deque``) holds
+    its members the same way, and its ``repr`` prints them. So does a view of
+    a mapping, which is judged by the mapping it is of.
     """
     found: list[Any] = []
     if dataclasses.is_dataclass(value):
@@ -166,6 +192,25 @@ def _masked_attributes(
     namespace = getattr(value, "__dict__", None)
     if type(namespace) is dict:
         found.extend(dict.values(namespace))
+
+    if isinstance(value, MappingView):
+        # A view prints what its mapping holds, without the keys that say
+        # which of it is secret (``dict_values(['hunter2'])``). The mapping
+        # itself is read in its place; a view that does not say which mapping
+        # it is of cannot be judged.
+        viewed = getattr(value, "mapping", None)
+        if not isinstance(viewed, Mapping):
+            return _REDACTED
+
+        found.append(viewed)
+    else:
+        members = _members(value, budget)
+        if len(members) > max(budget[0], 0):
+            # More than the search may still visit: the rest stays unread, and
+            # a secret may be in it.
+            return _REDACTED
+
+        found.extend(members)
 
     # An ordinary dataclass keeps its fields in its ``__dict__`` too. Each is
     # read once: read twice at every level, a chain of them doubles the work
@@ -182,6 +227,27 @@ def _masked_attributes(
     ):
         return _REDACTED
     return None
+
+
+def _members(value: Any, budget: list[int]) -> list[Any]:
+    """Return what a collection ``_masked_repr`` does not enter itself holds.
+
+    A ``deque`` prints its members in its ``repr``. The shapes
+    left out here (mappings, lists, tuples, sets) are entered by
+    ``_masked_repr``, which keeps what is not secret in them readable, and a
+    ``range`` or a string holds nothing a schema could mark.
+
+    No more members are read than the search may still visit, and one more:
+    a collection longer than that runs the budget out, which redacts it, and
+    reading all of a huge one first would cost the memory the budget saves.
+    """
+    if not isinstance(value, Collection) or isinstance(
+        value,
+        Mapping | list | tuple | set | frozenset | str | bytes | bytearray | range,
+    ):
+        return []
+
+    return list(islice(value, max(budget[0], 0) + 1))
 
 
 def _masked_set(
@@ -222,14 +288,7 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     handed back to ``safe_repr``: a cycle leads back to the container holding
     the secret, and past the cap there is no telling whether one is down there.
     """
-    try:
-        is_container = isinstance(value, Mapping | list | tuple)
-    except Exception:  # noqa: BLE001 - a caller's metaclass may raise anything
-        # Asking an abstract class hashes the value's type, which a metaclass
-        # may refuse. There is then no telling what the value is.
-        return _REDACTED
-
-    if not is_container:
+    if not isinstance(value, Mapping | list | tuple):
         return None
     if id(value) in _inside:
         return "..."
@@ -303,17 +362,21 @@ def humanize_error(
             ),
         )
 
-    if validation_error.secret:
+    secret_keys = validation_error._secret_keys  # noqa: SLF001
+    if validation_error.secret or _passes_a_secret_key(
+        validation_error.path, secret_keys
+    ):
         # This error is under a ``Secret`` key, so the offending value is a
         # credential. The error itself was scrubbed when it was marked; the value
         # is read from ``data`` here, so it is left unread and redacted instead.
+        # An error the mapping engine did not raise (a sibling in an ``All``
+        # that reports a path of its own) carries no mark, only the path.
         offending = _REDACTED
     else:
         value = _nested_getitem(data, validation_error.path)
         # An error on a container that holds a secret key (a cross-field check,
         # a length on the parent) is not itself secret, but printing the
         # container would print the secret with it.
-        secret_keys = validation_error._secret_keys  # noqa: SLF001
         masked = None
         if secret_keys:
             budget = [_MAX_MASKED_VALUES]

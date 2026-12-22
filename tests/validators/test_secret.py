@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pickle
-from collections import namedtuple
-from collections.abc import Iterable, Mapping
+from collections import deque, namedtuple
+from collections.abc import Iterable, Mapping, MappingView
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
@@ -1118,3 +1118,204 @@ def test_secret_key_walk_survives_a_type_refusing_to_be_read() -> None:
 
     with pytest.raises(MultipleInvalid, match="expected _Unreadable"):
         schema("wrong type")
+
+
+def _reject_at(*path: Any) -> Any:
+    """Build a validator that fails with an error at ``path``, as a sibling may."""
+
+    def reject(_value: Any) -> Any:
+        msg = "must differ from the old one"
+        raise Invalid(msg, path=list(path))
+
+    return reject
+
+
+def test_humanize_redacts_a_value_whose_path_passes_a_secret_key() -> None:
+    """An error a sibling validator raises at a secret key's path prints no value."""
+    schema = Schema(All({Secret("password"): str}, _reject_at("password")))
+    data = {"password": "hunter2"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "must differ from the old one at 'password'. Got <redacted>"
+    )
+
+
+def test_humanize_redacts_past_a_path_segment_that_cannot_be_hashed() -> None:
+    """A path with an unhashable segment cannot be judged and redacts the value."""
+    rejecting = _reject_at(["unhashable"], "password")
+    schema = Schema(All({Secret("password"): str}, rejecting))
+    data = {"password": "hunter2"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value).endswith("Got <redacted>")
+
+
+def test_humanize_redacts_a_collection_it_does_not_enter() -> None:
+    """A deque holding a mapping with a secret key is redacted whole."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": deque([{"password": "old-secret"}])}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': <redacted>}"
+    )
+
+
+def test_humanize_prints_a_collection_that_holds_no_secret() -> None:
+    """A deque with nothing secret in it is printed as it is."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": deque([1, 2])}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': deque([1, 2])}"
+    )
+
+
+def test_humanize_does_not_read_a_range_into_memory() -> None:
+    """A huge range holds only integers and prints as it is, unread."""
+    schema = Schema(All({Secret("password"): str, "ids": object}, Length(min=3)))
+    data = {"password": "hunter2", "ids": range(10**12)}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'ids': range(0, 1000000000000)}"
+    )
+
+
+def test_humanize_reads_no_more_of_a_collection_than_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A collection longer than the search may visit is redacted, not read whole."""
+    monkeypatch.setattr("probatio.humanize._MAX_MASKED_VALUES", 10)
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": deque(range(1000))}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': <redacted>}"
+    )
+
+
+class _RefusesToHash(int):
+    """A list index whose hash raises something other than a TypeError."""
+
+    def __hash__(self) -> int:
+        msg = "not telling"
+        raise RuntimeError(msg)
+
+
+def test_humanize_redacts_past_a_path_segment_whose_hash_raises() -> None:
+    """A segment that cannot be compared with the secret keys redacts the value."""
+    schema = Schema(All([{Secret("password"): str}], _reject_at(_RefusesToHash(0))))
+    data = [{"password": "hunter2"}]
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value).endswith("Got <redacted>")
+
+
+def test_humanize_asks_no_path_segment_when_no_key_is_secret() -> None:
+    """Without a secret key in the schema, a path segment is never hashed."""
+    schema = Schema(All([int], _reject_at(_RefusesToHash(0))))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([1])
+
+    assert humanize_error([1], caught.value).endswith("Got 1")
+
+
+class _RefusesToCompare(str):
+    """A path segment that hashes like its text and raises when compared."""
+
+    __slots__ = ()
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        msg = "not comparable"
+        raise TypeError(msg)
+
+
+def test_humanize_redacts_past_a_path_segment_whose_comparison_raises() -> None:
+    """A segment that raises a TypeError when compared redacts the value."""
+    segment = _RefusesToCompare("password")
+    schema = Schema(All({Secret("password"): str}, _reject_at(segment)))
+    data = {"password": "hunter2"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert "hunter2" not in humanize_error(data, caught.value)
+    assert humanize_error(data, caught.value).endswith("Got <redacted>")
+
+
+@pytest.mark.parametrize("view", ["keys", "values", "items"])
+def test_humanize_redacts_a_view_of_a_mapping_with_a_secret_key(view: str) -> None:
+    """A dict view is judged by its mapping, since the view drops the keys."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {
+        "password": "hunter2",
+        "history": getattr({"password": "old-secret"}, view)(),
+    }
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': <redacted>}"
+    )
+
+
+def test_humanize_prints_a_view_of_a_mapping_without_a_secret_key() -> None:
+    """A dict view over nothing secret is printed as it is."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": {"user": "bob"}.values()}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': dict_values(['bob'])}"
+    )
+
+
+class _ViewOfNothing(MappingView):
+    """A mapping view that does not say which mapping it is of."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+
+
+def test_humanize_redacts_a_view_that_names_no_mapping() -> None:
+    """A view without a ``mapping`` attribute cannot be judged and is redacted."""
+    schema = Schema(All({Secret("password"): str, "history": object}, Length(min=3)))
+    data = {"password": "hunter2", "history": _ViewOfNothing()}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "length of value must be at least 3. "
+        "Got {'password': <redacted>, 'history': <redacted>}"
+    )

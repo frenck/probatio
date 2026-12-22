@@ -231,8 +231,10 @@ too. The keys are read from the schema's `schema` attribute on the first failed
 validation, so a subclass that replaces that attribute after the schema is built
 loses the masking with it. The masking reads mappings, lists, tuples and sets, and
 objects by their attributes: one that holds a secret is shown as `<redacted>`
-whole. It is best effort for objects: one whose `repr` reaches a secret some
-other way (a slot on a class that is no dataclass, a property) is yours to mask. The `secret` flag stays off for such an error, since the error itself quotes
+whole. So is any other collection that holds one, a `deque` for example. An
+error whose path passes a secret key shows `<redacted>` as well, also when a
+validator next to the mapping raised it with a path of its own. It is best
+effort for objects: one whose `repr` reaches a secret some other way (a slot on a class that is no dataclass, a property) is yours to mask. The `secret` flag stays off for such an error, since the error itself quotes
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.
 
