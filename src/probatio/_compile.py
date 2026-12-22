@@ -1213,8 +1213,10 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
     An error the mapping engine raises under a secret key is scrubbed there, but
     an error on a container that holds one (a cross-field check in an ``All``, a
     ``Length`` on the parent) carries no such mark, and ``humanize_error`` prints
-    that container. It reads these keys to mask their values in it. The walk
-    follows mappings, collections, nested ``Schema`` instances, and the children
+    that container. It reads these keys to mask their values in it, so a secret
+    key counts under every name the input may spell it with, its aliases
+    included. The walk follows mappings, collections, nested ``Schema``
+    instances, a marker used as a sequence element (``Remove``), and the children
     any wrapper exposes through ``child_schemas``. Iterative, with a seen set,
     like ``_holds_nested_schema``.
     """
@@ -1231,29 +1233,40 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
             pending.append(node.schema)
         elif isinstance(node, dict):
             for key, value in node.items():
-                bare_key, is_secret = _unwrap_secret(key)
+                names, is_secret = _unwrap_secret(key)
                 if is_secret:
-                    found.add(bare_key)
+                    found.update(names)
                 pending.append(value)
         elif isinstance(node, (list, tuple, set, frozenset)):
             pending.extend(node)
+        elif isinstance(node, Marker):
+            # A marker outside a mapping key: ``Remove`` as a sequence element,
+            # whose schema matches the items it drops.
+            pending.append(node.schema)
         else:
             pending.extend(child_schemas(node))
 
     return frozenset(found)
 
 
-def _unwrap_secret(key: Any) -> tuple[Any, bool]:
-    """Walk a key's marker chain down to the bare key, noting any ``Secret`` layer.
+def _unwrap_secret(key: Any) -> tuple[list[Any], bool]:
+    """Walk a key's marker chain, collecting its names and noting any ``Secret`` layer.
 
-    Not ``resolve_key``: the declaration compiled already, so its chains are
-    valid, and this walk has no use for the other facets.
+    The names are the bare key and every alias on the chain, in whichever order
+    the markers nest: the input may carry the value under any of them. Not
+    ``resolve_key``: the declaration compiled already, so its chains are valid,
+    and this walk has no use for the other facets.
     """
+    names: list[Any] = []
     is_secret = False
     while isinstance(key, Marker):
         is_secret = is_secret or isinstance(key, Secret)
+        if isinstance(key, Alias):
+            names.extend(key.aliases)
         key = key.schema
-    return key, is_secret
+
+    names.append(key)
+    return names, is_secret
 
 
 def _called_as_schema(engine: CompiledSchema) -> CompiledSchema:

@@ -273,6 +273,24 @@ def _humanized(schema: Schema, data: Any) -> str:
             "Got {'inner': [{'password': <redacted>}]}",
             id="nested deeper",
         ),
+        pytest.param(
+            All({Alias(Secret("password"), "passwd"): str}, Length(min=2)),
+            {"passwd": LEAKED},
+            "length of value must be at least 2. Got {'passwd': <redacted>}",
+            id="under an alias",
+        ),
+        pytest.param(
+            All({Secret(Alias("password", "passwd")): str}, Length(min=2)),
+            {"passwd": LEAKED},
+            "length of value must be at least 2. Got {'passwd': <redacted>}",
+            id="under an alias, markers the other way round",
+        ),
+        pytest.param(
+            All([Remove({Secret("password"): str})], Length(min=1)),
+            [{"password": LEAKED}],
+            "length of value must be at least 1. Got [{'password': <redacted>}]",
+            id="in a removed sequence element",
+        ),
     ],
 )
 @pytest.mark.parametrize("compile", [False, True])
@@ -284,6 +302,26 @@ def test_secret_is_masked_in_a_container_an_error_prints(
 ) -> None:
     """An error on a container holding a secret key masks that key's value."""
     assert _humanized(Schema(schema, compile=compile), data) == expected
+
+
+def _raises_a_nested_collection(_value: Any) -> Any:
+    """Fail the way a validator that gathers its own errors in groups does."""
+    raise MultipleInvalid([MultipleInvalid([Invalid("bad")])])
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_secret_is_masked_under_a_collection_inside_a_collection(
+    compile: bool,  # noqa: A002, FBT001 - the Schema keyword it is passed to
+) -> None:
+    """An error nested in a collection inside a collection still masks the secret."""
+    schema = Schema(
+        All({Secret("password"): str}, _raises_a_nested_collection), compile=compile
+    )
+
+    message = _humanized(schema, {"password": LEAKED})
+
+    assert LEAKED not in message
+    assert "{'password': <redacted>}" in message
 
 
 def test_secret_is_masked_in_a_container_once_generated() -> None:

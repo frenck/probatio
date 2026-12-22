@@ -912,11 +912,16 @@ class Schema(_GenericToCheckers[ResultT_co]):
         if not keys:
             return
 
-        errors = error.errors if isinstance(error, MultipleInvalid) else [error]
-        for each in errors:
+        # Every error is stamped, at every level: a validator may raise a
+        # collection that holds another, and ``humanize_error`` prints the leaves.
+        pending: list[Invalid] = [error]
+        while pending:
+            each = pending.pop()
             # A schema nested in this one stamped its own keys already; this
             # walk found those too, so the union only ever adds.
             each._secret_keys = keys | each._secret_keys  # noqa: SLF001
+            if isinstance(each, MultipleInvalid):
+                pending.extend(each.errors)
 
     def _call_with_context(self, data: Any, context: Any) -> Any:
         """Set the call context, then validate through the common path.
