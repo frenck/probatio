@@ -120,11 +120,18 @@ def _misspells_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool
     ``passwrd`` is not a key of the schema, so nothing marks the error under
     it, yet the value there is the password. The error's own hint tells: it is
     a near miss when "did you mean ...?" would name a secret key.
+
+    The hint is matched on the plain text of each key, so the secret keys are
+    read the same way: a key that is a ``str`` subclass is compared by its
+    characters, and its own ``__eq__`` and ``__hash__`` never run.
     """
     if not secret_keys or not isinstance(error, ExtraKeysInvalid):
         return False
 
-    return any(candidate in secret_keys for candidate in error.candidates)
+    secret_names = {
+        str.__str__(key) for key in secret_keys if issubclass(type(key), str)
+    }
+    return any(candidate in secret_names for candidate in error.candidates)
 
 
 def _masked_repr(

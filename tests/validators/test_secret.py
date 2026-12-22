@@ -1345,3 +1345,30 @@ def test_humanize_prints_the_value_under_a_misspelled_plain_key() -> None:
     assert humanize_error(data, caught.value) == (
         "not a valid option, did you mean 'user'? at 'usr'. Got 'bob'"
     )
+
+
+class _LoudKey(str):
+    """A key that is a string and refuses to be compared or hashed by its own code."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        msg = "not comparable"
+        raise TypeError(msg)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+
+def test_humanize_reads_a_secret_key_by_its_text_for_a_misspelling() -> None:
+    """A secret key that is a str subclass is matched by its characters alone."""
+    schema = Schema({Secret(_LoudKey("password")): str, "user": str})
+    data = {"passwrd": "hunter2", "user": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    rejected = next(error for error in caught.value.errors if error.path == ["passwrd"])
+    assert humanize_error(data, rejected) == (
+        "not a valid option, did you mean 'password'? at 'passwrd'. Got <redacted>"
+    )
