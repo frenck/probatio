@@ -83,19 +83,22 @@ class UUID(_SafeValidator):
 
     def __call__[T](self, value: T) -> T:
         """Return the value if it is a valid UUID, else raise UuidInvalid."""
-        parsed: uuid_module.UUID
+        parsed: uuid_module.UUID | None
         if isinstance(value, uuid_module.UUID):
             parsed = value
         else:
+            # The whole parse is guarded, not just ``str``: a ``str`` subclass can
+            # hand back itself from ``__str__``, and ``uuid.UUID`` then calls
+            # methods it may have overridden.
             try:
                 text = str(value)
+                matches = _UUID_RE.fullmatch(text) is not None
+                parsed = uuid_module.UUID(text) if matches else None
             except (ValueError, TypeError) as exc:
                 raise UuidInvalid(self.msg, translation_key="expected_uuid") from exc
 
-            if _UUID_RE.fullmatch(text) is None:
-                raise UuidInvalid(self.msg, translation_key="expected_uuid")
-
-            parsed = uuid_module.UUID(text)
+        if parsed is None:
+            raise UuidInvalid(self.msg, translation_key="expected_uuid")
 
         if self.version is not None and parsed.version != self.version:
             raise UuidInvalid(

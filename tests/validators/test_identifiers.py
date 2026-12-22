@@ -96,6 +96,24 @@ def test_uuid_rejects_a_value_whose_str_raises() -> None:
     assert isinstance(caught.value.errors[0], UuidInvalid)
 
 
+def test_uuid_rejects_a_str_subclass_whose_methods_raise() -> None:
+    """A str subclass that stays itself and raises mid-parse is invalid, not a leak."""
+
+    class _RefusesReplace(str):
+        __slots__ = ()
+
+        def __str__(self) -> str:
+            return self
+
+        def replace(self, *_args: object) -> str:
+            message = "no replacing"
+            raise ValueError(message)
+
+    with pytest.raises(MultipleInvalid) as caught:
+        Schema(UUID())(_RefusesReplace("12345678-1234-5678-1234-567812345678"))
+    assert isinstance(caught.value.errors[0], UuidInvalid)
+
+
 def test_uuid_version_pin() -> None:
     """A version-pinned UUID accepts the right version and rejects others."""
     v4 = str(uuid_module.uuid4())
