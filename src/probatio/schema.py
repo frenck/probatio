@@ -908,7 +908,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         """
         keys = self._secret_keys
         if keys is None:
-            keys = self._secret_keys = secret_keys(self.schema)
+            keys = self._secret_keys = secret_keys(self.schema, self.extra)
         if not keys:
             return
 

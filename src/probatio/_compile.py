@@ -1207,7 +1207,7 @@ def _holds_nested_schema(declaration: Any) -> bool:
     return False
 
 
-def secret_keys(declaration: Any) -> frozenset[Any]:
+def secret_keys(declaration: Any, extra: ExtraPolicy) -> frozenset[Any]:
     """Return every mapping key a declaration marks ``Secret``, at any depth.
 
     An error the mapping engine raises under a secret key is scrubbed there, but
@@ -1218,24 +1218,28 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
     included. The walk follows mappings, collections, nested ``Schema``
     instances, a marker used as a sequence element (``Remove``), the arguments
     of a parameterized annotation (``list[Annotated[dict, account]]``), and the
-    children any wrapper exposes through ``child_schemas``. Iterative, with a
-    seen set, like ``_holds_nested_schema``.
+    children any wrapper exposes through ``child_schemas``. Iterative, with the
+    nodes it has seen, like ``_holds_nested_schema``. ``extra`` is the policy of
+    the schema the declaration belongs to, which a translation needs.
     """
     found: set[Any] = set()
     pending = [declaration]
-    seen: set[int] = set()
+    # The nodes themselves are kept, not only their ids: a translation below is
+    # a temporary, and the id of one that was freed could be handed to the next.
+    seen: dict[int, Any] = {}
     while pending:
         node = pending.pop()
         if id(node) in seen:
             continue
-        seen.add(id(node))
+        seen[id(node)] = node
 
         # A parameterized container is translated to a schema only when its
         # turn to compile comes, so the walk translates it the same way: that
         # is where a dataclass or TypedDict among its arguments shows the keys
-        # its fields mark secret. It compiled, so the translation does not fail.
-        if is_parameterized_container(node):
-            pending.append(container_from_annotation(node, PREVENT_EXTRA))
+        # its fields mark secret.
+        translated = _translated_container(node, extra)
+        if translated is not None:
+            pending.append(translated)
             continue
 
         # Any other parameterized annotation is read for what it is made of:
@@ -1266,6 +1270,25 @@ def secret_keys(declaration: Any) -> frozenset[Any]:
             pending.extend(child_schemas(node))
 
     return frozenset(found)
+
+
+def _translated_container(node: Any, extra: ExtraPolicy) -> Any:
+    """Return the schema a parameterized container means; ``None`` for anything else.
+
+    Also ``None`` when the translation fails. The container compiled, but
+    perhaps under another policy than ``extra``: a schema nested in the
+    declaration carries its own, and a TypedDict among the arguments may
+    translate under one and not the other. The walk then reads the raw type
+    arguments, which a failed search for keys to mask is no reason to raise
+    over, in the middle of reporting a validation error.
+    """
+    if not is_parameterized_container(node):
+        return None
+
+    try:
+        return container_from_annotation(node, extra)
+    except SchemaError:
+        return None
 
 
 def _unwrap_secret(key: Any) -> tuple[list[Any], bool]:

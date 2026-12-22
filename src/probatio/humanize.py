@@ -8,6 +8,7 @@ match voluptuous, because downstream code imports and relies on both.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -69,18 +70,61 @@ def _marked_items(
         return None
 
 
-def _masked_repr(  # noqa: PLR0911 - one return per value shape
+def _masked_repr(
     value: Any, secret_keys: frozenset[Any], _inside: frozenset[int] = frozenset()
+) -> str | None:
+    """Render ``value`` with whatever sits under ``secret_keys`` as ``<redacted>``.
+
+    Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
+    caller renders it with ``safe_repr`` exactly as before.
+    """
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _masked_dataclass(value, secret_keys, _inside)
+    return _masked_container(value, secret_keys, _inside)
+
+
+def _masked_dataclass(
+    value: Any, secret_keys: frozenset[Any], inside: frozenset[int]
+) -> str | None:
+    """Redact a dataclass instance that holds a secret, whole.
+
+    A dataclass schema passes an instance that was built already, and its
+    ``repr`` prints every field. The instance holds a secret when a field goes
+    by a secret key, or holds something that does. It is not rendered field by
+    field: its ``repr`` is its own, so the whole of it reads ``<redacted>``. So
+    does one that cannot be read, or that sits past the depth cap, where there
+    is no telling.
+    """
+    if id(value) in inside:
+        return None  # Its fields are being read further up.
+    if len(inside) >= _MAX_REBUILT_DEPTH:
+        return _REDACTED
+
+    within = inside | {id(value)}
+    try:
+        for field in dataclasses.fields(value):
+            if field.name in secret_keys:
+                return _REDACTED
+
+            held = getattr(value, field.name)
+            if _masked_repr(held, secret_keys, within) is not None:
+                return _REDACTED
+    except Exception:  # noqa: BLE001 - a caller's attribute may raise anything
+        return _REDACTED
+
+    return None
+
+
+def _masked_container(  # noqa: PLR0911 - one return per value shape
+    value: Any, secret_keys: frozenset[Any], _inside: frozenset[int]
 ) -> str | None:
     """Render a container with the values under ``secret_keys`` as ``<redacted>``.
 
-    Returns ``None`` when nothing inside ``value`` sits under a secret key, so the
-    caller renders it with ``safe_repr`` exactly as before. Only mappings, lists,
-    and tuples are entered, the shapes a schema's data takes. Like ``safe_repr``,
-    a container holding itself reads ``...`` and one nested past
-    ``_MAX_REBUILT_DEPTH`` reads as its type's name. Neither is handed back to
-    ``safe_repr``: a cycle leads back to the container holding the secret, and
-    past the cap there is no telling whether one is down there.
+    Only mappings, lists, and tuples are entered, the shapes a schema's data
+    takes. Like ``safe_repr``, a container holding itself reads ``...`` and one
+    nested past ``_MAX_REBUILT_DEPTH`` reads as its type's name. Neither is
+    handed back to ``safe_repr``: a cycle leads back to the container holding
+    the secret, and past the cap there is no telling whether one is down there.
     """
     if not isinstance(value, Mapping | list | tuple):
         return None
