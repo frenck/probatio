@@ -14,7 +14,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
-from probatio.error import Error, Invalid, MultipleInvalid
+from probatio.error import Error, ExtraKeysInvalid, Invalid, MultipleInvalid
 from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
@@ -112,6 +112,32 @@ def _passes_a_secret_key(path: Sequence[Any], secret_keys: frozenset[Any]) -> bo
             return True
 
     return False
+
+
+def _misspells_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool:
+    """Whether a rejected key is a near miss of a key the schema marks secret.
+
+    ``passwrd`` is not a key of the schema, so nothing marks the error under
+    it, yet the value there is the password. The error's own hint tells: it is
+    a near miss when "did you mean ...?" would name a secret key.
+
+    The hint is matched on the plain text of each key, so the secret keys are
+    read the same way: a key that is a ``str`` subclass is compared by its
+    characters, and its own ``__eq__`` and ``__hash__`` never run.
+    """
+    if not secret_keys or not isinstance(error, ExtraKeysInvalid):
+        return False
+
+    # Asked first: most rejected keys have no hint, one past the hint limit
+    # among them, and then the secret keys need no reading at all.
+    candidates = error.candidates
+    if not candidates:
+        return False
+
+    secret_names = {
+        str.__str__(key) for key in secret_keys if issubclass(type(key), str)
+    }
+    return any(candidate in secret_names for candidate in candidates)
 
 
 def _masked_repr(
@@ -363,14 +389,17 @@ def humanize_error(
         )
 
     secret_keys = validation_error._secret_keys  # noqa: SLF001
-    if validation_error.secret or _passes_a_secret_key(
-        validation_error.path, secret_keys
+    if (
+        validation_error.secret
+        or _passes_a_secret_key(validation_error.path, secret_keys)
+        or _misspells_a_secret_key(validation_error, secret_keys)
     ):
         # This error is under a ``Secret`` key, so the offending value is a
         # credential. The error itself was scrubbed when it was marked; the value
         # is read from ``data`` here, so it is left unread and redacted instead.
         # An error the mapping engine did not raise (a sibling in an ``All``
         # that reports a path of its own) carries no mark, only the path.
+        # A key one typo away from a secret key holds the secret all the same.
         offending = _REDACTED
     else:
         value = _nested_getitem(data, validation_error.path)

@@ -1319,3 +1319,69 @@ def test_humanize_redacts_a_view_that_names_no_mapping() -> None:
         "length of value must be at least 3. "
         "Got {'password': <redacted>, 'history': <redacted>}"
     )
+
+
+def test_humanize_redacts_the_value_under_a_misspelled_secret_key() -> None:
+    """A rejected key one typo from a secret key prints the hint, not the value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"passwrd": "hunter2", "user": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option, did you mean 'password'? at 'passwrd'. Got <redacted>"
+    )
+
+
+def test_humanize_prints_the_value_under_a_misspelled_plain_key() -> None:
+    """A rejected key close to a key that is not secret keeps its value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"password": "hunter2", "usr": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option, did you mean 'user'? at 'usr'. Got 'bob'"
+    )
+
+
+class _LoudKey(str):
+    """A key that is a string and refuses to be compared or hashed by its own code."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        msg = "not comparable"
+        raise TypeError(msg)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+
+def test_humanize_reads_a_secret_key_by_its_text_for_a_misspelling() -> None:
+    """A secret key that is a str subclass is matched by its characters alone."""
+    schema = Schema({Secret(_LoudKey("password")): str, "user": str})
+    data = {"passwrd": "hunter2", "user": "bob"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    rejected = next(error for error in caught.value.errors if error.path == ["passwrd"])
+    assert humanize_error(data, rejected) == (
+        "not a valid option, did you mean 'password'? at 'passwrd'. Got <redacted>"
+    )
+
+
+def test_humanize_prints_the_value_under_a_rejected_key_without_a_hint() -> None:
+    """A rejected key close to no key of the schema gets no hint and keeps its value."""
+    schema = Schema({Secret("password"): str, "user": str})
+    data = {"password": "hunter2", "user": "bob", "zzz": "plain"}
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema(data)
+
+    assert humanize_error(data, caught.value) == (
+        "not a valid option at 'zzz'. Got 'plain'"
+    )
