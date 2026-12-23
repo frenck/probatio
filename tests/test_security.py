@@ -197,6 +197,14 @@ CATASTROPHIC = [
     # A body that is empty or matches nothing two ways, seen only once spelled out.
     "((?=a))+",  # a lookaround consumes nothing, so the body is nullable
     "((a?)?b)+",  # the outer and the inner group both skip the a
+    # A lookaround with an open count is tried at every count, each a way
+    # through nothing.
+    "^((?=a)?a)+$",
+    "^((?!b)*a)+$",
+    "^((?=a)+a)+$",
+    "^((?<=a)?a)+$",
+    "^((?<!b){1,2}a)+$",
+    "^((?=a)??a)+$",  # lazy tries the same counts, in the other order
     # A brace the atom reader takes as a quantifier hides groups from the
     # whole-pattern scan; the repeated group is still judged on its own.
     "x{(a+a+b)+}",
@@ -387,6 +395,10 @@ SAFE = [
     # A lookaround's body is scanned, and a clean one passes.
     r"^(?=.*\d)(?=.*[a-z])(?=.*[A-Z]).{8,}$",
     "((?=a)a)+",  # and one inside a repeated group consumes nothing
+    "^((?=a){2}a)+$",  # a fixed count of one leaves the engine no choice
+    "^((?=a){65}a)+$",  # also when the count is too large to spell out
+    "^(?=a)?a+$",  # an optional one outside a repeat is tried once
+    "^(?:(?=a)?a){3}$",  # and a short repeat has few ways to try it
     # A bound too large to spell out reads as unbounded; the b still closes it.
     "(a{1,100}b)+",
     # Inside a character class, and after a backslash, "(?#" is punctuation.
@@ -691,6 +703,10 @@ def _few_paths(pattern: str) -> bool:
         ("(a?b?){4}", True),  # four ways, four times over: at the cap
         ("(a?b?c?){4}", False),
         (r"(^a\b(?=x)b$){2}", True),  # anchors and a lookaround add no way
+        ("((?=x)?a){4}", True),  # an optional lookaround is two: taken or not
+        ("((?=x)?(?=y)?(?=z)?a){4}", False),
+        ("((?=x|x|x)a){4}", True),  # its body is tried once, whatever it holds
+        ("((?=x)+a){2}", False),  # an open count of one has no bound either
         ("(a{64}b{0,3}){2}", True),  # one way per copy: only the count is open
         ("(a+b){2}", False),  # an unbounded repeat has no count to bound
         ("(" + "|".join("ab" for _ in range(300)) + "){2}", False),
