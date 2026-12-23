@@ -1302,6 +1302,48 @@ def test_recursion_guard_reports_a_single_level_over_budget() -> None:
         pytest.fail("the guard let a level past the budget in")
 
 
+_REF_NODE = {
+    "type": "object",
+    "properties": {"v": {"type": "integer"}, "next": {"$ref": "#/$defs/node"}},
+}
+
+
+def _deep_data_schemas() -> dict[str, p.Schema]:
+    """Schemas that refuse a value because a recursive subschema accepts it."""
+    tree = _recursive_schema()
+    defs = {"node": _REF_NODE}
+    ref = {"$ref": "#/$defs/node"}
+    return {
+        "not": p.from_json_schema({"not": ref, "$defs": defs}),
+        "one_of": p.from_json_schema(
+            {"oneOf": [ref, {"type": "object"}], "$defs": defs},
+        ),
+        "max_contains": p.from_json_schema(
+            {
+                "type": "array",
+                "contains": ref,
+                "minContains": 0,
+                "maxContains": 0,
+                "$defs": defs,
+            },
+        ),
+        "some_of": p.Schema(p.SomeOf([tree, dict], min_valid=1, max_valid=1)),
+    }
+
+
+@pytest.mark.parametrize("name", ["not", "one_of", "max_contains", "some_of"])
+@pytest.mark.parametrize("depth", [5, 5000])
+def test_running_out_of_depth_does_not_pass_a_value(name: str, depth: int) -> None:
+    """A value a recursive subschema would accept is refused at any depth."""
+    schema = _deep_data_schemas()[name]
+    value: object = _nested_data(depth)
+    if name == "max_contains":
+        value = [value]
+
+    with pytest.raises(p.MultipleInvalid):
+        schema(value)
+
+
 def test_recursion_guard_leaves_other_errors_alone() -> None:
     """Any other error passes through a guarded level unchanged."""
     with pytest.raises(KeyError), recursion_guard():

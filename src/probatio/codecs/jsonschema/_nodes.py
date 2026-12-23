@@ -263,10 +263,13 @@ class _Not:
 
     def __call__(self, value: Any) -> Any:
         """Return the value if the subschema rejects it, else raise Invalid."""
-        try:
-            self._schema(value)
-        except Invalid:
-            return value
+        # A guarded level of its own: a subschema that runs out of depth then
+        # ends the validation here, where a rejection would pass the value.
+        with recursion_guard():
+            try:
+                self._schema(value)
+            except Invalid:
+                return value
 
         raise Invalid(translation_key="must_not_match_not_schema")
 
@@ -603,13 +606,16 @@ class _ContainsCount:
             # Kept so the class cannot leak a raw TypeError if that ever changes.
             raise ContainsInvalid(translation_key="not_a_collection") from exc
 
+        # A guarded level of its own: an item that runs out of depth then ends
+        # the validation here, where a rejection would keep it under ``maximum``.
         count = 0
-        for element in items:
-            try:
-                self._schema(element)
-            except Invalid:
-                continue
-            count += 1
+        with recursion_guard():
+            for element in items:
+                try:
+                    self._schema(element)
+                except Invalid:
+                    continue
+                count += 1
 
         if count < self.minimum:
             raise ContainsInvalid(
