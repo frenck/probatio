@@ -238,7 +238,14 @@ that is a near miss of a secret key (`passwrd`) keeps its "did you mean" hint an
 shows `<redacted>` for its value too. That follows the hint: it applies when
 the hint names a key marked `Secret` anywhere in the schema, and only the first
 20 errors of one validation that can carry a hint get one, a rejected value of
-`In` counted with the rejected keys. It is best
+`In` counted with the rejected keys. Two messages quote a piece of the input
+themselves: `Unique` (and JSON Schema `uniqueItems`) lists the duplicates, and
+`Unordered` names the item it could not place. A quoted item that holds a secret
+is masked the same way, in the message and in `placeholders`, where its masked
+text takes the place of the value. A validator of your own that places such an
+error at a secret key by hand is followed through the errors it is raised from;
+an `Any` with a `msg` keeps neither the path nor the original error, so a quote
+it copies from one is yours to mask. It is best
 effort for objects: one whose `repr` reaches a secret some other way (a slot on a class that is no dataclass, a property) is yours to mask. The `secret` flag stays off for such an error, since the error itself quotes
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.

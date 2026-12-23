@@ -57,6 +57,11 @@ from probatio.error import (
     MultipleInvalid,
     SchemaError,
 )
+from probatio.humanize import (
+    join_again,
+    mask_quoted_input,
+    raised_under_a_secret_key,
+)
 from probatio.markers import (
     Extra,
     Marker,
@@ -916,19 +921,48 @@ class Schema(_GenericToCheckers[ResultT_co]):
         # collection that holds another, and ``humanize_error`` prints the leaves.
         # Each once: a validator's collection may hold the same error twice, or
         # itself, and following every path through it would not end.
-        pending: list[Invalid] = [error]
-        stamped: set[int] = set()
+        #
+        # ``whole`` travels with an error: it sits under a secret key, as told
+        # by the path of an error raised from it, so what it quotes is redacted
+        # whole. An error first met without it is read again when it comes
+        # back with it.
+        pending: list[tuple[Invalid, bool]] = [(error, False)]
+        stamped: dict[int, bool] = {}
+        joined: list[Invalid] = []
         while pending:
-            each = pending.pop()
-            if id(each) in stamped:
+            each, whole = pending.pop()
+            seen = stamped.get(id(each))
+            if seen is not None and (seen or not whole):
                 continue
-            stamped.add(id(each))
+            stamped[id(each)] = whole
 
             # A schema nested in this one stamped its own keys already; this
             # walk found those too, so the union only ever adds.
             each._secret_keys = keys | each._secret_keys  # noqa: SLF001
             if isinstance(each, MultipleInvalid):
-                pending.extend(each.errors)
+                # Its own path is that of its first error, and says nothing
+                # of the others.
+                pending.extend((member, whole) for member in each.errors)
+            else:
+                whole = whole or raised_under_a_secret_key(each, keys)
+                mask_quoted_input(each, keys, whole=whole)
+
+            # ``All`` with a ``msg`` raises its own error from the one that
+            # failed, which a traceback prints along with it. Either of the two
+            # may be the one that carries the path.
+            pending.extend(
+                (chained, whole)
+                for chained in (each.__cause__, each.__context__)
+                if isinstance(chained, Invalid)
+            )
+
+            # The branch errors ``SomeOf`` kept are masked like any other. Its
+            # message is joined from theirs again once all of them are.
+            if each._joined is not None:  # noqa: SLF001
+                joined.append(each)
+                pending.extend((branch, whole) for branch in each._joined)  # noqa: SLF001
+
+        join_again(joined)
 
     def _call_with_context(self, data: Any, context: Any) -> Any:
         """Set the call context, then validate through the common path.

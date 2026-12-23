@@ -13,12 +13,18 @@ from collections.abc import Collection, Mapping, MappingView
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
-from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
-from probatio.error import Error, ExtraKeysInvalid, Invalid, MultipleInvalid
+from probatio._messages import _INPUT_PLACEHOLDERS, _MAX_REBUILT_DEPTH, safe_repr
+from probatio.error import (
+    Error,
+    ExtraKeysInvalid,
+    Invalid,
+    MultipleInvalid,
+    leaf_errors,
+)
 from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from probatio.error import Location
     from probatio.schema import Schema
@@ -363,6 +369,135 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     if isinstance(value, list):
         return "[" + ", ".join(rendered) + "]"
     return "(" + ", ".join(rendered) + ("," if len(rendered) == 1 else "") + ")"
+
+
+class _Masked:
+    """A value quoted from the input, with what sat under a secret key redacted.
+
+    It stands in for the value in an error's ``placeholders``, and reads as the
+    masked text wherever the value would have been printed: in the message, and
+    in ``as_dict()``. ``secret_keys`` are the keys it was masked for: the value
+    itself is gone, so it cannot be masked again for more.
+    """
+
+    __slots__ = ("secret_keys", "text")
+
+    def __init__(self, text: str, secret_keys: frozenset[Any]) -> None:
+        """Keep the masked text and the keys it was masked for."""
+        self.text = text
+        self.secret_keys = secret_keys
+
+    def __repr__(self) -> str:
+        """Render as the masked text, which ``str`` gives as well."""
+        return self.text
+
+
+def _stand_in(value: Any, secret_keys: frozenset[Any], budget: list[int]) -> Any:
+    """Return ``value``, or what stands in for it when it holds a secret."""
+    if type(value) is _Masked:
+        # A schema nested in this one masked it already, for its own keys. The
+        # text left of it cannot be searched for the keys this schema adds, so
+        # unless there are none, all of it goes.
+        if secret_keys <= value.secret_keys:
+            return value
+
+        return _Masked(_REDACTED, secret_keys)
+
+    try:
+        masked = _masked_repr(value, secret_keys, frozenset(), budget)
+    except Exception:  # noqa: BLE001 - a caller's object may raise anything
+        # Unread, it may hold the secret (see ``humanize_error``).
+        masked = _REDACTED
+
+    return value if masked is None else _Masked(masked, secret_keys)
+
+
+def raised_under_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool:
+    """Whether the error, or one it was raised from, has a path that passes a secret key.
+
+    ``All`` with a ``msg`` raises an error of its own from the one that failed,
+    with that one's placeholders and without its path. Which of the two
+    carries the path depends on where a validator prepended it, so both tell.
+    """
+    pending = [error]
+    passed: set[int] = set()
+    while pending:
+        each = pending.pop()
+        if id(each) in passed:
+            continue
+        passed.add(id(each))
+
+        if _passes_a_secret_key(each.path, secret_keys):
+            return True
+
+        pending.extend(
+            chained
+            for chained in (each.__cause__, each.__context__)
+            if isinstance(chained, Invalid)
+        )
+
+    return False
+
+
+def mask_quoted_input(
+    error: Invalid, secret_keys: frozenset[Any], *, whole: bool
+) -> None:
+    """Mask the secrets in the piece of the input an error's message quotes.
+
+    ``Unique`` lists the duplicates it found and ``Unordered`` names the item it
+    could not place. Either may be a mapping with a secret key in it, raised on
+    the sequence around it, so the engine never marked the error secret. The
+    quoted value is swapped for its masked text in ``placeholders``, which is
+    what the message and ``as_dict()`` are rendered from.
+
+    ``whole`` says the error sits under a secret key (see
+    ``raised_under_a_secret_key``): it quotes the secret itself, or a piece of
+    it, and the quote is redacted whole.
+    """
+    quoted, _ = _INPUT_PLACEHOLDERS.get(error.translation_key or "", (None, None))
+    if quoted is None:
+        return
+
+    placeholders = error.placeholders
+    if quoted not in placeholders:
+        return
+
+    value = placeholders[quoted]
+    budget = [_MAX_MASKED_VALUES]
+    if whole:
+        placeholders[quoted] = _Masked(_REDACTED, secret_keys)
+    elif quoted == "items" and type(value) is list:
+        # Kept a list, each duplicate masked on its own, so the message still
+        # lists them one by one.
+        placeholders[quoted] = [_stand_in(item, secret_keys, budget) for item in value]
+    else:
+        placeholders[quoted] = _stand_in(value, secret_keys, budget)
+
+    # A catalog message that was read already quotes the value as it was, and
+    # renders again from the masked one. A validator's own ``msg`` is kept: it
+    # is the schema author's text.
+    if error._error_message is None:  # noqa: SLF001
+        error.args = (None,)
+
+
+def join_again(errors: Iterable[Invalid], _joined: set[int] | None = None) -> None:
+    """Write the messages ``SomeOf`` joined from its branch messages once more.
+
+    Called once every error of a failed validation is masked, the branch errors
+    among them: the text ``SomeOf`` joined while it validated quotes them as
+    they were. A branch that is a joined error itself goes first.
+    """
+    joined = set() if _joined is None else _joined
+    for error in errors:
+        branches = error._joined  # noqa: SLF001
+        if branches is None or id(error) in joined:
+            continue
+        joined.add(id(error))
+
+        join_again(leaf_errors(branches), joined)
+        message = ", ".join(str(branch) for branch in branches)
+        error.args = (message,)
+        error._error_message = message  # noqa: SLF001
 
 
 def humanize_error(
