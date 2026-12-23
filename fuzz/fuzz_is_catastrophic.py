@@ -97,6 +97,12 @@ _TAILS = ["$", "$", "!", r"\b$", ""]
 # purpose (a polynomial one) stays fast.
 _TEXT_LENGTH = 40
 
+# What the repeated unit ends in, to make the match fail at the very end and
+# send the engine back through every way it had. No single ending fails every
+# pattern: a negated class takes ``"\n!"`` and matches at once, where ``"]"``
+# is the one character ``[^\]]`` refuses.
+_ENDINGS = ["\n!", "]"]
+
 
 def _atom(fdp, depth: int) -> str:
     """Build one atom with its quantifier; a group is an atom too."""
@@ -163,10 +169,14 @@ def TestOneInput(data: bytes) -> None:  # noqa: N802 (atheris entry point)
     except (re.error, ValueError, OverflowError):
         return  # The decoder refuses these as well; see ``_safe_pattern``.
 
+    endings = [*_ENDINGS, fdp.ConsumeUnicodeNoSurrogates(2)]
+
     # A match that never ends here is a pattern the guard should have refused;
     # the libFuzzer timeout reports it.
     for unit in _units(fdp, pattern):
-        compiled.search(unit * (_TEXT_LENGTH // len(unit)) + "\n!")
+        repeated = unit * (_TEXT_LENGTH // len(unit))
+        for ending in endings:
+            compiled.search(repeated + ending)
 
 
 def main() -> None:
