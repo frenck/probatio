@@ -1974,9 +1974,10 @@ def _safe_pattern(pattern: Any) -> Any:
 
     try:
         compile_ecma_pattern(pattern)
-    except (re.error, ValueError) as exc:
+    except (re.error, ValueError, OverflowError) as exc:
         # ``ValueError`` too: an inline ``(?u)`` clashes with the ``re.ASCII`` the
-        # pattern is compiled with to read the ECMA way.
+        # pattern is compiled with to read the ECMA way. And ``OverflowError``:
+        # a repeat count past what the engine can hold (``a{4294967296}``).
         message = (
             f"JSON Schema 'pattern' is not a valid regular expression: {pattern!r}"
         )

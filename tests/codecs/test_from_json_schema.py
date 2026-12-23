@@ -2688,6 +2688,9 @@ def test_a_decoded_non_boundary_takes_the_empty_string() -> None:
         pytest.param(r"[\s-z]", id="range_starting_on_whitespace"),
         pytest.param(r"[\x00-\Sz]", id="range_ending_on_non_whitespace"),
         pytest.param("a)", id="unbalanced_group"),
+        pytest.param("a{4294967296}", id="repeat_count_too_large"),
+        pytest.param("a{1,4294967296}", id="repeat_bound_too_large"),
+        pytest.param("(?<=a{4294967296})b", id="lookbehind_count_too_large"),
     ],
 )
 def test_a_pattern_python_cannot_read_the_ecma_way_is_refused(pattern: str) -> None:
