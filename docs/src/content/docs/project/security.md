@@ -250,6 +250,12 @@ effort for objects: one whose `repr` reaches a secret some other way (a slot on 
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.
 
+All of this happens in `Schema`: it is the schema that knows its secret keys and
+marks a failed validation with them. A validator called on its own (an `All`,
+`Any` or `Unordered` that is not wrapped in a `Schema`) raises errors without that
+mark, so `humanize_error` prints the offending value as it is. Wrap the validator
+in a `Schema` when its input can hold a secret.
+
 The threat model is deliberately narrow: `Secret` covers validation error output,
 the place a schema library controls. It does not reach values you log yourself
 elsewhere, and it does not encrypt or mask data at rest. The validated value
