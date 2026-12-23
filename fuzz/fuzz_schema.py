@@ -8,8 +8,15 @@ from the engine) may escape, on *any* input. The same schema is then run through
 unrecognized node falls back to an open schema; ``to_field_list`` may raise a
 documented ``ValueError``). Any other escaping exception is a crash.
 
+Half the schemas are made recursive with one ``Self``, and get a value nested
+far deeper than the stack takes: the recursion guard has to turn that into an
+``Invalid`` as well, never a ``RecursionError``.
+
+A hang shows as a libFuzzer timeout, so run this with ``-timeout`` set to a few
+seconds, as the ``Fuzz`` workflow and ``just fuzz`` do.
+
 Run locally (needs the ``atheris`` package):
-    python fuzz/fuzz_schema.py
+    python fuzz/fuzz_schema.py -timeout=25
 """
 
 import sys
@@ -154,19 +161,50 @@ def _value(fdp, depth):
     return fdp.ConsumeUnicodeNoSurrogates(4)
 
 
+# How deep the value for a recursive schema may nest: past the recursion guard's
+# budget, and past what the interpreter's own stack takes.
+_MAX_VALUE_DEPTH = 400
+
+
+def _recursive(fdp, inner):
+    """Wrap ``inner`` in a mapping that refers to itself through one ``Self``.
+
+    One, and behind a fuzzed stack of combinators: two ways down would validate
+    a nested value once per way, which doubles with every level and is the
+    schema's own cost, not a bug to find here.
+    """
+    link = p.Self
+    for _ in range(fdp.ConsumeIntInRange(0, 4)):
+        link = p.All(link) if fdp.ConsumeBool() else p.Any(link)
+
+    return {p.Optional("v"): inner, p.Optional("next"): link}
+
+
+def _chain(fdp, core):
+    """Nest ``core`` under the key the recursive schema follows."""
+    value = {"v": core}
+    for _ in range(fdp.ConsumeIntInRange(0, _MAX_VALUE_DEPTH)):
+        value = {"v": core, "next": value}
+
+    return value
+
+
 def TestOneInput(data: bytes) -> None:  # noqa: N802 (atheris entry point)
     """Build a schema, validate a value through it, and encode it."""
     fdp = atheris.FuzzedDataProvider(data)
+    recursive = fdp.ConsumeBool()
 
     try:
-        schema = Schema(_schema(fdp, 3))
+        definition = _schema(fdp, 3)
+        schema = Schema(_recursive(fdp, definition) if recursive else definition)
     except Invalid:
         return  # A schema that fails to build on bad marker args is not the target.
 
+    value = _value(fdp, 3)
     try:
-        schema(_value(fdp, 3))
-    except (Invalid, MultipleInvalid, RecursionError):
-        pass  # Rejection and depth-guarded recursion are correct.
+        schema(_chain(fdp, value) if recursive else value)
+    except (Invalid, MultipleInvalid):
+        pass  # A rejection is correct, also for a value nested too deeply.
 
     # The encoders must not crash; to_field_list may raise a documented ValueError.
     to_json_schema(schema)

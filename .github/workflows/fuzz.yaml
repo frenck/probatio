@@ -55,6 +55,8 @@ jobs:
         # nightly schedule. atheris and the package are installed into an isolated
         # ephemeral environment, so nothing here depends on the locked dev set. The
         # workflow-controlled values go through env, not the run string directly.
+        # The timeout is per input: one that runs longer is a hang and fails the
+        # job. The libFuzzer default of twenty minutes would never report one.
         env:
           HARNESS: ${{ matrix.harness }}
           MAX_TIME: ${{ github.event_name == 'pull_request' && 60 || 600 }}
@@ -63,6 +65,7 @@ jobs:
           --with 'atheris==3.1.0' --with-editable .
           python "fuzz/${HARNESS}.py"
           -max_total_time="${MAX_TIME}"
+          -timeout=25
           -artifact_prefix=./
       - name: ⬆️ Upload crash artifacts
         if: failure()
