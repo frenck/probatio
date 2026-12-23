@@ -167,6 +167,13 @@ _MAX_LIVE_RUNS = 16
 _STEPS_PER_CHAR = 64
 _MIN_STEP_BUDGET = 1 << 16
 
+# The most the search may spend, however long the pattern. Every step stores
+# a pair, so a budget that only grows with the pattern lets one of a hundred
+# thousand characters take ten seconds and most of a gigabyte to judge. This
+# is what a pattern of some four thousand characters gets; a longer one that
+# needs no more search than that (a long list of words) still passes.
+_MAX_STEP_BUDGET = 1 << 18
+
 # Python syntax ECMA-262 does not have, and that changes how the rest of the
 # pattern reads: an inline comment ``(?#...)``, a conditional ``(?(1)a|b)``,
 # a named backreference ``(?P=name)``, an atomic group ``(?>...)``, the verbose
@@ -565,7 +572,8 @@ class _Reader:
         self._classes: dict[str, _CharSet] = {}
         self._expansion_left = _MAX_EXPANDED_CHARS
         self._items_left = max(_ITEMS_PER_CHAR * len(pattern), _MIN_ITEM_BUDGET)
-        self._steps_left = max(_STEPS_PER_CHAR * len(pattern), _MIN_STEP_BUDGET)
+        steps = max(_STEPS_PER_CHAR * len(pattern), _MIN_STEP_BUDGET)
+        self._steps_left = min(steps, _MAX_STEP_BUDGET)
         # Under ``(?i)`` an ``a`` and an ``A`` are one character to the engine,
         # so ``(?i)(a|A)+`` is as ambiguous as ``(a|a)+``. Any flag group that
         # names ``i`` folds the whole pattern: wider sets are conservative.
