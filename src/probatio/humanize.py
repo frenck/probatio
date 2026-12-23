@@ -412,7 +412,9 @@ def _stand_in(value: Any, secret_keys: frozenset[Any], budget: list[int]) -> Any
     return value if masked is None else _Masked(masked, secret_keys)
 
 
-def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:
+def mask_quoted_input(
+    error: Invalid, secret_keys: frozenset[Any], *, whole: bool = False
+) -> None:
     """Mask the secrets in the piece of the input an error's message quotes.
 
     ``Unique`` lists the duplicates it found and ``Unordered`` names the item it
@@ -420,13 +422,19 @@ def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:
     the sequence around it, so the engine never marked the error secret. The
     quoted value is swapped for its masked text in ``placeholders``, which is
     what the message and ``as_dict()`` are rendered from.
+
+    An error whose path passes a secret key quotes the secret itself, or a
+    piece of it (a validator next to the mapping raised it with a path of its
+    own), and the quote is redacted whole. So is one under ``whole``.
     """
     joined = error._joined  # noqa: SLF001
     if joined is not None:
         # ``SomeOf`` joined its branch messages into this one's while it
         # validated. The branches are masked, and the text is joined again.
+        # Their paths start below this error's.
+        whole = whole or _passes_a_secret_key(error.path, secret_keys)
         for branch in leaf_errors(joined):
-            mask_quoted_input(branch, secret_keys)
+            mask_quoted_input(branch, secret_keys, whole=whole)
 
         message = ", ".join(str(branch) for branch in joined)
         error.args = (message,)
@@ -443,7 +451,9 @@ def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:
 
     value = placeholders[quoted]
     budget = [_MAX_MASKED_VALUES]
-    if quoted == "items" and type(value) is list:
+    if whole or _passes_a_secret_key(error.path, secret_keys):
+        placeholders[quoted] = _Masked(_REDACTED, secret_keys)
+    elif quoted == "items" and type(value) is list:
         # Kept a list, each duplicate masked on its own, so the message still
         # lists them one by one.
         placeholders[quoted] = [_stand_in(item, secret_keys, budget) for item in value]

@@ -1631,3 +1631,46 @@ def test_a_secret_error_keeps_none_of_the_branches_some_of_joined() -> None:
     assert error._joined is None
     assert str(error) == "not a valid value at 'password'"
     assert error.as_dict()["message"] == "not a valid value"
+
+
+def _unique_password(data: dict[str, Any]) -> dict[str, Any]:
+    """Check the password list from next to the mapping, with a path of its own."""
+    try:
+        Unique()(data["password"])
+    except Invalid as error:
+        error.prepend(["password"])
+        raise
+
+    return data
+
+
+def test_a_quote_at_a_path_that_passes_a_secret_key_is_redacted_whole() -> None:
+    """A sibling validator's error at a secret key's path quotes nothing of it."""
+    schema = Schema(All({Secret("password"): [str]}, _unique_password))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": ["hunter2", "hunter2"]})
+
+    error = caught.value.errors[0]
+    assert str(error) == "contains duplicate items: <redacted> at 'password'"
+    assert error.as_dict()["placeholders"] == {"items": "<redacted>"}
+
+
+def test_a_joined_quote_at_a_path_that_passes_a_secret_key_is_redacted_whole() -> None:
+    """Branches ``SomeOf`` joined under a secret key's path are redacted whole."""
+
+    def some_unique_password(data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            SomeOf([Unique()], min_valid=1)(data["password"])
+        except Invalid as error:
+            error.prepend(["password"])
+            raise
+
+        return data
+
+    schema = Schema(All({Secret("password"): [str]}, some_unique_password))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": ["hunter2", "hunter2"]})
+
+    assert str(caught.value) == "contains duplicate items: <redacted> at 'password'"
