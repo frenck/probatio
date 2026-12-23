@@ -412,6 +412,33 @@ def _stand_in(value: Any, secret_keys: frozenset[Any], budget: list[int]) -> Any
     return value if masked is None else _Masked(masked, secret_keys)
 
 
+def raised_under_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bool:
+    """Whether the error, or one it was raised from, has a path that passes a secret key.
+
+    ``All`` with a ``msg`` raises an error of its own from the one that failed,
+    with that one's placeholders and without its path. Which of the two
+    carries the path depends on where a validator prepended it, so both tell.
+    """
+    pending = [error]
+    passed: set[int] = set()
+    while pending:
+        each = pending.pop()
+        if id(each) in passed:
+            continue
+        passed.add(id(each))
+
+        if _passes_a_secret_key(each.path, secret_keys):
+            return True
+
+        pending.extend(
+            chained
+            for chained in (each.__cause__, each.__context__)
+            if isinstance(chained, Invalid)
+        )
+
+    return False
+
+
 def mask_quoted_input(
     error: Invalid, secret_keys: frozenset[Any], *, whole: bool = False
 ) -> None:

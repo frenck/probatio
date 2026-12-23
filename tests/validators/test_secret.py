@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import traceback
 from collections import deque, namedtuple
 from collections.abc import Iterable, Mapping, MappingView
 from dataclasses import dataclass
@@ -1674,3 +1675,70 @@ def test_a_joined_quote_at_a_path_that_passes_a_secret_key_is_redacted_whole() -
         schema({"password": ["hunter2", "hunter2"]})
 
     assert str(caught.value) == "contains duplicate items: <redacted> at 'password'"
+
+
+def test_a_custom_message_wrapper_of_a_quote_under_a_secret_key_is_redacted() -> None:
+    """An ``All`` with a ``msg`` copies the quote without its path, and still masks it."""
+    schema = Schema(All({Secret("password"): [str]}, _unique_password, msg="bad"))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": ["hunter2", "hunter2"]})
+
+    error = caught.value.errors[0]
+    assert str(error) == "bad"
+    assert error.as_dict()["placeholders"] == {"items": "<redacted>"}
+
+
+def test_the_cause_of_a_wrapper_under_a_secret_key_is_redacted_whole() -> None:
+    """The error a wrapper at a secret key's path was raised from is redacted too."""
+
+    def unique_password(data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            All(Unique(), msg="bad")(data["password"])
+        except Invalid as error:
+            error.prepend(["password"])
+            raise
+
+        return data
+
+    schema = Schema(All({Secret("password"): [str]}, unique_password))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": ["hunter2", "hunter2"]})
+
+    error = caught.value.errors[0]
+    assert error.as_dict()["placeholders"] == {"items": "<redacted>"}
+    assert "hunter2" not in "".join(traceback.format_exception(error))
+
+
+def test_an_error_met_again_under_a_secret_key_is_read_again() -> None:
+    """An error first reached as a plain member is masked when its wrapper tells."""
+    duplicates = Invalid(
+        translation_key="contains_duplicate_items", placeholders={"items": ["hunter2"]}
+    )
+
+    def rejects(_: Any) -> Any:
+        wrapper = Invalid("bad", path=["password"])
+        wrapper.__cause__ = duplicates
+        raise MultipleInvalid([wrapper, duplicates])
+
+    schema = Schema(All({Secret("password"): [str]}, rejects))
+
+    with pytest.raises(MultipleInvalid):
+        schema({"password": ["hunter2"]})
+
+    assert str(duplicates) == "contains duplicate items: <redacted>"
+
+
+def test_the_cause_of_a_branch_some_of_kept_is_masked_too() -> None:
+    """The error a kept ``SomeOf`` branch was raised from quotes no secret."""
+    login = Object({Secret("password"): str, "user": str}, cls=_Login)
+    branch = All(Unique(), msg="not unique")
+    schema = Schema(All([login], SomeOf([branch], min_valid=1)))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([_Login("bob", "hunter2"), _Login("bob", "hunter2")])
+
+    joined = caught.value.errors[0]._joined
+    assert joined is not None
+    assert str(joined[0].__cause__) == "contains duplicate items: [<redacted>]"
