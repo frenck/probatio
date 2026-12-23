@@ -57,7 +57,11 @@ from probatio.error import (
     MultipleInvalid,
     SchemaError,
 )
-from probatio.humanize import mask_quoted_input, raised_under_a_secret_key
+from probatio.humanize import (
+    join_again,
+    mask_quoted_input,
+    raised_under_a_secret_key,
+)
 from probatio.markers import (
     Extra,
     Marker,
@@ -924,6 +928,7 @@ class Schema(_GenericToCheckers[ResultT_co]):
         # back with it.
         pending: list[tuple[Invalid, bool]] = [(error, False)]
         stamped: dict[int, bool] = {}
+        joined: list[Invalid] = []
         while pending:
             each, whole = pending.pop()
             seen = stamped.get(id(each))
@@ -951,9 +956,13 @@ class Schema(_GenericToCheckers[ResultT_co]):
                 if isinstance(chained, Invalid)
             )
 
-            # The branch errors ``SomeOf`` kept were raised from errors of
-            # their own as well.
-            pending.extend((branch, whole) for branch in each._joined or ())  # noqa: SLF001
+            # The branch errors ``SomeOf`` kept are masked like any other. Its
+            # message is joined from theirs again once all of them are.
+            if each._joined is not None:  # noqa: SLF001
+                joined.append(each)
+                pending.extend((branch, whole) for branch in each._joined)  # noqa: SLF001
+
+        join_again(joined)
 
     def _call_with_context(self, data: Any, context: Any) -> Any:
         """Set the call context, then validate through the common path.

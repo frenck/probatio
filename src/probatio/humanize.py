@@ -24,7 +24,7 @@ from probatio.error import (
 from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from probatio.error import Location
     from probatio.schema import Schema
@@ -440,7 +440,7 @@ def raised_under_a_secret_key(error: Invalid, secret_keys: frozenset[Any]) -> bo
 
 
 def mask_quoted_input(
-    error: Invalid, secret_keys: frozenset[Any], *, whole: bool = False
+    error: Invalid, secret_keys: frozenset[Any], *, whole: bool
 ) -> None:
     """Mask the secrets in the piece of the input an error's message quotes.
 
@@ -450,24 +450,10 @@ def mask_quoted_input(
     quoted value is swapped for its masked text in ``placeholders``, which is
     what the message and ``as_dict()`` are rendered from.
 
-    An error whose path passes a secret key quotes the secret itself, or a
-    piece of it (a validator next to the mapping raised it with a path of its
-    own), and the quote is redacted whole. So is one under ``whole``.
+    ``whole`` says the error sits under a secret key (see
+    ``raised_under_a_secret_key``): it quotes the secret itself, or a piece of
+    it, and the quote is redacted whole.
     """
-    joined = error._joined  # noqa: SLF001
-    if joined is not None:
-        # ``SomeOf`` joined its branch messages into this one's while it
-        # validated. The branches are masked, and the text is joined again.
-        # Their paths start below this error's.
-        whole = whole or _passes_a_secret_key(error.path, secret_keys)
-        for branch in leaf_errors(joined):
-            mask_quoted_input(branch, secret_keys, whole=whole)
-
-        message = ", ".join(str(branch) for branch in joined)
-        error.args = (message,)
-        error._error_message = message  # noqa: SLF001
-        return
-
     quoted, _ = _INPUT_PLACEHOLDERS.get(error.translation_key or "", (None, None))
     if quoted is None:
         return
@@ -478,7 +464,7 @@ def mask_quoted_input(
 
     value = placeholders[quoted]
     budget = [_MAX_MASKED_VALUES]
-    if whole or _passes_a_secret_key(error.path, secret_keys):
+    if whole:
         placeholders[quoted] = _Masked(_REDACTED, secret_keys)
     elif quoted == "items" and type(value) is list:
         # Kept a list, each duplicate masked on its own, so the message still
@@ -492,6 +478,26 @@ def mask_quoted_input(
     # is the schema author's text.
     if error._error_message is None:  # noqa: SLF001
         error.args = (None,)
+
+
+def join_again(errors: Iterable[Invalid], _joined: set[int] | None = None) -> None:
+    """Write the messages ``SomeOf`` joined from its branch messages once more.
+
+    Called once every error of a failed validation is masked, the branch errors
+    among them: the text ``SomeOf`` joined while it validated quotes them as
+    they were. A branch that is a joined error itself goes first.
+    """
+    joined = set() if _joined is None else _joined
+    for error in errors:
+        branches = error._joined  # noqa: SLF001
+        if branches is None or id(error) in joined:
+            continue
+        joined.add(id(error))
+
+        join_again(leaf_errors(branches), joined)
+        message = ", ".join(str(branch) for branch in branches)
+        error.args = (message,)
+        error._error_message = message  # noqa: SLF001
 
 
 def humanize_error(

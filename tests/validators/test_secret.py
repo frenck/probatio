@@ -1742,3 +1742,25 @@ def test_the_cause_of_a_branch_some_of_kept_is_masked_too() -> None:
     joined = caught.value.errors[0]._joined
     assert joined is not None
     assert str(joined[0].__cause__) == "contains duplicate items: [<redacted>]"
+
+
+def test_some_of_joins_again_after_a_branch_is_masked_through_its_cause() -> None:
+    """A branch that only its cause places under a secret key is joined masked."""
+
+    def quotes_the_password(data: dict[str, Any]) -> dict[str, Any]:
+        placed = Invalid("bad", path=["password"])
+        raise Invalid(
+            translation_key="contains_duplicate_items",
+            placeholders={"items": [data["password"]]},
+        ) from placed
+
+    schema = Schema(
+        All({Secret("password"): str}, SomeOf([quotes_the_password], min_valid=1))
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2"})
+
+    error = caught.value.errors[0]
+    assert str(error) == "contains duplicate items: <redacted>"
+    assert error.as_dict()["message"] == "contains duplicate items: <redacted>"
