@@ -101,6 +101,10 @@ _MAX_GROUP_DEPTH = 20
 # The group prefixes that make a lookaround: zero-width, so transparent to a run.
 _LOOKAROUND_PREFIXES = ("?=", "?!", "?<=", "?<!")
 
+# An escape, taken whole so the character it escapes is skipped, or a ``]``
+# that stands on its own.
+_ESCAPE_OR_CLASS_CLOSE = re.compile(r"\\.|(\])", re.DOTALL)
+
 # Up to this length a pattern is searched directly; past it the positions of a
 # searched character are indexed once, so repeated searches stay logarithmic.
 _DIRECT_SEARCH_LIMIT = 512
@@ -483,13 +487,10 @@ class _PatternTooComplexError(Exception):
 class _Reader:
     """Read a pattern into the tree: the one place that knows regex syntax.
 
-    Two readings of the syntax live here, and they are deliberately not quite
-    the same. The *structural* walk (``_closing_paren``, ``_alternatives``,
-    ``repeated_groups``) skips escapes and closes a class at its first
-    unescaped ``]``. The *atom* reader (``_sequence``) closes a class at its
-    first ``]`` even when escaped, and reads the rest of the class as atoms. A
-    class with a backslash is ANY either way, and the verdicts this guard has
-    always given depend on both readings, so neither is "fixed" into the other.
+    Two walks read the syntax here: the *structural* one (``_closing_paren``,
+    ``_alternatives``, ``repeated_groups``) and the *atom* reader
+    (``_sequence``). Both skip escapes and close a class at its first unescaped
+    ``]``, as the engine does.
     """
 
     def __init__(self, pattern: str) -> None:
@@ -500,6 +501,9 @@ class _Reader:
         # closes; shared by every walk, so nested groups are matched once.
         self._closers: dict[int, int | None] = {}
         self._positions: dict[str, list[int]] = {}
+        # Every ``]`` no backslash escapes, indexed the first time a class
+        # holds an escaped one.
+        self._class_closers: list[int] | None = None
         self._literals: dict[str, frozenset[str]] = {}
         # Classes by their source text, so a repeated ``[a-z]`` is one set,
         # and the expansion budget left for distinct ones.
@@ -538,6 +542,32 @@ class _Reader:
         slot = bisect_left(positions, start)
         if slot < len(positions) and positions[slot] < end:
             return positions[slot]
+        return -1
+
+    def _class_close(self, start: int, end: int) -> int:
+        r"""Return the ``]`` that closes a class whose body starts at ``start``, or ``-1``.
+
+        An escaped ``]`` is a member of the class, not its end: read as the end,
+        ``(x[\]x]*)+`` would lose the run over ``x`` that makes it ambiguous.
+        """
+        close = self._find("]", start, end)
+        if close <= start or self.pattern[close - 1] != "\\":
+            return close
+
+        # A backslash sits before it, which may itself be an escaped one. Walk
+        # the pattern once, escape by escape, so a pattern full of escaped
+        # brackets does not rescan them for every class it opens.
+        closers = self._class_closers
+        if closers is None:
+            closers = self._class_closers = [
+                found.start(1)
+                for found in _ESCAPE_OR_CLASS_CLOSE.finditer(self.pattern)
+                if found[1]
+            ]
+
+        slot = bisect_left(closers, start)
+        if slot < len(closers) and closers[slot] < end:
+            return closers[slot]
         return -1
 
     def body(self, start: int, end: int) -> _Body:
@@ -815,8 +845,7 @@ class _Reader:
         ``None`` (ANY) stands for an atom this heuristic does not analyze (a
         backreference, an unknown escape), which is conservative: ANY overlaps
         everything. The zero-width escapes never get here (see ``_sequence``).
-        A class ends at its first ``]``, escaped or not; a class holding a
-        backslash is ANY anyway, and the rest of it reads as literal atoms.
+        A class ends at its first ``]`` that no backslash escapes.
         """
         pattern = self.pattern
         char = pattern[index]
@@ -834,7 +863,7 @@ class _Reader:
             return self._cased(frozenset({escaped})), index + 2
 
         if char == "[":
-            close = self._find("]", index + 1, end)
+            close = self._class_close(index + 1, end)
             if close == -1:
                 return frozenset({"["}), index + 1
             return self._class(pattern[index + 1 : close]), close + 1
