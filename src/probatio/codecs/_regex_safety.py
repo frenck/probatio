@@ -1203,9 +1203,7 @@ def _ways(body: _Body, depth: int) -> int:
     for sequence in body:
         ways = 1
         for item in sequence:
-            if isinstance(item, _Anchor) or (
-                isinstance(item, _Group) and item.lookaround
-            ):
+            if isinstance(item, _Anchor):
                 continue
 
             ways *= _item_ways(item, depth)
@@ -1226,8 +1224,13 @@ def _item_ways(item: _Atom | _Group, depth: int) -> int:
         return _TOO_MANY_PATHS
 
     # One way per copy leaves only the count to choose (``a{0,3}``, ``a{64}``).
+    # A lookaround is one way however its body reads, but the engine still
+    # tries every count of it, each a way through nothing (``(?=a)?``).
     counts = high - item.repeat.low + 1
-    once = _ways(item.body, depth + 1) if isinstance(item, _Group) else 1
+    once = 1
+    if isinstance(item, _Group) and not item.lookaround:
+        once = _ways(item.body, depth + 1)
+
     if once == 1:
         return min(counts, _TOO_MANY_PATHS)
 
@@ -1965,12 +1968,10 @@ class _Automaton:
         return end
 
     def _sequence(self, sequence: _Sequence, entry: int, depth: int) -> int:
-        """Spell out one alternative; zero-width items consume nothing."""
+        """Spell out one alternative; an anchor consumes nothing."""
         state = entry
         for item in sequence:
             if isinstance(item, _Anchor):
-                continue
-            if isinstance(item, _Group) and item.lookaround:
                 continue
             state = self._repeat(item, state, depth)
         return state
@@ -2010,8 +2011,16 @@ class _Automaton:
         return end
 
     def _once(self, item: _Atom | _Group, entry: int, depth: int) -> int:
-        """Spell out one copy of an item from ``entry``; return where it ends."""
+        """Spell out one copy of an item from ``entry``; return where it ends.
+
+        A lookaround consumes nothing, so a copy of it ends where it started.
+        Under a quantifier that leaves the count open, that is two ways to
+        match nothing, which the skips then show (``(?=a)?``, ``(?!b)*``).
+        """
         if isinstance(item, _Group):
+            if item.lookaround:
+                return entry
+
             return self.body(item.body, entry, depth + 1)
 
         target = self.state()
