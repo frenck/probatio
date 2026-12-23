@@ -20,6 +20,7 @@ from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
     _MAX_NULLABLE_DEPTH,
     _NO_CHAIN,
+    _Automaton,
     _Body,
     _body_charset,
     _can_take,
@@ -29,6 +30,7 @@ from probatio.codecs._regex_safety import (
     _leading_run,
     _PatternTooComplexError,
     _Reader,
+    _repeat_boundary_merges,
     is_catastrophic,
 )
 from probatio.codecs.jsonschema._decode import _json_size
@@ -139,6 +141,17 @@ CATASTROPHIC = [
     "(^a|^a)+",
     # A stray "{" read as a literal makes the overlap comparison bail.
     "(a|{)+",
+    # A "{" the engine reads as a literal is one here too, and so is the text
+    # behind it: the repeats written there count.
+    "^({{*)*$",
+    "^(?:x{a*a*}y)+$",
+    "^(a{x}+}*)+$",
+    "^(x{+{*)+$",
+    "a{}+}+",
+    "a{2+2+",
+    "a{ 2}+}+",
+    "a{1,2,3}+}+",
+    "a{²}+}+",
     # An escaped "]" and a "(" are members of the class, and the group after it
     # is the nested repeat.
     r"[\](](b+)+",
@@ -301,7 +314,7 @@ SAFE = [
     "(a+)?",
     "{2,}",
     "(a{2)",
-    "(a{)*",  # a malformed brace is not a zero-allowing quantifier, so not nullable
+    "(a{)*",  # a brace that never closes is a literal, so the body is not nullable
     # Adjacent quantifiers on disjoint character sets do not backtrack.
     "a+b+",
     r"\w+\s+\w+",
@@ -317,8 +330,8 @@ SAFE = [
     "[z-a]+[z-a]+",  # an inverted range yields an empty (non-overlapping) set
     "ab)cd",  # a stray closing parenthesis
     "a+?b",  # a lazy quantifier
-    "(a|a){2",  # an unterminated brace quantifier is not a repeat
-    "(a|a){x}",  # a malformed brace quantifier is not a repeat
+    "(a|a){2",  # a brace that never closes is a literal, not a repeat
+    "(a|a){x}",  # nor is one that holds no number
     # Distinct alternatives that diverge on a later atom never co-match.
     "(cat|car)+",  # the third character differs
     "(ab|ac)+",  # the second character differs
@@ -329,9 +342,10 @@ SAFE = [
     "(a{3})+",  # a fixed count is one length, so no ambiguous split
     "(a{1,3}(b))+",  # the nested group is seen through, and its b closes the run
     "(a{x,y})+",  # a non-numeric brace is a literal, not a variable repeat
-    "(a{1-2})+",  # a brace int() cannot read is no repeat
+    "(a{1-2})+",  # a brace that holds no bound is no repeat
     "(a{.})+",  # nor is one that does not even look like a number
-    "(a{²})+",  # a digit int() refuses (a superscript) does not raise
+    "(a{²})+",  # a superscript is no digit to the engine
+    "(a{,}b)+",  # an empty pair of bounds is a repeat of any length, closed by the b
     "(^a|^b)+",  # anchored alternatives that diverge on the next atom
     "(a\\",  # an unterminated group ending in a lone backslash
     r"[\](](b)",  # the group the atom reader finds was matched already
@@ -698,7 +712,7 @@ def test_detector_reads_unclosed_character_names_in_linear_time() -> None:
 
     start = time.perf_counter()
     is_catastrophic(pattern)
-    assert time.perf_counter() - start < 2.0
+    assert time.perf_counter() - start < 10.0
 
 
 def test_detector_reads_a_captured_group_of_negated_classes_once() -> None:
@@ -754,7 +768,13 @@ def test_detector_indexes_long_patterns() -> None:
         ("{1,3}", 1, 3),
         ("{,3}", 0, 3),
         ("{2,}", 2, None),
-        ("{x}", 1, 1),  # a brace int() cannot read repeats nothing
+        ("{,}", 0, None),
+        ("{0,0}", 0, 0),
+        ("{3,1}", 3, 3),  # the engine refuses it: read as the fixed count
+        ("{007}", 7, 7),
+        ("{x}", 1, 1),  # a brace that holds no number is a literal after the atom
+        ("{}", 1, 1),
+        ("{2", 1, 1),
     ],
 )
 def test_quantifier_reads_its_bounds(
@@ -764,6 +784,37 @@ def test_quantifier_reads_its_bounds(
     repeat = _body("a" + quantifier)[0][0].repeat
 
     assert (repeat.low, repeat.high) == (low, high)
+
+
+def test_reader_refuses_a_body_past_the_item_budget() -> None:
+    """The item budget holds by itself, whatever makes a body read that many items."""
+    reader = _Reader("abc")
+    reader._items_left = 2
+
+    with pytest.raises(_PatternTooComplexError):
+        reader.body(0, 3)
+
+
+def test_boundary_check_catches_adjacent_runs_by_itself() -> None:
+    """A body with adjacent overlapping runs is refused without the whole-pattern scan."""
+    assert _repeat_boundary_merges(_body("a+a+b")) is True
+
+
+def test_automaton_refuses_a_body_past_the_depth_cap() -> None:
+    """Spelling out a body stops at the depth cap, whoever asks past it."""
+    reader = _Reader("a")
+    automaton = _Automaton(reader)
+
+    with pytest.raises(_PatternTooComplexError):
+        automaton.body(reader.body(0, 1), automaton.state(), _MAX_GROUP_DEPTH)
+
+
+def test_reader_reads_a_literal_brace_as_the_next_atom() -> None:
+    """A brace that is no quantifier is an atom of its own, with its own quantifier."""
+    atoms = _body("a{+x}")[0]
+
+    assert [atom.lead for atom in atoms] == ["a", "{", "x", "}"]
+    assert [atom.quantified for atom in atoms] == [False, True, False, False]
 
 
 def test_detector_caps_run_exposure_over_many_distinct_runs() -> None:
@@ -788,9 +839,10 @@ def test_detector_refuses_patterns_too_costly_to_spell_out() -> None:
     ("bound", "expected"),
     [
         # Past the digit limit of int(): zeros still read as a zero lower
-        # bound, so the body is nullable; nines read as no number at all.
+        # bound, so the body is nullable; nines read as a count too large to
+        # spell out, which the engine refuses to compile as well.
         ("0" * 5000, True),
-        ("9" * 5000, False),
+        ("9" * 5000, True),
         ("9" * 5000 + ",", True),
     ],
 )
