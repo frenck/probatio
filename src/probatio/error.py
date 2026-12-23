@@ -527,6 +527,9 @@ class Invalid(Error):
         self._translation_key = "not_a_valid_value"
         self._placeholders = None
         self._context = None
+        # The branch errors ``SomeOf`` joined quote the value as well, and the
+        # message would be joined from them again.
+        self._joined = None
 
         self._drop_attachments()
 

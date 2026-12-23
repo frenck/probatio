@@ -1618,3 +1618,16 @@ def test_leaf_errors_passes_a_collection_that_holds_itself_once() -> None:
     collection.errors.append(collection)
 
     assert leaf_errors([collection]) == [error]
+
+
+def test_a_secret_error_keeps_none_of_the_branches_some_of_joined() -> None:
+    """A ``SomeOf`` error under a secret key is scrubbed, joined branches and all."""
+    schema = Schema({Secret("password"): SomeOf([Unique()], min_valid=1)})
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": ["hunter2", "hunter2"]})
+
+    error = caught.value.errors[0]
+    assert error._joined is None
+    assert str(error) == "not a valid value at 'password'"
+    assert error.as_dict()["message"] == "not a valid value"
