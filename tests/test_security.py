@@ -1234,6 +1234,53 @@ def test_self_in_two_branches_rejects_pathological_depth_fast() -> None:
     assert time.perf_counter() - start < 10.0
 
 
+def test_self_in_two_bare_branches_rejects_pathological_depth_fast() -> None:
+    """Running out of depth is not retried by the second branch of an Any."""
+    branches = p.Any(p.Self, p.Self)
+    schema = p.Schema({p.Required("v"): int, p.Optional("next"): branches})
+
+    # Retried at every level, this doubles per level and never finishes.
+    start = time.perf_counter()
+    with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+        schema(_nested_data(5000))
+    assert time.perf_counter() - start < 10.0
+
+
+def test_recursive_ref_in_two_branches_rejects_pathological_depth_fast() -> None:
+    """A decoded anyOf of two references does not retry deep data either."""
+    schema = p.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "v": {"type": "integer"},
+                "next": {"anyOf": [{"$ref": "#"}, {"$ref": "#"}]},
+            },
+        },
+    )
+
+    start = time.perf_counter()
+    with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+        schema(_nested_data(5000))
+    assert time.perf_counter() - start < 10.0
+
+
+def test_too_deep_is_reported_where_the_recursion_starts() -> None:
+    """The error names the outermost recursive level, which is the one that reports."""
+    with pytest.raises(p.MultipleInvalid) as caught:
+        _recursive_schema()(_nested_data(5000))
+
+    assert caught.value.errors[0].path == ["next"]
+
+
+def test_recursion_guard_reports_a_single_level_over_budget() -> None:
+    """A level too costly for the whole budget has no outer level, so it reports."""
+    with (
+        pytest.raises(p.Invalid, match="nested too deeply"),
+        recursion_guard(cost=10**9),
+    ):
+        pytest.fail("the guard let a level past the budget in")
+
+
 def test_recursion_guard_leaves_other_errors_alone() -> None:
     """Any other error passes through a guarded level unchanged."""
     with pytest.raises(KeyError), recursion_guard():
