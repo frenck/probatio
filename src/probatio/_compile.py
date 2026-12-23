@@ -111,6 +111,14 @@ _SELF_DEPTH: ContextVar[int] = ContextVar("probatio_self_depth", default=0)
 _SELF_DEPTH_DIVISOR = 8
 
 
+class _RecursionTooDeepError(RecursionError):
+    """The depth budget ran out below the outermost guarded level.
+
+    A ``RecursionError`` and not an ``Invalid``, so nothing on the way out takes
+    it for a value that did not match; see ``recursion_guard``.
+    """
+
+
 class recursion_guard:  # noqa: N801 - a context manager, named like contextlib's
     """Bound recursive validation so deep or cyclic data fails cleanly.
 
@@ -125,13 +133,17 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
     budget is shared, so mixed recursion (a ``Self`` schema containing a recursive
     dataclass, say) accounts for both correctly.
 
+    The ``Invalid`` is raised by the outermost guarded level only. The level
+    that runs out of budget raises a ``RecursionError`` of its own, which
+    travels up to there untouched. Raised as an ``Invalid`` where the budget
+    ran out, an ``Any`` on the way up would take it for a branch that did not
+    match and walk the data again for its next branch, at every level:
+    ``Any(Self, Self)`` then doubles its work with each level of the data.
+
     The count is an estimate: how many frames a level takes depends on what the
     schema wraps the recursion in (``All(Any(All(...)))`` costs more than a bare
-    ``Self``), and on how deep the caller already is. So a ``RecursionError``
-    that still gets through is turned into the same ``Invalid``, by the
-    outermost level only: converted any deeper, an ``Any`` on the way out would
-    take it for a branch that did not match and walk the data again for the
-    next one, at every level.
+    ``Self``), and on how deep the caller already is. A ``RecursionError`` from
+    the interpreter itself takes the same way out.
 
     A plain class rather than ``@contextmanager``: it sits on the per-level
     recursion hot path, and skipping the generator machinery is roughly twice as
@@ -145,11 +157,17 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
         self._cost = cost
 
     def __enter__(self) -> None:
-        """Charge one level, raising ``Invalid`` if the budget is exceeded."""
+        """Charge one level; past the budget, raise for the outermost one to report."""
         depth = _SELF_DEPTH.get() + self._cost
+        outermost = depth == self._cost
         if depth > sys.getrecursionlimit() // _SELF_DEPTH_DIVISOR:
-            raise Invalid(translation_key="recursion_too_deep")
-        self._outermost = depth == self._cost
+            # A single level over budget has no level above it to report.
+            if outermost:
+                raise Invalid(translation_key="recursion_too_deep")
+
+            raise _RecursionTooDeepError
+
+        self._outermost = outermost
         self._token = _SELF_DEPTH.set(depth)
 
     def __exit__(

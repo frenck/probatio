@@ -132,7 +132,8 @@ from_json_schema(nest(500))
 
 On the data side, `Self` lets a schema validate a recursive structure, like a
 tree. Feed it data nested deeper than the recursion guard allows, and it raises
-a clean `Invalid` with the path to where it gave up, not a `RecursionError`:
+a clean `Invalid`, not a `RecursionError`. The path of that error points to
+where the recursion starts, not to the level where the guard gave up:
 
 ```python
 from probatio import Schema, Self, Invalid
