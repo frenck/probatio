@@ -591,9 +591,11 @@ def test_detector_refuses_patterns_too_costly_to_read() -> None:
     pattern = "(a{" * nesting + "}" + "x" * nesting + "){2}" * nesting
 
     # Timed on its own: tracing allocations slows the guard several times over.
+    # The limit is wide on purpose: it tells a linear read from a quadratic one,
+    # and a shared CI runner needed 2.3 seconds for what takes a fraction locally.
     start = time.perf_counter()
     assert is_catastrophic(pattern) is True
-    assert time.perf_counter() - start < 2.0
+    assert time.perf_counter() - start < 10.0
 
     tracemalloc.start()
     try:
