@@ -1208,6 +1208,32 @@ def test_recursion_guard_reports_a_stack_overflow_as_too_deep() -> None:
     assert isinstance(caught.value.__cause__, RecursionError)
 
 
+def test_recursion_guard_leaves_a_stack_overflow_to_the_outermost_level() -> None:
+    """An inner level passes a RecursionError on, so no branch retries the data."""
+
+    def overflow_two_levels_deep() -> None:
+        with recursion_guard():
+            with pytest.raises(RecursionError), recursion_guard():
+                raise RecursionError
+
+            raise RecursionError
+
+    with pytest.raises(p.Invalid, match="nested too deeply"):
+        overflow_two_levels_deep()
+
+
+def test_self_in_two_branches_rejects_pathological_depth_fast() -> None:
+    """A stack overflow is not retried by the second branch of an Any."""
+    wrapped = p.All(p.Any(p.All(p.Any(p.Self))))
+    branches = p.Any(wrapped, wrapped)
+    schema = p.Schema({p.Required("v"): int, p.Optional("next"): branches})
+
+    start = time.perf_counter()
+    with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+        schema(_nested_data(5000))
+    assert time.perf_counter() - start < 10.0
+
+
 def test_recursion_guard_leaves_other_errors_alone() -> None:
     """Any other error passes through a guarded level unchanged."""
     with pytest.raises(KeyError), recursion_guard():
