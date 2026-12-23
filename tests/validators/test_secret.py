@@ -36,12 +36,14 @@ from probatio import (
     Schema,
     SchemaError,
     Secret,
+    SomeOf,
     Unique,
     Unordered,
 )
 from probatio._compile import secret_keys
 from probatio._messages import _MAX_REBUILT_DEPTH
 from probatio.codecs.jsonschema import from_json_schema
+from probatio.error import leaf_errors
 from probatio.humanize import humanize_error
 
 if TYPE_CHECKING:
@@ -1564,3 +1566,55 @@ def test_the_error_a_custom_message_is_raised_from_is_masked_too() -> None:
     assert str(cause.errors[0]) == (
         "item 0 ({'password': <redacted>}) does not match any validator"
     )
+
+
+def test_some_of_joins_its_branch_messages_again_once_they_are_masked() -> None:
+    """A message ``SomeOf`` joined from a branch that quotes a secret is masked."""
+    login = Object({Secret("password"): str, "user": str}, cls=_Login)
+    schema = Schema(All([login], SomeOf([Unique(), All(Unique())], min_valid=1)))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([_Login("bob", "hunter2"), _Login("bob", "hunter2")])
+
+    error = caught.value.errors[0]
+    joined = (
+        "contains duplicate items: [<redacted>], contains duplicate items: [<redacted>]"
+    )
+    assert str(error) == joined
+    assert error.as_dict()["message"] == joined
+    assert "hunter2" not in repr(pickle.loads(pickle.dumps(caught.value)).errors)  # noqa: S301
+
+
+def test_some_of_inside_some_of_is_joined_again_as_well() -> None:
+    """A ``SomeOf`` branch of a ``SomeOf`` has its own joined message masked first."""
+    login = Object({Secret("password"): str, "user": str}, cls=_Login)
+    inner = SomeOf([Unique()], min_valid=1)
+    schema = Schema(All([login], SomeOf([inner, int], min_valid=1)))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([_Login("bob", "hunter2"), _Login("bob", "hunter2")])
+
+    assert str(caught.value) == ("contains duplicate items: [<redacted>], expected int")
+
+
+def test_some_of_keeps_no_branch_errors_when_none_quotes_the_input() -> None:
+    """A ``SomeOf`` error holds on to its branch errors only when one quotes input."""
+    schema = Schema(
+        {Secret("password"): str, "port": SomeOf([int, float], min_valid=1)}
+    )
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2", "port": "x"})
+
+    error = caught.value.errors[0]
+    assert error._joined is None
+    assert str(error) == "expected int, expected float at 'port'"
+
+
+def test_leaf_errors_passes_a_collection_that_holds_itself_once() -> None:
+    """A collection that holds itself, and an error held twice, are read once."""
+    error = Invalid("bad")
+    collection = MultipleInvalid([error, error])
+    collection.errors.append(collection)
+
+    assert leaf_errors([collection]) == [error]

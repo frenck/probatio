@@ -14,7 +14,13 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from probatio._messages import _INPUT_PLACEHOLDERS, _MAX_REBUILT_DEPTH, safe_repr
-from probatio.error import Error, ExtraKeysInvalid, Invalid, MultipleInvalid
+from probatio.error import (
+    Error,
+    ExtraKeysInvalid,
+    Invalid,
+    MultipleInvalid,
+    leaf_errors,
+)
 from probatio.markers import VirtualPathComponent
 
 if TYPE_CHECKING:
@@ -415,6 +421,18 @@ def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:
     quoted value is swapped for its masked text in ``placeholders``, which is
     what the message and ``as_dict()`` are rendered from.
     """
+    joined = error._joined  # noqa: SLF001
+    if joined is not None:
+        # ``SomeOf`` joined its branch messages into this one's while it
+        # validated. The branches are masked, and the text is joined again.
+        for branch in leaf_errors(joined):
+            mask_quoted_input(branch, secret_keys)
+
+        message = ", ".join(str(branch) for branch in joined)
+        error.args = (message,)
+        error._error_message = message  # noqa: SLF001
+        return
+
     quoted, _ = _INPUT_PLACEHOLDERS.get(error.translation_key or "", (None, None))
     if quoted is None:
         return

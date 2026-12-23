@@ -24,6 +24,7 @@ from probatio.error import (
     NotEnoughValid,
     SchemaError,
     TooManyValid,
+    quotes_input,
     settle_hints,
 )
 from probatio.markers import Remove
@@ -949,21 +950,38 @@ class SomeOf(_Combinator):
             if passed > self.max_valid:
                 # When every branch passed there is nothing to join and the text
                 # would be empty (""), so the key's own sentence says it instead.
-                raise TooManyValid(
-                    message or None,
-                    translation_key="too_many_valid",
-                    placeholders={"passed": passed, "max": self.max_valid},
+                raise _keeping_quoted(
+                    TooManyValid(
+                        message or None,
+                        translation_key="too_many_valid",
+                        placeholders={"passed": passed, "max": self.max_valid},
+                    ),
+                    [] if self.msg else errors,
                 )
             # Kept as voluptuous has it, even empty: a ``min_valid`` above the
             # number of branches fails with every branch passed and nothing joined.
-            raise NotEnoughValid(
-                message,
-                translation_key="not_enough_valid",
-                placeholders={"passed": passed, "min": self.min_valid},
+            raise _keeping_quoted(
+                NotEnoughValid(
+                    message,
+                    translation_key="not_enough_valid",
+                    placeholders={"passed": passed, "min": self.min_valid},
+                ),
+                [] if self.msg else errors,
             )
         finally:
             # On every way out; see ``Invalid``.
             errors.clear()
+
+
+def _keeping_quoted(error: Invalid, joined: list[Invalid]) -> Invalid:
+    """Return ``error`` with the branch errors it joined, when one quotes the input.
+
+    Done in a frame of its own: the frame that raises would hold the error it
+    raises in a local, which is a reference cycle (see ``Invalid``).
+    """
+    if quotes_input(joined):
+        error._joined = tuple(joined)  # noqa: SLF001
+    return error
 
 
 And = All

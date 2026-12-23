@@ -25,13 +25,18 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
 from enum import Enum
 from typing import Any, cast
 
-from probatio._messages import _MAX_REBUILT_DEPTH, render, safe_repr
+from probatio._messages import (
+    _INPUT_PLACEHOLDERS,
+    _MAX_REBUILT_DEPTH,
+    render,
+    safe_repr,
+)
 
 # A single rendered path segment is capped at this length, so an error string
 # cannot be blown up by a huge attacker-controlled mapping key. Far longer than
@@ -382,6 +387,10 @@ class Invalid(Error):
     # set by ``Schema`` on the way out. ``humanize_error`` masks their values when
     # the offending value it prints is a container that holds one.
     _secret_keys: frozenset[Any] = frozenset()
+    # The branch errors whose messages ``SomeOf`` joined into this one's, kept
+    # only when one of them quotes the input (see ``quotes_input``), so the
+    # joined text can be written again once a secret in the quote is masked.
+    _joined: tuple[Invalid, ...] | None = None
     _code: str | None = None
     _context: dict[str, Any] | None = None
     _translation_key: str | None = None
@@ -895,6 +904,42 @@ def settle_hints(errors: list[Invalid]) -> None:
             settle_hints(error.errors)
         elif isinstance(error, _SuggestionInvalid) and error._candidates is None:  # noqa: SLF001
             error._suppress_hint()  # noqa: SLF001
+
+
+def leaf_errors(errors: Iterable[Invalid]) -> list[Invalid]:
+    """Return the errors with every collection among them replaced by its own.
+
+    Each error once, in order: a validator's collection may hold the same error
+    twice, or itself.
+    """
+    leaves: list[Invalid] = []
+    passed: set[int] = set()
+    pending = list(errors)[::-1]
+    while pending:
+        error = pending.pop()
+        if id(error) in passed:
+            continue
+        passed.add(id(error))
+
+        if isinstance(error, MultipleInvalid):
+            pending.extend(error.errors[::-1])
+        else:
+            leaves.append(error)
+
+    return leaves
+
+
+def quotes_input(errors: Iterable[Invalid]) -> bool:
+    """Whether the message of any of the errors quotes a piece of the input.
+
+    Asked by ``SomeOf``, which joins its branch messages while it validates. A
+    quote may hold a secret only the schema around it knows of, so those branch
+    errors are kept with the joined one (as ``_joined``) for it to mask.
+    """
+    return any(
+        error._joined is not None or error._translation_key in _INPUT_PLACEHOLDERS  # noqa: SLF001
+        for error in leaf_errors(errors)
+    )
 
 
 class MultipleInvalid(Invalid):
