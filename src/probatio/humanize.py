@@ -370,14 +370,16 @@ class _Masked:
 
     It stands in for the value in an error's ``placeholders``, and reads as the
     masked text wherever the value would have been printed: in the message, and
-    in ``as_dict()``.
+    in ``as_dict()``. ``secret_keys`` are the keys it was masked for: the value
+    itself is gone, so it cannot be masked again for more.
     """
 
-    __slots__ = ("text",)
+    __slots__ = ("secret_keys", "text")
 
-    def __init__(self, text: str) -> None:
-        """Keep the masked text."""
+    def __init__(self, text: str, secret_keys: frozenset[Any]) -> None:
+        """Keep the masked text and the keys it was masked for."""
         self.text = text
+        self.secret_keys = secret_keys
 
     def __repr__(self) -> str:
         """Render as the masked text, which ``str`` gives as well."""
@@ -386,13 +388,22 @@ class _Masked:
 
 def _stand_in(value: Any, secret_keys: frozenset[Any], budget: list[int]) -> Any:
     """Return ``value``, or what stands in for it when it holds a secret."""
+    if type(value) is _Masked:
+        # A schema nested in this one masked it already, for its own keys. The
+        # text left of it cannot be searched for the keys this schema adds, so
+        # unless there are none, all of it goes.
+        if secret_keys <= value.secret_keys:
+            return value
+
+        return _Masked(_REDACTED, secret_keys)
+
     try:
         masked = _masked_repr(value, secret_keys, frozenset(), budget)
     except Exception:  # noqa: BLE001 - a caller's object may raise anything
         # Unread, it may hold the secret (see ``humanize_error``).
         masked = _REDACTED
 
-    return value if masked is None else _Masked(masked)
+    return value if masked is None else _Masked(masked, secret_keys)
 
 
 def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:

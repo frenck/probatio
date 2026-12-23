@@ -1520,3 +1520,47 @@ def test_a_quoted_item_that_cannot_be_read_is_redacted() -> None:
         schema({"password": "hunter2"})
 
     assert str(caught.value) == "item 0 (<redacted>) does not match any validator"
+
+
+def test_an_outer_schema_redacts_an_item_an_inner_schema_masked_for_fewer_keys() -> (
+    None
+):
+    """An item masked by a nested schema is redacted whole for an outer secret key."""
+    inner = Schema(Unordered([{Secret("password"): str, "token": str}, int]))
+    schema = Schema({Secret("token"): str, "logins": inner})
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"token": "t0p", "logins": [{"password": 1, "token": "s3cret"}, 2]})
+
+    assert str(caught.value) == (
+        "item 0 (<redacted>) does not match any validator at 'logins'"
+    )
+
+
+def test_an_outer_schema_keeps_an_item_masked_for_the_same_keys() -> None:
+    """An item a nested schema masked stays readable when no secret key is added."""
+    inner = Schema(Unordered([{Secret("password"): str, "user": str}, int]))
+    schema = Schema({"logins": inner})
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"logins": [{"password": 1, "user": "bob"}, 2]})
+
+    assert str(caught.value) == (
+        "item 0 ({'password': <redacted>, 'user': 'bob'}) does not match any validator"
+        " at 'logins'"
+    )
+
+
+def test_the_error_a_custom_message_is_raised_from_is_masked_too() -> None:
+    """The original error chained under an ``All`` with a ``msg`` quotes no secret."""
+    unordered = Unordered([{Secret("password"): str}, int])
+    schema = Schema(All(unordered, msg="bad"))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": 1}, "two"])
+
+    cause = caught.value.errors[0].__cause__
+    assert isinstance(cause, MultipleInvalid)
+    assert str(cause.errors[0]) == (
+        "item 0 ({'password': <redacted>}) does not match any validator"
+    )
