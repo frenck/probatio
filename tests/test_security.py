@@ -139,9 +139,13 @@ CATASTROPHIC = [
     "(^a|^a)+",
     # A stray "{" read as a literal makes the overlap comparison bail.
     "(a|{)+",
-    # An escaped "]" ends the class for the atom reader, so the "(" after it
-    # opens a group there, while the structural walk still sees one class.
+    # An escaped "]" and a "(" are members of the class, and the group after it
+    # is the nested repeat.
     r"[\](](b+)+",
+    # An escaped "]" does not end a class: the class still runs over "x".
+    r"^(x[\]x]*)+$",
+    r"^(x[^\]]*)+$",
+    r"(x[\\\]x]*)+$",
     # An ambiguity behind an inner group, an optional part or a bounded repeat,
     # which the shape checks read past.
     "((a|a))+$",
@@ -583,6 +587,39 @@ def test_detector_reads_classes_past_the_budget_as_any() -> None:
     """Once the expansion budget is spent, a further class overlaps everything."""
     assert is_catastrophic(_wide_classes(16) + "a+[b]+") is False
     assert is_catastrophic(_wide_classes(17) + "a+[b]+") is True
+
+
+def test_detector_closes_a_class_where_the_engine_does() -> None:
+    """An escaped bracket is a member of its class, so the class keeps its other members."""
+    # The class holds "]" and "x": it overlaps the "x" before it, not the "y".
+    assert is_catastrophic(r"x+[\]x]+") is True
+    assert is_catastrophic(r"y+[\]x]+") is False
+
+    # An escaped backslash escapes nothing: the class ends at the bracket.
+    assert is_catastrophic(r"[\\]+\\+") is True
+    assert is_catastrophic(r"[\\]+a+") is False
+
+    # A class that never closes is the literal bracket it opens with.
+    assert is_catastrophic(r"\[+[+\]") is True
+    assert is_catastrophic(r"x+[+\]") is False
+
+    # The class reaches past an escaped bracket to the one that ends it.
+    assert is_catastrophic(r"[\]a]y+[\]x]+") is False
+
+
+@pytest.mark.parametrize("pattern", [")((", ")(()"])
+def test_detector_reads_groups_behind_a_stray_closing_parenthesis(pattern: str) -> None:
+    """Groups already matched up behind a stray parenthesis are not walked again."""
+    assert is_catastrophic(pattern) is False
+
+
+def test_detector_reads_many_escaped_brackets_in_linear_time() -> None:
+    """Opening brackets ahead of a long run of escaped ones do not rescan it each."""
+    pattern = "[" * 20_000 + r"\]" * 20_000
+
+    start = time.perf_counter()
+    is_catastrophic(pattern)
+    assert time.perf_counter() - start < 10.0
 
 
 def test_detector_refuses_patterns_too_costly_to_read() -> None:
