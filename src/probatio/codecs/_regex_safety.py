@@ -213,10 +213,16 @@ _ONE_CHARACTER_BODY = re.compile(rf"{_ONE_CHARACTER}(?:\|{_ONE_CHARACTER})*")
 # The flags before the ``i`` leave it out, so a long run of them is read once.
 _IGNORE_CASE_FLAG = re.compile(r"\(\?[aLmsux-]*i[aiLmsux-]*[:)]")
 
-# Anything ``int()`` could read: a cheap filter that turns away a brace body
-# like ``{x{y{z}`` before any slicing, so a pattern built from thousands of
-# open braces cannot make each one copy the rest of the pattern.
-_INT_LIKE = re.compile(r"[\s\w+-]*")
+# A brace the engine reads as a quantifier: ``{2}``, ``{2,}``, ``{,3}``,
+# ``{2,3}`` or ``{,}``, in ASCII digits. Any other ``{`` is the literal
+# character, and so is the text after it (``a{x}``, ``a{2``, ``a{}``).
+_BRACE_QUANTIFIER = re.compile(r"\{(?!\})(?P<low>[0-9]*)(?:,(?P<high>[0-9]*))?\}")
+
+# A bound with more digits than this reads as this many nines. The engine
+# refuses to compile a count that large, so all the guard needs of it is a
+# number, without ``int()`` meeting its digit limit on thousands of them.
+_MAX_BOUND_DIGITS = 18
+_MAX_BOUND = 999_999_999_999_999_999
 
 
 # Character sets.
@@ -396,8 +402,7 @@ class _Quantifier(NamedTuple):
     high: int | None = 1  # the most copies, ``None`` when unbounded
 
 
-# A quantifier that changes nothing: what an item without one carries, and
-# what a brace that never closes (``a{``) reads as.
+# A quantifier that changes nothing: what an item without one carries.
 _INERT = _Quantifier(allows_zero=False, unbounded=False, repeats=False, variable=False)
 _SYMBOL_QUANTIFIERS = {
     "*": _Quantifier(
@@ -464,8 +469,58 @@ class _Group(NamedTuple):
 
 
 def _copies(count: int | None) -> int:
-    """Return how many copies a brace bound asks for; one when it reads as none."""
+    """Return how many copies a bound asks for; one when it is zero or open."""
     return count if count is not None and count > 0 else 1
+
+
+def _bound(digits: str) -> int:
+    """Return the number a brace bound spells, capped at ``_MAX_BOUND_DIGITS`` digits."""
+    digits = digits.lstrip("0")
+    if len(digits) > _MAX_BOUND_DIGITS:
+        return _MAX_BOUND
+    return int(digits) if digits else 0
+
+
+def _brace(brace: re.Match[str]) -> _Quantifier:
+    """Return the quantifier a brace spells, matched by ``_BRACE_QUANTIFIER``.
+
+    ``{2,}`` and ``{,}`` are unbounded; ``{2}`` and ``{1,3}`` repeat; a lower
+    bound that is empty or zero allows zero.
+    """
+    low_digits: str = brace["low"]
+    high_digits: str | None = brace["high"]
+    low = _bound(low_digits)
+    if high_digits is None:
+        return _Quantifier(
+            allows_zero=low == 0,
+            unbounded=False,
+            repeats=low >= _MIN_DANGEROUS_REPEAT,
+            variable=False,
+            low=low,
+            high=low,
+        )
+
+    if not high_digits:
+        return _Quantifier(
+            allows_zero=low == 0,
+            unbounded=True,
+            repeats=True,
+            variable=True,
+            low=low,
+            high=None,
+        )
+
+    high = _bound(high_digits)
+    return _Quantifier(
+        allows_zero=low == 0,
+        unbounded=False,
+        repeats=high >= _MIN_DANGEROUS_REPEAT,
+        variable=high > low,
+        low=low,
+        # The engine refuses a lower bound above the upper one; read it as the
+        # fixed count it is closest to.
+        high=max(low, high),
+    )
 
 
 class _Capture(NamedTuple):
@@ -747,9 +802,14 @@ class _Reader:
 
             if index < end and pattern[index] in _QUANTIFIER_LEADS:
                 quantifier, index = self._quantifier(index, end)
-                items.append(_Atom(chars, char, quantifier or _INERT, quantified=True))
             else:
-                items.append(_Atom(chars, char, _INERT, quantified=False))
+                quantifier = None
+
+            # A ``{`` that is no quantifier leaves the atom bare, and is read
+            # as a literal on the next round.
+            items.append(
+                _Atom(chars, char, quantifier or _INERT, quantified=bool(quantifier))
+            )
 
         return tuple(items)
 
@@ -925,9 +985,11 @@ class _Reader:
     def _quantifier(self, index: int, end: int) -> tuple[_Quantifier | None, int]:
         """Read the quantifier at ``index`` (with any lazy or possessive suffix).
 
-        Any ``{`` reads as a brace quantifier running to the next ``}`` before
-        ``end``, whatever sits between; an unterminated one takes just the
-        ``{``. Either way the reader always moves forward.
+        A ``{`` counts only when the engine reads it as a quantifier. Any other
+        one is a literal that is left where it is, for the caller to read as
+        the next atom: taken for a quantifier, it would hide whatever follows
+        it up to a ``}`` (``(x{a*a*}y)+``) or the repeat written on the brace
+        itself (``({{*)*``).
         """
         if index >= end:
             return None, index
@@ -936,12 +998,10 @@ class _Reader:
         if char in _SYMBOL_QUANTIFIERS:
             quantifier, after = _SYMBOL_QUANTIFIERS[char], index + 1
         elif char == "{":
-            close = self._find("}", index, end)
-            if close == -1:
-                quantifier, after = _INERT, index + 1
-            else:
-                quantifier = self.brace(index + 1, close)
-                after = close + 1
+            brace = _BRACE_QUANTIFIER.match(self.pattern, index, end)
+            if brace is None:
+                return None, index
+            quantifier, after = _brace(brace), brace.end()
         else:
             return None, index
 
@@ -949,78 +1009,10 @@ class _Reader:
             after += 1
         return quantifier, after
 
-    def brace(self, start: int, end: int) -> _Quantifier:
-        """Read the brace body ``[start, end)`` the way ``int()`` reads its parts.
-
-        ``{2,}`` and ``{,}`` are unbounded; ``{2}`` and ``{1,3}`` repeat; a
-        lower bound that is empty or zero allows zero. A part ``int()`` cannot
-        read counts as no number at all, so ``{x}`` changes nothing, while
-        extra commas are simply ignored: ``{1,2,3}`` reads as ``{1,2}``.
-        """
-        first_comma = self._find(",", start, end)
-        if first_comma == -1:
-            count = self._int(start, end)
-            allows_zero = self._is_zero(start, end)
-            copies = 0 if allows_zero else _copies(count)
-            return _Quantifier(
-                allows_zero=allows_zero,
-                unbounded=False,
-                repeats=count is not None and count >= _MIN_DANGEROUS_REPEAT,
-                variable=False,
-                low=copies,
-                high=copies,
-            )
-
-        second_comma = self._find(",", first_comma + 1, end)
-        upper_end = end if second_comma == -1 else second_comma
-        lower = self._int(start, first_comma) if first_comma > start else 0
-        upper = self._int(first_comma + 1, upper_end)
-        open_ended = first_comma + 1 == upper_end
-        allows_zero = self._is_zero(start, first_comma)
-        low = 0 if allows_zero else _copies(lower)
-        return _Quantifier(
-            allows_zero=allows_zero,
-            unbounded=first_comma == end - 1,
-            repeats=open_ended
-            or (upper is not None and upper >= _MIN_DANGEROUS_REPEAT),
-            variable=open_ended
-            or (upper is not None and lower is not None and upper > lower),
-            low=low,
-            # An upper bound that reads as no number repeats nothing, as above;
-            # one that reads as zero is zero copies (``a{0,0}``).
-            high=None if open_ended else max(low, 1 if upper is None else upper),
-        )
-
-    def _int(self, start: int, end: int) -> int | None:
-        """Return ``int()`` of ``[start, end)``, or ``None`` when it is not one."""
-        if not _INT_LIKE.fullmatch(self.pattern, start, end):
-            return None
-        try:
-            return int(self.pattern[start:end])
-        except ValueError:
-            return None
-
-    def _is_zero(self, start: int, end: int) -> bool:
-        """Whether a lower bound allows zero: empty, or nothing but zero digits.
-
-        Digit by digit, so neither a superscript ``²`` (a digit ``int()``
-        refuses) nor thousands of zeros (past ``int()``'s digit limit) raise.
-        """
-        if start >= end:
-            return True
-        if not _INT_LIKE.fullmatch(self.pattern, start, end):
-            return False
-        text = self.pattern[start:end]
-        return text.isdecimal() and all(int(digit) == 0 for digit in text)
-
     def _brace_is_unbounded(self, opened: int) -> bool:
-        """Whether the brace at ``opened`` reads as ``{n,}``: comma, then ``}``.
-
-        Answered from positions alone, so the structural walk can ask it of
-        every ``{`` in a long pattern without copying out each brace body.
-        """
-        close = self._find("}", opened, len(self.pattern))
-        return close != -1 and self._find(",", opened + 1, close) == close - 1
+        """Whether the brace at ``opened`` is a quantifier without an upper bound."""
+        brace = _BRACE_QUANTIFIER.match(self.pattern, opened)
+        return brace is not None and brace["high"] == ""
 
     def repeated_groups(self) -> Iterator[tuple[_Body, bool, _Quantifier]]:
         """Yield every group quantified to repeat, whether it holds a repeat, and how.
