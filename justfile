@@ -114,7 +114,9 @@ examples:
 # Fuzz the atheris harnesses (each for `seconds`, default 30). Runs on an isolated
 # Python 3.13 env: atheris has no 3.14 wheel, and the oss-fuzz CI image is 3.11, so
 # this is the path that actually exercises the harnesses. A crash fails the recipe
-# and leaves a gitignored crash-* file to reproduce.
+# and leaves a gitignored crash-* file to reproduce. So does an input that runs
+# for longer than the timeout, as a timeout-* file: that is how a hang is found,
+# which the libFuzzer default of twenty minutes per input would never report.
 fuzz seconds='30':
     #!/usr/bin/env bash
     set -euo pipefail
@@ -122,7 +124,7 @@ fuzz seconds='30':
       echo "=== ${harness} ({{seconds}}s) ==="
       uv run --no-project --isolated --python 3.13 \
         --with 'atheris==3.1.0' --with-editable . \
-        python "${harness}" -max_total_time={{seconds}} -artifact_prefix=./
+        python "${harness}" -max_total_time={{seconds}} -timeout=25 -artifact_prefix=./
     done
 
 # Run Home Assistant's config_validation suite against probatio (set HOME_ASSISTANT_CORE to a core checkout).
