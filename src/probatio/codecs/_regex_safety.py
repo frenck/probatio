@@ -1973,6 +1973,14 @@ class _Automaton:
         for item in sequence:
             if isinstance(item, _Anchor):
                 continue
+
+            # A lookaround with one count to try is as inert as an anchor.
+            # It is skipped here, since a count too large to spell out would
+            # read as an open one (``(?=a){65}``).
+            fixed = not item.repeat.variable
+            if isinstance(item, _Group) and item.lookaround and fixed:
+                continue
+
             state = self._repeat(item, state, depth)
         return state
 

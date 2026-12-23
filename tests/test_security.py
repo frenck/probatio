@@ -396,6 +396,7 @@ SAFE = [
     r"^(?=.*\d)(?=.*[a-z])(?=.*[A-Z]).{8,}$",
     "((?=a)a)+",  # and one inside a repeated group consumes nothing
     "^((?=a){2}a)+$",  # a fixed count of one leaves the engine no choice
+    "^((?=a){65}a)+$",  # also when the count is too large to spell out
     "^(?=a)?a+$",  # an optional one outside a repeat is tried once
     "^(?:(?=a)?a){3}$",  # and a short repeat has few ways to try it
     # A bound too large to spell out reads as unbounded; the b still closes it.
