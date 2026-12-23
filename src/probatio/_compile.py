@@ -125,12 +125,20 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
     budget is shared, so mixed recursion (a ``Self`` schema containing a recursive
     dataclass, say) accounts for both correctly.
 
+    The count is an estimate: how many frames a level takes depends on what the
+    schema wraps the recursion in (``All(Any(All(...)))`` costs more than a bare
+    ``Self``), and on how deep the caller already is. So a ``RecursionError``
+    that still gets through is turned into the same ``Invalid``, by the
+    outermost level only: converted any deeper, an ``Any`` on the way out would
+    take it for a branch that did not match and walk the data again for the
+    next one, at every level.
+
     A plain class rather than ``@contextmanager``: it sits on the per-level
     recursion hot path, and skipping the generator machinery is roughly twice as
     fast per ``with``.
     """
 
-    __slots__ = ("_cost", "_token")
+    __slots__ = ("_cost", "_outermost", "_token")
 
     def __init__(self, cost: int = 1) -> None:
         """Store how much this level costs against the shared depth budget."""
@@ -141,11 +149,20 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
         depth = _SELF_DEPTH.get() + self._cost
         if depth > sys.getrecursionlimit() // _SELF_DEPTH_DIVISOR:
             raise Invalid(translation_key="recursion_too_deep")
+        self._outermost = depth == self._cost
         self._token = _SELF_DEPTH.set(depth)
 
-    def __exit__(self, *exc: object) -> None:
-        """Release this level's charge back to the budget."""
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: object,
+    ) -> None:
+        """Release this level's charge, and report a stack overflow as too deep."""
         _SELF_DEPTH.reset(self._token)
+
+        if self._outermost and isinstance(error, RecursionError):
+            raise Invalid(translation_key="recursion_too_deep") from error
 
 
 def _deferred_self(data: Any) -> Any:
