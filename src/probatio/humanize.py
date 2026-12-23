@@ -13,7 +13,7 @@ from collections.abc import Collection, Mapping, MappingView
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
-from probatio._messages import _MAX_REBUILT_DEPTH, safe_repr
+from probatio._messages import _INPUT_PLACEHOLDERS, _MAX_REBUILT_DEPTH, safe_repr
 from probatio.error import Error, ExtraKeysInvalid, Invalid, MultipleInvalid
 from probatio.markers import VirtualPathComponent
 
@@ -363,6 +363,69 @@ def _masked_container(  # noqa: PLR0911 - one return per value shape
     if isinstance(value, list):
         return "[" + ", ".join(rendered) + "]"
     return "(" + ", ".join(rendered) + ("," if len(rendered) == 1 else "") + ")"
+
+
+class _Masked:
+    """A value quoted from the input, with what sat under a secret key redacted.
+
+    It stands in for the value in an error's ``placeholders``, and reads as the
+    masked text wherever the value would have been printed: in the message, and
+    in ``as_dict()``.
+    """
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        """Keep the masked text."""
+        self.text = text
+
+    def __repr__(self) -> str:
+        """Render as the masked text, which ``str`` gives as well."""
+        return self.text
+
+
+def _stand_in(value: Any, secret_keys: frozenset[Any], budget: list[int]) -> Any:
+    """Return ``value``, or what stands in for it when it holds a secret."""
+    try:
+        masked = _masked_repr(value, secret_keys, frozenset(), budget)
+    except Exception:  # noqa: BLE001 - a caller's object may raise anything
+        # Unread, it may hold the secret (see ``humanize_error``).
+        masked = _REDACTED
+
+    return value if masked is None else _Masked(masked)
+
+
+def mask_quoted_input(error: Invalid, secret_keys: frozenset[Any]) -> None:
+    """Mask the secrets in the piece of the input an error's message quotes.
+
+    ``Unique`` lists the duplicates it found and ``Unordered`` names the item it
+    could not place. Either may be a mapping with a secret key in it, raised on
+    the sequence around it, so the engine never marked the error secret. The
+    quoted value is swapped for its masked text in ``placeholders``, which is
+    what the message and ``as_dict()`` are rendered from.
+    """
+    quoted, _ = _INPUT_PLACEHOLDERS.get(error.translation_key or "", (None, None))
+    if quoted is None:
+        return
+
+    placeholders = error.placeholders
+    if quoted not in placeholders:
+        return
+
+    value = placeholders[quoted]
+    budget = [_MAX_MASKED_VALUES]
+    if quoted == "items" and type(value) is list:
+        # Kept a list, each duplicate masked on its own, so the message still
+        # lists them one by one.
+        placeholders[quoted] = [_stand_in(item, secret_keys, budget) for item in value]
+    else:
+        placeholders[quoted] = _stand_in(value, secret_keys, budget)
+
+    # A catalog message that was read already quotes the value as it was, and
+    # renders again from the masked one. A validator's own ``msg`` is kept: it
+    # is the schema author's text.
+    if error._error_message is None:  # noqa: SLF001
+        error.args = (None,)
 
 
 def humanize_error(

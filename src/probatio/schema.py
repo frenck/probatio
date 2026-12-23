@@ -57,6 +57,7 @@ from probatio.error import (
     MultipleInvalid,
     SchemaError,
 )
+from probatio.humanize import mask_quoted_input
 from probatio.markers import (
     Extra,
     Marker,
@@ -929,6 +930,8 @@ class Schema(_GenericToCheckers[ResultT_co]):
             each._secret_keys = keys | each._secret_keys  # noqa: SLF001
             if isinstance(each, MultipleInvalid):
                 pending.extend(each.errors)
+            else:
+                mask_quoted_input(each, keys)
 
     def _call_with_context(self, data: Any, context: Any) -> Any:
         """Set the call context, then validate through the common path.

@@ -37,9 +37,11 @@ from probatio import (
     SchemaError,
     Secret,
     Unique,
+    Unordered,
 )
 from probatio._compile import secret_keys
 from probatio._messages import _MAX_REBUILT_DEPTH
+from probatio.codecs.jsonschema import from_json_schema
 from probatio.humanize import humanize_error
 
 if TYPE_CHECKING:
@@ -1385,3 +1387,136 @@ def test_humanize_prints_the_value_under_a_rejected_key_without_a_hint() -> None
     assert humanize_error(data, caught.value) == (
         "not a valid option at 'zzz'. Got 'plain'"
     )
+
+
+def test_unordered_masks_the_secret_in_the_item_it_quotes() -> None:
+    """The unmatched item an ``Unordered`` error names has its secret redacted."""
+    schema = Schema(Unordered([{Secret("password"): str, "user": str}, int]))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": "hunter2", "user": "bob", "typo": 1}, 2])
+
+    masked = "{'password': <redacted>, 'user': 'bob', 'typo': 1}"
+    error = caught.value.errors[0]
+    assert str(error) == f"item 0 ({masked}) does not match any validator"
+    assert error.as_dict()["placeholders"] == {"position": 0, "item": masked}
+    assert "hunter2" not in repr(pickle.loads(pickle.dumps(caught.value)).errors)  # noqa: S301
+
+
+def test_unordered_keeps_an_item_without_a_secret_as_it_is() -> None:
+    """An unmatched item that holds no secret stays the value it was."""
+    schema = Schema(Unordered([{Secret("password"): str}, int]))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": "hunter2"}, "two"])
+
+    assert caught.value.errors[0].placeholders == {"position": 1, "item": "two"}
+
+
+def test_unordered_keeps_its_own_message_and_masks_the_placeholder() -> None:
+    """A custom ``msg`` is kept, and the quoted item is masked all the same."""
+    schema = Schema(Unordered([{Secret("password"): str}, int], msg="no match"))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": 1}, 2])
+
+    error = caught.value.errors[0]
+    assert str(error) == "no match"
+    assert error.as_dict()["placeholders"]["item"] == "{'password': <redacted>}"
+
+
+@dataclass(frozen=True)
+class _Login:
+    """A hashable object that holds a secret by attribute."""
+
+    user: str
+    password: str
+
+
+def test_unique_masks_the_duplicates_it_lists() -> None:
+    """A duplicate that holds a secret is listed as ``<redacted>``."""
+    login = Object({Secret("password"): str, "user": str}, cls=_Login)
+    schema = Schema(All([login], Unique()))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([_Login("bob", "hunter2"), _Login("bob", "hunter2")])
+
+    error = caught.value.errors[0]
+    assert str(error) == "contains duplicate items: [<redacted>]"
+    assert error.as_dict()["placeholders"] == {"items": ["<redacted>"]}
+
+
+def test_unique_keeps_duplicates_without_a_secret_as_they_are() -> None:
+    """Duplicates that hold no secret are listed as the values they are."""
+    schema = Schema({Secret("password"): str, "tags": Unique()})
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2", "tags": ["a", "a"]})
+
+    assert caught.value.errors[0].placeholders == {"items": ["a"]}
+
+
+def test_unique_items_masks_the_duplicates_it_lists() -> None:
+    """JSON Schema ``uniqueItems`` lists a duplicate mapping with its secret masked."""
+    unique_items = from_json_schema({"type": "array", "uniqueItems": True})
+    schema = Schema(All([{Secret("password"): str, "user": str}], unique_items))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": "hunter2", "user": "bob"}] * 2)
+
+    assert str(caught.value) == (
+        "contains duplicate items: [{'password': <redacted>, 'user': 'bob'}]"
+    )
+
+
+def test_a_message_read_before_the_schema_returns_is_rendered_again() -> None:
+    """A message rendered inside the schema does not keep the secret it quoted."""
+    unique_items = from_json_schema({"type": "array", "uniqueItems": True})
+    read: list[str] = []
+
+    def reads_the_message(value: Any) -> Any:
+        try:
+            return unique_items(value)
+        except Invalid as error:
+            read.append(str(error))
+            raise
+
+    schema = Schema(All([{Secret("password"): str}], reads_the_message))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema([{"password": "hunter2"}] * 2)
+
+    assert read == ["contains duplicate items: [{'password': 'hunter2'}]"]
+    assert str(caught.value) == "contains duplicate items: [{'password': <redacted>}]"
+
+
+def test_an_error_without_the_quoted_placeholder_is_left_alone() -> None:
+    """A validator's own error under a quoting key, with nothing quoted, passes."""
+
+    def rejects(_: Any) -> Any:
+        msg = "nope"
+        raise Invalid(msg, translation_key="element_not_valid")
+
+    schema = Schema(All({Secret("password"): str}, rejects))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2"})
+
+    assert caught.value.errors[0].placeholders == {}
+
+
+def test_a_quoted_item_that_cannot_be_read_is_redacted() -> None:
+    """A quoted item that raises when classified reads ``<redacted>``."""
+
+    def rejects(_: Any) -> Any:
+        raise Invalid(
+            translation_key="element_not_valid",
+            placeholders={"position": 0, "item": _RefusesItsClass()},
+        )
+
+    schema = Schema(All({Secret("password"): str}, rejects))
+
+    with pytest.raises(MultipleInvalid) as caught:
+        schema({"password": "hunter2"})
+
+    assert str(caught.value) == "item 0 (<redacted>) does not match any validator"
