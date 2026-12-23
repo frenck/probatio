@@ -125,6 +125,12 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
     budget is shared, so mixed recursion (a ``Self`` schema containing a recursive
     dataclass, say) accounts for both correctly.
 
+    The count is an estimate: how many frames a level takes depends on what the
+    schema wraps the recursion in (``All(Any(All(...)))`` costs more than a bare
+    ``Self``), and on how deep the caller already is. So a ``RecursionError``
+    that still gets through a level is turned into the same ``Invalid`` on the
+    way out.
+
     A plain class rather than ``@contextmanager``: it sits on the per-level
     recursion hot path, and skipping the generator machinery is roughly twice as
     fast per ``with``.
@@ -143,9 +149,19 @@ class recursion_guard:  # noqa: N801 - a context manager, named like contextlib'
             raise Invalid(translation_key="recursion_too_deep")
         self._token = _SELF_DEPTH.set(depth)
 
-    def __exit__(self, *exc: object) -> None:
-        """Release this level's charge back to the budget."""
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: object,
+    ) -> None:
+        """Release this level's charge, and report a stack overflow as too deep."""
         _SELF_DEPTH.reset(self._token)
+
+        # Raised this close to the limit, building the ``Invalid`` can overflow
+        # in turn; the next level out then catches that one, with more room.
+        if isinstance(error, RecursionError):
+            raise Invalid(translation_key="recursion_too_deep") from error
 
 
 def _deferred_self(data: Any) -> Any:

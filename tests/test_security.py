@@ -15,6 +15,7 @@ import weakref
 import pytest
 
 import probatio as p
+from probatio._compile import recursion_guard
 from probatio.codecs import _regex_safety
 from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
@@ -1166,6 +1167,51 @@ def test_self_rejects_pathological_depth() -> None:
     """Very deep data raises a clean Invalid, never a RecursionError."""
     with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
         _recursive_schema()(_nested_data(5000))
+
+
+def test_self_behind_combinators_rejects_pathological_depth() -> None:
+    """Deep data is refused cleanly when each level costs more stack than a bare Self."""
+    # Alternating, so the combinators do not collapse into one.
+    wrapped = p.All(p.Any(p.All(p.Any(p.Self))))
+    schema = p.Schema({p.Required("v"): int, p.Optional("next"): wrapped})
+
+    with pytest.raises(p.MultipleInvalid, match="nested too deeply"):
+        schema(_nested_data(5000))
+
+
+def test_recursive_ref_behind_combinators_rejects_pathological_depth() -> None:
+    """A decoded $ref wrapped in allOf and anyOf refuses deep data cleanly as well."""
+    link = {"anyOf": [{"type": "null"}, {"allOf": [{"$ref": "#"}]}]}
+    schema = p.from_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "v": {"type": "integer"},
+                "next": {"allOf": [{"allOf": [link]}]},
+            },
+        },
+    )
+
+    # The ``anyOf`` reports its own failure, so only the error type is pinned.
+    with pytest.raises(p.MultipleInvalid):
+        schema(_nested_data(5000))
+
+
+def test_recursion_guard_reports_a_stack_overflow_as_too_deep() -> None:
+    """A RecursionError that gets through a guarded level leaves as Invalid."""
+    with (
+        pytest.raises(p.Invalid, match="nested too deeply") as caught,
+        recursion_guard(),
+    ):
+        raise RecursionError
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_recursion_guard_leaves_other_errors_alone() -> None:
+    """Any other error passes through a guarded level unchanged."""
+    with pytest.raises(KeyError), recursion_guard():
+        raise KeyError
 
 
 def test_self_rejects_cyclic_data() -> None:
