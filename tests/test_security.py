@@ -733,6 +733,10 @@ def test_few_iterations_allowance_counts_the_ways_through_one(
         ("(?:|)", 17, True),  # two ways to match nothing
         ("(?=a)?", 17, True),  # a lookaround to take or to skip
         ("(?:a|a)?", 9, True),  # four ways each: the group or nothing
+        ("(?:a|)?", 8, False),  # nothing, by the group or by skipping it
+        ("(?:a|)?", 9, True),
+        ("(?:(?=a))?", 16, False),  # a lookaround to take or to skip, wrapped
+        ("(?:(?=a))?", 17, True),
         ("(a{0,3}a{0,3})", 4, False),  # sixteen ways each
         ("(a{0,3}a{0,3})", 5, True),
         ("(a{0,20}a{0,20})", 2, True),  # more ways than are counted, twice
@@ -753,6 +757,36 @@ def test_detector_counts_ambiguous_groups_no_repeat_holds(
     assert is_catastrophic("^" + "-".join([group] * copies) + "$") is refused
 
 
+@pytest.mark.parametrize(
+    ("groups", "copies", "refused"),
+    [
+        ("(?:a|)", 16, False),  # like ``a?``: any of them may take the ``a``
+        ("(?:a|)", 17, True),
+        ("(?:a|ab)(?:b|)", 8, False),  # neither group alone, the pair of them
+        ("(?:a|ab)(?:b|)", 9, True),
+        ("(?:a|ab)^(?=x)(?:b|)", 9, True),  # nothing between them consumes
+        ("(?:a|ab)-(?:b|)", 40, False),  # an atom between them keeps them apart
+        ("(?:a|ab)(?:x)+(?:b|)", 40, False),  # and so does a repeated group
+        ("(?:a|b)(?:c|d)", 40, False),  # touching, but one way through
+    ],
+)
+def test_detector_judges_touching_groups_together(
+    groups: str, copies: int, *, refused: bool
+) -> None:
+    """Groups with nothing between them can be ambiguous only as a pair."""
+    assert is_catastrophic("^" + groups * copies + "$") is refused
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["^(?={}b)", "^(?!{}b)", "^(x(?={}b)a)", "^(?={}b)?"],
+)
+def test_detector_counts_ambiguous_groups_in_a_lookaround(pattern: str) -> None:
+    """A lookaround's body runs as a pattern of its own, so its groups count."""
+    assert is_catastrophic(pattern.format("(?:a|a)" * 15)) is False
+    assert is_catastrophic(pattern.format("(?:a|a)" * 17)) is True
+
+
 def test_detector_counts_the_costliest_alternative_of_unrepeated_groups() -> None:
     """Only one alternative is walked at a time, so they do not multiply."""
     alternatives = "|".join(f"(?:{char}|{char})" * 9 for char in "abc")
@@ -766,6 +800,15 @@ def test_detector_counts_unrepeated_groups_with_the_short_repeats() -> None:
 
     assert is_catastrophic("^" + quad + "(?:a|a)" * 10 + "$") is False
     assert is_catastrophic("^" + quad + "(?:a|a)" * 11 + "$") is True
+
+
+def test_detector_charges_a_repeat_inside_an_unrepeated_group_once() -> None:
+    """A group around short repeats adds nothing to what the repeats spent."""
+    repeats = "((a|a)){4}" * 3
+
+    assert is_catastrophic("^" + repeats + "$") is False
+    assert is_catastrophic("^(?:" + repeats + ")$") is False
+    assert is_catastrophic("^(?:" + repeats + "((a|a)){4}((a|a)){4})$") is True
 
 
 def test_detector_counts_ambiguous_groups_inside_an_unrepeated_group() -> None:

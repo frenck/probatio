@@ -1206,11 +1206,11 @@ def _unrepeated_groups_overspend(
 def _unrepeated_paths(reader: _Reader, body: _Body, depth: int, *, search: bool) -> int:
     """Return the paths through the ambiguous groups of ``body`` no repeat holds.
 
-    A group that matches one string two ways doubles the engine's work, and
-    side by side they multiply (``(?:a|a)(?:a|a)...``), as do lookarounds that
-    may be skipped (``(?=a)?(?=a)?...``). A repeated group is left to the checks
-    that judge its repeat, and a group with one way through is free, however
-    many optional parts it has. Alternatives do not multiply, so the costliest
+    Groups that match one string two ways double the engine's work, and side by
+    side they multiply (``(?:a|a)(?:a|a)...``), as do lookarounds that may be
+    skipped (``(?=a)?(?=a)?...``). A repeated group is left to the checks that
+    judge its repeat, and groups with one way through are free, however many
+    optional parts they have. Alternatives do not multiply, so the costliest
     one counts. Without ``search`` every group counts as ambiguous, which is
     the most the search could find.
     """
@@ -1220,26 +1220,8 @@ def _unrepeated_paths(reader: _Reader, body: _Body, depth: int, *, search: bool)
     most = 1
     for sequence in body:
         paths = 1
-        for item in sequence:
-            if not isinstance(item, _Group) or item.repeat.repeats:
-                continue
-
-            ways = _item_ways(item, depth, open_repeats=False)
-            if ways == 1:
-                continue
-
-            if item.lookaround:
-                paths *= ways  # One way per count: the body does not matter.
-            elif not search or _matches_once_two_ways(reader, item.body):
-                # The count of ways stops at its cap, so a group at the cap
-                # also asks the groups inside it (``((?:a|a)(?:a|a)...)``).
-                inner = 1
-                if ways == _TOO_MANY_PATHS:
-                    inner = _unrepeated_paths(
-                        reader, item.body, depth + 1, search=search
-                    )
-                paths *= max(ways, inner)
-
+        for stretch in _group_stretches(sequence):
+            paths *= _stretch_paths(reader, stretch, depth, search=search)
             if paths > _MAX_ALLOWED_PATHS:
                 return paths
 
@@ -1248,16 +1230,71 @@ def _unrepeated_paths(reader: _Reader, body: _Body, depth: int, *, search: bool)
     return most
 
 
-def _matches_once_two_ways(reader: _Reader, body: _Body) -> bool:
-    """Whether one pass over ``body`` can match an input two ways."""
-    words = _literal_words(body)
-    if words is not None:
-        return len(set(words)) < len(words)
+def _group_stretches(sequence: _Sequence) -> Iterator[list[_Group]]:
+    """Yield each run of groups in ``sequence`` with no repeat and no atom between.
+
+    Groups that touch are judged together: neither ``(?:a|ab)`` nor ``(?:b|)``
+    matches anything two ways, the pair of them does. An atom between two
+    groups ends the stretch, and so does a repeated group. Anchors and
+    lookarounds consume nothing, so the groups around them still touch.
+    """
+    stretch: list[_Group] = []
+    for item in sequence:
+        if isinstance(item, _Anchor):
+            continue
+
+        if isinstance(item, _Group) and not item.repeat.repeats:
+            stretch.append(item)
+            continue
+
+        if stretch:
+            yield stretch
+            stretch = []
+
+    if stretch:
+        yield stretch
+
+
+def _stretch_paths(
+    reader: _Reader, stretch: list[_Group], depth: int, *, search: bool
+) -> int:
+    """Return the paths through one stretch of groups (see ``_group_stretches``)."""
+    consuming = [group for group in stretch if not group.lookaround]
+    shapes = [_item_ways(group, depth, judged_repeats=True) for group in consuming]
+    ambiguous = any(ways > 1 for ways in shapes) and (
+        not search or _matches_once_two_ways(reader, consuming)
+    )
+
+    # A group also asks the groups inside it. Its own count stops at a cap, so
+    # the inner ones may come to more (``((?:a|a)(?:a|a)...)``), and a group
+    # with one way through may still hold a lookaround that has to be counted.
+    paths = 1
+    for group, ways in zip(consuming, shapes, strict=True):
+        inner = _unrepeated_paths(reader, group.body, depth + 1, search=search)
+        paths *= max(ways, inner) if ambiguous else inner
+
+    # A lookaround's body runs as a pattern of its own, once per count to try.
+    for group in stretch:
+        if group.lookaround:
+            paths *= _item_ways(group, depth)
+            paths *= _unrepeated_paths(reader, group.body, depth + 1, search=search)
+
+    return paths
+
+
+def _matches_once_two_ways(reader: _Reader, groups: list[_Group]) -> bool:
+    """Whether one pass over ``groups`` in a row can match an input two ways."""
+    body: _Body = (tuple(groups),)
+    if len(groups) == 1 and groups[0].repeat is _INERT:
+        body = groups[0].body
+        words = _literal_words(body)
+        if words is not None:
+            return len(set(words)) < len(words)
 
     try:
         return _matches_two_ways(reader, body, few_iterations=False, repeated=False)
     except _PatternTooComplexError:
-        return True  # Too costly to tell: count the group as its shape reads.
+        return True  # Too costly to tell: count the groups as their shape reads.
 
 
 def _literal_words(body: _Body) -> list[tuple[str, ...]] | None:
@@ -1300,7 +1337,7 @@ def _few_paths(body: _Body, repeat: _Quantifier) -> int | None:
     return paths if paths <= _MAX_FEW_PATHS else None
 
 
-def _ways(body: _Body, depth: int, *, open_repeats: bool = True) -> int:
+def _ways(body: _Body, depth: int, *, judged_repeats: bool = False) -> int:
     """Return an upper bound on the ways a body can match one string.
 
     Counted from the shape alone, as if every alternative and every optional
@@ -1308,8 +1345,9 @@ def _ways(body: _Body, depth: int, *, open_repeats: bool = True) -> int:
     multiplies once per copy and adds a way per count it may stop at. Capped
     just past ``_MAX_FEW_PATHS``, where the answer no longer matters; an
     unbounded repeat and a body nested too deep to follow count as that many.
-    Without ``open_repeats`` an unbounded repeat counts as its fewest copies,
-    for a caller that leaves those to the checks on runs and repeats.
+    With ``judged_repeats`` the caller leaves repeats to the checks that judge
+    them: an unbounded one counts as its fewest copies and a repeated group as
+    one way, since its paths are already spent (see ``_check``).
     """
     if depth >= _MAX_GROUP_DEPTH:
         return _TOO_MANY_PATHS
@@ -1321,7 +1359,7 @@ def _ways(body: _Body, depth: int, *, open_repeats: bool = True) -> int:
             if isinstance(item, _Anchor):
                 continue
 
-            ways *= _item_ways(item, depth, open_repeats=open_repeats)
+            ways *= _item_ways(item, depth, judged_repeats=judged_repeats)
             if ways >= _TOO_MANY_PATHS:
                 return _TOO_MANY_PATHS
 
@@ -1332,11 +1370,16 @@ def _ways(body: _Body, depth: int, *, open_repeats: bool = True) -> int:
     return total
 
 
-def _item_ways(item: _Atom | _Group, depth: int, *, open_repeats: bool = True) -> int:
+def _item_ways(
+    item: _Atom | _Group, depth: int, *, judged_repeats: bool = False
+) -> int:
     """Return an upper bound on the ways one quantified item can match a string."""
+    if judged_repeats and isinstance(item, _Group) and item.repeat.repeats:
+        return 1
+
     high = item.repeat.high
     if high is None:
-        if open_repeats:
+        if not judged_repeats:
             return _TOO_MANY_PATHS
 
         high = max(item.repeat.low, 1)
@@ -1347,7 +1390,7 @@ def _item_ways(item: _Atom | _Group, depth: int, *, open_repeats: bool = True) -
     counts = high - item.repeat.low + 1
     once = 1
     if isinstance(item, _Group) and not item.lookaround:
-        once = _ways(item.body, depth + 1, open_repeats=open_repeats)
+        once = _ways(item.body, depth + 1, judged_repeats=judged_repeats)
 
     if once == 1:
         return min(counts, _TOO_MANY_PATHS)
