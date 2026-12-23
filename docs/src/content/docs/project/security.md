@@ -250,6 +250,17 @@ effort for objects: one whose `repr` reaches a secret some other way (a slot on 
 nothing; a consumer printing the container from the input data needs to mask it
 on its own.
 
+The masking of a container, and of the items a message quotes, happens in
+`Schema`: it is the schema that knows its secret keys and marks a failed
+validation with them. A validator called on its own (an `All`, `Any` or
+`Unordered` that is not wrapped in a `Schema`) still scrubs an error raised under
+a `Secret` key, since the mapping does that itself. Its other errors go without
+the mark, so `humanize_error` prints the container they are about as it is, with
+the value of a secret key in it. Wrap such a validator in a `Schema` to have
+those keys masked. The wrapping adds nothing by itself: the masking goes by the
+keys marked `Secret`, so a value that sits under no such key (a bare string, for
+example) is not masked either way.
+
 The threat model is deliberately narrow: `Secret` covers validation error output,
 the place a schema library controls. It does not reach values you log yourself
 elsewhere, and it does not encrypt or mask data at rest. The validated value
