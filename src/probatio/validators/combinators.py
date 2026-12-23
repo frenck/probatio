@@ -15,7 +15,11 @@ import typing
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from probatio._compile import is_parameterized_container, snapshot_declaration
+from probatio._compile import (
+    is_parameterized_container,
+    recursion_guard,
+    snapshot_declaration,
+)
 from probatio.error import (
     AllInvalid,
     AnyInvalid,
@@ -926,11 +930,15 @@ class SomeOf(_Combinator):
         """
         errors: list[Invalid] = []
         try:
-            for compiled in self._compiled:
-                try:
-                    value = compiled(value)
-                except Invalid as exc:
-                    errors.append(exc)
+            # A guarded level of its own: a branch that runs out of depth then
+            # ends the validation here, where a rejection would keep the count
+            # of passing branches under ``max_valid``.
+            with recursion_guard():
+                for compiled in self._compiled:
+                    try:
+                        value = compiled(value)
+                    except Invalid as exc:
+                        errors.append(exc)
 
             passed = len(self._compiled) - len(errors)
             if self.min_valid <= passed <= self.max_valid:
