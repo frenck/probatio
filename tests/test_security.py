@@ -746,6 +746,10 @@ def test_few_iterations_allowance_counts_the_ways_through_one(
         (r"(\d*)", 40, False),
         (r"(\d+|[a-z]+)", 40, False),
         ("(?=a)", 40, False),  # one count to try
+        ("(?=a){2}", 40, False),
+        ("(?=a){0,2}", 16, False),  # taken or skipped, whatever the count allows
+        ("(?=a){0,2}", 17, True),
+        ("(?!b)*", 17, True),
         ("(?:(?:a|a)x|(?:b|b)y|z)", 6, False),  # five ways each: they add up
         ("(?:(?:a|a)x|(?:b|b)y|z)", 7, True),
     ],

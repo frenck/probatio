@@ -1236,14 +1236,15 @@ def _group_stretches(sequence: _Sequence) -> Iterator[list[_Group]]:
     Groups that touch are judged together: neither ``(?:a|ab)`` nor ``(?:b|)``
     matches anything two ways, the pair of them does. An atom between two
     groups ends the stretch, and so does a repeated group. Anchors and
-    lookarounds consume nothing, so the groups around them still touch.
+    lookarounds consume nothing, so the groups around them still touch, and a
+    lookaround is part of the stretch whatever its count.
     """
     stretch: list[_Group] = []
     for item in sequence:
         if isinstance(item, _Anchor):
             continue
 
-        if isinstance(item, _Group) and not item.repeat.repeats:
+        if isinstance(item, _Group) and (item.lookaround or not item.repeat.repeats):
             stretch.append(item)
             continue
 
@@ -1272,12 +1273,17 @@ def _stretch_paths(
     for group, ways in zip(consuming, shapes, strict=True):
         inner = _unrepeated_paths(reader, group.body, depth + 1, search=search)
         paths *= max(ways, inner) if ambiguous else inner
+        if paths > _MAX_ALLOWED_PATHS:
+            return paths  # Over the budget: no need to count the rest.
 
-    # A lookaround's body runs as a pattern of its own, once per count to try.
+    # A lookaround's body runs as a pattern of its own. With an open count the
+    # engine takes it or skips it, whatever the count allows (``(?=a){0,3}``).
     for group in stretch:
         if group.lookaround:
-            paths *= _item_ways(group, depth)
+            paths *= 2 if group.repeat.variable else 1
             paths *= _unrepeated_paths(reader, group.body, depth + 1, search=search)
+            if paths > _MAX_ALLOWED_PATHS:
+                break
 
     return paths
 
