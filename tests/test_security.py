@@ -724,6 +724,86 @@ def test_few_iterations_allowance_counts_the_ways_through_one(
     assert _few_paths(pattern) is few
 
 
+@pytest.mark.parametrize(
+    ("group", "copies", "refused"),
+    [
+        ("(?:a|a)", 16, False),  # two ways each: exactly the paths allowed
+        ("(?:a|a)", 17, True),
+        ("(?:a|[a])", 17, True),
+        ("(?:|)", 17, True),  # two ways to match nothing
+        ("(?=a)?", 17, True),  # a lookaround to take or to skip
+        ("(?:a|a)?", 9, True),  # four ways each: the group or nothing
+        ("(a{0,3}a{0,3})", 4, False),  # sixteen ways each
+        ("(a{0,3}a{0,3})", 5, True),
+        ("(a{0,20}a{0,20})", 2, True),  # more ways than are counted, twice
+        ("(?:a|b)", 40, False),  # one way each, however many
+        ("(?:a|)", 40, False),
+        ("(?:ab)?", 40, False),
+        (r"(\d*)", 40, False),
+        (r"(\d+|[a-z]+)", 40, False),
+        ("(?=a)", 40, False),  # one count to try
+        ("(?:(?:a|a)x|(?:b|b)y|z)", 6, False),  # five ways each: they add up
+        ("(?:(?:a|a)x|(?:b|b)y|z)", 7, True),
+    ],
+)
+def test_detector_counts_ambiguous_groups_no_repeat_holds(
+    group: str, copies: int, *, refused: bool
+) -> None:
+    """Ambiguous groups written out side by side multiply like a repeat of them."""
+    assert is_catastrophic("^" + "-".join([group] * copies) + "$") is refused
+
+
+def test_detector_counts_the_costliest_alternative_of_unrepeated_groups() -> None:
+    """Only one alternative is walked at a time, so they do not multiply."""
+    alternatives = "|".join(f"(?:{char}|{char})" * 9 for char in "abc")
+
+    assert is_catastrophic(alternatives) is False
+
+
+def test_detector_counts_unrepeated_groups_with_the_short_repeats() -> None:
+    """A short repeat and the groups outside any repeat spend from one budget."""
+    quad = r"(?:[01]?[0-9][0-9]?\.){3}[01]?[0-9][0-9]?"
+
+    assert is_catastrophic("^" + quad + "(?:a|a)" * 10 + "$") is False
+    assert is_catastrophic("^" + quad + "(?:a|a)" * 11 + "$") is True
+
+
+def test_detector_counts_ambiguous_groups_inside_an_unrepeated_group() -> None:
+    """A group around the ambiguous ones does not hide how many there are."""
+    assert is_catastrophic("^(" + "(?:a|a)" * 16 + ")$") is False
+    assert is_catastrophic("^(" + "(?:a|a)" * 17 + ")$") is True
+
+
+def test_unrepeated_groups_nested_too_deep_to_follow_fail_closed() -> None:
+    """Past the depth the checks follow, the count is over the budget."""
+    reader = _regex_safety._Reader("(a|a)")
+    body = reader.body(0, len(reader.pattern))
+
+    paths = _regex_safety._unrepeated_paths(
+        reader, body, _MAX_GROUP_DEPTH, search=False
+    )
+
+    assert paths > _regex_safety._MAX_ALLOWED_PATHS
+
+
+def test_detector_tells_a_list_of_words_from_an_ambiguous_group() -> None:
+    """Lists of distinct words pass at any size; a word listed twice counts."""
+    words = "|".join(f"word{index}" for index in range(2_000))
+    twice = "(?:" + words + "|word7)"
+
+    assert is_catastrophic(f"^(?:{words}) (?:{words}) (?:{words})$") is False
+    assert is_catastrophic(f"^{twice} {twice}$") is True
+    assert is_catastrophic(f"^(?:{words})" + "(?:a|a)" * 17 + "$") is True
+
+
+def test_detector_counts_a_group_too_costly_to_search_as_ambiguous() -> None:
+    """Past the search budget a group counts as its shape reads, not as free."""
+    words = "|".join(f"[wW]ord{index}" for index in range(2_000))
+
+    assert is_catastrophic(f"^(?:{words})$") is False
+    assert is_catastrophic(f"^(?:{words}) (?:{words})$") is True
+
+
 def test_detector_reads_unclosed_character_names_in_linear_time() -> None:
     """A long run of named escapes that never close is not searched to the end each time."""
     pattern = r"\N{" * 100_000
