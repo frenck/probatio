@@ -252,9 +252,12 @@ on its own.
 
 All of this happens in `Schema`: it is the schema that knows its secret keys and
 marks a failed validation with them. A validator called on its own (an `All`,
-`Any` or `Unordered` that is not wrapped in a `Schema`) raises errors without that
-mark, so `humanize_error` prints the offending value as it is. Wrap the validator
-in a `Schema` when its input can hold a secret.
+`Any` or `Unordered` that is not wrapped in a `Schema`) raises its own errors
+without that mark, so `humanize_error` prints the offending value as it is, also
+when a mapping inside the validator marks a key `Secret`. Wrap such a validator
+in a `Schema` to have those keys masked. The wrapping adds nothing by itself: the
+masking goes by the keys marked `Secret`, so a value that sits under no such key
+(a bare string, for example) is not masked either way.
 
 The threat model is deliberately narrow: `Secret` covers validation error output,
 the place a schema library controls. It does not reach values you log yourself
