@@ -19,6 +19,7 @@ from probatio.codecs import _regex_safety
 from probatio.codecs._regex_safety import (
     _MAX_GROUP_DEPTH,
     _MAX_NULLABLE_DEPTH,
+    _MAX_STEP_BUDGET,
     _NO_CHAIN,
     _Automaton,
     _Body,
@@ -840,6 +841,30 @@ def test_detector_caps_run_exposure_over_many_distinct_runs() -> None:
     start = time.perf_counter()
     assert is_catastrophic(pattern) is True  # the capped exposure overlaps all
     assert time.perf_counter() - start < 1.0
+
+
+def test_search_budget_stops_growing_with_the_pattern() -> None:
+    """A long pattern gets the capped search budget, not one per character."""
+    short = _Reader("(a|b)+")
+    long = _Reader("(a|b)+" * 20_000)
+
+    assert short._steps_left < long._steps_left == _MAX_STEP_BUDGET
+
+
+def test_detector_refuses_a_long_pattern_past_the_search_budget() -> None:
+    """A long pattern that needs more search than the cap allows is refused."""
+    # Fifty alternatives behind one long prefix, repeated: some five thousand
+    # characters, which a budget per character would still have searched out.
+    alternatives = "|".join("a" * 100 + chr(0x100 + index) for index in range(50))
+
+    assert is_catastrophic("(?:x(?:" + alternatives + "))+") is True
+
+
+def test_detector_accepts_a_long_pattern_that_needs_little_search() -> None:
+    """The cap is on the search, so a long list of words still passes."""
+    words = "|".join(f"word{index}" for index in range(10_000))
+
+    assert is_catastrophic("^(?:" + words + ")$") is False
 
 
 def test_detector_refuses_patterns_too_costly_to_spell_out() -> None:
