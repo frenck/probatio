@@ -1272,6 +1272,27 @@ def test_too_deep_is_reported_where_the_recursion_starts() -> None:
     assert caught.value.errors[0].path == ["next"]
 
 
+def test_too_deep_is_not_rescued_by_a_later_branch() -> None:
+    """A value one level past the budget is refused, also when a later branch fits it."""
+    link = p.Any(p.Self, {"leaf": str})
+    schema = p.Schema({p.Required("v"): int, p.Required("next"): link})
+    budget = sys.getrecursionlimit() // 8
+
+    def chain(levels: int) -> dict:
+        value: dict = {"leaf": "ok"}
+        for _ in range(levels):
+            value = {"v": 1, "next": value}
+        return value
+
+    assert schema(chain(budget)) is not None
+
+    # Self is tried on the leaf first, which is the level that runs out. The
+    # leaf branch would take it, but trying on is what made deep data so slow.
+    # The outermost Any reports its own failure, so only the type is pinned.
+    with pytest.raises(p.MultipleInvalid):
+        schema(chain(budget + 1))
+
+
 def test_recursion_guard_reports_a_single_level_over_budget() -> None:
     """A level too costly for the whole budget has no outer level, so it reports."""
     with (
